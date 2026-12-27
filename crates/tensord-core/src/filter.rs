@@ -85,12 +85,16 @@ pub fn precheck_parts(parts: &[Part], cfg: &PrecheckConfig) -> Precheck {
 
     let mut total_text = 0usize;
     let mut file_count = 0usize;
+    let mut has_non_empty_text = false;
 
     for part in parts {
         match part {
             Part::Text { text } => {
                 let chars = text.chars().count();
                 total_text = total_text.saturating_add(chars);
+                if !text.trim().is_empty() {
+                    has_non_empty_text = true;
+                }
                 if contains_link(text) {
                     contains_any_link = true;
                 }
@@ -132,6 +136,9 @@ pub fn precheck_parts(parts: &[Part], cfg: &PrecheckConfig) -> Precheck {
 
     if file_count > 10 {
         violations.push(format!("draft has {file_count} file parts (max 10)"));
+    }
+    if file_count == 0 && !has_non_empty_text && !parts.is_empty() {
+        violations.push("draft has no non-empty content".to_string());
     }
     if total_text > cfg.max_text_chars {
         violations.push(format!(

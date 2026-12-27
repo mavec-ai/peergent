@@ -420,6 +420,8 @@ fn precheck_blocks_secrets_and_enforces_limits() {
     }
 
     assert!(!precheck_parts(&[], &cfg).is_ok());
+    assert!(!precheck_parts(&[text("   \n\t ")], &cfg).is_ok());
+    assert!(precheck_parts(&[file("only.txt", &sha_of('b'), 5)], &cfg).is_ok());
     assert!(!precheck_parts(&[text(&"a".repeat(8_001))], &cfg).is_ok());
     assert!(!precheck_parts(&[file("x.bin", &sha_of('a'), 20 * 1024 * 1024)], &cfg).is_ok());
     assert!(!precheck_parts(&[file("x.bin", "not-a-sha", 10)], &cfg).is_ok());
