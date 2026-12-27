@@ -4,6 +4,111 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project follows semantic
 versioning once 1.0 is reached.
 
+## [Unreleased] — M2 Task 2: broker wiring
+
+### Added
+
+- **Daemon broker runtime** (`crates/tensord/src/broker.rs`, `DaemonOptions.broker:
+  Option<BrokerOptions>`): broker model, raw calendar free/busy connector (default
+  deterministic synthetic `StubFreeBusyProvider`), `auto_draft` flag (off by default), and
+  `max_steps` (default 6) with `BrokerOptions::{new, with_freebusy, with_auto_draft,
+  with_max_steps}` and `DaemonOptions::with_broker`. `Daemon::broker_mode()` returns
+  `off` / `manual` / `auto`.
+- **`Daemon::ask` and CLI `tensord ask --peer <peer> --request <task>`**: runs the broker
+  on demand using the relationship's latest stored inbound message as untrusted context
+  (text verbatim, file metadata only, UTF-8-safe 16k-char cap), submits the text-only
+  proposal through the mediated pipeline with the peer message + `draft_origin:
+  broker_ask` for the reviewer and the relationship id pinned across the blocking broker
+  step, and reports `sent` / `held` / `denied` / `no_reply` with `steps`.
+- **Optional auto-draft**: newly stored inbound envelopes trigger a detached broker run
+  (origin `broker_auto`, built-in task) after the ack, pinned to the triggering
+  relationship id (revoke / revoke + re-pair fails closed); broker errors never fail or
+  block inbound delivery. Guardrails (all audited as `broker_suppressed`):
+  `pending_approval` (an approval is `pending` or claimed as `sending`), `in_flight`
+  (one run per relationship), `auto_reply_chain` (last outbound message was an automatic
+  broker reply — stops two-sided ping-pong), `rate_limit` (>= 5 outbound messages /
+  10 min, or >= 5 automatic broker attempts for that relationship / 10 min counted from
+  `broker_drafted`/`broker_no_reply`/`broker_failed` audits with `source: auto` and the
+  same `rel_id`; clock re-sampled in the task and future timestamps clamped).
+  Duplicate inbound envelopes never trigger auto-draft.
+- **Consent-aware calendar free/busy**: per-run `ConsentAwareFreeBusy` wrapper re-reads
+  the relationship from the store on every tool query and requires state `active` plus
+  capability `calendar.freebusy.read`; denial returns `LlmError::ToolDenied` and audits
+  `broker_tool_denied` without calling the connector. Windows over 31 days are denied;
+  slots are capped at 256; successful queries audit `broker_tool_used` with window +
+  slot count only (never slot contents).
+- **Trust-preset consent**: transactional store method `set_relationship_preset` +
+  `Daemon::set_preset` + CLI `tensord peers set-preset --peer <peer> --preset
+  restricted|collaborator|trusted` (TTY-gated; prompt lists granted capabilities).
+  Preset changes bump `revision`/`updated_at_ms`, are no-ops when unchanged, reject
+  revoked/expired links, and audit `relationship_preset_changed`
+  (`old_preset`/`new_preset`). `collaborator` (and `trusted`) grant
+  `calendar.freebusy.read`; the pairing default `restricted` does not.
+- **Broker hardening**: `LlmError::ToolDenied(String)`; `BrokerAgent` rejects
+  `propose_reply` containing any non-text part (or no parts) with `InvalidAction`;
+  `ReviewInput` gains `origin` and the reviewer prompt includes the untrusted peer
+  message + `draft_origin`; reviewer-error holds re-check the relationship after the
+  blocking call (revocation during a failing reviewer call yields no pending approval).
+- **CLI/env**: `TENSORD_BROKER_BASE_URL`, `TENSORD_BROKER_MODEL`,
+  `TENSORD_BROKER_API_KEY` (same validation/timeouts as reviewer; falls back to the
+  reviewer model when the broker base URL is unset; orphan broker model/API key without
+  base URL is an error), `TENSORD_AUTO_DRAFT` (`1/true/yes/on`, `0/false/no/off`, trimmed
+  and case-insensitive; invalid values are errors; enabling without any broker model is
+  an error). `tensord status` / `doctor` and MCP `tensord_status` include `broker_mode`
+  (MCP tool set unchanged). `tensord ask` prints `{status, steps, ...}` JSON;
+  `peers list`/`set-preset` print peer JSON.
+- **Audit events**: `relationship_preset_changed`, `broker_tool_used`,
+  `broker_tool_denied`, `broker_drafted` (includes `approval_id`/`message_id` when
+  applicable, `source`, `steps`, `outcome`), `broker_no_reply`, `broker_failed`,
+  `broker_suppressed`.
+- Docs: M2 Task 2 design spec + implementation plan; PROTOCOL, THREAT_MODEL, ROADMAP,
+  README, ADAPTERS and the binding design updated.
+- 128 workspace tests (up from 103): broker hardening, stub free/busy + consent denial /
+  promotion / mid-run downgrade / window caps, `ask` context/errors/no-reply, auto-draft
+  hold + approve/deliver, pending/`sending`/per-relationship attempt-budget/auto-reply-
+  chain/duplicate suppression, revocation during broker, reviewer, and failing-reviewer
+  calls, revoke + re-pair during broker and reviewer runs (pinned relationship id),
+  reviewer context + cited-rule auto-send, HTTP-stub end-to-end broker + reviewer auto-delivery, preset
+  transaction/audit/idempotency/revoked rejection, CLI env validation + `broker_mode` +
+  `ask` + `peers set-preset`.
+
+### Changed
+
+- `DaemonOptions` gains `broker: Option<BrokerOptions>` (existing constructors still
+  default to no broker); `submit_draft` delegates to an internal context-aware path
+  (public behavior unchanged for human/MCP drafts, which pass `origin: "human"` and an
+  empty peer message).
+- `ReviewInput` gains `origin`; reviewer user prompt JSON gains `draft_origin`.
+- MCP `tensord_status` result gains `broker_mode` (no new tools; `protocol_version`
+  remains 2).
+
+### Security notes
+
+- Untrusted peer content is labelled and can never grant capabilities, widen rules, or
+  bypass precheck/reviewer/hold; broker proposals are text-only and flow through
+  `submit_draft`.
+- Revocation or preset downgrade during a broker run blocks subsequent tool calls and
+  draft submission; revoke + re-pair during the blocking step cannot reuse the old
+  context (relationship id pinned).
+- Auto-draft is opt-in, detached after the ack, rate-limited by outbound volume and
+  attempt count, stops automatic reply chains after one turn per side, and is suppressed
+  while an approval is pending or a run is in flight.
+- Free/busy audits never contain slot contents; broker prompts (peer message, rules,
+  consent-granted slots) go to the configured OpenAI-compatible endpoint — local models
+  recommended.
+
+### Known limitations
+
+- Real calendar connectors (CalDAV/Google) remain M5; the default `StubFreeBusyProvider`
+  returns synthetic slots only.
+- Auto-draft can still be triggered up to 5 times per 10 minutes per relationship by a
+  peer (each up to `max_steps` model calls); the chain guard keys on the relationship's
+  last outbound message, so a human/tool outbound message can re-enable automatic turns.
+- `NoReply` reports `steps: 0` even if the model chose `no_reply` after earlier tool
+  steps.
+- ACP runtime, Direct mode, inbound prompt-injection heuristics, Postbox (M2 tasks 3–6)
+  and M3+ features remain out of scope for this task.
+
 ## [Unreleased] — M2 Task 1: iroh transport backend
 
 ### Added

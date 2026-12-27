@@ -1054,6 +1054,7 @@ mod tests {
             DaemonOptions {
                 reviewer: None,
                 transport: TransportOptions::with_iroh(cfg.clone()),
+                broker: None,
             },
         )
         .unwrap();
@@ -1064,6 +1065,7 @@ mod tests {
             DaemonOptions {
                 reviewer: None,
                 transport: TransportOptions::with_iroh(cfg.clone()),
+                broker: None,
             },
         )
         .unwrap();

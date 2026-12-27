@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tensord_core::{
@@ -70,6 +70,22 @@ impl StoredRelationship {
                 EndpointDescriptor::Iroh { .. } => None,
             })
     }
+}
+
+/// Outcome of a transactional trust-preset update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PresetUpdateOutcome {
+    /// No relationship exists for this peer agent id.
+    NotFound,
+    /// The relationship is revoked or expired and cannot be re-trusted.
+    Inactive(StoredRelationship),
+    /// The relationship already has the requested preset.
+    Unchanged(StoredRelationship),
+    /// The preset changed; includes the previous preset.
+    Changed {
+        relationship: StoredRelationship,
+        previous: TrustPreset,
+    },
 }
 
 /// A stored invite record. `secret_hash` is the SHA-256 hex of the bearer secret.
@@ -544,6 +560,49 @@ impl Store {
         Self::upsert_relationship_conn(&tx, stored)?;
         tx.commit()?;
         Ok(superseded)
+    }
+
+    /// Change the trust preset of the newest relationship with
+    /// `peer_agent_id` in one immediate transaction.
+    ///
+    /// Revoked/expired relationships are rejected as [`PresetUpdateOutcome::Inactive`];
+    /// only the preset, revision and updated timestamp are modified, so a
+    /// concurrent revoke cannot be overwritten by a stale read.
+    pub fn set_relationship_preset(
+        &mut self,
+        peer_agent_id: &str,
+        preset: TrustPreset,
+        now_ms: u64,
+    ) -> Result<PresetUpdateOutcome, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = Self::relationships_for_peer_conn(&tx, peer_agent_id)?;
+        let Some(mut stored) = existing.into_iter().next() else {
+            tx.commit()?;
+            return Ok(PresetUpdateOutcome::NotFound);
+        };
+        if matches!(
+            stored.relationship.state,
+            RelationshipState::Revoked | RelationshipState::Expired
+        ) {
+            tx.commit()?;
+            return Ok(PresetUpdateOutcome::Inactive(stored));
+        }
+        if stored.relationship.preset == preset {
+            tx.commit()?;
+            return Ok(PresetUpdateOutcome::Unchanged(stored));
+        }
+        let previous = stored.relationship.preset;
+        stored.relationship.preset = preset;
+        stored.relationship.revision = stored.relationship.revision.saturating_add(1);
+        stored.relationship.updated_at_ms = now_ms;
+        Self::upsert_relationship_conn(&tx, &stored)?;
+        tx.commit()?;
+        Ok(PresetUpdateOutcome::Changed {
+            relationship: stored,
+            previous,
+        })
     }
 
     /// Revoke every live relationship with `peer_agent_id` in one transaction.
@@ -1297,6 +1356,31 @@ impl Store {
             "SELECT seq, ts_ms, actor, event, detail_json, prev_hash, hash FROM audit_log ORDER BY seq ASC",
         )?;
         let rows = stmt.query_map([], Self::map_audit_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?.into_entry()?);
+        }
+        Ok(out)
+    }
+
+    /// List audit entries whose event name is one of `events`, oldest first.
+    ///
+    /// Used by broker auto-draft suppression so it does not have to load and
+    /// JSON-parse the whole audit log on every inbound message.
+    pub fn list_audit_by_events(&self, events: &[&str]) -> Result<Vec<AuditEntry>, StoreError> {
+        if events.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = (0..events.len())
+            .map(|index| format!("?{}", index + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT seq, ts_ms, actor, event, detail_json, prev_hash, hash \
+             FROM audit_log WHERE event IN ({placeholders}) ORDER BY seq ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(events.iter()), Self::map_audit_row)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?.into_entry()?);

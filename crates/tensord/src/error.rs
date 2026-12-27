@@ -18,6 +18,8 @@ pub enum DaemonError {
     Transport(TransportError),
     #[error("llm error: {0}")]
     Llm(#[from] LlmError),
+    #[error("broker error: {0}")]
+    Broker(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]

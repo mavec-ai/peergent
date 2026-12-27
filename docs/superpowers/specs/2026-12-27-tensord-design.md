@@ -1,6 +1,6 @@
 # tensord — Design Document
 
-- **Status:** M1 implemented (2026-12-27); M2+ planned
+- **Status:** M1 implemented (v0.1.0-alpha.1, 2026-12-27); M2 in progress (Tasks 1–2 delivered: iroh transport backend, broker wiring); Tasks 3+ planned
 - **Project:** tensord (independent open-source project, Apache-2.0)
 - **Org:** `mavec-ai`
 - **Tagline:** *Connect your AI. Get things done together.*
@@ -69,11 +69,11 @@ personal agents collaborate on behalf of people who trust each other — for wor
 | Name | **tensord** (project + binary; pronounced "TEN-sord") |
 | Primary scope | **1:1 relationships** |
 | First harnesses | OpenCode, Claude Code, Codex CLI, Gemini CLI, generic MCP (via MCP server + setup snippets) |
-| Conversation runtime | Built-in broker agent module (standalone in M1, daemon wiring planned M2); ACP runtime planned |
-| Modes | Direct (teammate; planned) and **Mediated** (implemented for outbound drafts) |
+| Conversation runtime | Built-in broker agent wired into the daemon in M2 Task 2 (manual `tensord ask` + opt-in auto-draft, consent-aware free/busy stub); ACP runtime (M2 Task 3) planned |
+| Modes | Direct (teammate; planned) and **Mediated** (implemented for outbound drafts, including broker proposals) |
 | Security default | Mediated = **Strict when no reviewer configured (always hold)**; Balanced via configured reviewer |
 | Transport (M1) | Noise_XX (`Noise_XX_25519_ChaChaPoly_BLAKE2s`) over TCP; direct dial with pinned static keys; no relay/NAT traversal yet |
-| Transport (M2) | Add iroh QUIC transport backend (hole punching + blind relay + discovery) while keeping Noise/TCP for LAN/local/tests; multi-endpoint invites |
+| Transport (M2) | **Delivered (Task 1):** iroh QUIC transport backend (hole punching + blind relay + discovery) while keeping Noise/TCP for LAN/local/tests; multi-endpoint invites (protocol v2, schema v3) |
 | Crypto (M1) | Ed25519 + X25519 + ChaCha20-Poly1305/AES-GCM (Noise) + Argon2id keystore; hybrid PQ planned after review |
 | Stack | Rust workspace; CLI (`tensord`), MCP stdio server; TypeScript integrations live in `integrations/` as MCP configs |
 | License | Apache-2.0 |
@@ -100,10 +100,11 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
  │ Daemon: identity · keystore · SQLite store · policy/verdict validation · approvals │
  │         inbound envelope verification · audit hash chain · pairing state machine   │
  └───────────────┬───────────────────────────────────────────┬────────────────────────┘
-                 │ tensord-llm (reviewer client, broker module)│ tensord-transport (Noise_XX/TCP + iroh QUIC)
+                 │ tensord-llm (reviewer client, broker agent) │ tensord-transport (Noise_XX/TCP + iroh QUIC)
                  ▼                                            ▼
-        OpenAI-compatible endpoint                 Peer daemon (same stack)
-        (optional reviewer; absent => Strict)      direct TCP or iroh QUIC (relay/NAT traversal)
+        OpenAI-compatible endpoint(s)              Peer daemon (same stack)
+        (optional reviewer/broker; absent reviewer => Strict, absent broker => no broker)
+                                                   direct TCP or iroh QUIC (relay/NAT traversal)
 ```
 
 ### Crates
@@ -137,11 +138,13 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
   and accept timeouts. Pinned key mismatch aborts.
 - **tensord-llm** — `ChatModel` trait + `OpenAiCompatClient` (ureq, https-only except
   loopback, explicit timeouts, non-2xx errors), `Reviewer` (verdict-only, strict schema,
-  untrusted contents labelled), `BrokerAgent` (tool loop with `calendar_freebusy` stub
-  provider, hard step budget, JSON actions; standalone in M1 — daemon wiring planned).
+  untrusted contents labelled, receives peer message + `draft_origin`), `BrokerAgent`
+  (tool loop with `calendar_freebusy` tool, hard step budget, JSON actions, text-only
+  proposals).
 - **tensord (lib)** — `Daemon`: init/open (keystore 0600, dir 0700, atomic write),
   pairing host/join, mediated `submit_draft`, `resolve_approval`, `accept_inbound`,
-  rules, revoke, audit verify. Error type `DaemonError`.
+  rules, revoke, `set_preset`, broker runtime (`ask`, opt-in auto-draft, consent-aware
+  free/busy wrapper, `StubFreeBusyProvider`), audit verify. Error type `DaemonError`.
 - **tensord-mcp** — MCP stdio JSON-RPC server with agent-safe tools only.
 - **tensord-cli** — binary `tensord`: init/status/pair/serve/peers/rules/send/inbox/
   pending/approve/deny/revoke/audit/mcp/setup/doctor.
@@ -360,15 +363,18 @@ frame per connection and ignores broken/stray/wrong-secret connections before a 
 Threat model summary:
 
 - **Malicious/compromised peer**: content is untrusted; precheck, reviewer, rule
-  citations, fail-closed holds, strict envelope verification. Broker agent is standalone
-  in M1 (wiring in M2) and has no shell/network tools.
+  citations, fail-closed holds, strict envelope verification. The broker is wired for
+  manual `ask` and opt-in auto-draft, has no shell/network tools beyond a
+  consent-gated `calendar_freebusy` tool, proposes text-only drafts that still pass the
+  pipeline, and re-checks `active` + `calendar.freebusy.read` on every tool query.
 - **Prompt injection via content**: deterministic secret filter (common API keys, PEM
   headers, JWTs, Slack tokens), reviewer strict schema, citations checked by code,
   redactions/ambiguous output → hold. No auto-send without a configured reviewer and a
   valid allow rule.
-- **Network attacker**: Noise_XX (mutual auth, forward secrecy), pinned static keys
-  checked before handshake message 3, Ed25519 signed envelopes, replay dedupe. No relay
-  in M1. No iroh/NAT traversal yet (M2).
+- **Network attacker**: Noise_XX (mutual auth, forward secrecy), iroh QUIC/TLS 1.3
+  with Ed25519 endpoint identity (M2 Task 1), pinned keys checked before application
+  data, channel-bound pairing transcripts/SAS, Ed25519 signed envelopes, replay dedupe;
+  relays see ciphertext and metadata only.
 - **Local attacker**: keystore encrypted at rest (Argon2id + XChaCha20-Poly1305; KDF header
   authenticated as AAD; KDF params bounds checked), dir 0700 / keystore 0600, atomic
   rename; `Identity` Debug redacts secrets; decrypted payload/hex/derived keys use
@@ -392,12 +398,16 @@ Threat model summary:
   shell, and for strong isolation run the agent under a separate OS account/sandbox.
 
 Privacy defaults: local-first; no telemetry; no training; data stays in local SQLite;
-only reviewer prompt content (draft, rules, request) is sent to the configured reviewer
-endpoint; loopback HTTP reviewers are allowed, non-loopback endpoints require HTTPS.
+only reviewer/broker prompt content (draft, rules, request, untrusted peer message, and
+consent-granted free/busy slots) is sent to the configured OpenAI-compatible
+reviewer/broker endpoint(s); loopback HTTP endpoints are allowed, non-loopback endpoints
+require HTTPS. Auto-draft is off by default; trust-preset changes (`peers set-preset`)
+are human TTY-gated and audited.
 
 Explicit non-promises: reviewer can be wrong; prompt injection is not solved; metadata is
-visible to network observers; no PQ hybrid handshake yet; no iroh relay privacy claims
-yet; broker agent is not yet wired into the daemon.
+visible to network observers and relay operators; no PQ hybrid handshake yet; real
+calendar connectors and ACP runtime are not implemented yet; broker auto-draft can still
+be triggered up to the rate/attempt budget per relationship.
 
 ## 6. Adapters (M1 status)
 
@@ -406,8 +416,9 @@ yet; broker agent is not yet wired into the daemon.
   `tensord setup <agent>` and checked into `integrations/`.
 - No native plugins/hooks/web UI in M1; the MCP surface lets any of the four harnesses
   call tensord tools today. Push notifications/wake, plugin hooks, and UI are M3 items.
-- Runtime: broker agent module is implemented and tested with mocks; wiring it into the
-  daemon (auto-draft on inbound messages, consent-aware free/busy) is M2.
+- Runtime: the broker agent is wired into the daemon (M2 Task 2): `tensord ask`,
+  opt-in auto-draft after inbound ack, consent-aware free/busy with the built-in stub
+  connector, and human `peers set-preset` consent. ACP runtime is M2 Task 3 (optional).
 - Golden rule: in Mediated mode raw peer messages never enter the host agent's context;
   the MCP server does not expose them.
 
@@ -420,11 +431,12 @@ criteria are met and committed. See `docs/ROADMAP.md` for the detailed checklist
   Noise/TCP transport, reviewer/broker modules, daemon pairing + mediated pipeline +
   approvals + inbound verification, MCP server, CLI, tests, docs, Apache-2.0.
 - **M2 — Reachability + mediated runtime (in progress):** (1) **iroh transport backend —
-  delivered** (see `2026-12-27-tensord-m2-iroh-design.md`) with
-  multi-endpoint invites while keeping Noise/TCP for local/LAN/tests; (2) wire broker
-  agent into daemon (inbound → broker draft → pipeline) and a consent-aware free/busy
-  connector interface; (3) ACP runtime adapter behind optional config; (4) `Direct`
-  mode for teammates; (5) inbound prompt-injection heuristics.
+  delivered** (see `2026-12-27-tensord-m2-iroh-design.md`) with multi-endpoint invites
+  while keeping Noise/TCP for local/LAN/tests; (2) **broker wiring — delivered** (see
+  `2026-12-27-tensord-m2-broker-design.md`): daemon broker runtime, `tensord ask`,
+  opt-in auto-draft, consent-aware free/busy stub, trust-preset consent; (3) ACP runtime
+  adapter behind optional config; (4) `Direct` mode for teammates; (5) inbound
+  prompt-injection heuristics; (6) Postbox.
 - **M3 — Adapters & UX:** OpenCode plugin, Claude Code plugin/hooks, Codex hooks, Gemini
   extension; local web UI (connections, transcript, approvals, rules); push/wake.
 - **M4 — Reviewer/classifier/PQ/hardening:** reviewer improvements, classifier model,
@@ -436,4 +448,5 @@ criteria are met and committed. See `docs/ROADMAP.md` for the detailed checklist
   Poppy client, Postbox/Concierge (blind offline store-and-forward + tickets), group
   orchestration, true group E2EE (MLS), external security audit, spec 1.0.
 
-Current repository state: **v0.1.0-alpha.1 / Milestone 1**. Not the full v0.1 release.
+Current repository state: **v0.1.0-alpha.1 tag / Milestone 1** plus Unreleased M2 Tasks
+1–2 on `main`. Not the full v0.1 release.

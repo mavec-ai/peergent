@@ -1,7 +1,8 @@
-# tensord Threat Model (M1 + M2 Task 1)
+# tensord Threat Model (M1 + M2 Tasks 1–2)
 
 This document describes what `tensord` (v0.1.0-alpha.1 plus the Unreleased M2 Task 1
-iroh transport backend) defends against, how, and what it does **not** defend against.
+iroh transport backend and M2 Task 2 broker wiring) defends against, how, and what it
+does **not** defend against.
 It is meant to be read alongside [docs/PROTOCOL.md](PROTOCOL.md) and
 [SECURITY.md](../SECURITY.md).
 
@@ -34,13 +35,33 @@ false approvals.
   Approval envelopes reuse a deterministic id so lost-ack retries deduplicate.
 - Reviewer prompt marks peer/draft content as untrusted; reviewer output is strict JSON
   validated deterministically (citations must exist and cover capability + data classes;
-  redactions force a hold; no auto-rewrite).
-- Without a reviewer, nothing is auto-sent (Strict).
+  redactions force a hold; no auto-rewrite). Broker-originated drafts additionally pass
+  the untrusted peer message and `draft_origin` (`broker_auto`/`broker_ask`) to the
+  reviewer so the only auto-send gate sees the injection source.
+- Without a reviewer, nothing is auto-sent (Strict); broker replies in Strict mode are
+  held like any other draft.
+- **Calendar free/busy consent**: a peer message (untrusted) cannot read calendar data
+  through the broker unless the relationship is `active` *and* its trust preset grants
+  `calendar.freebusy.read` (`restricted`, the pairing default, does not; `collaborator`
+  and `trusted` do). The daemon wraps the raw connector and re-checks state + capability
+  from the store on **every** tool query, so revocation or a preset downgrade mid-run
+  blocks subsequent queries. Windows are capped at 31 days, results at 256 slots, and
+  audits record only window + slot count (never slot contents). Brokered proposals are
+  text-only (file parts from the model are rejected) and still flow through precheck,
+  reviewer validation, and approval.
+- Trust-preset changes are human CLI actions (`tensord peers set-preset`), TTY-gated,
+  audited (`relationship_preset_changed`), refuse revoked/expired links, and show the
+  granted capabilities in the confirmation prompt.
 - Raw inbound messages are never exposed via MCP to the host agent.
 
 **Residual:** a reviewer model can be fooled by semantics; a valid allow rule plus a
 misjudging reviewer can still leak data. This is why rules should be narrow, redactions
-are held, and the audit log + transcript allow review after the fact.
+are held, and the audit log + transcript allow review after the fact. A peer can still
+steer a broker draft's wording through prompt injection; the reviewer/human gate and
+narrow rules are the backstop, not the broker prompt. Calendar data the user has
+consented to share via `calendar.freebusy.read` reaches the broker model prompt (and
+then the configured model endpoint) if the model calls the tool; grant `collaborator`
+deliberately.
 
 ### Network attacker / hostile network path / relay observer
 
@@ -136,11 +157,14 @@ its own draft / alter rules / read peer messages.
 **Mitigations:**
 - MCP exposes only `tensord_status`, `tensord_list_peers`, `tensord_list_rules`,
   `tensord_send_draft`, `tensord_pending`, `tensord_audit_verify`.
-- Approval resolution, rule mutation, raw inbox, revocation, and setup are human CLI
-  actions only. Sensitive CLI commands (`approve`, `deny`, `rules set/delete`, `revoke`,
-  `inbox`, `serve`) require an interactive terminal confirmation (`Type 'yes'`); `pair`
-  also requires a TTY up front for the human SAS prompt. `pending` shows held outbound
-  drafts only, matching the read-only MCP `tensord_pending` tool.
+- Approval resolution, rule mutation, trust-preset changes, raw inbox, revocation, and
+  setup are human CLI actions only. Sensitive CLI commands (`approve`, `deny`, `rules
+  set/delete`, `revoke`, `inbox`, `serve`, `peers set-preset`) require an interactive
+  terminal confirmation (`Type 'yes'`); `pair` also requires a TTY up front for the human
+  SAS prompt. `pending` shows held outbound drafts only, matching the read-only MCP
+  `tensord_pending` tool. The host agent cannot change trust presets (so it cannot grant
+  `calendar.freebusy.read`), cannot trigger broker runs/calendar tools, and sees only
+  `broker_mode` in `tensord_status`.
 - Capability is fixed (`chat.send`) and data classes are derived by the daemon; the caller
   cannot relabel a draft to dodge rule coverage.
 - Deterministic secret precheck blocks common credential patterns before the reviewer.
@@ -161,24 +185,68 @@ config's `env`, never export it into the agent's shell, and for strong isolation
 agent under a separate OS account/sandbox that cannot read `TENSORD_DATA_DIR` or your
 secrets. Human approval must be deliberate.
 
-### Compromised reviewer endpoint or model error
+### Compromised reviewer/broker endpoint or model error
 
-**Can attempt:** return `allow` with fabricated rules, return malformed output, time out,
-or return 500s.
+**Can attempt:** return `allow` with fabricated rules, return malformed broker output
+(bad JSON, unknown actions, fabricated file parts, tool calls with huge windows), time
+out, or return 500s.
 
 **Mitigations:** strict JSON parsing (unknown fields rejected), deterministic citation
-validation against fresh rules, redaction → ask, any error → hold (`reviewer_error`),
-clock re-sampled and relationship re-checked after the blocking reviewer call (a rule
-that expired during review cannot auto-send), fail closed to human approval. The rule-free
-`says_nothing_about_user` path applies only to non-empty plain-text drafts whose
-non-empty data classes are a subset of `{message}` (no links or files) with no
-redactions; reviewer-error holds also use the post-review clock sample.
-Non-loopback reviewer endpoints must be HTTPS; HTTP is allowed only for loopback
-(Ollama/llama.cpp/vLLM). Timeouts are explicit (connect 5 s, read 30 s, write 10 s,
-overall 45 s by default).
+validation against fresh rules, redaction → ask, any reviewer error → hold
+(`reviewer_error`), clock re-sampled and relationship re-checked after the blocking
+reviewer call (a rule that expired during review cannot auto-send; a revocation during a
+failing reviewer call yields no pending approval), fail closed to human approval. The
+rule-free `says_nothing_about_user` path applies only to non-empty plain-text drafts
+whose non-empty data classes are a subset of `{message}` (no links or files) with no
+redactions; reviewer-error holds also use the post-review clock sample. Broker output is
+text-only, bounded by the step budget (default 6), the 16k-char peer context cap, the
+4k-char task cap, and the 31-day/256-slot free/busy caps; tool queries re-check
+relationship consent on every call; broker errors audit `broker_failed` and produce no
+draft. The daemon pins the relationship id across the blocking broker step and
+`submit_draft` re-checks active state after review, so revoke + re-pair mid-run cannot
+submit an old-context draft under a new link. Non-loopback endpoints must be HTTPS;
+HTTP is allowed only for loopback (Ollama/llama.cpp/vLLM). Timeouts are explicit
+(connect 5 s, read 30 s, write 10 s, overall 45 s by default).
 
-**Residual:** prompt content (draft, rules, request) is sent to the reviewer provider; use
-a local model for full privacy. A reviewer provider learns what you review.
+**Residual:** prompt content (draft, rules, request, peer message, and consent-granted
+free/busy slots) is sent to the configured reviewer and broker providers; use a local
+model for full privacy. A provider learns what you review and, with calendar consent,
+what availability slots were queried. A misbehaving broker model is still only a draft
+source behind the reviewer/hold gate.
+
+### Broker auto-draft abuse, cost, and reply chains
+
+**Can attempt:** a malicious peer floods messages to trigger paid broker model calls,
+tool use, auto-sent replies, or a two-sided auto-reply ping-pong; a crafted message tries
+to make the broker leak calendar data or steer the reply.
+
+**Mitigations:** auto-draft is off by default and opt-in via `TENSORD_AUTO_DRAFT` with a
+configured broker model. It runs only for newly inserted inbound envelopes (duplicates
+and lost-ack retries never trigger it), in a detached task after the ack pinned to the
+triggering relationship id (a revoke or revoke + re-pair before the task resolves the
+peer fails closed instead of using old context on a new link), so a slow model never
+blocks accepting other peers. It is suppressed (audited `broker_suppressed`) when an
+approval for the relationship is pending or claimed for delivery (`sending`), when an
+automatic run for that relationship is already in flight, when the most recent outbound
+message was an automatic broker reply (`auto_reply_chain`, which stops two-sided
+ping-pong chains after one automatic turn per side), when outbound volume reaches 5
+messages / 10 minutes, or when automatic broker attempts for that relationship reach 5 /
+10 minutes (attempts are counted from `broker_drafted`/`broker_no_reply`/`broker_failed`
+audits with `source: auto` and the same relationship id, so no-reply, denial, and error
+runs still consume budget while other relationships keep their own; the window is
+evaluated with a freshly sampled clock and future timestamps clamped, so clock steps
+cannot hide attempts). Free/busy access is gated by per-query consent as above; broker
+errors are audited and never crash or fail inbound delivery. In Strict mode every broker
+proposal is held for a human; in Balanced mode auto-send requires a valid cited allow
+rule and reviewer allow.
+
+**Residual:** with auto-draft enabled, a peer can still cause up to 5 broker runs per 10
+minutes per relationship (each up to `max_steps` model calls), and the first inbound
+message always triggers one run when no pending approval exists. The chain guard keys on
+the relationship's last outbound message; if a human or another tool sends a non-broker
+outbound message, automatic turns can resume. Manual `tensord ask` is human-initiated and
+not rate-limited by the auto-draft guard. Audit-derived attempt counting only covers
+audits present in the local store.
 
 ### Replay / duplicate delivery
 
@@ -200,24 +268,30 @@ checks integrity.
 
 **Residual:** humans can approve bad drafts. M1 has no rate/batch UI or UI warnings.
 
-## Out of scope / explicit non-promises (M1 + M2 Task 1)
+## Out of scope / explicit non-promises (M1 + M2 Tasks 1–2)
 
 - **Prompt injection is not solved.** Defence in depth reduces impact; the reviewer can
-  be wrong.
-- **iroh transport is M2 Task 1 only.** Hole punching, blind relay fallback, optional n0
-  discovery, and multi-endpoint invites exist, but broker wiring, ACP runtime, Direct
+  be wrong. The broker treats peer content as untrusted and cannot grant capabilities,
+  widen rules, or bypass the pipeline, but it can still be manipulated into proposing
+  text the reviewer/human must catch.
+- **iroh transport is M2 Task 1; broker wiring is M2 Task 2.** Hole punching, blind relay
+  fallback, optional n0 discovery, multi-endpoint invites, `tensord ask`, optional
+  auto-draft, consent-aware free/busy, and trust-preset changes exist. ACP runtime, Direct
   mode, inbound prompt-injection heuristics, Postbox, and stored-connection pooling are
   not implemented yet. Without a reachable iroh relay/direct path, a peer still needs a
   reachable TCP listen address (LAN, Tailscale, port-forward, or public host).
 - **No full post-quantum handshake yet.** Noise/TCP is classical X25519; iroh uses TLS
   1.3 via `tls-ring-ml-kem` (hybrid key exchange where negotiated), but identity
   signatures remain Ed25519. A hybrid PQ Noise handshake is planned for M4.
-- **No sandboxed agent runtime/ACP yet**; the broker module is standalone and tested with
-  mocks. It has no shell/tools beyond the calendar free/busy trait.
+- **No sandboxed agent runtime/ACP yet.** The built-in broker is wired into the daemon
+  for manual `ask` and optional auto-draft, but it is not an autonomous multi-turn agent
+  and has no tools beyond `calendar_freebusy`. Its default connector is a deterministic
+  synthetic stub; real calendar connectors (CalDAV/Google) are planned for M5, and no
+  connector can be called without the daemon's per-query consent wrapper.
 - **No classifier model** for inbound prompt injection yet; heuristics/M2.
 - **No group messaging, Spaces, connectors to real calendars/email, payments, A2A, Poppy,
   web UI, native harness plugins/hooks, or telemetry.** Network data leaves the machine
-  only via reviewer HTTP calls, explicit peer transports (TCP/iroh), and the iroh
+  only via reviewer/broker HTTP calls, explicit peer transports (TCP/iroh), and the iroh
   relays/discovery chosen by the configured mode.
 - **Metadata** (who connects to whom, when, sizes, relay/endpoint ids) is visible to
   observers and relay operators and is not hidden.

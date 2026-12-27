@@ -20,6 +20,8 @@ pub enum LlmError {
     InvalidVerdict(String),
     #[error("invalid broker action: {0}")]
     InvalidAction(String),
+    #[error("tool denied: {0}")]
+    ToolDenied(String),
     #[error("model returned no draft")]
     NoDraft,
     #[error("broker step limit reached ({0})")]

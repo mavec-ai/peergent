@@ -29,14 +29,18 @@ CLI to approve drafts, manage rules, and read conversations.
 - `tensord_pending`
 - `tensord_audit_verify`
 
-Intentionally **not** exposed over MCP: approval resolution, rule creation/deletion, raw
-inbox reading, revocation, setup, doctor. This prevents a prompt-injected host agent from
-approving its own held drafts or widening its own sharing rules.
+Intentionally **not** exposed over MCP: approval resolution, rule creation/deletion,
+trust-preset changes, broker runs (`tensord ask`) and calendar access, raw inbox reading,
+revocation, setup, doctor. This prevents a prompt-injected host agent from approving its
+own held drafts, widening its own sharing rules, or granting itself
+`calendar.freebusy.read`.
 
 ## Adapter roadmap
 
-- **M2:** broker wiring (`tensord ask`), ACP runtime adapter (OpenCode/Claude Code/Codex/
-  Gemini as isolated conversation runtimes), Direct mode.
+- **M2:** broker wiring **delivered** (`tensord ask`, optional auto-draft, consent-aware
+  calendar free/busy stub, `peers set-preset`; MCP surface unchanged apart from
+  `broker_mode` in `tensord_status`); next: ACP runtime adapter (OpenCode/Claude Code/
+  Codex/Gemini as isolated conversation runtimes), Direct mode.
 - **M3:** native OpenCode plugin v2 (hooks + MCP), Claude Code plugin/hooks, Codex hooks,
   Gemini extension; push/wake notifications; local web UI.
 - **M6:** OpenClaw, Cursor CLI, Copilot CLI, Hermes, Pi, OpenBot/OpenMausBot adapters.

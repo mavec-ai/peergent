@@ -2,12 +2,19 @@
 //! tensord daemon library: pairing, mediated outbound pipeline, approvals,
 //! inbound verification, rules, audit, and persistence wiring.
 
+pub mod broker;
 pub mod daemon;
 pub mod error;
 pub mod pairing;
 pub mod util;
 pub mod wire;
 
+pub use broker::{
+    AUTO_DRAFT_MAX_ATTEMPTS_PER_WINDOW, AUTO_DRAFT_MAX_PER_WINDOW, AUTO_DRAFT_TASK,
+    AUTO_DRAFT_WINDOW_MS, BrokerDraft, BrokerDraftOutcome, BrokerOptions,
+    MAX_BROKER_PEER_MESSAGE_CHARS, MAX_BROKER_TASK_CHARS, MAX_FREEBUSY_SLOTS, MAX_FREEBUSY_SPAN_MS,
+    StubFreeBusyProvider,
+};
 pub use daemon::{
     APPROVAL_CLAIM_LEASE_MS, Daemon, DaemonOptions, InboundMessage, ResolveOutcome, SubmitOutcome,
     TransportOptions, approval_message_id, derive_data_classes, verify_inbound_envelope,

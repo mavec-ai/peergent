@@ -1,0 +1,1192 @@
+//! Daemon-side broker wiring: auto-drafting inbound messages, explicit `ask`,
+//! and consent-aware calendar free/busy access per relationship.
+
+use std::sync::Arc;
+
+use serde_json::json;
+use tensord_core::{
+    ApprovalStatus, Capability, MessageEnvelope, Part, RelationshipState, check_rate,
+};
+use tensord_llm::{BrokerAgent, BrokerInput, ChatModel, FreeBusyProvider, FreeBusySlot, LlmError};
+use tensord_store::{AuditEntry, MessageDirection, StoredMessage, StoredRelationship};
+
+use crate::{daemon::Daemon, error::DaemonError, util::now_ms};
+
+/// Maximum characters of peer-provided text passed to the broker model.
+pub const MAX_BROKER_PEER_MESSAGE_CHARS: usize = 16_000;
+/// Maximum characters of an explicit user task/request for the broker.
+pub const MAX_BROKER_TASK_CHARS: usize = 4_000;
+/// Maximum calendar free/busy query span (31 days).
+pub const MAX_FREEBUSY_SPAN_MS: u64 = 31 * 24 * 60 * 60 * 1000;
+/// Maximum number of calendar slots returned to the broker per query.
+pub const MAX_FREEBUSY_SLOTS: usize = 256;
+/// Auto-draft rate-guard window (10 minutes).
+pub const AUTO_DRAFT_WINDOW_MS: u64 = 10 * 60 * 1000;
+/// Auto-draft outbound message limit per window per relationship.
+pub const AUTO_DRAFT_MAX_PER_WINDOW: u32 = 5;
+/// Auto-draft broker *attempt* limit per window per relationship (bounds paid
+/// model calls even when runs end in no_reply, tool denial or error).
+pub const AUTO_DRAFT_MAX_ATTEMPTS_PER_WINDOW: u32 = 5;
+/// Task given to the broker for automatic drafts triggered by inbound messages.
+pub const AUTO_DRAFT_TASK: &str = "Draft a concise, helpful reply to the peer's latest message. \
+Use the calendar_freebusy tool only when it helps coordinate availability. \
+If no useful reply is possible, choose no_reply.";
+
+const DEFAULT_BROKER_MAX_STEPS: usize = 6;
+
+/// Runtime broker configuration for a daemon.
+#[derive(Clone)]
+pub struct BrokerOptions {
+    /// Chat model used by the broker agent.
+    pub model: Arc<dyn ChatModel>,
+    /// Raw calendar connector; the daemon wraps it with a per-relationship
+    /// capability check before every query.
+    pub freebusy: Arc<dyn FreeBusyProvider>,
+    /// Automatically run the broker for newly accepted inbound messages.
+    pub auto_draft: bool,
+    /// Hard tool/step budget for one broker run.
+    pub max_steps: usize,
+}
+
+impl BrokerOptions {
+    /// Create options with the deterministic stub calendar, auto-draft off and
+    /// the default step budget.
+    pub fn new(model: Arc<dyn ChatModel>) -> Self {
+        Self {
+            model,
+            freebusy: Arc::new(StubFreeBusyProvider),
+            auto_draft: false,
+            max_steps: DEFAULT_BROKER_MAX_STEPS,
+        }
+    }
+
+    /// Replace the calendar connector.
+    pub fn with_freebusy(mut self, freebusy: Arc<dyn FreeBusyProvider>) -> Self {
+        self.freebusy = freebusy;
+        self
+    }
+
+    /// Enable or disable automatic broker drafts for inbound messages.
+    pub fn with_auto_draft(mut self, auto_draft: bool) -> Self {
+        self.auto_draft = auto_draft;
+        self
+    }
+
+    /// Override the broker step budget (clamped to at least 1).
+    pub fn with_max_steps(mut self, max_steps: usize) -> Self {
+        self.max_steps = max_steps.max(1);
+        self
+    }
+}
+
+/// Deterministic synthetic calendar connector used as the default while real
+/// connectors (CalDAV/Google) are not implemented yet.
+///
+/// For any non-empty window `[start, end)` it returns up to three contiguous
+/// intervals: the first third busy, the middle third free, the last third busy
+/// (very small windows collapse to fewer intervals).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StubFreeBusyProvider;
+
+impl FreeBusyProvider for StubFreeBusyProvider {
+    fn query(&self, start_ms: u64, end_ms: u64) -> Result<Vec<FreeBusySlot>, LlmError> {
+        if end_ms <= start_ms {
+            return Ok(Vec::new());
+        }
+        let span = end_ms - start_ms;
+        let third = span / 3;
+        let first = start_ms.saturating_add(third);
+        let second = start_ms.saturating_add(third.saturating_mul(2));
+        let mut slots = Vec::new();
+        if first > start_ms {
+            slots.push(FreeBusySlot {
+                start_ms,
+                end_ms: first,
+                busy: true,
+            });
+        }
+        if second > first {
+            slots.push(FreeBusySlot {
+                start_ms: first,
+                end_ms: second,
+                busy: false,
+            });
+        }
+        if end_ms > second {
+            slots.push(FreeBusySlot {
+                start_ms: second,
+                end_ms,
+                busy: true,
+            });
+        }
+        Ok(slots)
+    }
+}
+
+/// Outcome of a mediated broker draft.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrokerDraftOutcome {
+    /// The broker chose not to propose a reply.
+    NoReply,
+    /// The draft passed the pipeline and was acknowledged by the peer.
+    Sent { message_id: String },
+    /// The draft is pinned for human approval.
+    Held { approval_id: String, reason: String },
+    /// The draft was blocked by precheck/reviewer and nothing was sent.
+    Denied { reason: String },
+}
+
+impl BrokerDraftOutcome {
+    /// Stable status string used in JSON outputs and audit details.
+    pub fn status(&self) -> &'static str {
+        match self {
+            Self::NoReply => "no_reply",
+            Self::Sent { .. } => "sent",
+            Self::Held { .. } => "held",
+            Self::Denied { .. } => "denied",
+        }
+    }
+}
+
+/// Result of one broker run (`ask` or auto-draft).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokerDraft {
+    /// Mediated pipeline outcome (or `NoReply`).
+    pub outcome: BrokerDraftOutcome,
+    /// Number of model steps used (0 for `NoReply`).
+    pub steps: usize,
+}
+
+impl From<crate::daemon::SubmitOutcome> for BrokerDraftOutcome {
+    fn from(outcome: crate::daemon::SubmitOutcome) -> Self {
+        match outcome {
+            crate::daemon::SubmitOutcome::Sent { message_id } => Self::Sent { message_id },
+            crate::daemon::SubmitOutcome::Held {
+                approval_id,
+                reason,
+            } => Self::Held {
+                approval_id,
+                reason,
+            },
+            crate::daemon::SubmitOutcome::Denied { reason } => Self::Denied { reason },
+        }
+    }
+}
+
+/// Render envelope parts as untrusted prompt context (text verbatim, file
+/// metadata only), then cap to `max_chars` on a UTF-8 boundary.
+pub(crate) fn render_parts_for_prompt(parts: &[Part], max_chars: usize) -> String {
+    let mut out = String::new();
+    for part in parts {
+        match part {
+            Part::Text { text } => {
+                out.push_str(text);
+                out.push('\n');
+            }
+            Part::File {
+                name, mime, size, ..
+            } => {
+                out.push_str(&format!("[file: {name} ({mime}, {size} bytes)]\n"));
+            }
+        }
+    }
+    truncate_chars(out.trim(), max_chars)
+}
+
+/// UTF-8-safe character truncation with an explicit marker.
+pub(crate) fn truncate_chars(input: &str, max_chars: usize) -> String {
+    if input.chars().count() <= max_chars {
+        return input.to_string();
+    }
+    let mut out: String = input.chars().take(max_chars).collect();
+    out.push_str("\n[truncated]");
+    out
+}
+
+/// Pure auto-draft suppression check for one relationship.
+///
+/// Suppresses automatic broker runs when:
+/// - an approval for the relationship is already pending or being resolved
+///   (`Pending` or `Sending`),
+/// - the most recent outbound message was an automatic broker reply sent via
+///   `broker_drafted` (source `auto`, outcome `sent`) — prevents two-sided
+///   auto-reply ping-pong chains,
+/// - outbound volume hit the rate guard within the sliding window, or
+/// - auto-draft *attempts for this relationship* (including no_reply,
+///   denied, and failed runs, read from the audit log) hit the attempt budget
+///   within the window. Attempts for other relationships do not count.
+pub(crate) fn auto_draft_suppressed_reason(
+    messages: &[StoredMessage],
+    audits: &[AuditEntry],
+    pending_for_relationship: bool,
+    rel_id: &str,
+    now: u64,
+) -> Option<&'static str> {
+    if pending_for_relationship {
+        return Some("pending_approval");
+    }
+    let outbound: Vec<&StoredMessage> = messages
+        .iter()
+        .filter(|message| message.direction == MessageDirection::Outbound)
+        .collect();
+    if let Some(last) = outbound.last() {
+        let last_id = last.envelope.id.as_str();
+        let auto_sent = audits.iter().any(|entry| {
+            if entry.event != "broker_drafted" {
+                return false;
+            }
+            let Ok(detail) = serde_json::from_str::<serde_json::Value>(&entry.detail_json) else {
+                return false;
+            };
+            detail.get("rel_id").and_then(serde_json::Value::as_str) == Some(rel_id)
+                && detail.get("source").and_then(serde_json::Value::as_str) == Some("auto")
+                && detail.get("outcome").and_then(serde_json::Value::as_str) == Some("sent")
+                && detail.get("message_id").and_then(serde_json::Value::as_str) == Some(last_id)
+        });
+        if auto_sent {
+            return Some("auto_reply_chain");
+        }
+    }
+    // Clamp future timestamps to `now`: `check_rate` ignores timestamps after
+    // `now`, which would otherwise let a clock step or an attempt that finished
+    // after the caller sampled its clock fall out of the window.
+    let outbound_ts: Vec<u64> = outbound
+        .iter()
+        .map(|message| message.created_at_ms.min(now))
+        .collect();
+    if check_rate(
+        &outbound_ts,
+        now,
+        AUTO_DRAFT_WINDOW_MS,
+        AUTO_DRAFT_MAX_PER_WINDOW,
+    )
+    .is_err()
+    {
+        return Some("rate_limit");
+    }
+    let attempt_ts: Vec<u64> = audits
+        .iter()
+        .filter_map(|entry| {
+            if !matches!(
+                entry.event.as_str(),
+                "broker_drafted" | "broker_no_reply" | "broker_failed"
+            ) {
+                return None;
+            }
+            let detail: serde_json::Value = serde_json::from_str(&entry.detail_json).ok()?;
+            if detail.get("source").and_then(serde_json::Value::as_str) == Some("auto")
+                && detail.get("rel_id").and_then(serde_json::Value::as_str) == Some(rel_id)
+            {
+                Some(entry.ts_ms.min(now))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if check_rate(
+        &attempt_ts,
+        now,
+        AUTO_DRAFT_WINDOW_MS,
+        AUTO_DRAFT_MAX_ATTEMPTS_PER_WINDOW,
+    )
+    .is_err()
+    {
+        return Some("rate_limit");
+    }
+    None
+}
+
+/// RAII guard that clears a relationship from the in-flight auto-draft set.
+pub(crate) struct AutoDraftGuard {
+    inner: Arc<crate::daemon::DaemonInner>,
+    rel_id: String,
+}
+
+impl Drop for AutoDraftGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.inner.auto_draft_inflight.lock() {
+            set.remove(&self.rel_id);
+        }
+    }
+}
+
+impl Daemon {
+    fn acquire_auto_draft_guard(
+        &self,
+        rel_id: &str,
+    ) -> Result<Option<AutoDraftGuard>, DaemonError> {
+        let mut set = self
+            .inner
+            .auto_draft_inflight
+            .lock()
+            .map_err(|_| DaemonError::LockPoisoned)?;
+        if !set.insert(rel_id.to_string()) {
+            return Ok(None);
+        }
+        Ok(Some(AutoDraftGuard {
+            inner: self.inner.clone(),
+            rel_id: rel_id.to_string(),
+        }))
+    }
+}
+
+/// Per-run free/busy provider that enforces relationship consent on every
+/// query before delegating to the raw calendar connector.
+struct ConsentAwareFreeBusy {
+    daemon: Daemon,
+    relationship_id: String,
+    peer_agent_id: String,
+    connector: Arc<dyn FreeBusyProvider>,
+}
+
+impl ConsentAwareFreeBusy {
+    fn audit_denied(&self, reason: &str) {
+        let _ = self.daemon.audit(
+            "broker_tool_denied",
+            json!({
+                "rel_id": self.relationship_id,
+                "peer_agent_id": self.peer_agent_id,
+                "tool": "calendar_freebusy",
+                "reason": reason,
+            }),
+            now_ms(),
+        );
+    }
+}
+
+impl FreeBusyProvider for ConsentAwareFreeBusy {
+    fn query(&self, start_ms: u64, end_ms: u64) -> Result<Vec<FreeBusySlot>, LlmError> {
+        if end_ms < start_ms {
+            return Err(LlmError::InvalidAction(
+                "end_ms must be >= start_ms".to_string(),
+            ));
+        }
+        // Re-check consent on every tool call so revocation or a preset
+        // downgrade during a broker run takes effect immediately.
+        let denial = {
+            let store = self
+                .daemon
+                .lock_store()
+                .map_err(|e| LlmError::ToolDenied(format!("relationship check failed: {e}")))?;
+            match store.get_relationship(&self.relationship_id) {
+                Ok(Some(stored)) => {
+                    if stored.relationship.state != RelationshipState::Active {
+                        Some("relationship is not active".to_string())
+                    } else if !stored
+                        .relationship
+                        .has_capability(Capability::CalendarFreebusyRead)
+                    {
+                        Some(
+                            "capability calendar.freebusy.read is not granted by the relationship preset"
+                                .to_string(),
+                        )
+                    } else {
+                        None
+                    }
+                }
+                Ok(None) => Some("relationship not found".to_string()),
+                Err(err) => Some(format!("relationship lookup failed: {err}")),
+            }
+        };
+        if let Some(reason) = denial {
+            self.audit_denied(&reason);
+            return Err(LlmError::ToolDenied(reason));
+        }
+        if end_ms.saturating_sub(start_ms) > MAX_FREEBUSY_SPAN_MS {
+            let reason = format!(
+                "calendar_freebusy window exceeds the maximum span of {MAX_FREEBUSY_SPAN_MS} ms"
+            );
+            self.audit_denied(&reason);
+            return Err(LlmError::ToolDenied(reason));
+        }
+        let mut slots = self.connector.query(start_ms, end_ms)?;
+        if slots.len() > MAX_FREEBUSY_SLOTS {
+            slots.truncate(MAX_FREEBUSY_SLOTS);
+        }
+        // Slot contents are never written to the audit log.
+        self.daemon
+            .audit(
+                "broker_tool_used",
+                json!({
+                    "rel_id": self.relationship_id,
+                    "peer_agent_id": self.peer_agent_id,
+                    "tool": "calendar_freebusy",
+                    "start_ms": start_ms,
+                    "end_ms": end_ms,
+                    "slots": slots.len(),
+                }),
+                now_ms(),
+            )
+            .map_err(|e| LlmError::ToolDenied(format!("failed to audit calendar tool use: {e}")))?;
+        Ok(slots)
+    }
+}
+
+impl Daemon {
+    /// Broker mode for status displays: `"off"`, `"manual"` or `"auto"`.
+    pub fn broker_mode(&self) -> &'static str {
+        match &self.inner.broker {
+            None => "off",
+            Some(options) if options.auto_draft => "auto",
+            Some(_) => "manual",
+        }
+    }
+
+    fn broker_configured(&self) -> bool {
+        self.inner.broker.is_some()
+    }
+
+    pub(crate) fn auto_draft_enabled(&self) -> bool {
+        self.inner
+            .broker
+            .as_ref()
+            .is_some_and(|options| options.auto_draft)
+    }
+
+    /// Ask the broker for a draft to `peer_agent_id`.
+    ///
+    /// The relationship's latest stored inbound message is used as untrusted
+    /// peer context. The broker proposal goes through the normal mediated
+    /// pipeline (precheck → reviewer → hold/send/deny) and is never sent
+    /// directly.
+    pub async fn ask(&self, peer_agent_id: &str, task: &str) -> Result<BrokerDraft, DaemonError> {
+        if !self.broker_configured() {
+            return Err(DaemonError::Broker(
+                "broker model is not configured; set TENSORD_BROKER_BASE_URL/MODEL (or TENSORD_REVIEWER_BASE_URL/MODEL)".to_string(),
+            ));
+        }
+        let peer = self.peer(peer_agent_id)?;
+        if peer.relationship.state != RelationshipState::Active {
+            return Err(DaemonError::RelationshipNotActive);
+        }
+        let task = task.trim();
+        if task.is_empty() {
+            return Err(DaemonError::InvalidRequest(
+                "request must not be empty".to_string(),
+            ));
+        }
+        if task.chars().count() > MAX_BROKER_TASK_CHARS {
+            return Err(DaemonError::InvalidRequest(format!(
+                "request exceeds {MAX_BROKER_TASK_CHARS} characters"
+            )));
+        }
+        let rel_id = peer.relationship.id;
+        let peer_message = self.latest_inbound_text(&rel_id)?;
+        self.broker_draft(peer_agent_id, &peer_message, task, "ask", Some(&rel_id))
+            .await
+    }
+
+    fn latest_inbound_text(&self, relationship_id: &str) -> Result<String, DaemonError> {
+        let messages = self.lock_store()?.list_messages(relationship_id)?;
+        let Some(message) = messages
+            .iter()
+            .rev()
+            .find(|message| message.direction == MessageDirection::Inbound)
+        else {
+            return Ok(String::new());
+        };
+        Ok(render_parts_for_prompt(
+            &message.envelope.parts,
+            MAX_BROKER_PEER_MESSAGE_CHARS,
+        ))
+    }
+
+    pub(crate) async fn auto_draft_inbound(
+        &self,
+        stored: &StoredRelationship,
+        envelope: &MessageEnvelope,
+    ) {
+        let rel_id = stored.relationship.id.clone();
+        let peer_id = stored.relationship.peer_agent_id.clone();
+        let _guard = match self.acquire_auto_draft_guard(&rel_id) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                let _ = self.audit(
+                    "broker_suppressed",
+                    json!({
+                        "rel_id": rel_id,
+                        "peer_agent_id": peer_id,
+                        "source": "auto",
+                        "reason": "in_flight",
+                    }),
+                    now_ms(),
+                );
+                return;
+            }
+            Err(err) => {
+                let _ = self.audit(
+                    "broker_failed",
+                    json!({
+                        "rel_id": rel_id,
+                        "peer_agent_id": peer_id,
+                        "source": "auto",
+                        "error": err.to_string(),
+                    }),
+                    now_ms(),
+                );
+                return;
+            }
+        };
+        // Re-sample the clock here (not at accept time, and after acquiring
+        // the in-flight guard): the detached task can start after a previous
+        // run completed, and suppression windows must be evaluated at the
+        // current time. Future timestamps are clamped in the helper so clock
+        // steps cannot hide attempts.
+        let now = now_ms();
+        let suppression = (|| -> Result<Option<&'static str>, DaemonError> {
+            let store = self.lock_store()?;
+            // A `Sending` approval is claimed for delivery to the peer; while
+            // that claim is in flight a new automatic draft would duplicate it.
+            let pending_for_relationship = store.list_approvals(None)?.iter().any(|approval| {
+                approval.relationship_id == rel_id
+                    && matches!(
+                        approval.status,
+                        ApprovalStatus::Pending | ApprovalStatus::Sending
+                    )
+            });
+            let messages = store.list_messages(&rel_id)?;
+            let audits = store.list_audit_by_events(&[
+                "broker_drafted",
+                "broker_no_reply",
+                "broker_failed",
+            ])?;
+            Ok(auto_draft_suppressed_reason(
+                &messages,
+                &audits,
+                pending_for_relationship,
+                &rel_id,
+                now,
+            ))
+        })();
+        match suppression {
+            Ok(Some(reason)) => {
+                let _ = self.audit(
+                    "broker_suppressed",
+                    json!({
+                        "rel_id": rel_id,
+                        "peer_agent_id": peer_id,
+                        "source": "auto",
+                        "reason": reason,
+                    }),
+                    now,
+                );
+                return;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let _ = self.audit(
+                    "broker_failed",
+                    json!({
+                        "rel_id": rel_id,
+                        "peer_agent_id": peer_id,
+                        "source": "auto",
+                        "error": err.to_string(),
+                    }),
+                    now,
+                );
+                return;
+            }
+        }
+        let peer_message = render_parts_for_prompt(&envelope.parts, MAX_BROKER_PEER_MESSAGE_CHARS);
+        // Errors are audited inside broker_draft; auto-draft failures must never
+        // fail the already-acknowledged inbound delivery.
+        // Pin the triggering relationship id: if the peer was revoked (or
+        // revoked and re-paired) before this detached run resolves the peer,
+        // the run must fail closed instead of using old context on a new link.
+        let _ = self
+            .broker_draft(
+                &peer_id,
+                &peer_message,
+                AUTO_DRAFT_TASK,
+                "auto",
+                Some(&rel_id),
+            )
+            .await;
+    }
+
+    async fn broker_draft(
+        &self,
+        peer_agent_id: &str,
+        peer_message: &str,
+        task: &str,
+        source: &'static str,
+        expected_relationship_id: Option<&str>,
+    ) -> Result<BrokerDraft, DaemonError> {
+        let result = self
+            .broker_draft_inner(
+                peer_agent_id,
+                peer_message,
+                task,
+                source,
+                expected_relationship_id,
+            )
+            .await;
+        if let Err(err) = &result {
+            // Attribute the failure to the relationship the run was pinned to
+            // (not a newer relationship created by a concurrent re-pair).
+            let rel_id = expected_relationship_id.map(str::to_string).or_else(|| {
+                self.peer(peer_agent_id)
+                    .ok()
+                    .map(|peer| peer.relationship.id)
+            });
+            let _ = self.audit(
+                "broker_failed",
+                json!({
+                    "rel_id": rel_id,
+                    "peer_agent_id": peer_agent_id,
+                    "source": source,
+                    "error": err.to_string(),
+                }),
+                now_ms(),
+            );
+        }
+        result
+    }
+
+    async fn broker_draft_inner(
+        &self,
+        peer_agent_id: &str,
+        peer_message: &str,
+        task: &str,
+        source: &'static str,
+        expected_relationship_id: Option<&str>,
+    ) -> Result<BrokerDraft, DaemonError> {
+        let Some(options) = self.inner.broker.clone() else {
+            return Err(DaemonError::Broker(
+                "broker model is not configured; set TENSORD_BROKER_BASE_URL/MODEL (or TENSORD_REVIEWER_BASE_URL/MODEL)".to_string(),
+            ));
+        };
+        let task = task.trim();
+        if task.is_empty() {
+            return Err(DaemonError::InvalidRequest(
+                "request must not be empty".to_string(),
+            ));
+        }
+        if task.chars().count() > MAX_BROKER_TASK_CHARS {
+            return Err(DaemonError::InvalidRequest(format!(
+                "request exceeds {MAX_BROKER_TASK_CHARS} characters"
+            )));
+        }
+        let peer = self.peer(peer_agent_id)?;
+        if peer.relationship.state != RelationshipState::Active
+            || expected_relationship_id.is_some_and(|expected| expected != peer.relationship.id)
+        {
+            return Err(DaemonError::RelationshipNotActive);
+        }
+        let rel_id = peer.relationship.id.clone();
+        let rules = self.lock_store()?.list_rules(&rel_id)?;
+        // Callers render/truncate peer content; only trim here so the
+        // truncation marker is never appended twice.
+        let peer_message = peer_message.trim().to_string();
+        let peer_message_for_review = peer_message.clone();
+        let task_owned = task.to_string();
+        let now = now_ms();
+        let model = options.model.clone();
+        let max_steps = options.max_steps.max(1);
+        let scoped = Arc::new(ConsentAwareFreeBusy {
+            daemon: self.clone(),
+            relationship_id: rel_id.clone(),
+            peer_agent_id: peer_agent_id.to_string(),
+            connector: options.freebusy.clone(),
+        });
+        let run_result = tokio::task::spawn_blocking(move || {
+            let agent = BrokerAgent::with_max_steps(model, scoped, max_steps);
+            agent.run(&BrokerInput {
+                peer_message: &peer_message,
+                rules: &rules,
+                task: &task_owned,
+                now_ms: now,
+            })
+        })
+        .await;
+        let output = match run_result {
+            Ok(Ok(output)) => output,
+            Ok(Err(LlmError::NoDraft)) => {
+                self.audit(
+                    "broker_no_reply",
+                    json!({
+                        "rel_id": rel_id,
+                        "peer_agent_id": peer_agent_id,
+                        "source": source,
+                    }),
+                    now_ms(),
+                )?;
+                return Ok(BrokerDraft {
+                    outcome: BrokerDraftOutcome::NoReply,
+                    steps: 0,
+                });
+            }
+            Ok(Err(err)) => return Err(DaemonError::Broker(err.to_string())),
+            Err(join_err) => {
+                return Err(DaemonError::Broker(format!(
+                    "broker task failed: {join_err}"
+                )));
+            }
+        };
+        let steps = output.steps;
+        let now_after = now_ms().max(now);
+        let origin = if source == "auto" {
+            "broker_auto"
+        } else {
+            "broker_ask"
+        };
+        // Pass the untrusted peer message and draft origin to the reviewer,
+        // and pin the relationship id so a revoke + re-pair during the
+        // blocking broker step cannot submit an old-context draft under a new
+        // relationship.
+        let outcome = self
+            .submit_draft_with_context(
+                peer_agent_id,
+                output.parts,
+                task,
+                &peer_message_for_review,
+                origin,
+                Some(&rel_id),
+                now_after,
+            )
+            .await?;
+        let outcome = BrokerDraftOutcome::from(outcome);
+        let mut detail = json!({
+            "rel_id": rel_id,
+            "peer_agent_id": peer_agent_id,
+            "source": source,
+            "steps": steps,
+            "outcome": outcome.status(),
+        });
+        if let BrokerDraftOutcome::Held { approval_id, .. } = &outcome {
+            detail["approval_id"] = json!(approval_id);
+        }
+        if let BrokerDraftOutcome::Sent { message_id } = &outcome {
+            detail["message_id"] = json!(message_id);
+        }
+        // If this audit append fails after the pipeline already sent or held
+        // the draft, the error propagates (and the wrapper's broker_failed
+        // audit will normally fail the same way on a broken store); callers
+        // must treat the pipeline outcome as already committed.
+        self.audit("broker_drafted", detail, now_after)?;
+        Ok(BrokerDraft { outcome, steps })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tensord_core::MessageKind;
+    use tensord_store::StoredMessage;
+
+    fn stored_message(direction: MessageDirection, created_at_ms: u64) -> StoredMessage {
+        let envelope = MessageEnvelope::new(
+            "rel-1",
+            1,
+            "rel-1",
+            "td_a",
+            "td_b",
+            created_at_ms,
+            MessageKind::Message,
+            vec![Part::Text {
+                text: "x".to_string(),
+            }],
+        );
+        StoredMessage {
+            relationship_id: "rel-1".to_string(),
+            direction,
+            envelope,
+            created_at_ms,
+        }
+    }
+
+    #[test]
+    fn stub_freebusy_splits_window_deterministically() {
+        let slots = StubFreeBusyProvider.query(0, 3_000).unwrap();
+        assert_eq!(
+            slots,
+            vec![
+                FreeBusySlot {
+                    start_ms: 0,
+                    end_ms: 1_000,
+                    busy: true
+                },
+                FreeBusySlot {
+                    start_ms: 1_000,
+                    end_ms: 2_000,
+                    busy: false
+                },
+                FreeBusySlot {
+                    start_ms: 2_000,
+                    end_ms: 3_000,
+                    busy: true
+                },
+            ]
+        );
+        assert!(StubFreeBusyProvider.query(100, 100).unwrap().is_empty());
+        assert!(StubFreeBusyProvider.query(200, 100).unwrap().is_empty());
+        // Tiny windows still produce strictly positive intervals.
+        for slot in StubFreeBusyProvider.query(0, 2).unwrap() {
+            assert!(slot.start_ms < slot.end_ms);
+        }
+    }
+
+    fn audit_entry(event: &str, detail: serde_json::Value, ts_ms: u64) -> AuditEntry {
+        AuditEntry {
+            seq: 0,
+            ts_ms,
+            actor: "td_a".to_string(),
+            event: event.to_string(),
+            detail_json: detail.to_string(),
+            prev_hash: String::new(),
+            hash: String::new(),
+        }
+    }
+
+    #[test]
+    fn auto_draft_suppression_handles_pending_rate_attempts_and_auto_chain() {
+        let now = 1_000_000;
+        let rel = "rel-1";
+        assert_eq!(
+            auto_draft_suppressed_reason(&[], &[], true, rel, now),
+            Some("pending_approval")
+        );
+
+        // Outbound volume above the rate guard.
+        let recent_outbound: Vec<StoredMessage> = (0..AUTO_DRAFT_MAX_PER_WINDOW)
+            .map(|i| stored_message(MessageDirection::Outbound, now - 1_000 - u64::from(i)))
+            .collect();
+        assert_eq!(
+            auto_draft_suppressed_reason(&recent_outbound, &[], false, rel, now),
+            Some("rate_limit")
+        );
+
+        // Attempt budget bounds runs even when nothing was sent/held
+        // (no_reply, tool denials, errors all count).
+        let failed_attempts: Vec<AuditEntry> = (0..AUTO_DRAFT_MAX_ATTEMPTS_PER_WINDOW)
+            .map(|i| {
+                audit_entry(
+                    "broker_failed",
+                    json!({"source": "auto", "rel_id": rel}),
+                    now - 500 - u64::from(i),
+                )
+            })
+            .collect();
+        assert_eq!(
+            auto_draft_suppressed_reason(&[], &failed_attempts, false, rel, now),
+            Some("rate_limit")
+        );
+        // Attempts are counted per relationship: another peer's exhausted
+        // budget must not suppress this relationship.
+        assert_eq!(
+            auto_draft_suppressed_reason(&[], &failed_attempts, false, "rel-2", now),
+            None
+        );
+        // Manual `ask` attempts do not consume the auto-draft budget.
+        let ask_attempts: Vec<AuditEntry> = failed_attempts
+            .iter()
+            .map(|entry| {
+                let mut entry = entry.clone();
+                entry.detail_json = json!({"source": "ask", "rel_id": rel}).to_string();
+                entry
+            })
+            .collect();
+        assert_eq!(
+            auto_draft_suppressed_reason(&[], &ask_attempts, false, rel, now),
+            None
+        );
+
+        // Future timestamps (clock step, or an attempt that finished after the
+        // caller sampled its clock) are clamped into the window, not ignored.
+        let future_attempts: Vec<AuditEntry> = (0..AUTO_DRAFT_MAX_ATTEMPTS_PER_WINDOW)
+            .map(|i| {
+                audit_entry(
+                    "broker_failed",
+                    json!({"source": "auto", "rel_id": rel}),
+                    now + 1 + u64::from(i),
+                )
+            })
+            .collect();
+        assert_eq!(
+            auto_draft_suppressed_reason(&[], &future_attempts, false, rel, now),
+            Some("rate_limit")
+        );
+        let future_outbound: Vec<StoredMessage> = (0..AUTO_DRAFT_MAX_PER_WINDOW)
+            .map(|i| stored_message(MessageDirection::Outbound, now + 5 + u64::from(i)))
+            .collect();
+        assert_eq!(
+            auto_draft_suppressed_reason(&future_outbound, &[], false, rel, now),
+            Some("rate_limit")
+        );
+
+        // The most recent outbound message being an automatic broker reply
+        // suppresses the next auto-draft (stops two-sided ping-pong chains).
+        let last = stored_message(MessageDirection::Outbound, now - 100);
+        let last_id = last.envelope.id.clone();
+        let auto_sent = audit_entry(
+            "broker_drafted",
+            json!({
+                "rel_id": rel,
+                "source": "auto",
+                "outcome": "sent",
+                "message_id": last_id,
+            }),
+            now - 90,
+        );
+        assert_eq!(
+            auto_draft_suppressed_reason(
+                std::slice::from_ref(&last),
+                std::slice::from_ref(&auto_sent),
+                false,
+                rel,
+                now,
+            ),
+            Some("auto_reply_chain")
+        );
+        // A chain audit for another relationship never matches this message.
+        assert_eq!(
+            auto_draft_suppressed_reason(
+                std::slice::from_ref(&last),
+                std::slice::from_ref(&auto_sent),
+                false,
+                "rel-2",
+                now,
+            ),
+            None
+        );
+        // A human/MCP outbound message (or a held-then-human-approved draft)
+        // does not break the chain guard.
+        let human_sent = audit_entry(
+            "draft_sent",
+            json!({"message_id": last.envelope.id, "trigger": "approval"}),
+            now - 80,
+        );
+        assert_eq!(
+            auto_draft_suppressed_reason(&[last], &[human_sent], false, rel, now),
+            None
+        );
+
+        // Old outbound messages and inbound messages do not trip the guard.
+        let mut old = recent_outbound;
+        for message in &mut old {
+            message.created_at_ms = now - AUTO_DRAFT_WINDOW_MS - 1;
+        }
+        old.push(stored_message(MessageDirection::Inbound, now - 10));
+        assert_eq!(
+            auto_draft_suppressed_reason(&old, &[], false, rel, now),
+            None
+        );
+    }
+
+    #[test]
+    fn prompt_rendering_includes_file_metadata_and_truncates_utf8() {
+        let parts = vec![
+            Part::Text {
+                text: "hello".to_string(),
+            },
+            Part::File {
+                name: "plan.txt".to_string(),
+                sha256: "a".repeat(64),
+                mime: "text/plain".to_string(),
+                size: 12,
+            },
+        ];
+        let rendered = render_parts_for_prompt(&parts, 1_000);
+        assert!(rendered.contains("hello"));
+        assert!(rendered.contains("[file: plan.txt (text/plain, 12 bytes)]"));
+        assert!(!rendered.contains(&"a".repeat(64)));
+
+        let truncated = render_parts_for_prompt(
+            &[Part::Text {
+                text: "é".repeat(20),
+            }],
+            5,
+        );
+        assert!(truncated.ends_with("[truncated]"));
+        assert!(truncated.starts_with("ééééé"));
+    }
+
+    #[test]
+    fn broker_options_builder_defaults() {
+        let model = Arc::new(crate::broker::tests::NoopModel);
+        let options = BrokerOptions::new(model);
+        assert!(!options.auto_draft);
+        assert_eq!(options.max_steps, DEFAULT_BROKER_MAX_STEPS);
+        let options = options.with_auto_draft(true).with_max_steps(0);
+        assert!(options.auto_draft);
+        assert_eq!(options.max_steps, 1);
+    }
+
+    struct SeqModel {
+        responses: std::sync::Mutex<std::collections::VecDeque<String>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ChatModel for SeqModel {
+        fn complete(
+            &self,
+            _request: &tensord_llm::ChatRequest,
+        ) -> Result<String, tensord_llm::LlmError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| r#"{"action":"no_reply"}"#.to_string()))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn duplicate_inbound_envelope_does_not_trigger_auto_draft() {
+        use std::time::Duration;
+
+        use tensord_core::TrustPreset;
+        use tensord_transport::{Connection, connect_tcp};
+
+        use crate::daemon::{
+            Daemon, DaemonOptions, ResolveOutcome, SubmitOutcome, TransportOptions,
+        };
+        use crate::pairing::PairingHost;
+        use crate::wire::{WireMessage, decode_b64_32, recv_wire, send_wire};
+
+        const PASS: &str = "duplicate-inbound-passphrase";
+        let dir_a = tempfile::tempdir().unwrap();
+        let a = Daemon::init(dir_a.path(), "Alice", PASS).unwrap();
+        let model = Arc::new(SeqModel {
+            responses: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let dir_b = tempfile::tempdir().unwrap();
+        let b = Daemon::init_with_options(
+            dir_b.path(),
+            "Bob",
+            PASS,
+            DaemonOptions::tcp_only()
+                .with_transport(TransportOptions::tcp_only())
+                .with_broker(BrokerOptions::new(model.clone()).with_auto_draft(true)),
+        )
+        .unwrap();
+        let host = PairingHost::start(&a, "127.0.0.1:0", "Alice", 60_000, now_ms(), false)
+            .await
+            .unwrap();
+        let code = host.invite_code().to_string();
+        let b_listener = b.secure_listener("127.0.0.1:0").await.unwrap();
+        let b_addr = b_listener.tcp_local_addr().unwrap().to_string();
+        let (host_result, join_result) = tokio::join!(
+            host.wait_for_peer(|_| true),
+            b.join_invite(&code, &b_addr, |_| true)
+        );
+        host_result.unwrap();
+        join_result.unwrap();
+        b.set_preset(a.agent_id(), TrustPreset::Collaborator, now_ms())
+            .unwrap();
+
+        // First delivery: auto-draft proposes and holds one reply.
+        model.responses.lock().unwrap().push_back(
+            r#"{"action":"propose_reply","parts":[{"type":"text","text":"Hello Alice"}]}"#
+                .to_string(),
+        );
+        let approval_id = match a
+            .submit_draft(
+                b.agent_id(),
+                vec![Part::Text {
+                    text: "hi".to_string(),
+                }],
+                "test",
+                now_ms(),
+            )
+            .await
+            .unwrap()
+        {
+            SubmitOutcome::Held { approval_id, .. } => approval_id,
+            other => panic!("expected held, got {other:?}"),
+        };
+        let (resolved, inbound) = tokio::join!(
+            a.resolve_approval(&approval_id, true, Some("ok"), now_ms()),
+            b.accept_inbound(&b_listener, Duration::from_secs(10))
+        );
+        assert!(matches!(resolved.unwrap(), ResolveOutcome::Sent { .. }));
+        let first = inbound.unwrap();
+        assert!(!first.duplicate);
+        let envelope = first.envelope;
+        for _ in 0..250 {
+            if b.audit_events()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.event == "broker_drafted")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            b.audit_events()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.event == "broker_drafted")
+        );
+        assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(b.pending_approvals().unwrap().len(), 1);
+
+        // Re-deliver the exact same signed envelope from Alice's real channel.
+        let alice_stored = a.peer(b.agent_id()).unwrap();
+        let expected_remote = decode_b64_32(&alice_stored.peer_x25519_pub, "bob x25519").unwrap();
+        let secret = *a.inner.identity.x25519_secret_bytes();
+        let addr = b_listener.tcp_local_addr().unwrap();
+        let accept = b.accept_inbound(&b_listener, Duration::from_secs(10));
+        let resend = async move {
+            let noise = connect_tcp(addr, &secret, &expected_remote, Duration::from_secs(5))
+                .await
+                .unwrap();
+            let mut conn = Connection::Tcp(noise);
+            send_wire(
+                &mut conn,
+                &WireMessage::Envelope {
+                    envelope: envelope.clone(),
+                },
+            )
+            .await
+            .unwrap();
+            let ack = recv_wire(&mut conn).await.unwrap();
+            match ack {
+                WireMessage::Ack {
+                    message_id,
+                    duplicate,
+                } => {
+                    assert_eq!(message_id, envelope.id);
+                    assert!(duplicate);
+                }
+                other => panic!("unexpected ack: {other:?}"),
+            }
+        };
+        let (accepted, ()) = tokio::join!(accept, resend);
+        assert!(accepted.unwrap().duplicate);
+
+        // Duplicate acked, but the broker must not run again nor hold another draft.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(b.pending_approvals().unwrap().len(), 1);
+        let events = b.audit_events().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|entry| entry.event == "broker_drafted")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|entry| entry.event == "message_duplicate")
+                .count(),
+            1
+        );
+    }
+
+    struct NoopModel;
+
+    impl ChatModel for NoopModel {
+        fn complete(
+            &self,
+            _request: &tensord_llm::ChatRequest,
+        ) -> Result<String, tensord_llm::LlmError> {
+            Err(tensord_llm::LlmError::NoDraft)
+        }
+    }
+}

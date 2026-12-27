@@ -12,17 +12,39 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_tensord")
 }
 
-fn run(dir: &Path, pass: &str, args: &[&str]) -> std::process::Output {
-    Command::new(bin())
+fn configured_command(dir: &Path, pass: &str, args: &[&str]) -> Command {
+    let mut command = Command::new(bin());
+    command
         .args(args)
         .arg("--data-dir")
         .arg(dir)
-        .env("TENSORD_PASSPHRASE", pass)
-        .env_remove("TENSORD_REVIEWER_BASE_URL")
-        .env_remove("TENSORD_REVIEWER_MODEL")
-        .env_remove("TENSORD_REVIEWER_API_KEY")
+        .env("TENSORD_PASSPHRASE", pass);
+    for var in [
+        "TENSORD_REVIEWER_BASE_URL",
+        "TENSORD_REVIEWER_MODEL",
+        "TENSORD_REVIEWER_API_KEY",
+        "TENSORD_BROKER_BASE_URL",
+        "TENSORD_BROKER_MODEL",
+        "TENSORD_BROKER_API_KEY",
+        "TENSORD_AUTO_DRAFT",
+    ] {
+        command.env_remove(var);
+    }
+    command
+}
+
+fn run(dir: &Path, pass: &str, args: &[&str]) -> std::process::Output {
+    configured_command(dir, pass, args)
         .output()
         .expect("failed to run tensord")
+}
+
+fn run_env(dir: &Path, pass: &str, args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
+    let mut command = configured_command(dir, pass, args);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().expect("failed to run tensord")
 }
 
 fn stdout_json(output: &std::process::Output) -> Value {
@@ -62,6 +84,7 @@ fn init_status_audit_doctor_setup_and_errors() {
     assert_eq!(status_json["agent_id"], agent_id);
     assert_eq!(status_json["display_name"], "Alice");
     assert_eq!(status_json["review_mode"], "strict");
+    assert_eq!(status_json["broker_mode"], "off");
     assert_eq!(status_json["peers"].as_array().unwrap().len(), 0);
     assert_eq!(status_json["pending_approvals"], 0);
     assert_eq!(status_json["audit_entries"], 1);
@@ -136,13 +159,7 @@ fn mcp_command_speaks_jsonrpc_over_stdio() {
     let init = run(dir.path(), PASS, &["init", "--name", "Alice"]);
     assert!(init.status.success());
 
-    let mut child = Command::new(bin())
-        .args(["mcp", "--data-dir"])
-        .arg(dir.path())
-        .env("TENSORD_PASSPHRASE", PASS)
-        .env_remove("TENSORD_REVIEWER_BASE_URL")
-        .env_remove("TENSORD_REVIEWER_MODEL")
-        .env_remove("TENSORD_REVIEWER_API_KEY")
+    let mut child = configured_command(dir.path(), PASS, &["mcp"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -193,6 +210,14 @@ fn sensitive_commands_require_terminal_and_zero_durations_are_rejected() {
         vec!["pair", "host"],
         vec!["pair", "join", "tensord://pair#tsd1.invalid.invalid"],
         vec!["rules", "delete", "rule_x"],
+        vec![
+            "peers",
+            "set-preset",
+            "--peer",
+            "td_x",
+            "--preset",
+            "collaborator",
+        ],
         vec![
             "rules",
             "set",
@@ -268,4 +293,143 @@ fn sensitive_commands_require_terminal_and_zero_durations_are_rejected() {
         String::from_utf8_lossy(&zero_rule.stderr)
             .contains("--expires-in-hours must be greater than 0")
     );
+}
+
+#[test]
+fn broker_env_configuration_and_ask_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let init = run(path, PASS, &["init", "--name", "Alice"]);
+    assert!(init.status.success());
+
+    // ask without a broker configured fails clearly before touching the peer.
+    let ask = run(
+        path,
+        PASS,
+        &["ask", "--peer", "td_missing", "--request", "hi"],
+    );
+    assert!(!ask.status.success());
+    let stderr = String::from_utf8_lossy(&ask.stderr);
+    assert!(stderr.contains("broker error"), "stderr: {stderr}");
+    assert!(stderr.contains("not configured"), "stderr: {stderr}");
+
+    // TENSORD_AUTO_DRAFT requires a broker model.
+    let auto_only = run_env(path, PASS, &["status"], &[("TENSORD_AUTO_DRAFT", "1")]);
+    assert!(!auto_only.status.success());
+    let stderr = String::from_utf8_lossy(&auto_only.stderr);
+    assert!(stderr.contains("TENSORD_AUTO_DRAFT"), "stderr: {stderr}");
+    assert!(stderr.contains("no broker model"), "stderr: {stderr}");
+
+    // Invalid boolean value is a configuration error.
+    let bad_bool = run_env(path, PASS, &["status"], &[("TENSORD_AUTO_DRAFT", "maybe")]);
+    assert!(!bad_bool.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_bool.stderr).contains("not a boolean"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_bool.stderr)
+    );
+
+    // Broker base URL without a model is rejected (same validation as reviewer).
+    let no_model = run_env(
+        path,
+        PASS,
+        &["status"],
+        &[("TENSORD_BROKER_BASE_URL", "http://127.0.0.1:9")],
+    );
+    assert!(!no_model.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_model.stderr)
+            .contains("TENSORD_BROKER_MODEL is required when TENSORD_BROKER_BASE_URL is set"),
+        "stderr: {}",
+        String::from_utf8_lossy(&no_model.stderr)
+    );
+
+    // Orphan broker model / API key without a base URL are rejected instead
+    // of silently falling back to the reviewer model.
+    for (var, expected) in [
+        ("TENSORD_BROKER_MODEL", "TENSORD_BROKER_BASE_URL is missing"),
+        (
+            "TENSORD_BROKER_API_KEY",
+            "TENSORD_BROKER_BASE_URL is missing",
+        ),
+    ] {
+        let orphan = run_env(path, PASS, &["status"], &[(var, "value")]);
+        assert!(!orphan.status.success(), "{var} must fail without base URL");
+        assert!(
+            String::from_utf8_lossy(&orphan.stderr).contains(expected),
+            "stderr: {}",
+            String::from_utf8_lossy(&orphan.stderr)
+        );
+    }
+
+    // Reviewer-only config reuses the reviewer model for the broker in manual mode.
+    let reviewer_only = run_env(
+        path,
+        PASS,
+        &["status"],
+        &[
+            ("TENSORD_REVIEWER_BASE_URL", "http://127.0.0.1:9"),
+            ("TENSORD_REVIEWER_MODEL", "test-model"),
+        ],
+    );
+    assert!(
+        reviewer_only.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&reviewer_only.stderr)
+    );
+    let status = stdout_json(&reviewer_only);
+    assert_eq!(status["review_mode"], "reviewer");
+    assert_eq!(status["broker_mode"], "manual");
+
+    // Reviewer fallback + TENSORD_AUTO_DRAFT=yes enables auto mode.
+    let reviewer_auto = run_env(
+        path,
+        PASS,
+        &["status"],
+        &[
+            ("TENSORD_REVIEWER_BASE_URL", "http://127.0.0.1:9"),
+            ("TENSORD_REVIEWER_MODEL", "test-model"),
+            ("TENSORD_AUTO_DRAFT", " YES "),
+        ],
+    );
+    assert!(
+        reviewer_auto.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&reviewer_auto.stderr)
+    );
+    assert_eq!(stdout_json(&reviewer_auto)["broker_mode"], "auto");
+
+    // Dedicated broker config works without a reviewer; auto-draft off = manual.
+    let broker_only = run_env(
+        path,
+        PASS,
+        &["status"],
+        &[
+            ("TENSORD_BROKER_BASE_URL", "http://127.0.0.1:9"),
+            ("TENSORD_BROKER_MODEL", "broker-model"),
+            ("TENSORD_BROKER_API_KEY", "secret"),
+            ("TENSORD_AUTO_DRAFT", "off"),
+        ],
+    );
+    assert!(
+        broker_only.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&broker_only.stderr)
+    );
+    let status = stdout_json(&broker_only);
+    assert_eq!(status["review_mode"], "strict");
+    assert_eq!(status["broker_mode"], "manual");
+}
+
+#[test]
+fn peers_set_preset_validates_preset_before_tty_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run(
+        dir.path(),
+        PASS,
+        &["peers", "set-preset", "--peer", "td_x", "--preset", "boss"],
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("invalid preset 'boss'"), "stderr: {stderr}");
 }

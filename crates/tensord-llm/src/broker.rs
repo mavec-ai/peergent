@@ -17,8 +17,11 @@ pub struct FreeBusySlot {
     pub busy: bool,
 }
 
-/// Calendar connector abstraction used by the broker. Real connectors must
-/// enforce per-relationship grants inside the daemon before being called.
+/// Calendar connector abstraction used by the broker.
+///
+/// This trait is the raw calendar source. The daemon must enforce
+/// per-relationship grants (capability checks) by wrapping the connector in a
+/// consent-aware provider before handing it to [`BrokerAgent`].
 pub trait FreeBusyProvider: Send + Sync {
     fn query(&self, start_ms: u64, end_ms: u64) -> Result<Vec<FreeBusySlot>, LlmError>;
 }
@@ -163,6 +166,14 @@ impl BrokerAgent {
                     if parts.is_empty() {
                         return Err(LlmError::InvalidAction(
                             "propose_reply returned no parts".to_string(),
+                        ));
+                    }
+                    // Broker proposals are text-only: a model must never be able
+                    // to fabricate file parts. The daemon still runs the normal
+                    // precheck/reviewer/approval pipeline on these parts.
+                    if !parts.iter().all(Part::is_text) {
+                        return Err(LlmError::InvalidAction(
+                            "propose_reply may only contain text parts".to_string(),
                         ));
                     }
                     return Ok(BrokerOutput { parts, steps: step });

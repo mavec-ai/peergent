@@ -1,11 +1,13 @@
-# tensord Protocol v2 (M1 + M2 iroh transport)
+# tensord Protocol v2 (M1 + M2 iroh transport + M2 broker wiring)
 
-Status: implemented by the workspace after M2 Task 1 (iroh transport backend). This
-document describes the wire behavior implemented in the workspace; the binding design
-rationale lives in
-[docs/superpowers/specs/2026-12-27-tensord-design.md](superpowers/specs/2026-12-27-tensord-design.md)
+Status: implemented by the workspace after M2 Task 2 (broker wiring). This document
+describes the wire behavior implemented in the workspace; the binding design rationale
+lives in
+[docs/superpowers/specs/2026-12-27-tensord-design.md](superpowers/specs/2026-12-27-tensord-design.md),
+[docs/superpowers/specs/2026-12-27-tensord-m2-iroh-design.md](superpowers/specs/2026-12-27-tensord-m2-iroh-design.md)
 and
-[docs/superpowers/specs/2026-12-27-tensord-m2-iroh-design.md](superpowers/specs/2026-12-27-tensord-m2-iroh-design.md).
+[docs/superpowers/specs/2026-12-27-tensord-m2-broker-design.md](superpowers/specs/2026-12-27-tensord-m2-broker-design.md).
+M2 Task 2 adds no wire-format, schema, or MCP-tool changes.
 
 ## 1. Identity
 
@@ -263,8 +265,11 @@ supersedes any stale invitation and remains the recovery path.
    contains `http://` or `https://`.
 3. **No reviewer configured** → hold with trigger `no_reviewer` (Strict mode).
 4. **Reviewer call** (blocking task): the reviewer receives the user request, the draft
-   (capability, data classes, parts), and the relationship's rules. The prompt marks
-   peer/draft content as untrusted and requires exactly:
+   (capability, data classes, parts), the relationship's rules, the untrusted peer
+   message that prompted the draft (empty for human/MCP drafts), and a `draft_origin`
+   label (`human`, `broker_ask`, or `broker_auto`; non-human origins tell the reviewer a
+   model proposed the draft from untrusted input). The prompt marks peer/draft content as
+   untrusted and requires exactly:
 
    ```json
    {"decision":"allow|deny|ask","cited_rule_ids":["rule_..."],
@@ -287,7 +292,83 @@ supersedes any stale invitation and remains the recovery path.
      downgraded to `ask` (`downgraded_from_allow: true`).
 6. Outcomes: `allow` → sign envelope, deliver, require `ack`, store outbound message,
    audit `draft_sent` (delivery errors audit `draft_delivery_failed` and return an error);
-   `deny` → audit `draft_denied`; `ask`/downgraded → hold an approval.
+   `deny` → audit `draft_denied`; `ask`/downgraded → hold an approval. Reviewer errors
+   hold with `reviewer_error` only after re-reading the relationship (a revoked or
+   replaced link during a failing reviewer call yields `RelationshipNotActive` and no
+   pending approval).
+
+### Broker wiring, `ask`, and auto-draft (M2 Task 2)
+
+- **Runtime config** (`DaemonOptions.broker: Option<BrokerOptions>`): chat model, raw
+  calendar free/busy connector (default: deterministic `StubFreeBusyProvider`), auto-draft
+  flag (default off), and `max_steps` (default 6). `Daemon::broker_mode()` reports
+  `off` / `manual` / `auto`; `tensord status` and MCP `tensord_status` include
+  `broker_mode` (no new MCP tools).
+- **On-demand `tensord ask --peer <peer> --request <task>`** (`Daemon::ask`): renders the
+  relationship's latest stored inbound message as untrusted peer context (empty if none;
+  text parts verbatim, file parts as metadata only, capped at 16,000 chars on a UTF-8
+  boundary with a trailing `[truncated]` marker), requires a non-empty task of at most
+  4,000 chars, and runs the broker tool loop in a blocking task. `calendar_freebusy` is
+  the only tool. `propose_reply` must contain one or more text-only parts; an empty
+  parts list or any file/non-text part fails the run with `invalid broker action`
+  (`InvalidAction`, audited as `broker_failed`). Whitespace-only text passes the broker
+  and is later blocked by precheck (`draft_blocked`, outcome `denied`). `no_reply` yields
+  `NoReply` with audit `broker_no_reply` (reported `steps` is 0 in that case). Proposals
+  are then submitted to the normal pipeline with the peer message and origin
+  (`broker_ask`), pinned to the relationship id resolved before the blocking run, and
+  reported as `sent` / `held` / `denied` (plus `steps`).
+- **Optional auto-draft** (`TENSORD_AUTO_DRAFT` in the CLI): after a newly stored inbound
+  envelope (`inserted == true`) is verified, persisted, audited, and acknowledged, the
+  daemon drops the connection and spawns a detached broker run pinned to the triggering
+  relationship id, with origin `broker_auto` and the built-in task. If that peer was
+  revoked or revoked and re-paired before the detached run resolves it, the run fails
+  closed (`RelationshipNotActive`, audited `broker_failed` for the triggering
+  relationship) instead of reusing old context on a new link. Broker failures never fail
+  or delay the inbound ack. It is skipped (audited as `broker_suppressed` with
+  `{source: "auto", reason}`) when:
+  - `pending_approval` — an approval for the relationship is `pending` or claimed as
+    `sending` (delivery in progress);
+  - `in_flight` — an automatic run for the relationship is already in progress;
+  - `auto_reply_chain` — the most recent outbound message in the relationship was an
+    automatic broker reply (`broker_drafted` with `source: auto`, `outcome: sent`,
+    `message_id` equal to it), preventing two-sided ping-pong chains;
+  - `rate_limit` — at least 5 outbound messages fall in the last 10 minutes, or at least
+    5 automatic broker attempts for **this relationship** (`broker_drafted` /
+    `broker_no_reply` / `broker_failed` with `source: auto` and the same `rel_id`) fall
+    in the last 10 minutes (paid model calls are bounded even when runs produce no
+    reply, are denied, or fail; other relationships have their own budget). The clock is
+    re-sampled inside the auto-draft task, and future timestamps (clock steps) are
+    clamped to the current time so they cannot hide attempts from the window.
+  Duplicate inbound envelopes (including lost-ack retries) are acknowledged with
+  `duplicate: true` and never trigger broker work.
+- **Consent-aware calendar free/busy**: the daemon wraps the raw connector for each broker
+  run in a provider bound to `(relationship_id, peer_agent_id)`. Before *every* tool
+  query it re-reads the relationship from the store and requires state `active` and
+  capability `calendar.freebusy.read`; denial returns `tool_denied` (ending the broker
+  run) and audits `broker_tool_denied` without calling the connector. Windows with
+  `end_ms < start_ms` are invalid; spans above 31 days are denied (`broker_tool_denied`);
+  returned slots are capped at 256; each successful query audits `broker_tool_used`
+  with relationship id, peer id, tool name, `start_ms`, `end_ms`, and slot count only —
+  slot contents never enter the audit log. A revocation or trust-preset downgrade during
+  a run therefore blocks subsequent tool queries, and the pipeline re-checks the active
+  relationship id before sending/holding after the broker step.
+- **Trust presets** (`Daemon::set_preset`, CLI `tensord peers set-preset --peer <peer>
+  --preset restricted|collaborator|trusted`, human TTY-gated): presets are additive
+  capability ladders. `restricted` (the pairing default) grants `chat.send` +
+  `chat.read_history`; `collaborator` adds `file.share` + `calendar.freebusy.read`;
+  `trusted` adds `memory.read`, `task.propose`, and the `space.*` capabilities. Updating
+  the preset bumps the relationship `revision` and `updated_at_ms` in one immediate
+  SQLite transaction (cannot overwrite a concurrent revoke), is a no-op when unchanged,
+  rejects revoked/expired links with `RelationshipNotActive`, and audits
+  `relationship_preset_changed` (`peer_agent_id`, `rel_id`, `old_preset`, `new_preset`).
+  No schema migration is needed.
+- **CLI model configuration**: `TENSORD_BROKER_BASE_URL`, `TENSORD_BROKER_MODEL`,
+  `TENSORD_BROKER_API_KEY` configure the broker client (same HTTPS/loopback validation
+  and timeouts as the reviewer). If `TENSORD_BROKER_BASE_URL` is unset, the broker reuses
+  the reviewer client when configured; orphan `TENSORD_BROKER_MODEL`/`_API_KEY` without
+  a base URL is a configuration error. `TENSORD_AUTO_DRAFT` accepts
+  `1/true/yes/on` or `0/false/no/off` (trimmed, case-insensitive) and requires a broker
+  model when enabled.
 
 ### Draft hash and approvals
 
@@ -360,7 +441,10 @@ mismatch. Events: `identity_created`, `invite_created`, `pairing_completed`,
 `draft_denied`, `draft_sent`, `draft_delivery_failed`, `approval_approved`,
 `approval_denied`, `message_received`, `message_duplicate`, `inbound_rejected`,
 `relationship_revoked`, `relationship_superseded`, `approval_delivery_failed`,
-`approval_claim_lost`, `approvals_recovered`, `pairing_complete_failed`.
+`approval_claim_lost`, `approvals_recovered`, `pairing_complete_failed`,
+`relationship_preset_changed`, `broker_tool_used`, `broker_tool_denied`,
+`broker_drafted` (includes `approval_id` or `message_id` when applicable),
+`broker_no_reply`, `broker_failed`, `broker_suppressed`.
 
 ## 9. Transport roadmap
 
@@ -370,5 +454,7 @@ tests and `--no-iroh`. The relay only forwards encrypted QUIC/TLS packets and se
 metadata (addresses, timing, sizes) only; payloads are additionally Ed25519-signed
 envelopes. Invite payloads are protocol v2 (v1 invites are rejected); SQLite schema v3
 stores `peer_endpoints_json` (v1/v2 stores migrate in place, backfilling legacy
-`listen_addr` as a `tcp` descriptor). Remaining M2 tasks (broker wiring, ACP runtime,
+`listen_addr` as a `tcp` descriptor). M2 Task 2 wires the broker into the daemon
+(`ask`, optional auto-draft, consent-aware free/busy stub, trust-preset consent) without
+changing the wire format, schema, or MCP tool set. Remaining M2 tasks (ACP runtime,
 Direct mode, inbound heuristics, Postbox) are unchanged.

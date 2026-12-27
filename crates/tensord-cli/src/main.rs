@@ -15,10 +15,11 @@ use std::{
 
 use clap::{Parser, Subcommand, ValueEnum};
 use tensord::{
-    Daemon, DaemonError, DaemonOptions, EndpointDescriptor, IrohConfig, MessageDirection,
-    PairingHost, ResolveOutcome, SubmitOutcome, TransportOptions, util::now_ms,
+    BrokerDraftOutcome, BrokerOptions, Daemon, DaemonError, DaemonOptions, EndpointDescriptor,
+    IrohConfig, MessageDirection, PairingHost, ResolveOutcome, SubmitOutcome, TransportOptions,
+    util::now_ms,
 };
-use tensord_core::{Capability, Part, RuleEffect};
+use tensord_core::{Capability, Part, RuleEffect, TrustPreset};
 use tensord_llm::{ChatModel, OpenAiCompatClient};
 use tensord_mcp::McpServer;
 use tokio::io::BufReader;
@@ -96,6 +97,13 @@ enum Commands {
         #[arg(long)]
         request: Option<String>,
     },
+    /// Ask the local broker to draft a mediated reply to a peer
+    Ask {
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        request: String,
+    },
     /// Show the conversation with a peer (human only)
     Inbox {
         #[arg(long)]
@@ -164,6 +172,13 @@ enum PairCommands {
 #[derive(Subcommand)]
 enum PeersCommands {
     List,
+    /// Change the trust preset (capability grant) for a peer (human only)
+    SetPreset {
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        preset: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -225,23 +240,81 @@ fn passphrase() -> CliResult<String> {
     }
 }
 
-fn build_reviewer() -> CliResult<Option<Arc<dyn ChatModel>>> {
-    let Ok(base_url) = std::env::var("TENSORD_REVIEWER_BASE_URL") else {
-        return Ok(None);
-    };
-    if base_url.trim().is_empty() {
-        return Ok(None);
-    }
-    let model = std::env::var("TENSORD_REVIEWER_MODEL").map_err(|_| {
-        CliError(
-            "TENSORD_REVIEWER_MODEL is required when TENSORD_REVIEWER_BASE_URL is set".to_string(),
-        )
-    })?;
-    let api_key = std::env::var("TENSORD_REVIEWER_API_KEY")
+fn build_openai_model(
+    base_url_var: &str,
+    model_var: &str,
+    api_key_var: &str,
+    reject_orphans: bool,
+) -> CliResult<Option<Arc<dyn ChatModel>>> {
+    let base_url = std::env::var(base_url_var).unwrap_or_default();
+    let model = std::env::var(model_var).unwrap_or_default();
+    let api_key = std::env::var(api_key_var)
         .ok()
         .filter(|key| !key.is_empty());
+    if base_url.trim().is_empty() {
+        if reject_orphans {
+            if !model.trim().is_empty() {
+                return Err(Box::new(CliError(format!(
+                    "{model_var} is set but {base_url_var} is missing"
+                ))));
+            }
+            if api_key.is_some() {
+                return Err(Box::new(CliError(format!(
+                    "{api_key_var} is set but {base_url_var} is missing"
+                ))));
+            }
+        }
+        return Ok(None);
+    }
+    if model.trim().is_empty() {
+        return Err(Box::new(CliError(format!(
+            "{model_var} is required when {base_url_var} is set"
+        ))));
+    }
     let client = OpenAiCompatClient::new(base_url, api_key, model)?;
     Ok(Some(Arc::new(client)))
+}
+
+fn build_reviewer() -> CliResult<Option<Arc<dyn ChatModel>>> {
+    build_openai_model(
+        "TENSORD_REVIEWER_BASE_URL",
+        "TENSORD_REVIEWER_MODEL",
+        "TENSORD_REVIEWER_API_KEY",
+        false,
+    )
+}
+
+fn parse_auto_draft() -> CliResult<bool> {
+    let raw = std::env::var("TENSORD_AUTO_DRAFT").unwrap_or_default();
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "no" | "off" => Ok(false),
+        "1" | "true" | "yes" | "on" => Ok(true),
+        _ => Err(Box::new(CliError(format!(
+            "TENSORD_AUTO_DRAFT='{raw}' is not a boolean (use 1/true/yes/on or 0/false/no/off)"
+        )))),
+    }
+}
+
+fn build_broker(reviewer: Option<Arc<dyn ChatModel>>) -> CliResult<Option<BrokerOptions>> {
+    let broker_model = match build_openai_model(
+        "TENSORD_BROKER_BASE_URL",
+        "TENSORD_BROKER_MODEL",
+        "TENSORD_BROKER_API_KEY",
+        true,
+    )? {
+        Some(model) => Some(model),
+        None => reviewer,
+    };
+    let auto_draft = parse_auto_draft()?;
+    match broker_model {
+        Some(model) => Ok(Some(BrokerOptions::new(model).with_auto_draft(auto_draft))),
+        None if auto_draft => Err(Box::new(CliError(
+            "TENSORD_AUTO_DRAFT is enabled but no broker model is configured; set \
+             TENSORD_BROKER_BASE_URL and TENSORD_BROKER_MODEL (or TENSORD_REVIEWER_*)"
+                .to_string(),
+        ))),
+        None => Ok(None),
+    }
 }
 
 fn cli_transport_options(no_iroh: bool) -> TransportOptions {
@@ -255,12 +328,14 @@ fn cli_transport_options(no_iroh: bool) -> TransportOptions {
 fn open_daemon(dir: &Path, no_iroh: bool) -> CliResult<Daemon> {
     let pass = passphrase()?;
     let reviewer = build_reviewer()?;
+    let broker = build_broker(reviewer.clone())?;
     Ok(Daemon::open_with_options(
         dir,
         &pass,
         DaemonOptions {
             reviewer,
             transport: cli_transport_options(no_iroh),
+            broker,
         },
     )?)
 }
@@ -351,6 +426,7 @@ fn status_json(daemon: &Daemon) -> CliResult<serde_json::Value> {
         "display_name": daemon.display_name(),
         "data_dir": daemon.data_dir().display().to_string(),
         "review_mode": if daemon.has_reviewer() { "reviewer" } else { "strict" },
+        "broker_mode": daemon.broker_mode(),
         "peers": peers.iter().map(peer_json).collect::<Vec<_>>(),
         "pending_approvals": pending.len(),
         "audit_entries": audit_entries,
@@ -590,6 +666,26 @@ async fn run(cli: Cli) -> CliResult<()> {
                 let values: Vec<_> = peers.iter().map(peer_json).collect();
                 println!("{}", serde_json::to_string_pretty(&values)?);
             }
+            PeersCommands::SetPreset { peer, preset } => {
+                let parsed = TrustPreset::from_str(&preset).map_err(|_| {
+                    CliError(format!(
+                        "invalid preset '{preset}' (use restricted, collaborator, or trusted)"
+                    ))
+                })?;
+                let capabilities = parsed
+                    .capabilities()
+                    .iter()
+                    .map(|capability| capability.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                confirm_human(&format!(
+                    "Set trust preset for peer {peer} to {} (grants: {capabilities})",
+                    parsed.as_str()
+                ))?;
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let updated = daemon.set_preset(&peer, parsed, now_ms())?;
+                println!("{}", serde_json::to_string_pretty(&peer_json(&updated))?);
+            }
         },
         Commands::Rules { command } => match command {
             RulesCommands::List { peer } => {
@@ -687,6 +783,29 @@ async fn run(cli: Cli) -> CliResult<()> {
                 }
                 SubmitOutcome::Denied { reason } => {
                     serde_json::json!({"status": "denied", "reason": reason})
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        Commands::Ask { peer, request } => {
+            let daemon = open_daemon(&dir, no_iroh)?;
+            let draft = daemon.ask(&peer, &request).await?;
+            let steps = draft.steps;
+            let value = match draft.outcome {
+                BrokerDraftOutcome::Sent { message_id } => {
+                    serde_json::json!({"status": "sent", "steps": steps, "message_id": message_id})
+                }
+                BrokerDraftOutcome::Held {
+                    approval_id,
+                    reason,
+                } => {
+                    serde_json::json!({"status": "held", "steps": steps, "approval_id": approval_id, "reason": reason})
+                }
+                BrokerDraftOutcome::Denied { reason } => {
+                    serde_json::json!({"status": "denied", "steps": steps, "reason": reason})
+                }
+                BrokerDraftOutcome::NoReply => {
+                    serde_json::json!({"status": "no_reply", "steps": steps})
                 }
             };
             println!("{}", serde_json::to_string_pretty(&value)?);

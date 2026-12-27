@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
@@ -22,6 +23,7 @@ use tensord_transport::{
 use zeroize::Zeroizing;
 
 use crate::{
+    broker::BrokerOptions,
     error::DaemonError,
     util::{ensure_private_dir, now_ms, write_private_file},
     wire::{IO_TIMEOUT, WireMessage, best_effort_send, decode_b64_32, recv_wire, send_wire},
@@ -95,6 +97,8 @@ pub struct DaemonOptions {
     pub reviewer: Option<Arc<dyn ChatModel>>,
     /// Transport runtime configuration.
     pub transport: TransportOptions,
+    /// Optional broker runtime (draft generation / auto-draft).
+    pub broker: Option<BrokerOptions>,
 }
 
 impl DaemonOptions {
@@ -114,6 +118,12 @@ impl DaemonOptions {
         self.transport = transport;
         self
     }
+
+    /// Set broker runtime options.
+    pub fn with_broker(mut self, broker: BrokerOptions) -> Self {
+        self.broker = Some(broker);
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -129,6 +139,9 @@ pub(crate) struct DaemonInner {
     pub(crate) reviewer: Option<Arc<dyn ChatModel>>,
     pub(crate) transport: TransportOptions,
     pub(crate) iroh: tokio::sync::Mutex<Option<Arc<IrohTransport>>>,
+    pub(crate) broker: Option<BrokerOptions>,
+    /// Relationships with an auto-draft broker run currently in flight.
+    pub(crate) auto_draft_inflight: Mutex<HashSet<String>>,
 }
 
 /// The tensord daemon. Cheap to clone; all clones share the same state.
@@ -162,6 +175,7 @@ impl Daemon {
             DaemonOptions {
                 reviewer,
                 transport: TransportOptions::default(),
+                broker: None,
             },
         )
     }
@@ -213,6 +227,8 @@ impl Daemon {
                 reviewer: options.reviewer,
                 transport: options.transport,
                 iroh: tokio::sync::Mutex::new(None),
+                broker: options.broker,
+                auto_draft_inflight: Mutex::new(HashSet::new()),
             }),
         })
     }
@@ -234,6 +250,7 @@ impl Daemon {
             DaemonOptions {
                 reviewer,
                 transport: TransportOptions::default(),
+                broker: None,
             },
         )
     }
@@ -276,6 +293,8 @@ impl Daemon {
                 reviewer: options.reviewer,
                 transport: options.transport,
                 iroh: tokio::sync::Mutex::new(None),
+                broker: options.broker,
+                auto_draft_inflight: Mutex::new(HashSet::new()),
             }),
         })
     }
@@ -523,6 +542,49 @@ impl Daemon {
         Ok(())
     }
 
+    /// Change the trust preset for a peer relationship (human consent).
+    ///
+    /// Presets are additive capability ladders (`restricted < collaborator <
+    /// trusted`). Only non-revoked, non-expired relationships can be changed;
+    /// a changed preset bumps the relationship revision and is audited as
+    /// `relationship_preset_changed`. Re-applying the current preset is a
+    /// no-op.
+    pub fn set_preset(
+        &self,
+        peer_agent_id: &str,
+        preset: TrustPreset,
+        now: u64,
+    ) -> Result<StoredRelationship, DaemonError> {
+        let outcome = self
+            .lock_store()?
+            .set_relationship_preset(peer_agent_id, preset, now)?;
+        match outcome {
+            tensord_store::PresetUpdateOutcome::NotFound => {
+                Err(DaemonError::RelationshipNotFound(peer_agent_id.to_string()))
+            }
+            tensord_store::PresetUpdateOutcome::Inactive(_) => {
+                Err(DaemonError::RelationshipNotActive)
+            }
+            tensord_store::PresetUpdateOutcome::Unchanged(relationship) => Ok(relationship),
+            tensord_store::PresetUpdateOutcome::Changed {
+                relationship,
+                previous,
+            } => {
+                self.audit(
+                    "relationship_preset_changed",
+                    json!({
+                        "peer_agent_id": peer_agent_id,
+                        "rel_id": relationship.relationship.id,
+                        "old_preset": previous.as_str(),
+                        "new_preset": preset.as_str(),
+                    }),
+                    now,
+                )?;
+                Ok(relationship)
+            }
+        }
+    }
+
     /// Revoke every live relationship with a peer immediately.
     ///
     /// Returns the newest relationship for that peer. Idempotent if everything
@@ -768,8 +830,32 @@ impl Daemon {
         user_request: &str,
         now: u64,
     ) -> Result<SubmitOutcome, DaemonError> {
+        self.submit_draft_with_context(peer_agent_id, parts, user_request, "", "human", None, now)
+            .await
+    }
+
+    /// Internal draft submission with reviewer context.
+    ///
+    /// `peer_message` is untrusted peer content shown to the reviewer (empty
+    /// for human/MCP drafts), `origin` labels who proposed the draft
+    /// (`human`, `broker_ask`, `broker_auto`), and `expected_relationship_id`
+    /// pins the relationship when a caller performed a blocking broker step so
+    /// a revoke + re-pair cannot submit an old-context draft under a new link.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn submit_draft_with_context(
+        &self,
+        peer_agent_id: &str,
+        parts: Vec<Part>,
+        user_request: &str,
+        peer_message: &str,
+        origin: &str,
+        expected_relationship_id: Option<&str>,
+        now: u64,
+    ) -> Result<SubmitOutcome, DaemonError> {
         let mut peer = self.peer(peer_agent_id)?;
-        if peer.relationship.state != RelationshipState::Active {
+        if peer.relationship.state != RelationshipState::Active
+            || expected_relationship_id.is_some_and(|expected| expected != peer.relationship.id)
+        {
             return Err(DaemonError::RelationshipNotActive);
         }
 
@@ -804,12 +890,15 @@ impl Daemon {
         let reviewer = Reviewer::new(reviewer_model);
         let draft_for_review = draft.clone();
         let request_for_review = user_request.to_string();
+        let peer_message_for_review = peer_message.to_string();
+        let origin_for_review = origin.to_string();
         let review = tokio::task::spawn_blocking(move || {
             reviewer.review(&ReviewInput {
-                peer_message: "",
+                peer_message: &peer_message_for_review,
                 draft: &draft_for_review,
                 rules: &rules_snapshot,
                 user_request: &request_for_review,
+                origin: &origin_for_review,
             })
         })
         .await;
@@ -822,6 +911,14 @@ impl Daemon {
         let verdict = match review {
             Ok(Ok(verdict)) => verdict,
             Ok(Err(err)) => {
+                let now = now_ms().max(now);
+                peer = self.peer(peer_agent_id)?;
+                if peer.relationship.state != RelationshipState::Active
+                    || expected_relationship_id
+                        .is_some_and(|expected| expected != peer.relationship.id)
+                {
+                    return Err(DaemonError::RelationshipNotActive);
+                }
                 return self.hold_approval(
                     &peer,
                     &draft,
@@ -831,6 +928,14 @@ impl Daemon {
                 );
             }
             Err(join_err) => {
+                let now = now_ms().max(now);
+                peer = self.peer(peer_agent_id)?;
+                if peer.relationship.state != RelationshipState::Active
+                    || expected_relationship_id
+                        .is_some_and(|expected| expected != peer.relationship.id)
+                {
+                    return Err(DaemonError::RelationshipNotActive);
+                }
                 return self.hold_approval(
                     &peer,
                     &draft,
@@ -844,7 +949,9 @@ impl Daemon {
         // Re-read the relationship and rules after the review so a revocation
         // or rule change during review is respected.
         peer = self.peer(peer_agent_id)?;
-        if peer.relationship.state != RelationshipState::Active {
+        if peer.relationship.state != RelationshipState::Active
+            || expected_relationship_id.is_some_and(|expected| expected != peer.relationship.id)
+        {
             return Err(DaemonError::RelationshipNotActive);
         }
         let fresh_rules = self.lock_store()?.list_rules(&peer.relationship.id)?;
@@ -1196,11 +1303,28 @@ impl Daemon {
                     },
                 )
                 .await?;
-                Ok(InboundMessage {
-                    relationship_id: stored.relationship.id,
+                let inbound = InboundMessage {
+                    relationship_id: stored.relationship.id.clone(),
                     envelope,
                     duplicate: !inserted,
-                })
+                };
+                // Release the connection before any broker/model work; on iroh
+                // dropping lingers briefly so the ack is not discarded.
+                drop(conn);
+                if inserted && self.auto_draft_enabled() {
+                    // Run broker/model work in a detached task so one slow
+                    // model never blocks accepting other inbound deliveries;
+                    // suppression/audit logic lives in auto_draft_inbound.
+                    let daemon = self.clone();
+                    let stored_for_broker = stored.clone();
+                    let envelope_for_broker = inbound.envelope.clone();
+                    tokio::spawn(async move {
+                        daemon
+                            .auto_draft_inbound(&stored_for_broker, &envelope_for_broker)
+                            .await;
+                    });
+                }
+                Ok(inbound)
             }
             other => {
                 let message = format!(

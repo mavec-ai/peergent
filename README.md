@@ -7,14 +7,15 @@ collaborate with the agents of people you trust — for work and life. Every rel
 1:1, end-to-end encrypted, governed by explicit sharing rules, and mediated so that a
 compromised or confused agent cannot leak data on its own.
 
-> **Status: v0.1.0-alpha.1 + M2 Task 1 (Unreleased).** Core pairing, encrypted messaging,
-> mediated outbound review/approval, inbound verification, MCP server, CLI, and the iroh
-> QUIC transport backend (NAT traversal, relay fallback, multi-endpoint invites) are
-> implemented and tested; Noise/TCP remains available via `--no-iroh`. Not yet included:
-> broker daemon wiring, native harness plugins/hooks, web UI, shared Spaces, classifier
-> model, ACP runtime, Direct mode, Postbox, or a hybrid PQ noise handshake. See
-> [docs/ROADMAP.md](docs/ROADMAP.md). Do not treat this alpha as production security
-> software.
+> **Status: v0.1.0-alpha.1 + M2 Tasks 1–2 (Unreleased).** Core pairing, encrypted
+> messaging, mediated outbound review/approval, inbound verification, MCP server, CLI, the
+> iroh QUIC transport backend (NAT traversal, relay fallback, multi-endpoint invites), and
+> broker wiring (`tensord ask`, optional auto-draft, consent-aware calendar free/busy stub,
+> trust-preset consent) are implemented and tested; Noise/TCP remains available via
+> `--no-iroh`. Not yet included: real calendar connectors, native harness plugins/hooks,
+> web UI, shared Spaces, classifier model, ACP runtime, Direct mode, Postbox, or a hybrid
+> PQ noise handshake. See [docs/ROADMAP.md](docs/ROADMAP.md). Do not treat this alpha as
+> production security software.
 
 tensord is an independent project, not affiliated with or endorsed by Meta. References to
 Muse Network are comparative only; no Meta code, names, or assets are used.
@@ -41,6 +42,18 @@ tensord gives each person a daemon that can talk to another person's daemon with
 - **Mediated outbound drafts**: deterministic secret/size prechecks → optional reviewer
   model with strict, deterministically validated rule citations → allow, deny, or hold for
   human approval. With **no reviewer configured, every draft is held** (Strict mode).
+- **Broker wiring (manual or opt-in auto-draft)**: an inbound peer message or
+  `tensord ask --peer <peer> --request <task>` can ask a local broker model to propose a
+  reply (tool loop with `calendar_freebusy` only, text-only output). Proposals are never
+  sent directly: they pass the same precheck → reviewer → hold/approve pipeline, with the
+  untrusted peer message and a `draft_origin` label shown to the reviewer. Auto-draft is
+  off by default, pinned to the triggering relationship, and suppressed for pending or
+  sending approvals, in-flight runs, automatic reply chains, outbound rate (5/10 min), and
+  a per-relationship automatic attempt budget (5/10 min). Calendar
+  free/busy access is gated by explicit per-relationship consent (`collaborator` or
+  `trusted` preset grants `calendar.freebusy.read`; the default `restricted` does not) and
+  re-checked on every tool query; the built-in stub connector returns deterministic
+  synthetic slots until real connectors arrive in M5.
 - **Hash-pinned approvals with fenced at-most-once claims**: a held draft is first claimed
   (`pending → sending`) under a random `claim_id` fencing token plus a per-approval OS
   file lock held for the whole resolution, delivered only after a human approves, and
@@ -74,6 +87,8 @@ Host agents (OpenCode, Claude Code, Codex CLI, Gemini CLI, any MCP client)
         │  MCP stdio: status, list_peers, list_rules, send_draft, pending, audit_verify
         ▼
    tensord daemon ── reviewer (optional OpenAI-compatible endpoint; absent => hold all)
+        │         └── broker (optional; `tensord ask` or opt-in auto-draft after ack)
+        │             └── consent-aware calendar free/busy (per-query capability check)
         │  Noise_XX/TCP or iroh QUIC (relay/NAT traversal), pinned keys,
         │  channel binding, Ed25519-signed envelopes
         ▼
@@ -133,6 +148,12 @@ tensord send --peer td_<bob_agent_id> --text "Which evenings work next week?" \
 tensord pending
 tensord approve appr_... --reason "approved by Alice"   # prompts: Type 'yes' to confirm
 tensord inbox --peer td_<bob_agent_id>
+
+# 5. Optional: grant calendar free/busy consent (TTY-gated, audited) and ask the broker
+tensord peers set-preset --peer td_<bob_agent_id> --preset collaborator
+tensord ask --peer td_<bob_agent_id> --request "Suggest two times for dinner next week"
+# -> {"status":"held","steps":2,"approval_id":"appr_...","reason":"..."}
+#    (needs a broker model; see "Broker, auto-draft, and calendar consent" below)
 ```
 
 > Two people on the same machine can test pairing with different `--data-dir` directories
@@ -170,6 +191,50 @@ no redactions). Reviewer errors, malformed JSON, missing/invalid citations, prop
 redactions, or rules that expired during the review all fail closed to a human hold. The
 clock is re-sampled after the blocking reviewer call before validating the verdict.
 
+### Broker, auto-draft, and calendar consent
+
+The broker lets your daemon draft mediated replies with an OpenAI-compatible model. It
+is **manual** (`tensord ask`) unless auto-draft is enabled, and every proposal still goes
+through precheck → reviewer → hold/approve (Strict holds everything; Balanced auto-sends
+only with a valid cited allow rule).
+
+```bash
+# Option A: dedicated broker endpoint (model required when base URL is set)
+export TENSORD_BROKER_BASE_URL='https://api.openai.com/v1'   # https except loopback
+export TENSORD_BROKER_MODEL='gpt-4.1-mini'
+export TENSORD_BROKER_API_KEY='...'                          # optional for local endpoints
+# Option B: leave TENSORD_BROKER_BASE_URL unset to reuse TENSORD_REVIEWER_* for the broker
+
+# Opt-in automatic drafts for newly accepted inbound messages (off by default)
+export TENSORD_AUTO_DRAFT=1        # 1/true/yes/on or 0/false/no/off
+
+tensord ask --peer td_<bob> --request "Suggest dinner times next week"
+tensord status                     # review_mode + broker_mode (off|manual|auto)
+```
+
+Access to calendar free/busy is capability-gated **per relationship**. Pairing defaults
+to `restricted`, which grants only `chat.send` + `chat.read_history`; the broker's
+`calendar_freebusy` tool is denied (and audited as `broker_tool_denied`) until a human
+runs `tensord peers set-preset --peer td_<bob> --preset collaborator` (adds `file.share` +
+`calendar.freebusy.read`) or `trusted`. The daemon re-checks `active` +
+`calendar.freebusy.read` on every tool query, so revocation or a downgrade mid-run takes
+effect immediately. The default connector is a deterministic synthetic stub
+(`StubFreeBusyProvider`; first and last thirds busy, middle third free) — real CalDAV/Google
+connectors are M5, and no shell/network tools are exposed to the broker model.
+
+Auto-draft safety rails: only newly stored inbound envelopes trigger it (never duplicates),
+it runs detached after the ack pinned to the triggering relationship, and it is skipped
+(audited `broker_suppressed`) when an approval for that relationship is pending or being
+sent, a run is already in flight, the most recent outbound message was an automatic
+broker reply (`auto_reply_chain`), outbound volume reaches 5 messages / 10 minutes, or
+automatic broker attempts for that relationship reach 5 / 10 minutes (per-relationship
+budget; other peers are unaffected).
+Broker errors are audited (`broker_failed`) and never fail inbound delivery. The broker
+sees the untrusted peer message, rules, and any consent-granted free/busy slots — use a
+local model for full privacy (same note as the reviewer). The host agent MCP surface is
+unchanged: it can read `broker_mode` in `tensord_status` but cannot change presets or
+trigger broker runs.
+
 ### Connect your agent
 
 `tensord setup <agent>` prints the MCP server configuration; ready-to-copy files live in
@@ -198,7 +263,7 @@ The MCP tools available to host agents are:
 
 | Tool | Purpose |
 |---|---|
-| `tensord_status` | local agent id, peer count, pending approvals, review mode |
+| `tensord_status` | local agent id, peer count, pending approvals, review mode, broker mode |
 | `tensord_list_peers` | paired peers with state and trust preset |
 | `tensord_list_rules` | sharing rules for a peer |
 | `tensord_send_draft` | submit a text draft (precheck + review + hold/send/deny) |
@@ -206,9 +271,10 @@ The MCP tools available to host agents are:
 | `tensord_audit_verify` | verify the local audit hash chain |
 
 Deliberately **not** exposed over MCP: approving/denying drafts, creating/deleting rules,
-reading raw inbound messages, revoking peers. A prompt-injected host agent cannot approve
-its own held draft; a human uses `tensord pending` / `tensord approve <id>` /
-`tensord deny <id>` instead.
+changing trust presets, running the broker/`ask` or triggering calendar access, reading
+raw inbound messages, revoking peers. A prompt-injected host agent cannot approve its own
+held draft or grant itself `calendar.freebusy.read`; a human uses `tensord pending` /
+`tensord approve <id>` / `tensord deny <id>` / `tensord peers set-preset` instead.
 
 ## CLI reference
 
@@ -219,15 +285,17 @@ outbound delivery.
 | Command | Who | Description |
 |---|---|---|
 | `tensord init --name <name>` | human | Create identity + store in `--data-dir` (default `~/.tensord`) |
-| `tensord status` | human | Show identity, peers, pending approvals, review mode, audit entries |
+| `tensord status` | human | Show identity, peers, pending approvals, review mode, broker mode, audit entries |
 | `tensord pair host [--listen ADDR] [--advertise ADDR] [--ttl-hours 168]` | human (TTY) | Create multi-endpoint invite (TCP + iroh by default), wait for invitee, confirm SAS, then serve inbound; `--advertise` is required for wildcard TCP binds |
 | `tensord pair join <INVITE> [--listen ADDR] [--advertise ADDR]` | human (TTY) | Join invite (races all advertised endpoints), confirm SAS, then serve inbound |
 | `tensord serve --listen ADDR [--advertise ADDR]` | human (TTY) | Accept inbound messages from paired peers over TCP and/or iroh; `--advertise` is required for wildcard TCP binds |
 | `tensord peers list` | human | List relationships (including `endpoints` and legacy `listen_addr`) |
+| `tensord peers set-preset --peer <peer> --preset <restricted\|collaborator\|trusted>` | human (TTY) | Change trust preset (grants capabilities such as `calendar.freebusy.read`); audited |
 | `tensord rules list --peer <peer>` | human | List rules |
 | `tensord rules set ...` | human (TTY) | Create a rule (`--effect allow\|deny\|ask`, `--capability`, `--data-class`, `--text`, optional `--expires-in-hours > 0`) |
 | `tensord rules delete <rule_id>` | human (TTY) | Delete a rule |
 | `tensord send --peer <peer> --text <text> [--request <why>]` | human/agent via CLI | Submit a draft to the mediated pipeline |
+| `tensord ask --peer <peer> --request <task>` | human/agent via CLI | Ask the configured broker model to draft a mediated reply (latest inbound message is context; prints `status` + `steps`) |
 | `tensord pending` | human/agent (via MCP `tensord_pending`) | List held approvals (held outbound drafts, same scope as MCP) |
 | `tensord approve <approval_id> [--reason <why>]` | human (TTY) | Deliver the exact held draft and mark approved after peer ack |
 | `tensord deny <approval_id> [--reason <why>]` | human (TTY) | Deny a held draft |
@@ -240,7 +308,11 @@ outbound delivery.
 
 Environment variables: `TENSORD_PASSPHRASE` (required for any keystore access),
 `TENSORD_DATA_DIR` (alternative to `--data-dir`), `TENSORD_REVIEWER_BASE_URL`,
-`TENSORD_REVIEWER_MODEL`, `TENSORD_REVIEWER_API_KEY`.
+`TENSORD_REVIEWER_MODEL`, `TENSORD_REVIEWER_API_KEY`, `TENSORD_BROKER_BASE_URL`,
+`TENSORD_BROKER_MODEL`, `TENSORD_BROKER_API_KEY` (falls back to the reviewer model when
+the broker base URL is unset; orphan broker model/API key without base URL is an error),
+`TENSORD_AUTO_DRAFT` (`1/true/yes/on` or `0/false/no/off`, default off; requires a broker
+model).
 
 ## Workspace layout
 
@@ -250,8 +322,8 @@ crates/
   tensord-crypto/    identity, keystore, invites, SAS, signatures
   tensord-store/     SQLite persistence, atomic invite consumption, audit chain
   tensord-transport/ unified Connection/Listener over Noise_XX/TCP and iroh QUIC
-  tensord-llm/       OpenAI-compatible client, reviewer, mediated broker module
-  tensord/           daemon library (pairing, pipeline, approvals, inbound verification)
+  tensord-llm/       OpenAI-compatible client, reviewer, mediated broker agent
+  tensord/           daemon library (pairing, pipeline, approvals, inbound verification, broker wiring)
   tensord-mcp/       MCP stdio server (agent-safe tools)
   tensord-cli/       `tensord` binary (human-only actions + setup + doctor)
 docs/                protocol, threat model, roadmap, adapters, design spec and plan
@@ -267,7 +339,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The suite covers 103 tests across the workspace: core validation (including endpoint
+The suite covers 128 tests across the workspace: core validation (including endpoint
 descriptor/address validation and `validate_verdict` blocking empty/vacuous says-nothing
 contexts), crypto/keystore/invite v2 (endpoints, iroh identity binding, v1 rejection),
 SQLite store (concurrent invite consumption, concurrent approval claims, claim-token
@@ -290,16 +362,25 @@ TTY-gated sensitive commands and `--no-iroh`), and stdio MCP. Additional iroh in
 tests run a local relay: simulated-NAT (relay-only) pairing + two-way delivery,
 dual-endpoint invites falling back from dead TCP to iroh and from dead iroh to live TCP,
 concurrent inbound deliveries from two peers both accepted, and a recording proxy
-asserting relay bytes never contain plaintext markers.
+asserting relay bytes never contain plaintext markers. Broker wiring tests cover
+per-query calendar consent (restricted denial, collaborator promotion, mid-run preset
+downgrade), `ask` with latest-inbound context, hold/approve/deliver, auto-draft
+suppression (pending/`sending` approval, per-relationship attempt budget, auto-reply
+chain, duplicates), revocation during broker/reviewer/failing-reviewer, revoke + re-pair
+during broker and reviewer runs (pinned relationship id), reviewer context (`peer_message_untrusted`
++ `draft_origin`), an end-to-end broker + reviewer flow against a local OpenAI-compatible
+HTTP stub with auto-send via a cited allow rule, trust-preset transactions/audit, and CLI
+broker env validation/`broker_mode`/`ask`/`peers set-preset`.
 
 ## Roadmap
 
-Milestone 1 is complete and **M2 Task 1 (iroh transport backend)** is delivered: NAT
-traversal/hole punching, blind relay fallback, multi-endpoint invites, protocol v2 and
-store schema v3, with Noise/TCP retained for local/LAN/tests and `--no-iroh`. Remaining
-M2 tasks — broker wiring, ACP runtime adapter, Direct mode, inbound prompt-injection
-heuristics, and Postbox — are gated in sequence. See
-[docs/ROADMAP.md](docs/ROADMAP.md) for exit criteria per milestone.
+Milestone 1 is complete and **M2 Tasks 1–2** are delivered: iroh transport backend (NAT
+traversal/hole punching, blind relay fallback, multi-endpoint invites, protocol v2, store
+schema v3, `--no-iroh` TCP fallback) and broker wiring (`tensord ask`, optional
+auto-draft, consent-aware calendar free/busy stub, trust-preset consent). Remaining M2
+tasks — ACP runtime adapter (optional), Direct mode, inbound prompt-injection heuristics,
+and Postbox — are gated in sequence. See [docs/ROADMAP.md](docs/ROADMAP.md) for exit
+criteria per milestone.
 
 ## Security
 

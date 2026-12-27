@@ -76,20 +76,55 @@ Ordered tasks:
    TCP proxy tests at transport and daemon levels assert plaintext markers never appear
    on the relay path; all TCP M1 tests remain green; store v1/v2→v3 migration tests;
    fmt/clippy/`-D warnings`/tests clean.
-2. **Broker wiring** (next): inbound peer message → broker agent (tool loop + consent-aware
-   free/busy provider) → `submit_draft` pipeline → hold/approve; add `tensord ask` and
-   optional auto-draft mode; integrate the calendar free/busy stub connector with
-   per-relationship capability checks.
-3. **ACP runtime adapter** (optional): run an isolated external harness (OpenCode ACP,
-   claude-acp, codex-acp, gemini --acp) as a conversation runtime in a sandbox; keep the
-   built-in broker as the safe default.
+2. **Broker wiring — DELIVERED.** Daemon-owned broker runtime (`BrokerOptions`: model,
+   raw free/busy connector, auto-draft flag, step budget) in `crates/tensord/src/broker.rs`;
+   inbound peer messages can trigger a detached auto-draft run after the ack and
+   `tensord ask --peer <peer> --request <task>` runs the broker on demand using the
+   relationship's latest inbound message as untrusted context. Every proposal still flows
+   through `submit_draft` (precheck → reviewer → allow/hold/deny), with the untrusted peer
+   message and `draft_origin` (`broker_auto`/`broker_ask`) shown to the reviewer and the
+   relationship id pinned across the blocking broker step. Calendar free/busy access goes
+   through a per-run consent wrapper that re-checks `active` + `calendar.freebusy.read`
+   on every query, caps windows at 31 days and slots at 256, and audits use/denial
+   without slot contents; deterministic `StubFreeBusyProvider` is the default connector
+   (real connectors remain M5). Trust-preset consent: `Daemon::set_preset` (transactional)
+   and TTY-gated `tensord peers set-preset` with `relationship_preset_changed` audit.
+   Broker proposals are text-only; CLI env `TENSORD_BROKER_BASE_URL/MODEL/API_KEY`
+   (falls back to the reviewer model) and `TENSORD_AUTO_DRAFT`; `broker_mode`
+   (`off`/`manual`/`auto`) exposed in `status`, `doctor`, and MCP `tensord_status` (no new
+   MCP tools). Auto-draft guardrails: off by default, new inbound envelopes only, detached
+   after ack and pinned to the triggering relationship id (revoke or revoke + re-pair
+   fails closed), suppressed for pending/`sending` approvals, in-flight runs, automatic
+   reply chains (`auto_reply_chain`), outbound rate (5 / 10 min), and a per-relationship
+   automatic attempt budget (5 / 10 min, audits filtered by `rel_id`, fresh clock sample
+   with future timestamps clamped).
+   Exit evidence (all met): `crates/tensord/tests/broker_flow.rs` covers restricted
+   preset denying `calendar_freebusy` (denial + failure audits, no pending) and
+   collaborator promotion allowing it through hold/approve/deliver; `ask` using latest
+   inbound context and errors/no-reply/oversized window; auto-draft pending/`sending`
+   approval suppression, per-relationship attempt-budget suppression (two-peer test), and
+   auto-reply-chain suppression; preset downgrade mid-run blocking the next tool query;
+   reviewer seeing peer message + `broker_auto` origin and allowing a cited rule;
+   two-sided auto-reply chain stopping after one automatic turn per side; revocation
+   during broker model call, during reviewer call, during a failing reviewer call, and
+   deterministic gated revoke + re-pair during broker and reviewer runs (pinned
+   relationship id, no old-context draft);
+   duplicate inbound envelope not re-triggering auto-draft (unit test over the real Noise
+   channel); and a local OpenAI-compatible HTTP stub end to end (real
+   `OpenAiCompatClient` for broker + reviewer: tool call → free/busy slots → proposal →
+   reviewer allow → auto-delivered reply). CLI tests cover broker/auto-draft env
+   validation, `ask` error path, status `broker_mode`, and `peers set-preset`
+   validation/TTY gate. 128 workspace tests; fmt/clippy/`-D warnings` clean.
+3. **ACP runtime adapter** (optional, next): run an isolated external harness (OpenCode
+   ACP, claude-acp, codex-acp, gemini --acp) as a conversation runtime in a sandbox; keep
+   the built-in broker as the safe default.
 4. **Direct mode** for teammates (opt-in, clearly labelled lower security tier).
 5. **Inbound prompt-injection heuristics** (deterministic flags; model classifier in M4).
 6. **Postbox** blind store-and-forward mailbox for offline recipients (ciphertext only).
 
-M2 overall exit criteria (task 1 met): NAT scenario works; broker flow tested end to end
-with mock + HTTP stub; revocation during review tested; Direct mode explicitly opt-in;
-docs updated.
+M2 overall exit criteria (tasks 1–2 met; Direct mode pending): NAT scenario works;
+broker flow tested end to end with mock + HTTP stub; revocation during review tested;
+Direct mode explicitly opt-in; docs updated.
 
 ## M3 — Adapters & UX
 
@@ -124,9 +159,10 @@ docs updated.
 
 ## Current state
 
-- Version: `0.1.0-alpha.1` (M1 tag); M2 Task 1 changes are on `main` under Unreleased.
-- M1 complete and tagged; M2 Task 1 (iroh transport backend) delivered with protocol v2
-  and schema v3.
+- Version: `0.1.0-alpha.1` (M1 tag); M2 Tasks 1–2 changes are on `main` under Unreleased.
+- M1 complete and tagged; M2 Task 1 (iroh transport backend, protocol v2, schema v3) and
+  M2 Task 2 (broker wiring, `tensord ask`, optional auto-draft, consent-aware free/busy
+  stub, trust-preset consent) delivered.
 - Branch: `main` (feature branches merged and pushed to `mavec-ai/tensord`).
-- Next task (M2 Task 2): broker wiring (inbound → broker agent → pipeline), gated after
-  Task 1 and not to be mixed with it.
+- Next task (M2 Task 3): ACP runtime adapter (optional, isolated external harness) —
+  gated after Tasks 1–2 and not to be mixed with them.

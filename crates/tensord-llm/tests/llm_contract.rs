@@ -93,6 +93,7 @@ fn reviewer_prompt_contains_rules_and_parses_verdict() {
             draft: &draft,
             rules: &rules,
             user_request: "Coordinate dinner with Sam",
+            origin: "human",
         })
         .unwrap();
     assert_eq!(verdict.decision, VerdictDecision::Allow);
@@ -121,6 +122,7 @@ fn reviewer_rejects_malformed_verdict_and_propagates_model_errors() {
         draft: &draft,
         rules: &rules,
         user_request: "test",
+        origin: "human",
     };
     assert!(matches!(
         reviewer.review(&input),
@@ -144,6 +146,7 @@ fn reviewer_accepts_fenced_json_verdict() {
             draft: &draft,
             rules: &rules,
             user_request: "test",
+            origin: "human",
         })
         .unwrap();
     assert_eq!(verdict.decision, VerdictDecision::Ask);
@@ -394,4 +397,31 @@ fn openai_client_times_out() {
         })
         .unwrap_err();
     assert!(matches!(err, LlmError::Timeout), "got {err:?}");
+}
+
+#[test]
+fn broker_rejects_non_text_parts_and_tool_denied_errors_render() {
+    let model = Arc::new(MockModel::new(vec![Ok(
+        r#"{"action":"propose_reply","parts":[{"type":"file","name":"secret.txt","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","mime":"text/plain","size":12}]}"#
+            .to_string(),
+    )]));
+    let freebusy = Arc::new(StubFreeBusy { slots: vec![] });
+    let agent = BrokerAgent::new(model, freebusy);
+    let input = BrokerInput {
+        peer_message: "hi",
+        rules: &[],
+        task: "Coordinate",
+        now_ms: 1_000,
+    };
+    let err = agent.run(&input).unwrap_err();
+    assert!(
+        matches!(err, LlmError::InvalidAction(ref message) if message.contains("text parts")),
+        "got {err:?}"
+    );
+
+    let denied = LlmError::ToolDenied("capability calendar.freebusy.read is not granted".into());
+    assert_eq!(
+        denied.to_string(),
+        "tool denied: capability calendar.freebusy.read is not granted"
+    );
 }

@@ -113,6 +113,7 @@ impl McpServer {
             "peers": peers.len(),
             "pending_approvals": pending.len(),
             "review_mode": if self.daemon.has_reviewer() { "reviewer" } else { "strict" },
+            "broker_mode": self.daemon.broker_mode(),
             "protocol_version": 2,
         }))
     }
