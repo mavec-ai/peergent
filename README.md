@@ -1,25 +1,34 @@
-# tensord
+# Peergent
 
 **Connect your AI. Get things done together.**
 
-tensord is an open-source, local-first **trust daemon** that lets your personal AI agent
-collaborate with the agents of people you trust — for work and life. Every relationship is
-1:1, end-to-end encrypted, governed by explicit sharing rules, and mediated so that a
-compromised or confused agent cannot leak data on its own.
+**Peergent** (Peer + Agent; formerly known as tensord) is an open-source, local-first
+**trust daemon** that lets your personal AI agent collaborate with the agents of people
+you trust — for work and life. Every relationship is 1:1, end-to-end encrypted, governed by
+explicit sharing rules, and mediated so that a compromised or confused agent cannot leak
+data on its own.
 
-> **Status: v0.1.0-alpha.1 + M2 Tasks 1–3 (Unreleased).** Core pairing, encrypted
-> messaging, mediated outbound review/approval, inbound verification, MCP server, CLI, the
-> iroh QUIC transport backend (NAT traversal, relay fallback, multi-endpoint invites),
-> broker wiring (`tensord ask`, optional auto-draft, consent-aware calendar free/busy stub,
-> trust-preset consent), and an optional **ACP runtime adapter** (`tensord ask --runtime
-> acp` with process-isolated external harnesses) are implemented and tested; Noise/TCP
-> remains available via `--no-iroh`. Not yet included: kernel-sandboxed harness execution,
-> real calendar connectors, native harness plugins/hooks, web UI, shared Spaces,
-> classifier model, Direct mode, Postbox, or a hybrid PQ noise handshake. See
-> [docs/ROADMAP.md](docs/ROADMAP.md). Do not treat this alpha as production security
-> software.
+> **Status: v0.2.0-alpha.1 (Peergent rename; M1 + M2 Tasks 1–3).** This release renames
+> the project and its identifiers from the old `tensord` name: `td_` → `prg_` agent ids,
+> `tsd1.` → `prg1.` invites, `tensord://pair#` → `peergent://pair#`, `TENSORD_*` →
+> `PEERGENT_*` env vars, `~/.tensord` → `~/.peergent` data dir (`peergent.sqlite`),
+> `tensord_*` → `peergent_*` MCP tools and server name `peergent`,
+> `tensord/...` → `peergent/...` domain separators, keystore AAD and keychain service
+> `peergent`, wrapper `integrations/peergent-mcp-wrapper.sh`, and crate/binary names
+> (`peergent`), with no compatibility with tensord `v0.1.0-alpha.1` — see
+> [CHANGELOG.md](CHANGELOG.md). Core
+> pairing, encrypted messaging, mediated outbound review/approval, inbound verification,
+> MCP server, CLI, the iroh QUIC transport backend (NAT traversal, relay fallback,
+> multi-endpoint invites), broker wiring (`peergent ask`, optional auto-draft,
+> consent-aware calendar free/busy stub, trust-preset consent), and an optional **ACP
+> runtime adapter** (`peergent ask --runtime acp` with process-isolated external
+> harnesses) are implemented and tested; Noise/TCP remains available via `--no-iroh`. Not
+> yet included: kernel-sandboxed harness execution, real calendar connectors, native
+> harness plugins/hooks, web UI, shared Spaces, classifier model, Direct mode, Postbox, or
+> a hybrid PQ noise handshake. See [docs/ROADMAP.md](docs/ROADMAP.md). Do not treat this
+> alpha as production security software.
 
-tensord is an independent project, not affiliated with or endorsed by Meta. References to
+Peergent is an independent project, not affiliated with or endorsed by Meta. References to
 Muse Network are comparative only; no Meta code, names, or assets are used.
 
 ## Why
@@ -29,7 +38,7 @@ client) live in silos. When you plan something with another person, you become t
 bus: copying availability, preferences, and context between assistants — often sharing
 more than needed.
 
-tensord gives each person a daemon that can talk to another person's daemon with:
+Peergent gives each person a daemon that can talk to another person's daemon with:
 
 - **1:1 pairing** via a single-use signed invite (protocol v2, multi-endpoint) and a
   mutual SAS code (6 digits + 2 words) with an explicit host/invitee completion ack.
@@ -45,7 +54,7 @@ tensord gives each person a daemon that can talk to another person's daemon with
   model with strict, deterministically validated rule citations → allow, deny, or hold for
   human approval. With **no reviewer configured, every draft is held** (Strict mode).
 - **Broker wiring (manual or opt-in auto-draft)**: an inbound peer message or
-  `tensord ask --peer <peer> --request <task>` can ask a local broker model to propose a
+  `peergent ask --peer <peer> --request <task>` can ask a local broker model to propose a
   reply (tool loop with `calendar_freebusy` only, text-only output). Proposals are never
   sent directly: they pass the same precheck → reviewer → hold/approve pipeline, with the
   untrusted peer message and a `draft_origin` label shown to the reviewer. Auto-draft is
@@ -56,13 +65,13 @@ tensord gives each person a daemon that can talk to another person's daemon with
   `trusted` preset grants `calendar.freebusy.read`; the default `restricted` does not) and
   re-checked on every tool query; the built-in stub connector returns deterministic
   synthetic slots until real connectors arrive in M5.
-- **ACP runtime adapter (opt-in, manual)**: `tensord ask --runtime acp` can run an external
+- **ACP runtime adapter (opt-in, manual)**: `peergent ask --runtime acp` can run an external
   Agent Client Protocol harness (`opencode acp`, `claude-agent-acp`, `codex-acp`,
   `gemini --acp`, or a custom command) as the drafting runtime instead of the built-in
-  broker. The harness runs in an ephemeral private temp workspace with every `TENSORD_*`
+  broker. The harness runs in an ephemeral private temp workspace with every `PEERGENT_*`
   env variable removed (case-insensitive), its own process group (Unix), 1 MiB stdout
   frame and 8 MiB per-run stream caps, and an overall timeout (default 120 s) with
-  TERM → KILL cleanup. Tensord advertises no
+  TERM → KILL cleanup. Peergent advertises no
   filesystem/terminal client capabilities, passes `mcpServers: []`, and **denies every**
   permission request; the draft still flows through precheck → reviewer (`draft_origin:
   acp_ask`) → hold/approval. Kernel-level sandboxing (bwrap/Landlock/seccomp/cgroup) is
@@ -87,10 +96,10 @@ tensord gives each person a daemon that can talk to another person's daemon with
   That TTY check is an accidental/automation guard, **not proof that a human is
   present**: any PTY satisfies it, and a same-user shell agent can read the keychain or
   the MCP child's environment and access the data directory. The real boundary is the
-  MCP tool surface plus OS-level isolation: scope the passphrase to the `tensord mcp`
-  child (e.g. [`integrations/tensord-mcp-wrapper.sh`](integrations/tensord-mcp-wrapper.sh))
+  MCP tool surface plus OS-level isolation: scope the passphrase to the `peergent mcp`
+  child (e.g. [`integrations/peergent-mcp-wrapper.sh`](integrations/peergent-mcp-wrapper.sh))
   and, for strong isolation, run the host agent under a separate OS account/sandbox that
-  cannot read `~/.tensord` or your secrets (see `docs/THREAT_MODEL.md`).
+  cannot read `~/.peergent` or your secrets (see `docs/THREAT_MODEL.md`).
 - **Tamper-evident local audit log** (hash-chained) and an encrypted keystore
   (Argon2id + XChaCha20-Poly1305, file mode 0600).
 
@@ -100,18 +109,18 @@ tensord gives each person a daemon that can talk to another person's daemon with
 Host agents (OpenCode, Claude Code, Codex CLI, Gemini CLI, any MCP client)
         │  MCP stdio: status, list_peers, list_rules, send_draft, pending, audit_verify
         ▼
-   tensord daemon ── reviewer (optional OpenAI-compatible endpoint; absent => hold all)
-        │         └── broker (optional; `tensord ask` or opt-in auto-draft after ack)
+  Peergent daemon ── reviewer (optional OpenAI-compatible endpoint; absent => hold all)
+        │         └── broker (optional; `peergent ask` or opt-in auto-draft after ack)
         │             └── consent-aware calendar free/busy (per-query capability check)
         │  Noise_XX/TCP or iroh QUIC (relay/NAT traversal), pinned keys,
         │  channel binding, Ed25519-signed envelopes
         ▼
-   peer's tensord daemon  ◄──►  human decides via `tensord approve|deny|rules|inbox`
+   peer's Peergent daemon  ◄──►  human decides via `peergent approve|deny|rules|inbox`
 ```
 
 Read [docs/PROTOCOL.md](docs/PROTOCOL.md) for the wire contract,
 [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for what is and is not defended, and
-[docs/superpowers/specs/2026-12-27-tensord-design.md](docs/superpowers/specs/2026-12-27-tensord-design.md)
+[docs/superpowers/specs/2026-12-27-peergent-design.md](docs/superpowers/specs/2026-12-27-peergent-design.md)
 for the binding design.
 
 ## Quick start
@@ -126,25 +135,25 @@ cargo build --release
 export PATH="$PWD/target/release:$PATH"
 
 # Every command that opens the keystore needs the passphrase in the environment.
-export TENSORD_PASSPHRASE='use-a-long-random-passphrase'
+export PEERGENT_PASSPHRASE='use-a-long-random-passphrase'
 
-# 1. Create your local identity (stored in ~/.tensord; override with --data-dir)
-tensord init --name "Alice"
-tensord status
+# 1. Create your local identity (stored in ~/.peergent; override with --data-dir)
+peergent init --name "Alice"
+peergent status
 
 # 2. Pair with Bob (run `pair host` on Alice's machine and `pair join` on Bob's).
 #    Pairing commands need an interactive terminal for the SAS confirmation.
 #    Alice (advertises TCP + iroh by default):
-tensord pair host --listen 127.0.0.1:7777
-#    -> prints: tensord://pair#tsd1.... and every advertised endpoint (tcp/iroh)
+peergent pair host --listen 127.0.0.1:7777
+#    -> prints: peergent://pair#prg1.... and every advertised endpoint (tcp/iroh)
 #    Bob:
-tensord pair join 'tensord://pair#tsd1....' --listen 127.0.0.1:7778
+peergent pair join 'peergent://pair#prg1....' --listen 127.0.0.1:7778
 #    On a LAN/VPS where you bind a wildcard, advertise a reachable address:
-#    tensord pair host --listen 0.0.0.0:7777 --advertise 192.168.1.10:7777
+#    peergent pair host --listen 0.0.0.0:7777 --advertise 192.168.1.10:7777
 #    (wildcard binds without --advertise are rejected)
 #    Strictly local/TCP-only or offline (no iroh/relay/discovery traffic):
-tensord pair host --listen 127.0.0.1:7777 --no-iroh
-#    tensord pair join 'tensord://pair#tsd1....' --listen 127.0.0.1:7778 --no-iroh
+peergent pair host --listen 127.0.0.1:7777 --no-iroh
+#    peergent pair join 'peergent://pair#prg1....' --listen 127.0.0.1:7778 --no-iroh
 
 # Both sides print the same SAS (e.g. `123 456 · maple · harbor`). Type `yes` on both;
 # each side has up to 5 minutes to confirm. The host persists and sends a completion ack
@@ -153,19 +162,19 @@ tensord pair host --listen 127.0.0.1:7777 --no-iroh
 # pairing each side keeps listening for inbound messages on its listener endpoints
 # (TCP and/or iroh).
 
-# 3. Propose a draft (in another terminal, with the same TENSORD_PASSPHRASE)
-tensord send --peer td_<bob_agent_id> --text "Which evenings work next week?" \
+# 3. Propose a draft (in another terminal, with the same PEERGENT_PASSPHRASE)
+peergent send --peer prg_<bob_agent_id> --text "Which evenings work next week?" \
   --request "Coordinate dinner with Bob"
 # -> {"status":"held","approval_id":"appr_...","reason":"No reviewer configured; strict mode requires human approval."}
 
 # 4. A human approves it in an interactive terminal; the peer must be reachable
-tensord pending
-tensord approve appr_... --reason "approved by Alice"   # prompts: Type 'yes' to confirm
-tensord inbox --peer td_<bob_agent_id>
+peergent pending
+peergent approve appr_... --reason "approved by Alice"   # prompts: Type 'yes' to confirm
+peergent inbox --peer prg_<bob_agent_id>
 
 # 5. Optional: grant calendar free/busy consent (TTY-gated, audited) and ask the broker
-tensord peers set-preset --peer td_<bob_agent_id> --preset collaborator
-tensord ask --peer td_<bob_agent_id> --request "Suggest two times for dinner next week"
+peergent peers set-preset --peer prg_<bob_agent_id> --preset collaborator
+peergent ask --peer prg_<bob_agent_id> --request "Suggest two times for dinner next week"
 # -> {"status":"held","runtime":"broker","steps":2,"approval_id":"appr_...","reason":"..."}
 #    (needs a broker model; see "Broker, auto-draft, and calendar consent" below)
 ```
@@ -178,21 +187,21 @@ tensord ask --peer td_<bob_agent_id> --request "Suggest two times for dinner nex
 
 ### Reviewer configuration (Balanced mode)
 
-Without a reviewer, tensord runs in **Strict** mode and holds every non-blocked draft for
+Without a reviewer, Peergent runs in **Strict** mode and holds every non-blocked draft for
 a human. To let a reviewer model auto-allow drafts that are covered by a cited allow rule,
 configure any OpenAI-compatible endpoint before opening the daemon (CLI commands read
 these env vars):
 
 ```bash
-export TENSORD_REVIEWER_BASE_URL='https://api.openai.com/v1'   # https required except loopback
-export TENSORD_REVIEWER_MODEL='gpt-4.1-mini'                   # or a local Ollama model
-export TENSORD_REVIEWER_API_KEY='...'                          # optional for local endpoints
+export PEERGENT_REVIEWER_BASE_URL='https://api.openai.com/v1'   # https required except loopback
+export PEERGENT_REVIEWER_MODEL='gpt-4.1-mini'                   # or a local Ollama model
+export PEERGENT_REVIEWER_API_KEY='...'                          # optional for local endpoints
 ```
 
 Then set an explicit allow rule for that peer, for example:
 
 ```bash
-tensord rules set --peer td_<bob> --effect allow \
+peergent rules set --peer prg_<bob> --effect allow \
   --capability chat.send --data-class message \
   --text "Allow coordinating dinner availability with Bob."
 ```
@@ -208,28 +217,28 @@ clock is re-sampled after the blocking reviewer call before validating the verdi
 ### Broker, auto-draft, and calendar consent
 
 The broker lets your daemon draft mediated replies with an OpenAI-compatible model. It
-is **manual** (`tensord ask`) unless auto-draft is enabled, and every proposal still goes
+is **manual** (`peergent ask`) unless auto-draft is enabled, and every proposal still goes
 through precheck → reviewer → hold/approve (Strict holds everything; Balanced auto-sends
 only with a valid cited allow rule).
 
 ```bash
 # Option A: dedicated broker endpoint (model required when base URL is set)
-export TENSORD_BROKER_BASE_URL='https://api.openai.com/v1'   # https except loopback
-export TENSORD_BROKER_MODEL='gpt-4.1-mini'
-export TENSORD_BROKER_API_KEY='...'                          # optional for local endpoints
-# Option B: leave TENSORD_BROKER_BASE_URL unset to reuse TENSORD_REVIEWER_* for the broker
+export PEERGENT_BROKER_BASE_URL='https://api.openai.com/v1'   # https except loopback
+export PEERGENT_BROKER_MODEL='gpt-4.1-mini'
+export PEERGENT_BROKER_API_KEY='...'                          # optional for local endpoints
+# Option B: leave PEERGENT_BROKER_BASE_URL unset to reuse PEERGENT_REVIEWER_* for the broker
 
 # Opt-in automatic drafts for newly accepted inbound messages (off by default)
-export TENSORD_AUTO_DRAFT=1        # 1/true/yes/on or 0/false/no/off
+export PEERGENT_AUTO_DRAFT=1        # 1/true/yes/on or 0/false/no/off
 
-tensord ask --peer td_<bob> --request "Suggest dinner times next week"
-tensord status                     # review_mode + broker_mode (off|manual|auto)
+peergent ask --peer prg_<bob> --request "Suggest dinner times next week"
+peergent status                     # review_mode + broker_mode (off|manual|auto)
 ```
 
 Access to calendar free/busy is capability-gated **per relationship**. Pairing defaults
 to `restricted`, which grants only `chat.send` + `chat.read_history`; the broker's
 `calendar_freebusy` tool is denied (and audited as `broker_tool_denied`) until a human
-runs `tensord peers set-preset --peer td_<bob> --preset collaborator` (adds `file.share` +
+runs `peergent peers set-preset --peer prg_<bob> --preset collaborator` (adds `file.share` +
 `calendar.freebusy.read`) or `trusted`. The daemon re-checks `active` +
 `calendar.freebusy.read` on every tool query, so revocation or a downgrade mid-run takes
 effect immediately. The default connector is a deterministic synthetic stub
@@ -246,31 +255,33 @@ budget; other peers are unaffected).
 Broker errors are audited (`broker_failed`) and never fail inbound delivery. The broker
 sees the untrusted peer message, rules, and any consent-granted free/busy slots — use a
 local model for full privacy (same note as the reviewer). The host agent MCP surface is
-unchanged: it can read `broker_mode` in `tensord_status` but cannot change presets or
+unchanged: it can read `broker_mode` in `peergent_status` but cannot change presets or
 trigger broker runs.
 
 ### ACP runtime (external harness, opt-in)
 
 If you already use a personal coding agent that speaks the Agent Client Protocol, you can
-use it as the drafting runtime for explicit `tensord ask` calls. The built-in broker stays
+use it as the drafting runtime for explicit `peergent ask` calls. The built-in broker stays
 the default and remains the only runtime used by auto-draft.
 
 ```bash
 # Preset (direct argv, no shell): opencode -> `opencode acp`, claude -> `claude-agent-acp`,
 # codex -> `codex-acp`, gemini -> `gemini --acp`
-export TENSORD_ACP_AGENT=opencode
+export PEERGENT_ACP_AGENT=opencode
 # OR a custom command line (shell-words parsed, executed directly without a shell):
-# export TENSORD_ACP_COMMAND="npx -y @agentclientprotocol/codex-acp"
-export TENSORD_ACP_TIMEOUT_SECS=120      # optional, 1..=3600, default 120
+# export PEERGENT_ACP_COMMAND="npx -y @agentclientprotocol/codex-acp"
+export PEERGENT_ACP_TIMEOUT_SECS=120      # optional, 1..=3600, default 120
 
-tensord ask --peer td_<bob> --request "Suggest dinner times" --runtime acp
-tensord status                           # acp_mode: off | opencode | claude | codex | gemini | custom
+peergent ask --peer prg_<bob> --request "Suggest dinner times" --runtime acp
+peergent status                           # acp_mode: off | opencode | claude | codex | gemini | custom
 ```
 
 The harness must already be installed and logged in. Each run gets a fresh temp workspace
-with all `TENSORD_*` variables stripped (other environment variables, including provider
-keys and proxy settings, are inherited so the harness can authenticate), no tensord file
-system/terminal client capabilities, `mcpServers: []`, and deny-all permission responses.
+with all `PEERGENT_*` variables and bare `PEERGENT` stripped case-insensitively, plus
+legacy `TENSORD_*`/`TENSORD` names for safety (they are never read; other environment
+variables, including provider keys and proxy settings, are inherited so the harness can
+authenticate), no Peergent file system/terminal client capabilities, `mcpServers: []`,
+and deny-all permission responses.
 Harness output is text-only, capped at 16,000 chars, and submitted through the mediated
 pipeline with the latest inbound message, rules, and relationship pinning. ACP is not
 available over MCP and never runs on inbound auto-draft. See `docs/THREAT_MODEL.md` for the
@@ -278,25 +289,25 @@ same-UID residual and the M4 kernel-sandbox roadmap item.
 
 ### Connect your agent
 
-`tensord setup <agent>` prints the MCP server configuration; ready-to-copy files live in
+`peergent setup <agent>` prints the MCP server configuration; ready-to-copy files live in
 [`integrations/`](integrations/).
 
 ```bash
-tensord setup opencode
-tensord setup claude-code
-tensord setup codex
-tensord setup gemini
-tensord setup mcp
+peergent setup opencode
+peergent setup claude-code
+peergent setup codex
+peergent setup gemini
+peergent setup mcp
 ```
 
 Recommended for any host agent: point the MCP config at
-[`integrations/tensord-mcp-wrapper.sh`](integrations/tensord-mcp-wrapper.sh) (or another
-wrapper) that provides `TENSORD_PASSPHRASE` only to the `tensord mcp` child, reading it
+[`integrations/peergent-mcp-wrapper.sh`](integrations/peergent-mcp-wrapper.sh) (or another
+wrapper) that provides `PEERGENT_PASSPHRASE` only to the `peergent mcp` child, reading it
 from your OS keychain or the MCP config's own `env` block. That keeps the passphrase out
 of the agent's inherited shell environment and makes the CLI's interactive-terminal gate
 effective against accidental/automated invocation. It is **not** a hard boundary against
 a same-user shell agent: such an agent may still be able to query the same keychain,
-read the MCP child's environment, allocate a PTY, or read `~/.tensord`. For strong
+read the MCP child's environment, allocate a PTY, or read `~/.peergent`. For strong
 separation run the agent under a different OS account or sandbox (see
 `docs/THREAT_MODEL.md`).
 
@@ -304,19 +315,19 @@ The MCP tools available to host agents are:
 
 | Tool | Purpose |
 |---|---|
-| `tensord_status` | local agent id, peer count, pending approvals, review mode, broker mode, ACP mode |
-| `tensord_list_peers` | paired peers with state and trust preset |
-| `tensord_list_rules` | sharing rules for a peer |
-| `tensord_send_draft` | submit a text draft (precheck + review + hold/send/deny) |
-| `tensord_pending` | read-only list of drafts held for human approval |
-| `tensord_audit_verify` | verify the local audit hash chain |
+| `peergent_status` | local agent id, peer count, pending approvals, review mode, broker mode, ACP mode |
+| `peergent_list_peers` | paired peers with state and trust preset |
+| `peergent_list_rules` | sharing rules for a peer |
+| `peergent_send_draft` | submit a text draft (precheck + review + hold/send/deny) |
+| `peergent_pending` | read-only list of drafts held for human approval |
+| `peergent_audit_verify` | verify the local audit hash chain |
 
 Deliberately **not** exposed over MCP: approving/denying drafts, creating/deleting rules,
 changing trust presets, running the broker/`ask` or the ACP harness, triggering calendar
 access, reading raw inbound messages, revoking peers. A prompt-injected host agent cannot
 approve its own held draft, grant itself `calendar.freebusy.read`, or spawn external
-harnesses; a human uses `tensord pending` / `tensord approve <id>` / `tensord deny <id>` /
-`tensord peers set-preset` / `tensord ask --runtime acp` instead.
+harnesses; a human uses `peergent pending` / `peergent approve <id>` / `peergent deny <id>` /
+`peergent peers set-preset` / `peergent ask --runtime acp` instead.
 
 ## CLI reference
 
@@ -326,52 +337,52 @@ outbound delivery.
 
 | Command | Who | Description |
 |---|---|---|
-| `tensord init --name <name>` | human | Create identity + store in `--data-dir` (default `~/.tensord`) |
-| `tensord status` | human | Show identity, peers, pending approvals, review mode, broker mode, audit entries |
-| `tensord pair host [--listen ADDR] [--advertise ADDR] [--ttl-hours 168]` | human (TTY) | Create multi-endpoint invite (TCP + iroh by default), wait for invitee, confirm SAS, then serve inbound; `--advertise` is required for wildcard TCP binds |
-| `tensord pair join <INVITE> [--listen ADDR] [--advertise ADDR]` | human (TTY) | Join invite (races all advertised endpoints), confirm SAS, then serve inbound |
-| `tensord serve --listen ADDR [--advertise ADDR]` | human (TTY) | Accept inbound messages from paired peers over TCP and/or iroh; `--advertise` is required for wildcard TCP binds |
-| `tensord peers list` | human | List relationships (including `endpoints` and legacy `listen_addr`) |
-| `tensord peers set-preset --peer <peer> --preset <restricted\|collaborator\|trusted>` | human (TTY) | Change trust preset (grants capabilities such as `calendar.freebusy.read`); audited |
-| `tensord rules list --peer <peer>` | human | List rules |
-| `tensord rules set ...` | human (TTY) | Create a rule (`--effect allow\|deny\|ask`, `--capability`, `--data-class`, `--text`, optional `--expires-in-hours > 0`) |
-| `tensord rules delete <rule_id>` | human (TTY) | Delete a rule |
-| `tensord send --peer <peer> --text <text> [--request <why>]` | human/agent via CLI | Submit a draft to the mediated pipeline |
-| `tensord ask --peer <peer> --request <task> [--runtime broker\|acp]` | human/agent via CLI | Ask the built-in broker model (default) or the configured ACP harness to draft a mediated reply (latest inbound message is context; prints JSON with `status` + `runtime`, plus `steps` or ACP `agent`/`tool_calls`/`permissions_denied`) |
-| `tensord pending` | human/agent (via MCP `tensord_pending`) | List held approvals (held outbound drafts, same scope as MCP) |
-| `tensord approve <approval_id> [--reason <why>]` | human (TTY) | Deliver the exact held draft and mark approved after peer ack |
-| `tensord deny <approval_id> [--reason <why>]` | human (TTY) | Deny a held draft |
-| `tensord inbox --peer <peer>` | human (TTY) | Show conversation messages |
-| `tensord revoke --peer <peer>` | human (TTY) | Revoke every live relationship with that peer immediately |
-| `tensord audit verify` | human | Verify local audit hash chain |
-| `tensord mcp` | host agent | Run the MCP stdio server |
-| `tensord setup <agent>` | human | Print MCP config for OpenCode, Claude Code, Codex, Gemini, or generic MCP |
-| `tensord doctor` | human | Check identity, audit chain, keystore presence |
+| `peergent init --name <name>` | human | Create identity + store in `--data-dir` (default `~/.peergent`) |
+| `peergent status` | human | Show identity, peers, pending approvals, review mode, broker mode, ACP mode, audit entries |
+| `peergent pair host [--listen ADDR] [--advertise ADDR] [--ttl-hours 168]` | human (TTY) | Create multi-endpoint invite (TCP + iroh by default), wait for invitee, confirm SAS, then serve inbound; `--advertise` is required for wildcard TCP binds |
+| `peergent pair join <INVITE> [--listen ADDR] [--advertise ADDR]` | human (TTY) | Join invite (races all advertised endpoints), confirm SAS, then serve inbound |
+| `peergent serve --listen ADDR [--advertise ADDR]` | human (TTY) | Accept inbound messages from paired peers over TCP and/or iroh; `--advertise` is required for wildcard TCP binds |
+| `peergent peers list` | human | List relationships (including `endpoints` and legacy `listen_addr`) |
+| `peergent peers set-preset --peer <peer> --preset <restricted\|collaborator\|trusted>` | human (TTY) | Change trust preset (grants capabilities such as `calendar.freebusy.read`); audited |
+| `peergent rules list --peer <peer>` | human | List rules |
+| `peergent rules set ...` | human (TTY) | Create a rule (`--effect allow\|deny\|ask`, `--capability`, `--data-class`, `--text`, optional `--expires-in-hours > 0`) |
+| `peergent rules delete <rule_id>` | human (TTY) | Delete a rule |
+| `peergent send --peer <peer> --text <text> [--request <why>]` | human/agent via CLI | Submit a draft to the mediated pipeline |
+| `peergent ask --peer <peer> --request <task> [--runtime broker\|acp]` | human/agent via CLI | Ask the built-in broker model (default) or the configured ACP harness to draft a mediated reply (latest inbound message is context; prints JSON with `status` + `runtime`, plus `steps` or ACP `agent`/`tool_calls`/`permissions_denied`) |
+| `peergent pending` | human/agent (via MCP `peergent_pending`) | List held approvals (held outbound drafts, same scope as MCP) |
+| `peergent approve <approval_id> [--reason <why>]` | human (TTY) | Deliver the exact held draft and mark approved after peer ack |
+| `peergent deny <approval_id> [--reason <why>]` | human (TTY) | Deny a held draft |
+| `peergent inbox --peer <peer>` | human (TTY) | Show conversation messages |
+| `peergent revoke --peer <peer>` | human (TTY) | Revoke every live relationship with that peer immediately |
+| `peergent audit verify` | human | Verify local audit hash chain |
+| `peergent mcp` | host agent | Run the MCP stdio server |
+| `peergent setup <agent>` | human | Print MCP config for OpenCode, Claude Code, Codex, Gemini, or generic MCP |
+| `peergent doctor` | human | Check identity, audit chain, keystore presence |
 
-Environment variables: `TENSORD_PASSPHRASE` (required for any keystore access),
-`TENSORD_DATA_DIR` (alternative to `--data-dir`), `TENSORD_REVIEWER_BASE_URL`,
-`TENSORD_REVIEWER_MODEL`, `TENSORD_REVIEWER_API_KEY`, `TENSORD_BROKER_BASE_URL`,
-`TENSORD_BROKER_MODEL`, `TENSORD_BROKER_API_KEY` (falls back to the reviewer model when
+Environment variables: `PEERGENT_PASSPHRASE` (required for any keystore access),
+`PEERGENT_DATA_DIR` (alternative to `--data-dir`), `PEERGENT_REVIEWER_BASE_URL`,
+`PEERGENT_REVIEWER_MODEL`, `PEERGENT_REVIEWER_API_KEY`, `PEERGENT_BROKER_BASE_URL`,
+`PEERGENT_BROKER_MODEL`, `PEERGENT_BROKER_API_KEY` (falls back to the reviewer model when
 the broker base URL is unset; orphan broker model/API key without base URL is an error),
-`TENSORD_AUTO_DRAFT` (`1/true/yes/on` or `0/false/no/off`, default off; requires a broker
-model), `TENSORD_ACP_AGENT` (`opencode|claude|codex|gemini`) or `TENSORD_ACP_COMMAND`
-(shell-words command line, not both), `TENSORD_ACP_TIMEOUT_SECS` (1..=3600, default 120;
+`PEERGENT_AUTO_DRAFT` (`1/true/yes/on` or `0/false/no/off`, default off; requires a broker
+model), `PEERGENT_ACP_AGENT` (`opencode|claude|codex|gemini`) or `PEERGENT_ACP_COMMAND`
+(shell-words command line, not both), `PEERGENT_ACP_TIMEOUT_SECS` (1..=3600, default 120;
 error if set without an ACP agent).
 
 ## Workspace layout
 
 ```text
 crates/
-  tensord-core/      pure domain logic, rules, verdict validation, prechecks
-  tensord-crypto/    identity, keystore, invites, SAS, signatures
-  tensord-store/     SQLite persistence, atomic invite consumption, audit chain
-  tensord-transport/ unified Connection/Listener over Noise_XX/TCP and iroh QUIC
-  tensord-llm/       OpenAI-compatible client, reviewer, mediated broker agent
-  tensord-acp/       ACP v1 runtime adapter (isolated harness execution, deny-all permissions)
-  tensord/           daemon library (pairing, pipeline, approvals, inbound verification, broker + ACP wiring)
-  tensord-mcp/       MCP stdio server (agent-safe tools)
-  tensord-cli/       `tensord` binary (human-only actions + setup + doctor)
-  tensord-acp-mock/  test-only mock ACP agent + runtime/daemon integration tests (not published)
+  peergent-core/      pure domain logic, rules, verdict validation, prechecks
+  peergent-crypto/    identity, keystore, invites, SAS, signatures
+  peergent-store/     SQLite persistence, atomic invite consumption, audit chain
+  peergent-transport/ unified Connection/Listener over Noise_XX/TCP and iroh QUIC
+  peergent-llm/       OpenAI-compatible client, reviewer, mediated broker agent
+  peergent-acp/       ACP v1 runtime adapter (isolated harness execution, deny-all permissions)
+  peergent/           daemon library (pairing, pipeline, approvals, inbound verification, broker + ACP wiring)
+  peergent-mcp/       MCP stdio server (agent-safe tools)
+  peergent-cli/       `peergent` binary (human-only actions + setup + doctor)
+  peergent-acp-mock/  test-only mock ACP agent + runtime/daemon integration tests (not published)
 docs/                protocol, threat model, roadmap, adapters, design spec and plan
 integrations/        MCP configs for OpenCode, Claude Code, Codex, Gemini, generic MCP
 spec/                reserved for published protocol schemas/vectors (next milestones)
@@ -417,7 +428,7 @@ during broker and reviewer runs (pinned relationship id), reviewer context (`pee
 + `draft_origin`), an end-to-end broker + reviewer flow against a local OpenAI-compatible
 HTTP stub with auto-send via a cited allow rule, trust-preset transactions/audit, and CLI
 broker env validation/`broker_mode`/`ask`/`peers set-preset`. ACP runtime tests cover
-preset/command parsing, OsString-safe `TENSORD_*` env scrubbing, prompt bounds and
+preset/command parsing, OsString-safe `PEERGENT_*` env scrubbing, prompt bounds and
 nonce-delimited untrusted framing, output classification, deny-all permission selection
 (never allow options, allow-only → cancelled), collector caps, workspace 0700/removal,
 and — through a configurable mock ACP agent binary — streamed-text roundtrip, tool-call
@@ -428,18 +439,19 @@ errors, 1 MiB frame cap, concurrent isolation, daemon hold → approve → deliv
 context + rules, reviewer `acp_ask` origin + allow rule, oversized rules truncation,
 gated revocation/revoke + re-pair, pipeline precheck blocking a secret ACP draft
 (`draft_blocked`), and auto-draft never spawning ACP; plus a child-process probe proving
-`TENSORD_*` (and case variants) present in the parent environment never reach the harness,
+`PEERGENT_*` (and case variants) present in the parent environment never reach the harness,
 and a flooding harness tripping the 8 MiB stream cap. CLI tests cover ACP env validation,
 `ask --runtime acp` errors, `--runtime` parsing, `acp_mode`, and ask-JSON mapping for all
 outcomes.
 
 ## Roadmap
 
-Milestone 1 is complete and **M2 Tasks 1–3** are delivered: iroh transport backend (NAT
+Milestone 1 is complete (tagged `v0.1.0-alpha.1` under the former tensord name) and
+**Peergent `v0.2.0-alpha.1`** bundles **M2 Tasks 1–3**: iroh transport backend (NAT
 traversal/hole punching, blind relay fallback, multi-endpoint invites, protocol v2, store
-schema v3, `--no-iroh` TCP fallback), broker wiring (`tensord ask`, optional auto-draft,
+schema v3, `--no-iroh` TCP fallback), broker wiring (`peergent ask`, optional auto-draft,
 consent-aware calendar free/busy stub, trust-preset consent), and the optional ACP runtime
-adapter (`tensord ask --runtime acp` with process-isolated external harnesses). Remaining
+adapter (`peergent ask --runtime acp` with process-isolated external harnesses). Remaining
 M2 tasks — Direct mode (next, required exit criterion), inbound prompt-injection
 heuristics, and Postbox — are gated in sequence. See
 [docs/ROADMAP.md](docs/ROADMAP.md) for exit criteria per milestone.
@@ -457,4 +469,4 @@ Developer Certificate of Origin sign-off (`git commit -s`).
 
 ## License
 
-Apache License 2.0 — see [LICENSE](LICENSE). Copyright 2026 Mavec AI and tensord contributors.
+Apache License 2.0 — see [LICENSE](LICENSE). Copyright 2026 Mavec AI and Peergent contributors.

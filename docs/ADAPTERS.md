@@ -1,54 +1,54 @@
-# tensord Adapters (M1)
+# Peergent Adapters (M1)
 
-In Milestone 1 the universal adapter is **MCP over stdio** (`tensord mcp`). Any agent
-that can launch an MCP server can use tensord's agent-safe tools today. `tensord setup
+In Milestone 1 the universal adapter is **MCP over stdio** (`peergent mcp`). Any agent
+that can launch an MCP server can use Peergent's agent-safe tools today. `peergent setup
 <agent>` prints the right snippet; copy-ready files live in [`../integrations/`](../integrations/).
 
 ## Supported in M1 (MCP surface)
 
 | Agent | Config | Notes |
 |---|---|---|
-| **OpenCode** | `integrations/opencode/opencode.jsonc` | Add the `mcp.tensord` entry to `opencode.jsonc` (project or `~/.config/opencode/opencode.jsonc`) and restart OpenCode. Native plugin/hooks/wake are M3. |
-| **Claude Code** | `integrations/claude-code/.mcp.json` | Put `.mcp.json` at the project root, or run `claude mcp add tensord -- tensord mcp`. Native plugin/hooks are M3. |
-| **Codex CLI** | `integrations/codex/config.toml` | Append the `[mcp_servers.tensord]` block to `~/.codex/config.toml` and restart Codex. Hooks are M3. |
-| **Gemini CLI** | `integrations/gemini/settings.json` | Merge `mcpServers.tensord` into `~/.gemini/settings.json` and restart Gemini CLI. Extensions/hooks are M3. |
+| **OpenCode** | `integrations/opencode/opencode.jsonc` | Add the `mcp.peergent` entry to `opencode.jsonc` (project or `~/.config/opencode/opencode.jsonc`) and restart OpenCode. Native plugin/hooks/wake are M3. |
+| **Claude Code** | `integrations/claude-code/.mcp.json` | Put `.mcp.json` at the project root, or run `claude mcp add peergent -- peergent mcp`. Native plugin/hooks are M3. |
+| **Codex CLI** | `integrations/codex/config.toml` | Append the `[mcp_servers.peergent]` block to `~/.codex/config.toml` and restart Codex. Hooks are M3. |
+| **Gemini CLI** | `integrations/gemini/settings.json` | Merge `mcpServers.peergent` into `~/.gemini/settings.json` and restart Gemini CLI. Extensions/hooks are M3. |
 | **Any MCP client** | `integrations/mcp/README.md` | Generic stdio JSON config. |
 
-The MCP server process uses the same `TENSORD_DATA_DIR` / `--data-dir` and
-`TENSORD_PASSPHRASE` environment as the CLI. When launched by a host agent, make sure those
+The MCP server process uses the same `PEERGENT_DATA_DIR` / `--data-dir` and
+`PEERGENT_PASSPHRASE` environment as the CLI. When launched by a host agent, make sure those
 variables are present in the agent's environment (or pass `--data-dir` through a wrapper
-script). The MCP server is the **host agent** surface; the human still uses the `tensord`
+script). The MCP server is the **host agent** surface; the human still uses the `peergent`
 CLI to approve drafts, manage rules, and read conversations.
 
 Separately, the optional **ACP runtime adapter** (M2 Task 3) lets a human run an external
 ACP harness (`opencode acp`, `claude-agent-acp`, `codex-acp`, `gemini --acp`, or a custom
-command) as the drafting runtime for `tensord ask --runtime acp`. It is not part of the
+command) as the drafting runtime for `peergent ask --runtime acp`. It is not part of the
 MCP surface: the host agent cannot invoke it, and auto-draft never uses it. See
 `README.md` ("ACP runtime") and `docs/THREAT_MODEL.md` for the isolation model and
 same-UID residual.
 
 ## Tools exposed to host agents
 
-- `tensord_status`
-- `tensord_list_peers`
-- `tensord_list_rules`
-- `tensord_send_draft`
-- `tensord_pending`
-- `tensord_audit_verify`
+- `peergent_status`
+- `peergent_list_peers`
+- `peergent_list_rules`
+- `peergent_send_draft`
+- `peergent_pending`
+- `peergent_audit_verify`
 
 Intentionally **not** exposed over MCP: approval resolution, rule creation/deletion,
-trust-preset changes, broker runs (`tensord ask`) and calendar access, raw inbox reading,
+trust-preset changes, broker runs (`peergent ask`) and calendar access, raw inbox reading,
 revocation, setup, doctor. This prevents a prompt-injected host agent from approving its
 own held drafts, widening its own sharing rules, or granting itself
 `calendar.freebusy.read`.
 
 ## Adapter roadmap
 
-- **M2:** broker wiring **delivered** (`tensord ask`, optional auto-draft, consent-aware
+- **M2:** broker wiring **delivered** (`peergent ask`, optional auto-draft, consent-aware
   calendar free/busy stub, `peers set-preset`) and **ACP runtime adapter delivered**
-  (`tensord ask --runtime acp` for OpenCode/Claude Code/Codex/Gemini or a custom command,
+  (`peergent ask --runtime acp` for OpenCode/Claude Code/Codex/Gemini or a custom command,
   process-isolated; MCP surface unchanged apart from `broker_mode`/`acp_mode` in
-  `tensord_status`); next: Direct mode.
+  `peergent_status`); next: Direct mode.
 - **M3:** native OpenCode plugin v2 (hooks + MCP), Claude Code plugin/hooks, Codex hooks,
   Gemini extension; push/wake notifications; local web UI.
 - **M6:** OpenClaw, Cursor CLI, Copilot CLI, Hermes, Pi, OpenBot/OpenMausBot adapters.

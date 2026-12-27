@@ -1,36 +1,36 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/tensord-core",
-    "crates/tensord-crypto",
-    "crates/tensord-store",
-    "crates/tensord-transport",
-    "crates/tensord-llm",
-    "crates/tensord-acp",
-    "crates/tensord",
-    "crates/tensord-mcp",
-    "crates/tensord-cli",
-    "crates/tensord-acp-mock",
+    "crates/peergent-core",
+    "crates/peergent-crypto",
+    "crates/peergent-store",
+    "crates/peergent-transport",
+    "crates/peergent-llm",
+    "crates/peergent-acp",
+    "crates/peergent",
+    "crates/peergent-mcp",
+    "crates/peergent-cli",
+    "crates/peergent-acp-mock",
 ]
 
 [workspace.package]
-version = "0.1.0-alpha.1"
+version = "0.2.0-alpha.1"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/mavec-ai/tensord"
+repository = "https://github.com/mavec-ai/peergent"
 rust-version = "1.96"
-authors = ["Mavec AI and tensord contributors"]
+authors = ["Mavec AI and Peergent contributors"]
 
 [workspace.dependencies]
-tensord-core = { path = "crates/tensord-core" }
-tensord-crypto = { path = "crates/tensord-crypto" }
-tensord-store = { path = "crates/tensord-store" }
-tensord-transport = { path = "crates/tensord-transport" }
-tensord-llm = { path = "crates/tensord-llm" }
-tensord-acp = { path = "crates/tensord-acp" }
-tensord = { path = "crates/tensord" }
-tensord-mcp = { path = "crates/tensord-mcp" }
-tensord-cli = { path = "crates/tensord-cli" }
+peergent-core = { path = "crates/peergent-core" }
+peergent-crypto = { path = "crates/peergent-crypto" }
+peergent-store = { path = "crates/peergent-store" }
+peergent-transport = { path = "crates/peergent-transport" }
+peergent-llm = { path = "crates/peergent-llm" }
+peergent-acp = { path = "crates/peergent-acp" }
+peergent = { path = "crates/peergent" }
+peergent-mcp = { path = "crates/peergent-mcp" }
+peergent-cli = { path = "crates/peergent-cli" }
 
 agent-client-protocol = { version = "5.10.0", default-features = false }
 argon2 = "0.5"

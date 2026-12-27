@@ -1,0 +1,19 @@
+[package]
+name = "peergent-llm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "OpenAI-compatible model client, reviewer, and mediated broker agent for Peergent"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+peergent-core.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+
+[lints]
+workspace = true

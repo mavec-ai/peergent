@@ -1,4 +1,4 @@
 # Append to ~/.codex/config.toml and restart Codex.
-[mcp_servers.tensord]
-command = "tensord"
+[mcp_servers.peergent]
+command = "peergent"
 args = ["mcp"]

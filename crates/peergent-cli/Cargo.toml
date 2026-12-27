@@ -1,0 +1,30 @@
+[package]
+name = "peergent-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Command-line interface for Peergent (human approval, pairing, rules, MCP bridge)"
+
+[[bin]]
+name = "peergent"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde_json.workspace = true
+peergent.workspace = true
+peergent-core.workspace = true
+peergent-crypto.workspace = true
+peergent-transport.workspace = true
+peergent-llm.workspace = true
+peergent-mcp.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

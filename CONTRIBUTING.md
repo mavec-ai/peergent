@@ -1,4 +1,4 @@
-# Contributing to tensord
+# Contributing to Peergent
 
 Thanks for helping build an open, safety-first personal agent network.
 
@@ -30,7 +30,7 @@ Guidelines:
   network/LLM calls.
 - Never weaken existing tests to make a change pass; fix the cause.
 - Keep daemon, store, transport, and policy logic in their respective crates; avoid
-  adding I/O to `tensord-core` or `tensord-crypto`.
+  adding I/O to `peergent-core` or `peergent-crypto`.
 - Do not log passphrases, private keys, invite secrets, or raw reviewer prompts containing
   secrets.
 - Update the relevant docs (`README.md`, `docs/PROTOCOL.md`, `docs/THREAT_MODEL.md`,

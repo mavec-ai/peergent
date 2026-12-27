@@ -1,24 +1,31 @@
-# tensord Protocol v2 (M1 + M2 iroh transport + broker wiring + ACP runtime)
+# Peergent Protocol v2 (M1 + M2 iroh transport + broker wiring + ACP runtime)
 
-Status: implemented by the workspace after M2 Task 3 (ACP runtime adapter). This document
-describes the wire behavior implemented in the workspace; the binding design rationale
-lives in
-[docs/superpowers/specs/2026-12-27-tensord-design.md](superpowers/specs/2026-12-27-tensord-design.md),
-[docs/superpowers/specs/2026-12-27-tensord-m2-iroh-design.md](superpowers/specs/2026-12-27-tensord-m2-iroh-design.md)
+Status: implemented by Peergent `v0.2.0-alpha.1` (M1 + M2 Tasks 1–3; formerly tensord).
+This document describes the wire behavior implemented in the workspace; the binding design
+rationale lives in
+[docs/superpowers/specs/2026-12-27-peergent-design.md](superpowers/specs/2026-12-27-peergent-design.md),
+[docs/superpowers/specs/2026-12-27-peergent-m2-iroh-design.md](superpowers/specs/2026-12-27-peergent-m2-iroh-design.md)
 and
-[docs/superpowers/specs/2026-12-27-tensord-m2-broker-design.md](superpowers/specs/2026-12-27-tensord-m2-broker-design.md)
+[docs/superpowers/specs/2026-12-27-peergent-m2-broker-design.md](superpowers/specs/2026-12-27-peergent-m2-broker-design.md)
 and
-[docs/superpowers/specs/2026-12-27-tensord-m2-acp-design.md](superpowers/specs/2026-12-27-tensord-m2-acp-design.md).
+[docs/superpowers/specs/2026-12-27-peergent-m2-acp-design.md](superpowers/specs/2026-12-27-peergent-m2-acp-design.md).
 M2 Tasks 2–3 add no wire-format, schema, or MCP-tool changes.
+
+> **Rename note (`v0.2.0-alpha.1`).** Peergent was formerly named tensord. This
+> document uses the redesigned namespace: agent ids `prg_...` (30 chars), deep links
+> `peergent://pair#prg1.<payload>.<secret>`, domain separators `peergent/...`, MCP tools
+> `peergent_*`, and `PEERGENT_*` environment variables. It is **not compatible** with
+> tensord `v0.1.0-alpha.1` peers, invites, or data directories; the signed invite payload
+> version `v = 2` is unchanged by the rename.
 
 ## 1. Identity
 
-- `agent_id = "td_" + lowercase(base32(sha256(ed25519_pub || x25519_pub))[..26])`
-  (base32 without padding; 29 characters total).
+- `agent_id = "prg_" + lowercase(base32(sha256(ed25519_pub || x25519_pub))[..26])`
+  (base32 without padding; 30 characters total).
 - `PublicIdentity` JSON: `{ agent_id, display_name, ed25519_pub, x25519_pub, endpoints }`
   where public keys are base64url (no padding) 32-byte values and `endpoints` is a list
   of [`EndpointDescriptor`](#endpoint-descriptors).
-- Ed25519 signatures are domain separated: `tensord/sig/v1\0 || message`.
+- Ed25519 signatures are domain separated: `peergent/sig/v1\0 || message`.
 - `x25519_pub` is the Noise static public key and `ed25519_pub` is both the signing key
   and the iroh endpoint id (`EndpointId`/NodeId). Each transport authenticates the
   matching key: Noise `remote_static == x25519_pub` (TCP), iroh QUIC `remote_id ==
@@ -47,15 +54,16 @@ M2 Tasks 2–3 add no wire-format, schema, or MCP-tool changes.
 ## 2. Invite
 
 ```text
-tensord://pair#tsd1.<base64url(payload_json)>.<base64url(secret)>
+peergent://pair#prg1.<base64url(payload_json)>.<base64url(secret)>
 ```
 
 - `secret`: 32 random bytes; only `sha256(secret)` (hex) is stored by the host.
 - `payload_json` fields: `v` (2), `rel_id`, `inviter` (`PublicIdentity` with
   `endpoints`), `endpoints` (same list as `inviter.endpoints`), `expires_at_ms`, `nonce`
-  (16 random bytes hex), `space_only`, `sig`. The `tsd1.` code prefix is retained; the
-  payload `v` field is the protocol version. v1 invite payloads (which carried
-  `listen_addr`) are rejected with "unsupported invite version 1".
+  (16 random bytes hex), `space_only`, `sig`. The `prg1.` code prefix identifies the
+  Peergent invite format (the old `tsd1.` prefix is rejected); the payload `v` field is
+  the protocol version. v1 invite payloads (which carried `listen_addr`) are rejected
+  with "unsupported invite version 1".
 - `sig` is the inviter's Ed25519 signature over the payload with `sig = ""`.
 - `verify()` requires `v == 2`, a non-empty valid endpoint set, `inviter.validate()`,
   `inviter.endpoints == endpoints`, every iroh `endpoint_id == inviter.ed25519_pub`, and
@@ -81,7 +89,7 @@ Two transports sit behind one `Connection`/`TransportListener` API:
   relay fallback, hole punching and optional n0 DNS/PKARR discovery. The endpoint secret
   key is the identity's Ed25519 secret, so `EndpointId == ed25519_pub`; the dialer
   connects to the `EndpointId` named in the signed invite and both sides verify
-  `remote_id == expected ed25519_pub`. ALPN is `tensord/transport/1`. Each connection uses
+  `remote_id == expected ed25519_pub`. ALPN is `peergent/transport/1`. Each connection uses
   one bidirectional QUIC stream with the same `u32` big-endian length-prefixed frames.
 
 Both transports cap application plaintext frames at **65,519 bytes** (larger sends are
@@ -96,9 +104,9 @@ internally tagged with `type` (unknown fields rejected) and variants: `invite_op
 Pairing transcripts and SAS bind a 32-byte per-connection **channel binding**:
 
 - Noise/TCP: the Noise handshake hash.
-- iroh/QUIC: `sha256("tensord/iroh/channel-binding/v1\0" || exporter)` where `exporter`
+- iroh/QUIC: `sha256("peergent/iroh/channel-binding/v1\0" || exporter)` where `exporter`
   is the 32-byte RFC 5705/8446 TLS exporter (`Connection::export_keying_material`) with
-  label `tensord/iroh/channel-binding/v1` and context `tensord/iroh/v1`.
+  label `peergent/iroh/channel-binding/v1` and context `peergent/iroh/v1`.
 
 Both peers compute identical bytes bound to the actual encrypted session. The field is
 still carried in `pairing_confirm` as `binding_b64` (formerly `handshake_hash_b64`).
@@ -131,7 +139,7 @@ still carried in `pairing_confirm` as `binding_b64` (formerly `handshake_hash_b6
   connected advertises the relay once it is online.
 - Iroh replies are kept alive on drop for up to 5 s (`LINGER_TIMEOUT`) until the peer
   closes; the peer that read the final reply calls an immediate `close()`. A QUIC
-  connection signals `accept_bi` only when the client writes its first frame; tensord
+  connection signals `accept_bi` only when the client writes its first frame; Peergent
   clients send their first `WireMessage` immediately after connecting.
 
 ## 4. Pairing protocol
@@ -156,7 +164,7 @@ Roles: **host** (inviter, listener) and **invitee** (dialer).
    `identity.endpoints` carries the invitee's own reachable endpoints (no separate
    `listen_addr` field; a v1 `listen_addr` field is rejected by strict deserialization).
    `transcript_sig` = Ed25519 over
-   `tensord/pair/open/v2\0 || hex(channel_binding) || "\n" || sha256_hex(secret)`.
+   `peergent/pair/open/v2\0 || hex(channel_binding) || "\n" || sha256_hex(secret)`.
 
 4. Host checks, in order (on failure: `pairing_reject` with a generic reason, or `error`
    for framing; **the invite is not consumed** when a pre-consume check fails, the host
@@ -183,7 +191,7 @@ Roles: **host** (inviter, listener) and **invitee** (dialer).
 
    ```json
    {"type":"pairing_confirm","rel_id":"...","binding_b64":"...",
-    "signature":"<ed25519 over tensord/pair/confirm/v2\0 || hex(channel_binding) || \n || rel_id>"}
+    "signature":"<ed25519 over peergent/pair/confirm/v2\0 || hex(channel_binding) || \n || rel_id>"}
    ```
 
 7. Host verifies `rel_id`, that `binding_b64` equals the channel binding, and the
@@ -205,7 +213,7 @@ Roles: **host** (inviter, listener) and **invitee** (dialer).
     array of `EndpointDescriptor`; schema v3). Persisting a new pairing first revokes any
     previous non-revoked relationship with the same `peer_agent_id` (audited as
     `relationship_superseded`), so each peer has at most one live link;
-    `tensord revoke --peer` revokes every live relationship with that peer.
+    `peergent revoke --peer` revokes every live relationship with that peer.
 
 Nothing is pinned or activated on either side unless both humans confirmed the SAS and
 both signed confirmations were verified. The host persists first and confirms with
@@ -223,8 +231,8 @@ supersedes any stale invitation and remains the recovery path.
   "rel": "<relationship id>",
   "generation": 1,
   "conv": "<relationship id>",
-  "from": "td_...",
-  "to": "td_...",
+  "from": "prg_...",
+  "to": "prg_...",
   "ts_ms": 1767000000000,
   "kind": "message",
   "parts": [{"type": "text", "text": "..."}],
@@ -304,9 +312,9 @@ supersedes any stale invitation and remains the recovery path.
 - **Runtime config** (`DaemonOptions.broker: Option<BrokerOptions>`): chat model, raw
   calendar free/busy connector (default: deterministic `StubFreeBusyProvider`), auto-draft
   flag (default off), and `max_steps` (default 6). `Daemon::broker_mode()` reports
-  `off` / `manual` / `auto`; `tensord status` and MCP `tensord_status` include
+  `off` / `manual` / `auto`; `peergent status` and MCP `peergent_status` include
   `broker_mode` (no new MCP tools).
-- **On-demand `tensord ask --peer <peer> --request <task>`** (`Daemon::ask`): renders the
+- **On-demand `peergent ask --peer <peer> --request <task>`** (`Daemon::ask`): renders the
   relationship's latest stored inbound message as untrusted peer context (empty if none;
   text parts verbatim, file parts as metadata only, capped at 16,000 chars on a UTF-8
   boundary with a trailing `[truncated]` marker), requires a non-empty task of at most
@@ -319,7 +327,7 @@ supersedes any stale invitation and remains the recovery path.
   are then submitted to the normal pipeline with the peer message and origin
   (`broker_ask`), pinned to the relationship id resolved before the blocking run, and
   reported as `sent` / `held` / `denied` (plus `steps`).
-- **Optional auto-draft** (`TENSORD_AUTO_DRAFT` in the CLI): after a newly stored inbound
+- **Optional auto-draft** (`PEERGENT_AUTO_DRAFT` in the CLI): after a newly stored inbound
   envelope (`inserted == true`) is verified, persisted, audited, and acknowledged, the
   daemon drops the connection and spawns a detached broker run pinned to the triggering
   relationship id, with origin `broker_auto` and the built-in task. If that peer was
@@ -354,12 +362,13 @@ supersedes any stale invitation and remains the recovery path.
   slot contents never enter the audit log. A revocation or trust-preset downgrade during
   a run therefore blocks subsequent tool queries, and the pipeline re-checks the active
   relationship id before sending/holding after the broker step.
-- **External ACP runtime (M2 Task 3, opt-in)**: `tensord ask --runtime acp` (CLI) /
+- **External ACP runtime (M2 Task 3, opt-in)**: `peergent ask --runtime acp` (CLI) /
   `Daemon::ask_acp` (library) spawns a configured Agent Client Protocol v1 harness
   (presets `opencode` → `opencode acp`, `claude` → `claude-agent-acp`, `codex` →
-  `codex-acp`, `gemini` → `gemini --acp`; or `TENSORD_ACP_COMMAND` parsed with
+  `codex-acp`, `gemini` → `gemini --acp`; or `PEERGENT_ACP_COMMAND` parsed with
   shell-words and executed directly) in an ephemeral 0700 temp workspace with all
-  `TENSORD_*` env variables and bare `TENSORD` removed (case-insensitive match) and
+  `PEERGENT_*` env variables and bare `PEERGENT` removed (case-insensitive match), plus
+  legacy `TENSORD_*`/`TENSORD` names removed for safety (never read), and
   `PWD`/`TMPDIR` pointed inside the workspace.
   The harness is offered no client fs/terminal/auth/elicitation/plan/subagent/notice
   capabilities, gets `mcpServers: []`, and every `session/request_permission` is denied
@@ -369,16 +378,16 @@ supersedes any stale invitation and remains the recovery path.
   empty output, or the exact `NO_REPLY` sentinel map to no-reply, other stop reasons
   fail closed, stdout messages are capped at 1 MiB each and 8 MiB per run (a pump task
   enforces both before the SDK line reader and closes the stream on overflow), and the
-  overall timeout (`TENSORD_ACP_TIMEOUT_SECS`, 1..=3600, default 120 s) kills the child's
+  overall timeout (`PEERGENT_ACP_TIMEOUT_SECS`, 1..=3600, default 120 s) kills the child's
   process group (Unix; PID-reuse-safe TERM → KILL only while unreaped). The draft then
   goes through the same `submit_draft` pipeline with origin `acp_ask`, the latest
   inbound message and rules JSON (id, effect, capabilities, data_classes, text,
   constraints, expires_at_ms), and the pinned relationship id; `acp_permission_denied`,
   `acp_drafted`, `acp_no_reply`, `acp_failed` are audited. ACP is never used by auto-draft. CLI
-  `status`/`doctor` and MCP `tensord_status` report `acp_mode` (`off` or the agent label);
+  `status`/`doctor` and MCP `peergent_status` report `acp_mode` (`off` or the agent label);
   the MCP tool set is unchanged. Kernel-level sandboxing (bwrap/Landlock/seccomp/cgroup)
   remains M4; see `docs/THREAT_MODEL.md` for the explicit same-UID residual.
-- **Trust presets** (`Daemon::set_preset`, CLI `tensord peers set-preset --peer <peer>
+- **Trust presets** (`Daemon::set_preset`, CLI `peergent peers set-preset --peer <peer>
   --preset restricted|collaborator|trusted`, human TTY-gated): presets are additive
   capability ladders. `restricted` (the pairing default) grants `chat.send` +
   `chat.read_history`; `collaborator` adds `file.share` + `calendar.freebusy.read`;
@@ -388,11 +397,11 @@ supersedes any stale invitation and remains the recovery path.
   rejects revoked/expired links with `RelationshipNotActive`, and audits
   `relationship_preset_changed` (`peer_agent_id`, `rel_id`, `old_preset`, `new_preset`).
   No schema migration is needed.
-- **CLI model configuration**: `TENSORD_BROKER_BASE_URL`, `TENSORD_BROKER_MODEL`,
-  `TENSORD_BROKER_API_KEY` configure the broker client (same HTTPS/loopback validation
-  and timeouts as the reviewer). If `TENSORD_BROKER_BASE_URL` is unset, the broker reuses
-  the reviewer client when configured; orphan `TENSORD_BROKER_MODEL`/`_API_KEY` without
-  a base URL is a configuration error. `TENSORD_AUTO_DRAFT` accepts
+- **CLI model configuration**: `PEERGENT_BROKER_BASE_URL`, `PEERGENT_BROKER_MODEL`,
+  `PEERGENT_BROKER_API_KEY` configure the broker client (same HTTPS/loopback validation
+  and timeouts as the reviewer). If `PEERGENT_BROKER_BASE_URL` is unset, the broker reuses
+  the reviewer client when configured; orphan `PEERGENT_BROKER_MODEL`/`_API_KEY` without
+  a base URL is a configuration error. `PEERGENT_AUTO_DRAFT` accepts
   `1/true/yes/on` or `0/false/no/off` (trimmed, case-insensitive) and requires a broker
   model when enabled.
 
@@ -432,7 +441,7 @@ supersedes any stale invitation and remains the recovery path.
     to the **120 s lease** (`claimed_at_ms <= now - 120000`, or missing). Thus a second
     process cannot see a live resolver's draft as pending, send it, or preempt it;
   - approval envelopes reuse a deterministic message id
-    `apmsg_<hex(sha256("tensord/approval-message/v1\0" || approval_id)[..16])>`; retries
+    `apmsg_<hex(sha256("peergent/approval-message/v1\0" || approval_id)[..16])>`; retries
     after a lost ack are therefore deduplicated by the receiver rather than stored twice.
 
 ## 7. Rules
@@ -485,5 +494,5 @@ stores `peer_endpoints_json` (v1/v2 stores migrate in place, backfilling legacy
 `listen_addr` as a `tcp` descriptor). M2 Task 2 wires the broker into the daemon
 (`ask`, optional auto-draft, consent-aware free/busy stub, trust-preset consent) without
 changing the wire format, schema, or MCP tool set. M2 Task 3 adds the optional ACP
-runtime for explicit `tensord ask --runtime acp` (no wire/schema/MCP-tool changes).
+runtime for explicit `peergent ask --runtime acp` (no wire/schema/MCP-tool changes).
 Remaining M2 tasks: Direct mode, inbound heuristics, Postbox.

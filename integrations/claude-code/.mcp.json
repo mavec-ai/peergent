@@ -1,7 +1,7 @@
 {
   "mcpServers": {
-    "tensord": {
-      "command": "tensord",
+    "peergent": {
+      "command": "peergent",
       "args": ["mcp"]
     }
   }

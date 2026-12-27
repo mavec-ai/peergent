@@ -1,0 +1,30 @@
+[package]
+name = "peergent-acp-mock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Test-only mock ACP agent and integration tests for Peergent's ACP runtime"
+publish = false
+
+[dependencies]
+agent-client-protocol.workspace = true
+serde_json.workspace = true
+peergent-acp.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+peergent = { workspace = true }
+peergent-core = { workspace = true }
+peergent-llm = { workspace = true }
+peergent-transport = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix.workspace = true
+
+[lints]
+workspace = true

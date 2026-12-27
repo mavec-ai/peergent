@@ -4,19 +4,64 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project follows semantic
 versioning once 1.0 is reached.
 
-## [Unreleased] — M2 Task 3: ACP runtime adapter
+## [0.2.0-alpha.1] — 2026-12-27
 
-### Added
+First release under the **Peergent** name (Peer + Agent), formerly `tensord`. Bundles
+the M1 safety foundation (previously tagged `v0.1.0-alpha.1` as tensord) with M2
+Tasks 1–3. No crates.io, npm, or PyPI packages had been published under the old name.
 
-- **New library crate `tensord-acp`** (ACP / Agent Client Protocol v1 via
+### Renamed from tensord (breaking, pre-release)
+
+- Project, repository and crates renamed: `peergent`, `peergent-core`,
+  `peergent-crypto`, `peergent-store`, `peergent-transport`, `peergent-llm`,
+  `peergent-acp`, `peergent-mcp`, `peergent-cli`, and internal test package
+  `peergent-acp-mock`; CLI binary `peergent`; repository
+  `https://github.com/mavec-ai/peergent` (old URLs redirect). Workspace version
+  bumped to `0.2.0-alpha.1`.
+- Agent ids now use the `prg_` prefix (`prg_` + 26 base32 chars = 30 characters;
+  previously `td_`).
+- Invite codes use `prg1.<payload>.<secret>` and deep links `peergent://pair#...`
+  (signed invite payload `v = 2` unchanged); invite prefix constant `prg1`.
+- Domain-separation namespaces now use `peergent/...`: signatures `peergent/sig/v1`,
+  SAS `peergent/sas/v1`, pairing transcripts `peergent/pair/open/v2` and
+  `peergent/pair/confirm/v2`, iroh ALPN `peergent/transport/1`, iroh channel-binding
+  label/domain `peergent/iroh/channel-binding/v1` with context `peergent/iroh/v1`,
+  approval message ids `peergent/approval-message/v1`.
+- Environment variables `TENSORD_*` → `PEERGENT_*` (`PEERGENT_PASSPHRASE`,
+  `PEERGENT_DATA_DIR`, `PEERGENT_REVIEWER_*`, `PEERGENT_BROKER_*`,
+  `PEERGENT_AUTO_DRAFT`, `PEERGENT_ACP_AGENT`, `PEERGENT_ACP_COMMAND`,
+  `PEERGENT_ACP_TIMEOUT_SECS`); default data dir `~/.peergent`; the ACP runtime strips
+  `PEERGENT_*`/`PEERGENT` and legacy `TENSORD_*`/`TENSORD` names (case-insensitively;
+  legacy names are scrub-only) and no `TENSORD_*` variable is read anywhere.
+- Keystore AAD domain renamed `tensord-keystore-v1|...` → `peergent-keystore-v1|...`;
+  a keystore copied from tensord cannot be decrypted even if moved into `~/.peergent`
+  (start fresh or re-pair). The MCP wrapper looks up OS keychain/secret-service entries
+  under service `peergent`; re-add old keychain entries or set `PEERGENT_PASSPHRASE`.
+- MCP server name `peergent`; tools renamed `peergent_status`, `peergent_list_peers`,
+  `peergent_list_rules`, `peergent_send_draft`, `peergent_pending`,
+  `peergent_audit_verify`. Integration configs and
+  `integrations/peergent-mcp-wrapper.sh` updated.
+- **No compatibility or migration with tensord `v0.1.0-alpha.1`**: old peers cannot
+  pair or verify envelopes (renamed domains/prefix), old invites are rejected, and old
+  data directories/keystores are not read. This is a pre-release clean break: start a
+  fresh `~/.peergent` identity or re-pair.
+- Docs, specs, plans and tests updated for the new namespace; the historical
+  `v0.1.0-alpha.1` entry below keeps the old name. Rename decision record and plan:
+  `docs/superpowers/plans/2026-12-27-peergent-rename.md`.
+
+### M2 Task 3 — ACP runtime adapter
+
+#### Added
+
+- **New library crate `peergent-acp`** (ACP / Agent Client Protocol v1 via
   `agent-client-protocol` 5.10.0, default features off): `AcpAgentSpec` presets
   (`opencode` → `opencode acp`, `claude` → `claude-agent-acp`, `codex` → `codex-acp`,
   `gemini` → `gemini --acp`, trimmed/case-insensitive; `custom` via shell-words command
   line executed directly without a shell) and `AcpRuntime` with a 120 s default overall
   timeout.
 - **Process-isolated, bounded harness execution**: ephemeral 0700 temp workspace
-  `tensord-acp-<uuid>` (canonicalized, `tmp/` subdir, removed on drop), child env built
-  from `vars_os()` with every `TENSORD_*` variable and `TENSORD` removed case-insensitively
+  `peergent-acp-<uuid>` (canonicalized, `tmp/` subdir, removed on drop), child env built
+  from `vars_os()` with every `PEERGENT_*` variable and `PEERGENT` removed case-insensitively
   and `TMPDIR`/`TMP`/`TEMP`/`PWD` pointed inside the workspace, own process group on
   Unix, bounded stdout pump enforcing a 1 MiB per-message frame cap and an 8 MiB per-run
   stream cap before the SDK line reader, 2 KiB stderr tail ring, and PID-reuse-safe
@@ -45,7 +90,7 @@ versioning once 1.0 is reached.
   budgets count the `
 [truncated]` marker inside 16k cap for peer message/context, task
   is validated non-empty ≤ 4,000 chars, total prompt ≤ 64,000 chars.
-- **Daemon integration** (`crates/tensord/src/acp.rs`): `DaemonOptions.acp:
+- **Daemon integration** (`crates/peergent/src/acp.rs`): `DaemonOptions.acp:
   Option<AcpRuntime>` + `with_acp`, `Daemon::acp_agent()`, `Daemon::ask_acp(peer, task)
   -> AcpAsk { outcome, agent, tool_calls, permissions_denied }`, `DaemonError::Acp`.
   `ask_acp` validates config/active relationship/task, renders the latest inbound
@@ -58,41 +103,41 @@ versioning once 1.0 is reached.
   and never spawns the ACP harness.
 - **Reviewer context**: prompt note covers `acp_ask` as an external agentic harness
   (alongside `broker_auto`/`broker_ask`).
-- **CLI**: `tensord ask --peer <peer> --request <task> [--runtime broker|acp]` (default
+- **CLI**: `peergent ask --peer <peer> --request <task> [--runtime broker|acp]` (default
   `broker`); ask JSON always includes `runtime` and broker `steps` / ACP `agent`,
-  `tool_calls`, `permissions_denied`. ACP env: `TENSORD_ACP_AGENT` XOR
-  `TENSORD_ACP_COMMAND` (empty/whitespace = unset; both set = error),
-  `TENSORD_ACP_TIMEOUT_SECS` (1..=3600, default 120; invalid values or timeout without an
+  `tool_calls`, `permissions_denied`. ACP env: `PEERGENT_ACP_AGENT` XOR
+  `PEERGENT_ACP_COMMAND` (empty/whitespace = unset; both set = error),
+  `PEERGENT_ACP_TIMEOUT_SECS` (1..=3600, default 120; invalid values or timeout without an
   agent are errors at daemon open). ACP ask races the run against Ctrl-C and Unix SIGTERM
   and drops the ask future on signal so guards kill the child group and remove the
-  workspace. `tensord status`/`doctor` and MCP `tensord_status` include
+  workspace. `peergent status`/`doctor` and MCP `peergent_status` include
   `acp_mode` (`off` or agent label). No new MCP tools.
-- **Tests**: internal `tensord-acp-mock` package (`publish = false`) with a configurable
+- **Tests**: internal `peergent-acp-mock` package (`publish = false`) with a configurable
   mock ACP v1 agent binary (typed SDK handlers + raw stdio modes) and a child-process
-  runtime probe; 22 new integration tests (12 runtime, 10 daemon) plus 21 `tensord-acp`
+  runtime probe; 22 new integration tests (12 runtime, 10 daemon) plus 21 `peergent-acp`
   unit tests, CLI env/ask tests, pure ask-JSON mapping tests, and MCP `acp_mode`
   assertion — 175 workspace tests total.
 - Docs: M2 Task 3 design spec + plan; PROTOCOL, THREAT_MODEL, ROADMAP, README,
   ADAPTERS, CHANGELOG and the binding design updated.
 
-### Changed
+#### Changed
 
 - `DaemonOptions` gains `acp: Option<AcpRuntime>` (`with_acp`); existing constructors
   stay ACP-free.
-- `tensord` re-exports `AcpAgentSpec`, `AcpConfigError`, `AcpError`, `AcpRuntime`,
+- `peergent` re-exports `AcpAgentSpec`, `AcpConfigError`, `AcpError`, `AcpRuntime`,
   `DEFAULT_ACP_TIMEOUT`, `MAX_ACP_TIMEOUT_SECS`; workspace tokio enables `process` and
   adds `tokio-util` (compat), `shell-words`, `rustix` (unix), `agent-client-protocol`
   5.10.0.
-- `tensord ask` broker output gains `"runtime":"broker"` (existing fields unchanged).
+- `peergent ask` broker output gains `"runtime":"broker"` (existing fields unchanged).
 - Enabling `agent-client-protocol` pulls serde_json's `preserve_order` feature via
   feature unification (JSON object key order now insertion order; tests made
   order-independent).
-- MCP `tensord_status` gains `acp_mode` (no new tools; `protocol_version` stays 2).
+- MCP `peergent_status` gains `acp_mode` (no new tools; `protocol_version` stays 2).
 
-### Security notes
+#### Security notes
 
-- Harness never receives `TENSORD_*` variables (passphrase, data dir, reviewer/broker
-  keys); workspace is an ephemeral private temp directory, never the tensord data dir or
+- Harness never receives `PEERGENT_*` variables (passphrase, data dir, reviewer/broker
+  keys); workspace is an ephemeral private temp directory, never the peergent data dir or
   user cwd; no fs/terminal/auth/elicitation client capabilities; all permission requests
   denied; unhandled requests get method-not-found; `mcpServers: []`.
 - Output is text-only, capped, sanitized, and always mediated by precheck → reviewer →
@@ -101,14 +146,14 @@ versioning once 1.0 is reached.
   overall timeout, and PID-reuse-safe process-group cleanup on all paths (no group
   signals after reap or wait error); Ctrl-C/SIGTERM drops the run future. Denial events
   recorded before a cancellation are not audited (in-memory report dropped).
-- Explicit residual: same-UID harness is user-installed trusted software; tensord
+- Explicit residual: same-UID harness is user-installed trusted software; peergent
   contains untrusted model behavior, not a malicious local binary. Kernel sandboxing
   (bwrap/Landlock/seccomp/cgroup) is M4.
 
-### Known limitations
+#### Known limitations
 
 - ACP runtime is manual-only (`ask --runtime acp`); no auto-draft via ACP, no persistent
-  sessions, no tensord MCP attachment to the harness, no kernel sandbox yet (M4), and no
+  sessions, no peergent MCP attachment to the harness, no kernel sandbox yet (M4), and no
   real harness binaries are run in CI (the mock agent exercises the protocol).
 - Process-group cleanup covers the direct child and same-group descendants while the
   leader is unreaped; detached descendants (setsid) or descendants surviving a natural
@@ -118,17 +163,17 @@ versioning once 1.0 is reached.
 - Direct mode, inbound prompt-injection heuristics, Postbox (M2 tasks 4–6) and M3+
   features remain out of scope for this task.
 
-## [Unreleased] — M2 Task 2: broker wiring
+### M2 Task 2 — broker wiring
 
-### Added
+#### Added
 
-- **Daemon broker runtime** (`crates/tensord/src/broker.rs`, `DaemonOptions.broker:
+- **Daemon broker runtime** (`crates/peergent/src/broker.rs`, `DaemonOptions.broker:
   Option<BrokerOptions>`): broker model, raw calendar free/busy connector (default
   deterministic synthetic `StubFreeBusyProvider`), `auto_draft` flag (off by default), and
   `max_steps` (default 6) with `BrokerOptions::{new, with_freebusy, with_auto_draft,
   with_max_steps}` and `DaemonOptions::with_broker`. `Daemon::broker_mode()` returns
   `off` / `manual` / `auto`.
-- **`Daemon::ask` and CLI `tensord ask --peer <peer> --request <task>`**: runs the broker
+- **`Daemon::ask` and CLI `peergent ask --peer <peer> --request <task>`**: runs the broker
   on demand using the relationship's latest stored inbound message as untrusted context
   (text verbatim, file metadata only, UTF-8-safe 16k-char cap), submits the text-only
   proposal through the mediated pipeline with the peer message + `draft_origin:
@@ -152,7 +197,7 @@ versioning once 1.0 is reached.
   slots are capped at 256; successful queries audit `broker_tool_used` with window +
   slot count only (never slot contents).
 - **Trust-preset consent**: transactional store method `set_relationship_preset` +
-  `Daemon::set_preset` + CLI `tensord peers set-preset --peer <peer> --preset
+  `Daemon::set_preset` + CLI `peergent peers set-preset --peer <peer> --preset
   restricted|collaborator|trusted` (TTY-gated; prompt lists granted capabilities).
   Preset changes bump `revision`/`updated_at_ms`, are no-ops when unchanged, reject
   revoked/expired links, and audit `relationship_preset_changed`
@@ -163,13 +208,13 @@ versioning once 1.0 is reached.
   `ReviewInput` gains `origin` and the reviewer prompt includes the untrusted peer
   message + `draft_origin`; reviewer-error holds re-check the relationship after the
   blocking call (revocation during a failing reviewer call yields no pending approval).
-- **CLI/env**: `TENSORD_BROKER_BASE_URL`, `TENSORD_BROKER_MODEL`,
-  `TENSORD_BROKER_API_KEY` (same validation/timeouts as reviewer; falls back to the
+- **CLI/env**: `PEERGENT_BROKER_BASE_URL`, `PEERGENT_BROKER_MODEL`,
+  `PEERGENT_BROKER_API_KEY` (same validation/timeouts as reviewer; falls back to the
   reviewer model when the broker base URL is unset; orphan broker model/API key without
-  base URL is an error), `TENSORD_AUTO_DRAFT` (`1/true/yes/on`, `0/false/no/off`, trimmed
+  base URL is an error), `PEERGENT_AUTO_DRAFT` (`1/true/yes/on`, `0/false/no/off`, trimmed
   and case-insensitive; invalid values are errors; enabling without any broker model is
-  an error). `tensord status` / `doctor` and MCP `tensord_status` include `broker_mode`
-  (MCP tool set unchanged). `tensord ask` prints `{status, steps, ...}` JSON;
+  an error). `peergent status` / `doctor` and MCP `peergent_status` include `broker_mode`
+  (MCP tool set unchanged). `peergent ask` prints `{status, steps, ...}` JSON;
   `peers list`/`set-preset` print peer JSON.
 - **Audit events**: `relationship_preset_changed`, `broker_tool_used`,
   `broker_tool_denied`, `broker_drafted` (includes `approval_id`/`message_id` when
@@ -186,17 +231,17 @@ versioning once 1.0 is reached.
   transaction/audit/idempotency/revoked rejection, CLI env validation + `broker_mode` +
   `ask` + `peers set-preset`.
 
-### Changed
+#### Changed
 
 - `DaemonOptions` gains `broker: Option<BrokerOptions>` (existing constructors still
   default to no broker); `submit_draft` delegates to an internal context-aware path
   (public behavior unchanged for human/MCP drafts, which pass `origin: "human"` and an
   empty peer message).
 - `ReviewInput` gains `origin`; reviewer user prompt JSON gains `draft_origin`.
-- MCP `tensord_status` result gains `broker_mode` (no new tools; `protocol_version`
+- MCP `peergent_status` result gains `broker_mode` (no new tools; `protocol_version`
   remains 2).
 
-### Security notes
+#### Security notes
 
 - Untrusted peer content is labelled and can never grant capabilities, widen rules, or
   bypass precheck/reviewer/hold; broker proposals are text-only and flow through
@@ -211,7 +256,7 @@ versioning once 1.0 is reached.
   consent-granted slots) go to the configured OpenAI-compatible endpoint — local models
   recommended.
 
-### Known limitations
+#### Known limitations
 
 - Real calendar connectors (CalDAV/Google) remain M5; the default `StubFreeBusyProvider`
   returns synthetic slots only.
@@ -223,15 +268,15 @@ versioning once 1.0 is reached.
 - ACP runtime, Direct mode, inbound prompt-injection heuristics, Postbox (M2 tasks 3–6)
   and M3+ features remain out of scope for this task.
 
-## [Unreleased] — M2 Task 1: iroh transport backend
+### M2 Task 1 — iroh transport backend
 
-### Added
+#### Added
 
-- **iroh 1.7 QUIC transport** in `tensord-transport`: NAT traversal, hole punching, blind
+- **iroh 1.7 QUIC transport** in `peergent-transport`: NAT traversal, hole punching, blind
   relay fallback, optional n0 DNS/PKARR discovery (`N0` default), custom relay mode with
   explicit DER roots for self-hosted/test relays, relay-only mode for simulated NAT.
-  Endpoint secret key is the tensord Ed25519 identity, so iroh `EndpointId ==
-  ed25519_pub`; ALPN `tensord/transport/1`.
+  Endpoint secret key is the peergent Ed25519 identity, so iroh `EndpointId ==
+  ed25519_pub`; ALPN `peergent/transport/1`.
 - Unified transport API: `Connection` (`Tcp`/`Iroh`) with `channel_binding()`,
   `authenticated_peer()`, JSON/byte framing (65,519-byte cap on both transports);
   `TransportListener` with TCP + iroh accept multiplexing via `JoinSet` and concurrent
@@ -241,14 +286,14 @@ versioning once 1.0 is reached.
   `AuthenticatedPeer::{NoiseX25519, IrohEd25519}`.
 - Channel binding for pairing SAS and transcript signatures: Noise handshake hash on
   TCP; `sha256(domain || RFC 5705/8446 TLS exporter)` on iroh (`export_keying_material`).
-- `EndpointDescriptor::{Tcp, Iroh}` domain type in `tensord-core` with strict
+- `EndpointDescriptor::{Tcp, Iroh}` domain type in `peergent-core` with strict
   validation (normalized reachable addresses, no wildcards, 43-char base64url endpoint
   ids, IP:port iroh direct addrs, length caps) and shared address helpers.
 - Invite protocol v2 (`v = 2`, `endpoints` list, inviter endpoints equality, iroh
   endpoint id bound to `ed25519_pub`); v1 invites are rejected with a clear unsupported
   version error. `InviteOpen` uses `identity.endpoints` (strict wire parsing, no v1
   `listen_addr`); `PairingConfirm.binding_b64`; transcript domains bumped to
-  `tensord/pair/{open,confirm}/v2`.
+  `peergent/pair/{open,confirm}/v2`.
 - Symmetric pairing completion: `pairing_final` from invitee, then host persists and
   sends `pairing_complete`; invitee persists only after receiving it. Host audits
   `pairing_complete_failed` if the final ack send fails.
@@ -277,7 +322,7 @@ versioning once 1.0 is reached.
   burning the invite, non-lossy concurrent TCP/iroh connections, invalid legacy
   listen_addr migration handling, strict wire parsing.
 
-### Changed
+#### Changed
 
 - `PublicIdentity.listen_addr` → `PublicIdentity.endpoints: Vec<EndpointDescriptor>`;
   `Identity::public_identity`/`PublicIdentity::from_identity` take an endpoint vector.
@@ -287,7 +332,7 @@ versioning once 1.0 is reached.
   `local_addr()`.
 - `TransportListener::with_iroh` takes `&mut self` (leaves listener unchanged on error).
 
-### Security notes
+#### Security notes
 
 - Relay sees ciphertext and metadata only (verified by recording-proxy tests at transport
   and daemon levels); `--no-iroh` avoids all iroh/relay/discovery traffic.
@@ -298,7 +343,7 @@ versioning once 1.0 is reached.
 - Descriptor/identity mismatches and malformed wire frames are rejected before invite
   consumption; unauthenticated opens remain unaudited.
 
-### Known limitations
+#### Known limitations
 
 - No connection pooling/reuse: each envelope delivery opens a new connection (TCP or
   QUIC). Hole punching/relay setup depends on UDP/QUIC and relay availability.
@@ -307,7 +352,9 @@ versioning once 1.0 is reached.
 - Broker wiring, ACP runtime, Direct mode, inbound heuristics, Postbox (M2 tasks 2–6)
   and M3+ features remain out of scope for this task.
 
-## [0.1.0-alpha.1] — 2026-12-27 (Milestone 1)
+## [0.1.0-alpha.1] — 2026-12-27 (Milestone 1, originally released as tensord)
+
+_Originally released under the working name `tensord`; crate and identifier names in this historical entry are kept as released._
 
 ### Added
 

@@ -2857,6 +2857,167 @@ dependencies = [
 ]
 
 [[package]]
+name = "peergent"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "iroh",
+ "iroh-relay",
+ "peergent-acp",
+ "peergent-core",
+ "peergent-crypto",
+ "peergent-llm",
+ "peergent-store",
+ "peergent-transport",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "peergent-acp"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "agent-client-protocol",
+ "rustix",
+ "shell-words",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
+name = "peergent-acp-mock"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "agent-client-protocol",
+ "peergent",
+ "peergent-acp",
+ "peergent-core",
+ "peergent-llm",
+ "peergent-transport",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "peergent-cli"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "clap",
+ "peergent",
+ "peergent-core",
+ "peergent-crypto",
+ "peergent-llm",
+ "peergent-mcp",
+ "peergent-transport",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "peergent-core"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "hex",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.24",
+ "uuid",
+]
+
+[[package]]
+name = "peergent-crypto"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "argon2",
+ "base64 0.22.1",
+ "chacha20poly1305",
+ "data-encoding",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "peergent-core",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.24",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "peergent-llm"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "peergent-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "ureq",
+]
+
+[[package]]
+name = "peergent-mcp"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "peergent",
+ "peergent-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "peergent-store"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "hex",
+ "peergent-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.24",
+ "uuid",
+]
+
+[[package]]
+name = "peergent-transport"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek 2.2.0",
+ "iroh",
+ "iroh-relay",
+ "peergent-core",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "snow",
+ "thiserror 2.0.24",
+ "tokio",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
 name = "pem"
 version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4077,167 +4238,6 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "tensord"
-version = "0.1.0-alpha.1"
-dependencies = [
- "base64 0.22.1",
- "hex",
- "iroh",
- "iroh-relay",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tensord-acp",
- "tensord-core",
- "tensord-crypto",
- "tensord-llm",
- "tensord-store",
- "tensord-transport",
- "thiserror 2.0.24",
- "tokio",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "tensord-acp"
-version = "0.1.0-alpha.1"
-dependencies = [
- "agent-client-protocol",
- "rustix",
- "shell-words",
- "thiserror 2.0.24",
- "tokio",
- "tokio-util",
- "uuid",
-]
-
-[[package]]
-name = "tensord-acp-mock"
-version = "0.1.0-alpha.1"
-dependencies = [
- "agent-client-protocol",
- "rustix",
- "serde_json",
- "tempfile",
- "tensord",
- "tensord-acp",
- "tensord-core",
- "tensord-llm",
- "tensord-transport",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "tensord-cli"
-version = "0.1.0-alpha.1"
-dependencies = [
- "clap",
- "serde_json",
- "tempfile",
- "tensord",
- "tensord-core",
- "tensord-crypto",
- "tensord-llm",
- "tensord-mcp",
- "tensord-transport",
- "tokio",
-]
-
-[[package]]
-name = "tensord-core"
-version = "0.1.0-alpha.1"
-dependencies = [
- "hex",
- "regex",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.24",
- "uuid",
-]
-
-[[package]]
-name = "tensord-crypto"
-version = "0.1.0-alpha.1"
-dependencies = [
- "argon2",
- "base64 0.22.1",
- "chacha20poly1305",
- "data-encoding",
- "ed25519-dalek 2.2.0",
- "hex",
- "rand 0.8.8",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tensord-core",
- "thiserror 2.0.24",
- "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
-name = "tensord-llm"
-version = "0.1.0-alpha.1"
-dependencies = [
- "serde",
- "serde_json",
- "tensord-core",
- "thiserror 2.0.24",
- "ureq",
-]
-
-[[package]]
-name = "tensord-mcp"
-version = "0.1.0-alpha.1"
-dependencies = [
- "serde",
- "serde_json",
- "tempfile",
- "tensord",
- "tensord-core",
- "tokio",
-]
-
-[[package]]
-name = "tensord-store"
-version = "0.1.0-alpha.1"
-dependencies = [
- "hex",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tensord-core",
- "thiserror 2.0.24",
- "uuid",
-]
-
-[[package]]
-name = "tensord-transport"
-version = "0.1.0-alpha.1"
-dependencies = [
- "base64 0.22.1",
- "ed25519-dalek 2.2.0",
- "iroh",
- "iroh-relay",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "snow",
- "tensord-core",
- "thiserror 2.0.24",
- "tokio",
- "x25519-dalek",
- "zeroize",
 ]
 
 [[package]]

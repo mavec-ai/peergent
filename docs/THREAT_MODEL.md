@@ -1,8 +1,11 @@
-# tensord Threat Model (M1 + M2 Tasks 1–3)
+# Peergent Threat Model (M1 + M2 Tasks 1–3)
 
-This document describes what `tensord` (v0.1.0-alpha.1 plus the Unreleased M2 Task 1
+This document describes what Peergent (v0.2.0-alpha.1; formerly tensord; M1 plus M2 Task 1
 iroh transport backend, M2 Task 2 broker wiring, and M2 Task 3 ACP runtime adapter)
-defends against, how, and what it does **not** defend against.
+defends against, how, and what it does **not** defend against. The Peergent rename changed
+every namespace identifier (agent id prefix `prg_`, invite prefix `prg1.`, domain
+separators `peergent/...`, `PEERGENT_*` env vars, `peergent_*` MCP tools) with no
+compatibility with tensord `v0.1.0-alpha.1`.
 It is meant to be read alongside [docs/PROTOCOL.md](PROTOCOL.md) and
 [SECURITY.md](../SECURITY.md).
 
@@ -49,7 +52,7 @@ false approvals.
   audits record only window + slot count (never slot contents). Brokered proposals are
   text-only (file parts from the model are rejected) and still flow through precheck,
   reviewer validation, and approval.
-- Trust-preset changes are human CLI actions (`tensord peers set-preset`), TTY-gated,
+- Trust-preset changes are human CLI actions (`peergent peers set-preset`), TTY-gated,
   audited (`relationship_preset_changed`), refuse revoked/expired links, and show the
   granted capabilities in the confirmation prompt.
 - Raw inbound messages are never exposed via MCP to the host agent.
@@ -155,16 +158,16 @@ account is out of scope.
 its own draft / alter rules / read peer messages.
 
 **Mitigations:**
-- MCP exposes only `tensord_status`, `tensord_list_peers`, `tensord_list_rules`,
-  `tensord_send_draft`, `tensord_pending`, `tensord_audit_verify`.
+- MCP exposes only `peergent_status`, `peergent_list_peers`, `peergent_list_rules`,
+  `peergent_send_draft`, `peergent_pending`, `peergent_audit_verify`.
 - Approval resolution, rule mutation, trust-preset changes, raw inbox, revocation, and
   setup are human CLI actions only. Sensitive CLI commands (`approve`, `deny`, `rules
   set/delete`, `revoke`, `inbox`, `serve`, `peers set-preset`) require an interactive
   terminal confirmation (`Type 'yes'`); `pair` also requires a TTY up front for the human
   SAS prompt. `pending` shows held outbound drafts only, matching the read-only MCP
-  `tensord_pending` tool. The host agent cannot change trust presets (so it cannot grant
+  `peergent_pending` tool. The host agent cannot change trust presets (so it cannot grant
   `calendar.freebusy.read`), cannot trigger broker runs/calendar tools, and sees only
-  `broker_mode` in `tensord_status`.
+  `broker_mode` in `peergent_status`.
 - Capability is fixed (`chat.send`) and data classes are derived by the daemon; the caller
   cannot relabel a draft to dodge rule coverage.
 - Deterministic secret precheck blocks common credential patterns before the reviewer.
@@ -177,12 +180,12 @@ terminal, not that a human is present: a same-user agent with shell access can a
 PTY (`script`, `expect`, a pty API), feed `yes`, read the keychain/secret source used by
 a wrapper (`security find-generic-password`, `secret-tool`), read the MCP child's
 environment (e.g. `/proc/<pid>/environ` on Linux or process inspection on macOS), and
-read/write `~/.tensord`. The TTY gate is therefore an accidental/automation guard, not a
+read/write `~/.peergent`. The TTY gate is therefore an accidental/automation guard, not a
 security boundary. The real boundary is the MCP tool surface plus OS-level isolation:
-scope the passphrase to the `tensord mcp` child via
-[`integrations/tensord-mcp-wrapper.sh`](../integrations/tensord-mcp-wrapper.sh) or the MCP
+scope the passphrase to the `peergent mcp` child via
+[`integrations/peergent-mcp-wrapper.sh`](../integrations/peergent-mcp-wrapper.sh) or the MCP
 config's `env`, never export it into the agent's shell, and for strong isolation run the
-agent under a separate OS account/sandbox that cannot read `TENSORD_DATA_DIR` or your
+agent under a separate OS account/sandbox that cannot read `PEERGENT_DATA_DIR` or your
 secrets. Human approval must be deliberate.
 
 ### Compromised reviewer/broker endpoint or model error
@@ -220,7 +223,7 @@ source behind the reviewer/hold gate.
 tool use, auto-sent replies, or a two-sided auto-reply ping-pong; a crafted message tries
 to make the broker leak calendar data or steer the reply.
 
-**Mitigations:** auto-draft is off by default and opt-in via `TENSORD_AUTO_DRAFT` with a
+**Mitigations:** auto-draft is off by default and opt-in via `PEERGENT_AUTO_DRAFT` with a
 configured broker model. It runs only for newly inserted inbound envelopes (duplicates
 and lost-ack retries never trigger it), in a detached task after the ack pinned to the
 triggering relationship id (a revoke or revoke + re-pair before the task resolves the
@@ -244,7 +247,7 @@ rule and reviewer allow.
 minutes per relationship (each up to `max_steps` model calls), and the first inbound
 message always triggers one run when no pending approval exists. The chain guard keys on
 the relationship's last outbound message; if a human or another tool sends a non-broker
-outbound message, automatic turns can resume. Manual `tensord ask` is human-initiated and
+outbound message, automatic turns can resume. Manual `peergent ask` is human-initiated and
 not rate-limited by the auto-draft guard. Audit-derived attempt counting only covers
 audits present in the local store.
 
@@ -252,9 +255,9 @@ audits present in the local store.
 
 **Can attempt:** a peer crafts a prompt-injection message that steers an external ACP
 harness (`opencode acp`, `claude-agent-acp`, `codex-acp`, `gemini --acp`, or a custom
-command) run via `tensord ask --runtime acp` into using tools, reading files, leaking
+command) run via `peergent ask --runtime acp` into using tools, reading files, leaking
 secrets, or producing a harmful draft; a buggy or hostile harness tries to read/write
-files through tensord, execute terminals with tensord's consent, exhaust memory, or
+files through Peergent, execute terminals with Peergent's consent, exhaust memory, or
 outlive its run.
 
 **Mitigations:**
@@ -262,14 +265,16 @@ outlive its run.
   system temp dir (canonicalized, removed after the run; not the user's repo, though
   `TMPDIR` is honored if the user points it elsewhere), with its own process group on
   Unix (macOS/Linux) and `PWD`/`TMPDIR` pointed inside the workspace.
-- All environment variables whose name starts with `TENSORD_` or equals `TENSORD`
+- All environment variables whose name starts with `PEERGENT_` or equals `PEERGENT`
   (passphrase, data dir, reviewer/broker keys) are removed from the child environment
   before spawn, matched case-insensitively (Windows environment names are
-  case-insensitive); the rest of the parent environment (harness auth/config/proxy/CA
+  case-insensitive). Legacy `TENSORD_*`/`TENSORD` names are also removed scrub-only so
+  an upgrading user with old variables still exported cannot leak them; no `TENSORD_*`
+  variable is ever read. The rest of the parent environment (harness auth/config/proxy/CA
   variables) is inherited.
 - The ACP client advertises default capabilities only: no filesystem read/write, no
   terminal, no auth.terminal, no elicitation, no plan/subagent/notice extensions.
-  `session/new` passes `mcpServers: []`, so tensord's MCP surface is not attached to the
+  `session/new` passes `mcpServers: []`, so Peergent's MCP surface is not attached to the
   harness. Every `session/request_permission` is denied (`reject_always` preferred, then
   `reject_once`, else `cancelled`); allow options are never selected. Unregistered
   agent→client requests (including `fs/*` and `terminal/*`) are answered with JSON-RPC
@@ -296,25 +301,25 @@ outlive its run.
   command names) is sanitized of control and Unicode bidi characters and truncated
   before reaching CLI output, errors, or audits. ACP is manual-only (`--runtime acp`);
   peer-triggered auto-draft never spawns the harness.
-- MCP surface unchanged (only `acp_mode` in `tensord_status`); host agents cannot trigger
+- MCP surface unchanged (only `acp_mode` in `peergent_status`); host agents cannot trigger
   ACP runs, approve drafts, change presets, or read raw inbound messages.
 
 **Residual:** the harness is a user-installed local binary running as the **same OS
-user**. Tensord contains untrusted *model behavior* of a trusted harness, **not** a
+user**. Peergent contains untrusted *model behavior* of a trusted harness, **not** a
 malicious local binary: OS user permissions give no protection against a same-UID
 process. A same-UID harness can still read the plaintext SQLite store, `$HOME` files,
 SSH/cloud credentials and its own auth config, can inspect the parent process's
 environment where OS policy permits, and is not stopped from writing outside the
 workspace or contacting arbitrary network destinations. Kernel-level filesystem/network
 isolation (bwrap/Landlock/seccomp/cgroup) and per-bundle write rules are M4. Inherited
-env vars other than `TENSORD_*` (provider API keys, proxy vars) are visible to the
-harness; harnesses may be configured in auto-approve modes outside tensord's control.
+env vars other than `PEERGENT_*` (provider API keys, proxy vars) are visible to the
+harness; harnesses may be configured in auto-approve modes outside Peergent's control.
 Prompt content (task, peer message, rules) goes to whatever model provider the harness
 is configured with. Process-group cleanup covers the direct child and same-group
 descendants while the leader is unreaped; descendants that call `setsid()`/detach, or
 that outlive a leader which exited naturally, are not guaranteed killed (no `PDEATHSIG`
 without unsafe/M4). SIGINT/SIGTERM of the CLI drop the ask future so guards run; SIGKILL
-of tensord can leave the child behind. Process-group signalling is Unix-only
+of Peergent can leave the child behind. Process-group signalling is Unix-only
 (macOS/Linux); on other platforms only the direct child is killed. A crash can leave a
 temp workspace directory behind (best-effort cleanup). Permission denials are audited
 after `runtime.run()` returns, so denials recorded before a Ctrl-C/SIGTERM cancellation
@@ -336,7 +341,7 @@ revocation are rejected because the relationship is not active.
 **Mitigation:** approvals are explicit interactive-terminal-gated CLI commands; held
 drafts include reviewer reason
 and trigger; rules can be narrow (capability + data class + time window + expiry);
-`tensord status` and `doctor` surface counts and audit state; `tensord audit verify`
+`peergent status` and `doctor` surface counts and audit state; `peergent audit verify`
 checks integrity.
 
 **Residual:** humans can approve bad drafts. M1 has no rate/batch UI or UI warnings.
@@ -349,7 +354,7 @@ checks integrity.
   text the reviewer/human must catch.
 - **iroh transport is M2 Task 1; broker wiring is M2 Task 2; the ACP runtime adapter is
   M2 Task 3.** Hole punching, blind relay fallback, optional n0 discovery, multi-endpoint
-  invites, `tensord ask`, optional auto-draft, consent-aware free/busy, trust-preset
+  invites, `peergent ask`, optional auto-draft, consent-aware free/busy, trust-preset
   changes, and an opt-in process-isolated ACP runtime for explicit `ask --runtime acp`
   exist. Direct mode, inbound prompt-injection heuristics, Postbox, kernel-level sandbox
   isolation for ACP harnesses, and stored-connection pooling are not implemented yet.
@@ -364,7 +369,7 @@ checks integrity.
   a deterministic synthetic stub; real calendar connectors (CalDAV/Google) are planned
   for M5, and no connector can be called without the daemon's per-query consent wrapper.
   The optional ACP runtime (M2 Task 3) runs external harnesses with process-level
-  isolation (workspace, stripped `TENSORD_*` env, deny-all permissions, no client
+  isolation (workspace, stripped `PEERGENT_*` env, deny-all permissions, no client
   fs/terminal capabilities, timeouts, process-group cleanup); kernel sandboxing
   (bwrap/Landlock/seccomp/cgroup) is M4, and a same-UID harness is not confined from the
   rest of the user's files (see the ACP residual above).
@@ -373,7 +378,7 @@ checks integrity.
   web UI, native harness plugins/hooks, or telemetry.** Network data leaves the machine
   only via reviewer/broker HTTP calls, explicit peer transports (TCP/iroh), the iroh
   relays/discovery chosen by the configured mode, and — only when a human runs
-  `tensord ask --runtime acp` — whatever network destinations the configured ACP harness
+  `peergent ask --runtime acp` — whatever network destinations the configured ACP harness
   contacts under its own configuration.
 - **Metadata** (who connects to whom, when, sizes, relay/endpoint ids) is visible to
   observers and relay operators and is not hidden.
