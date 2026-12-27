@@ -114,6 +114,7 @@ impl McpServer {
             "pending_approvals": pending.len(),
             "review_mode": if self.daemon.has_reviewer() { "reviewer" } else { "strict" },
             "broker_mode": self.daemon.broker_mode(),
+            "acp_mode": self.daemon.acp_agent().unwrap_or("off"),
             "protocol_version": 2,
         }))
     }

@@ -27,6 +27,9 @@ fn configured_command(dir: &Path, pass: &str, args: &[&str]) -> Command {
         "TENSORD_BROKER_MODEL",
         "TENSORD_BROKER_API_KEY",
         "TENSORD_AUTO_DRAFT",
+        "TENSORD_ACP_AGENT",
+        "TENSORD_ACP_COMMAND",
+        "TENSORD_ACP_TIMEOUT_SECS",
     ] {
         command.env_remove(var);
     }
@@ -85,6 +88,7 @@ fn init_status_audit_doctor_setup_and_errors() {
     assert_eq!(status_json["display_name"], "Alice");
     assert_eq!(status_json["review_mode"], "strict");
     assert_eq!(status_json["broker_mode"], "off");
+    assert_eq!(status_json["acp_mode"], "off");
     assert_eq!(status_json["peers"].as_array().unwrap().len(), 0);
     assert_eq!(status_json["pending_approvals"], 0);
     assert_eq!(status_json["audit_entries"], 1);
@@ -432,4 +436,184 @@ fn peers_set_preset_validates_preset_before_tty_gate() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("invalid preset 'boss'"), "stderr: {stderr}");
+}
+
+#[test]
+fn acp_env_configuration_and_ask_runtime_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let init = run(path, PASS, &["init", "--name", "Alice"]);
+    assert!(init.status.success());
+
+    // ACP unconfigured: `ask --runtime acp` fails clearly before touching the peer.
+    let unconfigured = run(
+        path,
+        PASS,
+        &[
+            "ask",
+            "--peer",
+            "td_missing",
+            "--request",
+            "hi",
+            "--runtime",
+            "acp",
+        ],
+    );
+    assert!(!unconfigured.status.success());
+    let stderr = String::from_utf8_lossy(&unconfigured.stderr);
+    assert!(stderr.contains("acp error"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("ACP runtime is not configured"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("TENSORD_ACP_AGENT"), "stderr: {stderr}");
+
+    // Preset configuration appears in status as the agent label.
+    let preset = run_env(
+        path,
+        PASS,
+        &["status"],
+        &[("TENSORD_ACP_AGENT", "  OpenCode ")],
+    );
+    assert!(
+        preset.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&preset.stderr)
+    );
+    assert_eq!(stdout_json(&preset)["acp_mode"], "opencode");
+
+    // Custom command is labelled custom; timeout is accepted.
+    let custom = run_env(
+        path,
+        PASS,
+        &["status"],
+        &[
+            ("TENSORD_ACP_COMMAND", "my-agent --flag \"two words\""),
+            ("TENSORD_ACP_TIMEOUT_SECS", " 45 "),
+        ],
+    );
+    assert!(
+        custom.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&custom.stderr)
+    );
+    assert_eq!(stdout_json(&custom)["acp_mode"], "custom");
+
+    // Configured ACP + unknown peer: env parses, then peer lookup fails.
+    let unknown_peer = run_env(
+        path,
+        PASS,
+        &[
+            "ask",
+            "--peer",
+            "td_missing",
+            "--request",
+            "hi",
+            "--runtime",
+            "acp",
+        ],
+        &[("TENSORD_ACP_AGENT", "opencode")],
+    );
+    assert!(!unknown_peer.status.success());
+    let stderr = String::from_utf8_lossy(&unknown_peer.stderr);
+    assert!(
+        !stderr.contains("ACP runtime is not configured"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("TENSORD_ACP"),
+        "stderr should be a relationship error: {stderr}"
+    );
+
+    // Empty values count as unset.
+    let empty = run_env(
+        path,
+        PASS,
+        &["status"],
+        &[
+            ("TENSORD_ACP_AGENT", "  "),
+            ("TENSORD_ACP_COMMAND", ""),
+            ("TENSORD_ACP_TIMEOUT_SECS", " "),
+        ],
+    );
+    assert!(empty.status.success());
+    assert_eq!(stdout_json(&empty)["acp_mode"], "off");
+
+    // Invalid configurations fail at daemon open with clear messages.
+    for (envs, expected) in [
+        (
+            vec![("TENSORD_ACP_AGENT", "bogus")],
+            "invalid TENSORD_ACP_AGENT",
+        ),
+        (
+            vec![
+                ("TENSORD_ACP_AGENT", "opencode"),
+                ("TENSORD_ACP_COMMAND", "opencode acp"),
+            ],
+            "set either TENSORD_ACP_AGENT or TENSORD_ACP_COMMAND, not both",
+        ),
+        (
+            vec![("TENSORD_ACP_COMMAND", "agent 'unterminated")],
+            "invalid TENSORD_ACP_COMMAND",
+        ),
+        (
+            vec![("TENSORD_ACP_TIMEOUT_SECS", "10")],
+            "no ACP agent is configured",
+        ),
+        (
+            vec![
+                ("TENSORD_ACP_AGENT", "opencode"),
+                ("TENSORD_ACP_TIMEOUT_SECS", "0"),
+            ],
+            "between 1 and 3600",
+        ),
+        (
+            vec![
+                ("TENSORD_ACP_AGENT", "opencode"),
+                ("TENSORD_ACP_TIMEOUT_SECS", "3601"),
+            ],
+            "between 1 and 3600",
+        ),
+        (
+            vec![
+                ("TENSORD_ACP_AGENT", "opencode"),
+                ("TENSORD_ACP_TIMEOUT_SECS", "abc"),
+            ],
+            "not an integer",
+        ),
+    ] {
+        let output = run_env(path, PASS, &["status"], &envs);
+        assert!(!output.status.success(), "envs {envs:?} must fail");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected),
+            "envs {envs:?}: expected '{expected}' in stderr: {stderr}"
+        );
+    }
+
+    // Invalid --runtime value is a CLI parse error.
+    let bad_runtime = run(
+        path,
+        PASS,
+        &[
+            "ask",
+            "--peer",
+            "td_x",
+            "--request",
+            "hi",
+            "--runtime",
+            "bogus",
+        ],
+    );
+    assert!(!bad_runtime.status.success());
+    assert!(String::from_utf8_lossy(&bad_runtime.stderr).contains("invalid value"));
+
+    // Broker ask output now includes the runtime field.
+    let broker_unconfigured = run(
+        path,
+        PASS,
+        &["ask", "--peer", "td_missing", "--request", "hi"],
+    );
+    assert!(!broker_unconfigured.status.success());
+    assert!(String::from_utf8_lossy(&broker_unconfigured.stderr).contains("broker error"));
 }

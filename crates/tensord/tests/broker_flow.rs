@@ -327,12 +327,13 @@ async fn broker_auto_draft_requires_calendar_capability_and_holds_reply() {
     assert_eq!(used[0]["start_ms"], 1_000);
     assert_eq!(used[0]["end_ms"], 7_000);
     assert_eq!(used[0]["slots"], 3);
-    let used_keys: Vec<&str> = used[0]
+    let mut used_keys: Vec<&str> = used[0]
         .as_object()
         .unwrap()
         .keys()
         .map(String::as_str)
         .collect();
+    used_keys.sort_unstable();
     assert_eq!(
         used_keys,
         vec![

@@ -20,6 +20,13 @@ variables are present in the agent's environment (or pass `--data-dir` through a
 script). The MCP server is the **host agent** surface; the human still uses the `tensord`
 CLI to approve drafts, manage rules, and read conversations.
 
+Separately, the optional **ACP runtime adapter** (M2 Task 3) lets a human run an external
+ACP harness (`opencode acp`, `claude-agent-acp`, `codex-acp`, `gemini --acp`, or a custom
+command) as the drafting runtime for `tensord ask --runtime acp`. It is not part of the
+MCP surface: the host agent cannot invoke it, and auto-draft never uses it. See
+`README.md` ("ACP runtime") and `docs/THREAT_MODEL.md` for the isolation model and
+same-UID residual.
+
 ## Tools exposed to host agents
 
 - `tensord_status`
@@ -38,9 +45,10 @@ own held drafts, widening its own sharing rules, or granting itself
 ## Adapter roadmap
 
 - **M2:** broker wiring **delivered** (`tensord ask`, optional auto-draft, consent-aware
-  calendar free/busy stub, `peers set-preset`; MCP surface unchanged apart from
-  `broker_mode` in `tensord_status`); next: ACP runtime adapter (OpenCode/Claude Code/
-  Codex/Gemini as isolated conversation runtimes), Direct mode.
+  calendar free/busy stub, `peers set-preset`) and **ACP runtime adapter delivered**
+  (`tensord ask --runtime acp` for OpenCode/Claude Code/Codex/Gemini or a custom command,
+  process-isolated; MCP surface unchanged apart from `broker_mode`/`acp_mode` in
+  `tensord_status`); next: Direct mode.
 - **M3:** native OpenCode plugin v2 (hooks + MCP), Claude Code plugin/hooks, Codex hooks,
   Gemini extension; push/wake notifications; local web UI.
 - **M6:** OpenClaw, Cursor CLI, Copilot CLI, Hermes, Pi, OpenBot/OpenMausBot adapters.

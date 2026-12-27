@@ -1,13 +1,15 @@
-# tensord Protocol v2 (M1 + M2 iroh transport + M2 broker wiring)
+# tensord Protocol v2 (M1 + M2 iroh transport + broker wiring + ACP runtime)
 
-Status: implemented by the workspace after M2 Task 2 (broker wiring). This document
+Status: implemented by the workspace after M2 Task 3 (ACP runtime adapter). This document
 describes the wire behavior implemented in the workspace; the binding design rationale
 lives in
 [docs/superpowers/specs/2026-12-27-tensord-design.md](superpowers/specs/2026-12-27-tensord-design.md),
 [docs/superpowers/specs/2026-12-27-tensord-m2-iroh-design.md](superpowers/specs/2026-12-27-tensord-m2-iroh-design.md)
 and
-[docs/superpowers/specs/2026-12-27-tensord-m2-broker-design.md](superpowers/specs/2026-12-27-tensord-m2-broker-design.md).
-M2 Task 2 adds no wire-format, schema, or MCP-tool changes.
+[docs/superpowers/specs/2026-12-27-tensord-m2-broker-design.md](superpowers/specs/2026-12-27-tensord-m2-broker-design.md)
+and
+[docs/superpowers/specs/2026-12-27-tensord-m2-acp-design.md](superpowers/specs/2026-12-27-tensord-m2-acp-design.md).
+M2 Tasks 2–3 add no wire-format, schema, or MCP-tool changes.
 
 ## 1. Identity
 
@@ -352,6 +354,30 @@ supersedes any stale invitation and remains the recovery path.
   slot contents never enter the audit log. A revocation or trust-preset downgrade during
   a run therefore blocks subsequent tool queries, and the pipeline re-checks the active
   relationship id before sending/holding after the broker step.
+- **External ACP runtime (M2 Task 3, opt-in)**: `tensord ask --runtime acp` (CLI) /
+  `Daemon::ask_acp` (library) spawns a configured Agent Client Protocol v1 harness
+  (presets `opencode` → `opencode acp`, `claude` → `claude-agent-acp`, `codex` →
+  `codex-acp`, `gemini` → `gemini --acp`; or `TENSORD_ACP_COMMAND` parsed with
+  shell-words and executed directly) in an ephemeral 0700 temp workspace with all
+  `TENSORD_*` env variables and bare `TENSORD` removed (case-insensitive match) and
+  `PWD`/`TMPDIR` pointed inside the workspace.
+  The harness is offered no client fs/terminal/auth/elicitation/plan/subagent/notice
+  capabilities, gets `mcpServers: []`, and every `session/request_permission` is denied
+  (`reject_always` preferred, then `reject_once`, else `cancelled`); unhandled
+  agent→client requests receive JSON-RPC method-not-found. Streamed
+  `agent_message_chunk` text (capped at 16,000 chars) becomes the draft; `refusal`,
+  empty output, or the exact `NO_REPLY` sentinel map to no-reply, other stop reasons
+  fail closed, stdout messages are capped at 1 MiB each and 8 MiB per run (a pump task
+  enforces both before the SDK line reader and closes the stream on overflow), and the
+  overall timeout (`TENSORD_ACP_TIMEOUT_SECS`, 1..=3600, default 120 s) kills the child's
+  process group (Unix; PID-reuse-safe TERM → KILL only while unreaped). The draft then
+  goes through the same `submit_draft` pipeline with origin `acp_ask`, the latest
+  inbound message and rules JSON (id, effect, capabilities, data_classes, text,
+  constraints, expires_at_ms), and the pinned relationship id; `acp_permission_denied`,
+  `acp_drafted`, `acp_no_reply`, `acp_failed` are audited. ACP is never used by auto-draft. CLI
+  `status`/`doctor` and MCP `tensord_status` report `acp_mode` (`off` or the agent label);
+  the MCP tool set is unchanged. Kernel-level sandboxing (bwrap/Landlock/seccomp/cgroup)
+  remains M4; see `docs/THREAT_MODEL.md` for the explicit same-UID residual.
 - **Trust presets** (`Daemon::set_preset`, CLI `tensord peers set-preset --peer <peer>
   --preset restricted|collaborator|trusted`, human TTY-gated): presets are additive
   capability ladders. `restricted` (the pairing default) grants `chat.send` +
@@ -444,7 +470,9 @@ mismatch. Events: `identity_created`, `invite_created`, `pairing_completed`,
 `approval_claim_lost`, `approvals_recovered`, `pairing_complete_failed`,
 `relationship_preset_changed`, `broker_tool_used`, `broker_tool_denied`,
 `broker_drafted` (includes `approval_id` or `message_id` when applicable),
-`broker_no_reply`, `broker_failed`, `broker_suppressed`.
+`broker_no_reply`, `broker_failed`, `broker_suppressed`, `acp_permission_denied`,
+`acp_drafted` (includes `approval_id` or `message_id` when applicable and
+`permission_denied_count`), `acp_no_reply`, `acp_failed`.
 
 ## 9. Transport roadmap
 
@@ -456,5 +484,6 @@ envelopes. Invite payloads are protocol v2 (v1 invites are rejected); SQLite sch
 stores `peer_endpoints_json` (v1/v2 stores migrate in place, backfilling legacy
 `listen_addr` as a `tcp` descriptor). M2 Task 2 wires the broker into the daemon
 (`ask`, optional auto-draft, consent-aware free/busy stub, trust-preset consent) without
-changing the wire format, schema, or MCP tool set. Remaining M2 tasks (ACP runtime,
-Direct mode, inbound heuristics, Postbox) are unchanged.
+changing the wire format, schema, or MCP tool set. M2 Task 3 adds the optional ACP
+runtime for explicit `tensord ask --runtime acp` (no wire/schema/MCP-tool changes).
+Remaining M2 tasks: Direct mode, inbound heuristics, Postbox.

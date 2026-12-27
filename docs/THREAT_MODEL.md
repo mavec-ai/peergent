@@ -1,8 +1,8 @@
-# tensord Threat Model (M1 + M2 Tasks 1–2)
+# tensord Threat Model (M1 + M2 Tasks 1–3)
 
 This document describes what `tensord` (v0.1.0-alpha.1 plus the Unreleased M2 Task 1
-iroh transport backend and M2 Task 2 broker wiring) defends against, how, and what it
-does **not** defend against.
+iroh transport backend, M2 Task 2 broker wiring, and M2 Task 3 ACP runtime adapter)
+defends against, how, and what it does **not** defend against.
 It is meant to be read alongside [docs/PROTOCOL.md](PROTOCOL.md) and
 [SECURITY.md](../SECURITY.md).
 
@@ -248,6 +248,79 @@ outbound message, automatic turns can resume. Manual `tensord ask` is human-init
 not rate-limited by the auto-draft guard. Audit-derived attempt counting only covers
 audits present in the local store.
 
+### Untrusted model behavior in an external ACP harness (M2 Task 3)
+
+**Can attempt:** a peer crafts a prompt-injection message that steers an external ACP
+harness (`opencode acp`, `claude-agent-acp`, `codex-acp`, `gemini --acp`, or a custom
+command) run via `tensord ask --runtime acp` into using tools, reading files, leaking
+secrets, or producing a harmful draft; a buggy or hostile harness tries to read/write
+files through tensord, execute terminals with tensord's consent, exhaust memory, or
+outlive its run.
+
+**Mitigations:**
+- The harness is spawned per run in an ephemeral 0700 random temp workspace under the
+  system temp dir (canonicalized, removed after the run; not the user's repo, though
+  `TMPDIR` is honored if the user points it elsewhere), with its own process group on
+  Unix (macOS/Linux) and `PWD`/`TMPDIR` pointed inside the workspace.
+- All environment variables whose name starts with `TENSORD_` or equals `TENSORD`
+  (passphrase, data dir, reviewer/broker keys) are removed from the child environment
+  before spawn, matched case-insensitively (Windows environment names are
+  case-insensitive); the rest of the parent environment (harness auth/config/proxy/CA
+  variables) is inherited.
+- The ACP client advertises default capabilities only: no filesystem read/write, no
+  terminal, no auth.terminal, no elicitation, no plan/subagent/notice extensions.
+  `session/new` passes `mcpServers: []`, so tensord's MCP surface is not attached to the
+  harness. Every `session/request_permission` is denied (`reject_always` preferred, then
+  `reject_once`, else `cancelled`); allow options are never selected. Unregistered
+  agent→client requests (including `fs/*` and `terminal/*`) are answered with JSON-RPC
+  method-not-found. Denials are audited as `acp_permission_denied` with sanitized,
+  truncated tool title/kind.
+- The drafting prompt labels the peer message untrusted and places it last inside
+  random-nonce BEGIN/END markers; the harness is told not to use tools and to reply with
+  text only. This framing is defense in depth, not injection prevention.
+- Harness output is text-only (`agent_message_chunk` text; thoughts/plans/tool updates
+  ignored), capped at 16,000 chars, and goes through `submit_draft` with origin
+  `acp_ask`, the untrusted peer message and the relationship's rules, precheck, reviewer
+  validation, and human hold/approval; it can auto-send only with a valid cited allow
+  rule. The relationship id is pinned from before the run and re-checked at submission,
+  so revocation or revoke + re-pair during a run yields no draft.
+- Bounded resources: 1 MiB per newline-delimited stdout message and 8 MiB total stdout
+  per run (a pump task closes the stream on overflow before the SDK's line reader, which
+  itself buffers lines unboundedly), 16k draft cap, 256 tracked tool-call ids
+  (truncated), 64 recorded denial events plus a total count, 2 KiB stderr tail,
+  overall timeout (default 120 s), and PID-reuse-safe TERM → KILL escalation that only
+  signals the process group while the child is proven unreaped (a wait error moves the
+  guard to an unknown state that never signals), with a Drop backstop and workspace
+  cleanup on success, failure, timeout, cancellation, and Ctrl-C/SIGTERM.
+- All harness-controlled text (stderr tail, tool titles/kinds, agent info, error data,
+  command names) is sanitized of control and Unicode bidi characters and truncated
+  before reaching CLI output, errors, or audits. ACP is manual-only (`--runtime acp`);
+  peer-triggered auto-draft never spawns the harness.
+- MCP surface unchanged (only `acp_mode` in `tensord_status`); host agents cannot trigger
+  ACP runs, approve drafts, change presets, or read raw inbound messages.
+
+**Residual:** the harness is a user-installed local binary running as the **same OS
+user**. Tensord contains untrusted *model behavior* of a trusted harness, **not** a
+malicious local binary: OS user permissions give no protection against a same-UID
+process. A same-UID harness can still read the plaintext SQLite store, `$HOME` files,
+SSH/cloud credentials and its own auth config, can inspect the parent process's
+environment where OS policy permits, and is not stopped from writing outside the
+workspace or contacting arbitrary network destinations. Kernel-level filesystem/network
+isolation (bwrap/Landlock/seccomp/cgroup) and per-bundle write rules are M4. Inherited
+env vars other than `TENSORD_*` (provider API keys, proxy vars) are visible to the
+harness; harnesses may be configured in auto-approve modes outside tensord's control.
+Prompt content (task, peer message, rules) goes to whatever model provider the harness
+is configured with. Process-group cleanup covers the direct child and same-group
+descendants while the leader is unreaped; descendants that call `setsid()`/detach, or
+that outlive a leader which exited naturally, are not guaranteed killed (no `PDEATHSIG`
+without unsafe/M4). SIGINT/SIGTERM of the CLI drop the ask future so guards run; SIGKILL
+of tensord can leave the child behind. Process-group signalling is Unix-only
+(macOS/Linux); on other platforms only the direct child is killed. A crash can leave a
+temp workspace directory behind (best-effort cleanup). Permission denials are audited
+after `runtime.run()` returns, so denials recorded before a Ctrl-C/SIGTERM cancellation
+(or a run aborted by dropping its future) are lost with the in-memory report. Users
+should install harnesses they trust and keep rules narrow.
+
 ### Replay / duplicate delivery
 
 **Mitigation:** message ids are primary keys with `INSERT OR IGNORE`; duplicates are
@@ -268,31 +341,40 @@ checks integrity.
 
 **Residual:** humans can approve bad drafts. M1 has no rate/batch UI or UI warnings.
 
-## Out of scope / explicit non-promises (M1 + M2 Tasks 1–2)
+## Out of scope / explicit non-promises (M1 + M2 Tasks 1–3)
 
 - **Prompt injection is not solved.** Defence in depth reduces impact; the reviewer can
   be wrong. The broker treats peer content as untrusted and cannot grant capabilities,
   widen rules, or bypass the pipeline, but it can still be manipulated into proposing
   text the reviewer/human must catch.
-- **iroh transport is M2 Task 1; broker wiring is M2 Task 2.** Hole punching, blind relay
-  fallback, optional n0 discovery, multi-endpoint invites, `tensord ask`, optional
-  auto-draft, consent-aware free/busy, and trust-preset changes exist. ACP runtime, Direct
-  mode, inbound prompt-injection heuristics, Postbox, and stored-connection pooling are
-  not implemented yet. Without a reachable iroh relay/direct path, a peer still needs a
-  reachable TCP listen address (LAN, Tailscale, port-forward, or public host).
+- **iroh transport is M2 Task 1; broker wiring is M2 Task 2; the ACP runtime adapter is
+  M2 Task 3.** Hole punching, blind relay fallback, optional n0 discovery, multi-endpoint
+  invites, `tensord ask`, optional auto-draft, consent-aware free/busy, trust-preset
+  changes, and an opt-in process-isolated ACP runtime for explicit `ask --runtime acp`
+  exist. Direct mode, inbound prompt-injection heuristics, Postbox, kernel-level sandbox
+  isolation for ACP harnesses, and stored-connection pooling are not implemented yet.
+  Without a reachable iroh relay/direct path, a peer still needs a reachable TCP listen
+  address (LAN, Tailscale, port-forward, or public host).
 - **No full post-quantum handshake yet.** Noise/TCP is classical X25519; iroh uses TLS
   1.3 via `tls-ring-ml-kem` (hybrid key exchange where negotiated), but identity
   signatures remain Ed25519. A hybrid PQ Noise handshake is planned for M4.
-- **No sandboxed agent runtime/ACP yet.** The built-in broker is wired into the daemon
-  for manual `ask` and optional auto-draft, but it is not an autonomous multi-turn agent
-  and has no tools beyond `calendar_freebusy`. Its default connector is a deterministic
-  synthetic stub; real calendar connectors (CalDAV/Google) are planned for M5, and no
-  connector can be called without the daemon's per-query consent wrapper.
+- **No kernel-sandboxed agent runtime yet.** The built-in broker is wired into the
+  daemon for manual `ask` and optional auto-draft, but it is not an autonomous
+  multi-turn agent and has no tools beyond `calendar_freebusy`. Its default connector is
+  a deterministic synthetic stub; real calendar connectors (CalDAV/Google) are planned
+  for M5, and no connector can be called without the daemon's per-query consent wrapper.
+  The optional ACP runtime (M2 Task 3) runs external harnesses with process-level
+  isolation (workspace, stripped `TENSORD_*` env, deny-all permissions, no client
+  fs/terminal capabilities, timeouts, process-group cleanup); kernel sandboxing
+  (bwrap/Landlock/seccomp/cgroup) is M4, and a same-UID harness is not confined from the
+  rest of the user's files (see the ACP residual above).
 - **No classifier model** for inbound prompt injection yet; heuristics/M2.
 - **No group messaging, Spaces, connectors to real calendars/email, payments, A2A, Poppy,
   web UI, native harness plugins/hooks, or telemetry.** Network data leaves the machine
-  only via reviewer/broker HTTP calls, explicit peer transports (TCP/iroh), and the iroh
-  relays/discovery chosen by the configured mode.
+  only via reviewer/broker HTTP calls, explicit peer transports (TCP/iroh), the iroh
+  relays/discovery chosen by the configured mode, and — only when a human runs
+  `tensord ask --runtime acp` — whatever network destinations the configured ACP harness
+  contacts under its own configuration.
 - **Metadata** (who connects to whom, when, sizes, relay/endpoint ids) is visible to
   observers and relay operators and is not hidden.
 - **No secure enclave / confidential VM**; local OS compromise is outside the model.

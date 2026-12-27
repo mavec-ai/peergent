@@ -2,6 +2,7 @@
 //! tensord daemon library: pairing, mediated outbound pipeline, approvals,
 //! inbound verification, rules, audit, and persistence wiring.
 
+pub mod acp;
 pub mod broker;
 pub mod daemon;
 pub mod error;
@@ -9,6 +10,7 @@ pub mod pairing;
 pub mod util;
 pub mod wire;
 
+pub use acp::AcpAsk;
 pub use broker::{
     AUTO_DRAFT_MAX_ATTEMPTS_PER_WINDOW, AUTO_DRAFT_MAX_PER_WINDOW, AUTO_DRAFT_TASK,
     AUTO_DRAFT_WINDOW_MS, BrokerDraft, BrokerDraftOutcome, BrokerOptions,
@@ -21,6 +23,9 @@ pub use daemon::{
 };
 pub use error::DaemonError;
 pub use pairing::PairingHost;
+pub use tensord_acp::{
+    AcpAgentSpec, AcpConfigError, AcpError, AcpRuntime, DEFAULT_ACP_TIMEOUT, MAX_ACP_TIMEOUT_SECS,
+};
 pub use tensord_core::EndpointDescriptor;
 pub use tensord_store::{
     AuditEntry, MessageDirection, StoredIdentity, StoredMessage, StoredRelationship,

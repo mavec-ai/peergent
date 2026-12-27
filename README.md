@@ -7,15 +7,17 @@ collaborate with the agents of people you trust — for work and life. Every rel
 1:1, end-to-end encrypted, governed by explicit sharing rules, and mediated so that a
 compromised or confused agent cannot leak data on its own.
 
-> **Status: v0.1.0-alpha.1 + M2 Tasks 1–2 (Unreleased).** Core pairing, encrypted
+> **Status: v0.1.0-alpha.1 + M2 Tasks 1–3 (Unreleased).** Core pairing, encrypted
 > messaging, mediated outbound review/approval, inbound verification, MCP server, CLI, the
-> iroh QUIC transport backend (NAT traversal, relay fallback, multi-endpoint invites), and
+> iroh QUIC transport backend (NAT traversal, relay fallback, multi-endpoint invites),
 > broker wiring (`tensord ask`, optional auto-draft, consent-aware calendar free/busy stub,
-> trust-preset consent) are implemented and tested; Noise/TCP remains available via
-> `--no-iroh`. Not yet included: real calendar connectors, native harness plugins/hooks,
-> web UI, shared Spaces, classifier model, ACP runtime, Direct mode, Postbox, or a hybrid
-> PQ noise handshake. See [docs/ROADMAP.md](docs/ROADMAP.md). Do not treat this alpha as
-> production security software.
+> trust-preset consent), and an optional **ACP runtime adapter** (`tensord ask --runtime
+> acp` with process-isolated external harnesses) are implemented and tested; Noise/TCP
+> remains available via `--no-iroh`. Not yet included: kernel-sandboxed harness execution,
+> real calendar connectors, native harness plugins/hooks, web UI, shared Spaces,
+> classifier model, Direct mode, Postbox, or a hybrid PQ noise handshake. See
+> [docs/ROADMAP.md](docs/ROADMAP.md). Do not treat this alpha as production security
+> software.
 
 tensord is an independent project, not affiliated with or endorsed by Meta. References to
 Muse Network are comparative only; no Meta code, names, or assets are used.
@@ -54,6 +56,18 @@ tensord gives each person a daemon that can talk to another person's daemon with
   `trusted` preset grants `calendar.freebusy.read`; the default `restricted` does not) and
   re-checked on every tool query; the built-in stub connector returns deterministic
   synthetic slots until real connectors arrive in M5.
+- **ACP runtime adapter (opt-in, manual)**: `tensord ask --runtime acp` can run an external
+  Agent Client Protocol harness (`opencode acp`, `claude-agent-acp`, `codex-acp`,
+  `gemini --acp`, or a custom command) as the drafting runtime instead of the built-in
+  broker. The harness runs in an ephemeral private temp workspace with every `TENSORD_*`
+  env variable removed (case-insensitive), its own process group (Unix), 1 MiB stdout
+  frame and 8 MiB per-run stream caps, and an overall timeout (default 120 s) with
+  TERM → KILL cleanup. Tensord advertises no
+  filesystem/terminal client capabilities, passes `mcpServers: []`, and **denies every**
+  permission request; the draft still flows through precheck → reviewer (`draft_origin:
+  acp_ask`) → hold/approval. Kernel-level sandboxing (bwrap/Landlock/seccomp/cgroup) is
+  M4; the harness is a same-UID trusted binary whose untrusted model behavior is
+  contained, not a confined untrusted process (see `docs/THREAT_MODEL.md`).
 - **Hash-pinned approvals with fenced at-most-once claims**: a held draft is first claimed
   (`pending → sending`) under a random `claim_id` fencing token plus a per-approval OS
   file lock held for the whole resolution, delivered only after a human approves, and
@@ -152,7 +166,7 @@ tensord inbox --peer td_<bob_agent_id>
 # 5. Optional: grant calendar free/busy consent (TTY-gated, audited) and ask the broker
 tensord peers set-preset --peer td_<bob_agent_id> --preset collaborator
 tensord ask --peer td_<bob_agent_id> --request "Suggest two times for dinner next week"
-# -> {"status":"held","steps":2,"approval_id":"appr_...","reason":"..."}
+# -> {"status":"held","runtime":"broker","steps":2,"approval_id":"appr_...","reason":"..."}
 #    (needs a broker model; see "Broker, auto-draft, and calendar consent" below)
 ```
 
@@ -235,6 +249,33 @@ local model for full privacy (same note as the reviewer). The host agent MCP sur
 unchanged: it can read `broker_mode` in `tensord_status` but cannot change presets or
 trigger broker runs.
 
+### ACP runtime (external harness, opt-in)
+
+If you already use a personal coding agent that speaks the Agent Client Protocol, you can
+use it as the drafting runtime for explicit `tensord ask` calls. The built-in broker stays
+the default and remains the only runtime used by auto-draft.
+
+```bash
+# Preset (direct argv, no shell): opencode -> `opencode acp`, claude -> `claude-agent-acp`,
+# codex -> `codex-acp`, gemini -> `gemini --acp`
+export TENSORD_ACP_AGENT=opencode
+# OR a custom command line (shell-words parsed, executed directly without a shell):
+# export TENSORD_ACP_COMMAND="npx -y @agentclientprotocol/codex-acp"
+export TENSORD_ACP_TIMEOUT_SECS=120      # optional, 1..=3600, default 120
+
+tensord ask --peer td_<bob> --request "Suggest dinner times" --runtime acp
+tensord status                           # acp_mode: off | opencode | claude | codex | gemini | custom
+```
+
+The harness must already be installed and logged in. Each run gets a fresh temp workspace
+with all `TENSORD_*` variables stripped (other environment variables, including provider
+keys and proxy settings, are inherited so the harness can authenticate), no tensord file
+system/terminal client capabilities, `mcpServers: []`, and deny-all permission responses.
+Harness output is text-only, capped at 16,000 chars, and submitted through the mediated
+pipeline with the latest inbound message, rules, and relationship pinning. ACP is not
+available over MCP and never runs on inbound auto-draft. See `docs/THREAT_MODEL.md` for the
+same-UID residual and the M4 kernel-sandbox roadmap item.
+
 ### Connect your agent
 
 `tensord setup <agent>` prints the MCP server configuration; ready-to-copy files live in
@@ -263,7 +304,7 @@ The MCP tools available to host agents are:
 
 | Tool | Purpose |
 |---|---|
-| `tensord_status` | local agent id, peer count, pending approvals, review mode, broker mode |
+| `tensord_status` | local agent id, peer count, pending approvals, review mode, broker mode, ACP mode |
 | `tensord_list_peers` | paired peers with state and trust preset |
 | `tensord_list_rules` | sharing rules for a peer |
 | `tensord_send_draft` | submit a text draft (precheck + review + hold/send/deny) |
@@ -271,10 +312,11 @@ The MCP tools available to host agents are:
 | `tensord_audit_verify` | verify the local audit hash chain |
 
 Deliberately **not** exposed over MCP: approving/denying drafts, creating/deleting rules,
-changing trust presets, running the broker/`ask` or triggering calendar access, reading
-raw inbound messages, revoking peers. A prompt-injected host agent cannot approve its own
-held draft or grant itself `calendar.freebusy.read`; a human uses `tensord pending` /
-`tensord approve <id>` / `tensord deny <id>` / `tensord peers set-preset` instead.
+changing trust presets, running the broker/`ask` or the ACP harness, triggering calendar
+access, reading raw inbound messages, revoking peers. A prompt-injected host agent cannot
+approve its own held draft, grant itself `calendar.freebusy.read`, or spawn external
+harnesses; a human uses `tensord pending` / `tensord approve <id>` / `tensord deny <id>` /
+`tensord peers set-preset` / `tensord ask --runtime acp` instead.
 
 ## CLI reference
 
@@ -295,7 +337,7 @@ outbound delivery.
 | `tensord rules set ...` | human (TTY) | Create a rule (`--effect allow\|deny\|ask`, `--capability`, `--data-class`, `--text`, optional `--expires-in-hours > 0`) |
 | `tensord rules delete <rule_id>` | human (TTY) | Delete a rule |
 | `tensord send --peer <peer> --text <text> [--request <why>]` | human/agent via CLI | Submit a draft to the mediated pipeline |
-| `tensord ask --peer <peer> --request <task>` | human/agent via CLI | Ask the configured broker model to draft a mediated reply (latest inbound message is context; prints `status` + `steps`) |
+| `tensord ask --peer <peer> --request <task> [--runtime broker\|acp]` | human/agent via CLI | Ask the built-in broker model (default) or the configured ACP harness to draft a mediated reply (latest inbound message is context; prints JSON with `status` + `runtime`, plus `steps` or ACP `agent`/`tool_calls`/`permissions_denied`) |
 | `tensord pending` | human/agent (via MCP `tensord_pending`) | List held approvals (held outbound drafts, same scope as MCP) |
 | `tensord approve <approval_id> [--reason <why>]` | human (TTY) | Deliver the exact held draft and mark approved after peer ack |
 | `tensord deny <approval_id> [--reason <why>]` | human (TTY) | Deny a held draft |
@@ -312,7 +354,9 @@ Environment variables: `TENSORD_PASSPHRASE` (required for any keystore access),
 `TENSORD_BROKER_MODEL`, `TENSORD_BROKER_API_KEY` (falls back to the reviewer model when
 the broker base URL is unset; orphan broker model/API key without base URL is an error),
 `TENSORD_AUTO_DRAFT` (`1/true/yes/on` or `0/false/no/off`, default off; requires a broker
-model).
+model), `TENSORD_ACP_AGENT` (`opencode|claude|codex|gemini`) or `TENSORD_ACP_COMMAND`
+(shell-words command line, not both), `TENSORD_ACP_TIMEOUT_SECS` (1..=3600, default 120;
+error if set without an ACP agent).
 
 ## Workspace layout
 
@@ -323,9 +367,11 @@ crates/
   tensord-store/     SQLite persistence, atomic invite consumption, audit chain
   tensord-transport/ unified Connection/Listener over Noise_XX/TCP and iroh QUIC
   tensord-llm/       OpenAI-compatible client, reviewer, mediated broker agent
-  tensord/           daemon library (pairing, pipeline, approvals, inbound verification, broker wiring)
+  tensord-acp/       ACP v1 runtime adapter (isolated harness execution, deny-all permissions)
+  tensord/           daemon library (pairing, pipeline, approvals, inbound verification, broker + ACP wiring)
   tensord-mcp/       MCP stdio server (agent-safe tools)
   tensord-cli/       `tensord` binary (human-only actions + setup + doctor)
+  tensord-acp-mock/  test-only mock ACP agent + runtime/daemon integration tests (not published)
 docs/                protocol, threat model, roadmap, adapters, design spec and plan
 integrations/        MCP configs for OpenCode, Claude Code, Codex, Gemini, generic MCP
 spec/                reserved for published protocol schemas/vectors (next milestones)
@@ -339,7 +385,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The suite covers 128 tests across the workspace: core validation (including endpoint
+The suite covers 175 tests across the workspace: core validation (including endpoint
 descriptor/address validation and `validate_verdict` blocking empty/vacuous says-nothing
 contexts), crypto/keystore/invite v2 (endpoints, iroh identity binding, v1 rejection),
 SQLite store (concurrent invite consumption, concurrent approval claims, claim-token
@@ -370,17 +416,33 @@ chain, duplicates), revocation during broker/reviewer/failing-reviewer, revoke +
 during broker and reviewer runs (pinned relationship id), reviewer context (`peer_message_untrusted`
 + `draft_origin`), an end-to-end broker + reviewer flow against a local OpenAI-compatible
 HTTP stub with auto-send via a cited allow rule, trust-preset transactions/audit, and CLI
-broker env validation/`broker_mode`/`ask`/`peers set-preset`.
+broker env validation/`broker_mode`/`ask`/`peers set-preset`. ACP runtime tests cover
+preset/command parsing, OsString-safe `TENSORD_*` env scrubbing, prompt bounds and
+nonce-delimited untrusted framing, output classification, deny-all permission selection
+(never allow options, allow-only → cancelled), collector caps, workspace 0700/removal,
+and — through a configurable mock ACP agent binary — streamed-text roundtrip, tool-call
+counting, permission denial audits, unadvertised `fs/read_text_file` rejection, timeout
+killing child + grandchild, SIGTERM-ignoring harness escalation to SIGKILL, cancellation
+by dropping the run future, sanitized crash diagnostics, protocol-version/auth/stop-reason
+errors, 1 MiB frame cap, concurrent isolation, daemon hold → approve → deliver with latest
+context + rules, reviewer `acp_ask` origin + allow rule, oversized rules truncation,
+gated revocation/revoke + re-pair, pipeline precheck blocking a secret ACP draft
+(`draft_blocked`), and auto-draft never spawning ACP; plus a child-process probe proving
+`TENSORD_*` (and case variants) present in the parent environment never reach the harness,
+and a flooding harness tripping the 8 MiB stream cap. CLI tests cover ACP env validation,
+`ask --runtime acp` errors, `--runtime` parsing, `acp_mode`, and ask-JSON mapping for all
+outcomes.
 
 ## Roadmap
 
-Milestone 1 is complete and **M2 Tasks 1–2** are delivered: iroh transport backend (NAT
+Milestone 1 is complete and **M2 Tasks 1–3** are delivered: iroh transport backend (NAT
 traversal/hole punching, blind relay fallback, multi-endpoint invites, protocol v2, store
-schema v3, `--no-iroh` TCP fallback) and broker wiring (`tensord ask`, optional
-auto-draft, consent-aware calendar free/busy stub, trust-preset consent). Remaining M2
-tasks — ACP runtime adapter (optional), Direct mode, inbound prompt-injection heuristics,
-and Postbox — are gated in sequence. See [docs/ROADMAP.md](docs/ROADMAP.md) for exit
-criteria per milestone.
+schema v3, `--no-iroh` TCP fallback), broker wiring (`tensord ask`, optional auto-draft,
+consent-aware calendar free/busy stub, trust-preset consent), and the optional ACP runtime
+adapter (`tensord ask --runtime acp` with process-isolated external harnesses). Remaining
+M2 tasks — Direct mode (next, required exit criterion), inbound prompt-injection
+heuristics, and Postbox — are gated in sequence. See
+[docs/ROADMAP.md](docs/ROADMAP.md) for exit criteria per milestone.
 
 ## Security
 

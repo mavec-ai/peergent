@@ -145,6 +145,7 @@ async fn send_draft_is_held_and_cannot_be_resolved_via_mcp() {
     assert_eq!(status_body["peers"], 1);
     assert_eq!(status_body["review_mode"], "strict");
     assert_eq!(status_body["broker_mode"], "off");
+    assert_eq!(status_body["acp_mode"], "off");
     assert_eq!(status_body["protocol_version"], 2);
 
     let peers = call(

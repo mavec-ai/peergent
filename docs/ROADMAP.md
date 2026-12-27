@@ -115,16 +115,61 @@ Ordered tasks:
    reviewer allow → auto-delivered reply). CLI tests cover broker/auto-draft env
    validation, `ask` error path, status `broker_mode`, and `peers set-preset`
    validation/TTY gate. 128 workspace tests; fmt/clippy/`-D warnings` clean.
-3. **ACP runtime adapter** (optional, next): run an isolated external harness (OpenCode
-   ACP, claude-acp, codex-acp, gemini --acp) as a conversation runtime in a sandbox; keep
-   the built-in broker as the safe default.
-4. **Direct mode** for teammates (opt-in, clearly labelled lower security tier).
+3. **ACP runtime adapter — DELIVERED (optional).** New library crate `tensord-acp`
+   runs an external ACP v1 harness (`opencode acp`, `claude-agent-acp`, `codex-acp`,
+   `gemini --acp`, or a custom shell-words command) as a draft runtime for explicit
+   `tensord ask --runtime acp`; the built-in broker remains the default and the only
+   runtime used by auto-draft. Process-level isolation: ephemeral 0700 temp workspace
+   (canonicalized, removed after the run), parent env filtered to drop all `TENSORD_*`
+   variables and bare `TENSORD` (case-insensitively) with `PWD`/`TMPDIR` pointed inside
+   the workspace, own process group with PID-reuse-safe TERM → KILL escalation (only
+   while the child is proven unreaped; wait errors never signal) and a Drop backstop,
+   1 MiB per-message frame cap and 8 MiB per-run stream cap via a pump task, 16k-char
+   draft cap,
+   bounded stderr/tool-call/denial buffers. Default ACP client capabilities (no fs,
+   no terminal, no auth/elicitation/plan/subagent/notice), `mcpServers: []`, and
+   deny-all `session/request_permission` (RejectAlways > RejectOnce > Cancelled);
+   unhandled agent→client requests get JSON-RPC method-not-found. Peer text is placed
+   last inside random-nonce marker boundaries; drafts pass precheck → reviewer
+   (`draft_origin: acp_ask`, peer message + draft shown) → hold/approve → deliver with
+   the relationship id pinned across the run (revoke or revoke + re-pair fails closed).
+   Audit events: `acp_permission_denied`, `acp_drafted`, `acp_no_reply`, `acp_failed`.
+   CLI: `tensord ask --runtime broker|acp`, env `TENSORD_ACP_AGENT` XOR
+   `TENSORD_ACP_COMMAND`, `TENSORD_ACP_TIMEOUT_SECS` (1..=3600, default 120), status/
+   doctor/MCP `acp_mode`; Ctrl-C/SIGTERM drops the ask future so guards clean up;
+   MCP tool set unchanged. Kernel-level sandboxing (bwrap/Landlock/seccomp/cgroup)
+   remains M4; a same-UID harness is trusted software whose untrusted model behavior is
+   contained (deny-all permissions, stripped `TENSORD_*` env, pipeline review), not a
+   malicious local binary.
+   Exit evidence (all met): `crates/tensord-acp` unit tests (presets, custom command
+   quoting, OsString-safe env filtering, prompt bounds/nonce framing/sanitization,
+   output classification, permission policy never selecting allow options, collector
+   caps, workspace 0700/removal); `crates/tensord-acp-mock` integration tests with a
+   configurable mock ACP agent (12 runtime tests: ok roundtrip + tool count + report
+   env/cwd, permission deny/no-title fallback/allow-only cancel, unadvertised fs
+   rejected, timeout kills child + grandchild, SIGTERM-ignoring harness escalated to
+   SIGKILL, dropped run future cleans up, crash sanitized stderr + early exit error,
+   protocol-version mismatch (v2/v3)/auth-required/refusal/empty/max-tokens
+   classification, huge output + oversized single frame + 8 MiB stream flood bounded,
+   spawn/invalid-request errors, concurrent isolation, child-process env-scrub probe;
+   10 daemon tests: validation errors, hold → approve → deliver
+   with latest inbound + rules in mock report, permission denial audits, refusal/crash/
+   timeout/max-tokens/auth-required audits, reviewer `acp_ask` origin + cited-rule
+   auto-send, oversized rules truncation, gated revocation and revoke + re-pair, and
+   auto-draft with broker + ACP configured never spawning ACP; pipeline precheck blocking
+   a secret ACP draft; a child-process probe proving `TENSORD_*` env scrubbing end to end;
+   and a flooding harness tripping the 8 MiB stream cap). CLI tests cover ACP env
+   validation, `ask --runtime acp` errors, `--runtime` parsing, status/MCP `acp_mode`,
+   and pure ask-JSON mapping for all outcomes. 175 workspace tests; fmt/clippy/
+   `-D warnings` clean.
+4. **Direct mode** for teammates (opt-in, clearly labelled lower security tier; next).
 5. **Inbound prompt-injection heuristics** (deterministic flags; model classifier in M4).
 6. **Postbox** blind store-and-forward mailbox for offline recipients (ciphertext only).
 
-M2 overall exit criteria (tasks 1–2 met; Direct mode pending): NAT scenario works;
+M2 overall exit criteria (tasks 1–3 met; Direct mode pending): NAT scenario works;
 broker flow tested end to end with mock + HTTP stub; revocation during review tested;
-Direct mode explicitly opt-in; docs updated.
+ACP runtime tested end to end with a mock harness; Direct mode explicitly opt-in;
+docs updated.
 
 ## M3 — Adapters & UX
 
@@ -159,10 +204,11 @@ Direct mode explicitly opt-in; docs updated.
 
 ## Current state
 
-- Version: `0.1.0-alpha.1` (M1 tag); M2 Tasks 1–2 changes are on `main` under Unreleased.
-- M1 complete and tagged; M2 Task 1 (iroh transport backend, protocol v2, schema v3) and
+- Version: `0.1.0-alpha.1` (M1 tag); M2 Tasks 1–3 changes are on `main` under Unreleased.
+- M1 complete and tagged; M2 Task 1 (iroh transport backend, protocol v2, schema v3),
   M2 Task 2 (broker wiring, `tensord ask`, optional auto-draft, consent-aware free/busy
-  stub, trust-preset consent) delivered.
+  stub, trust-preset consent), and M2 Task 3 (optional ACP runtime adapter for explicit
+  `tensord ask --runtime acp`, process-isolated mock-tested harness execution) delivered.
 - Branch: `main` (feature branches merged and pushed to `mavec-ai/tensord`).
-- Next task (M2 Task 3): ACP runtime adapter (optional, isolated external harness) —
-  gated after Tasks 1–2 and not to be mixed with them.
+- Next task (M2 Task 4): Direct mode for teammates (opt-in, clearly labelled lower
+  security tier) — the remaining required M2 exit criterion.

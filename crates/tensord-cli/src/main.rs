@@ -15,9 +15,9 @@ use std::{
 
 use clap::{Parser, Subcommand, ValueEnum};
 use tensord::{
-    BrokerDraftOutcome, BrokerOptions, Daemon, DaemonError, DaemonOptions, EndpointDescriptor,
-    IrohConfig, MessageDirection, PairingHost, ResolveOutcome, SubmitOutcome, TransportOptions,
-    util::now_ms,
+    AcpAgentSpec, AcpAsk, AcpRuntime, BrokerDraft, BrokerDraftOutcome, BrokerOptions, Daemon,
+    DaemonError, DaemonOptions, EndpointDescriptor, IrohConfig, MAX_ACP_TIMEOUT_SECS,
+    MessageDirection, PairingHost, ResolveOutcome, SubmitOutcome, TransportOptions, util::now_ms,
 };
 use tensord_core::{Capability, Part, RuleEffect, TrustPreset};
 use tensord_llm::{ChatModel, OpenAiCompatClient};
@@ -97,12 +97,16 @@ enum Commands {
         #[arg(long)]
         request: Option<String>,
     },
-    /// Ask the local broker to draft a mediated reply to a peer
+    /// Ask a local draft runtime (broker model or external ACP harness) to draft a
+    /// mediated reply to a peer
     Ask {
         #[arg(long)]
         peer: String,
         #[arg(long)]
         request: String,
+        /// Draft runtime: built-in broker model (default) or configured ACP harness
+        #[arg(long, value_enum, default_value = "broker")]
+        runtime: AskRuntime,
     },
     /// Show the conversation with a peer (human only)
     Inbox {
@@ -211,6 +215,12 @@ enum AuditCommands {
     Verify,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum AskRuntime {
+    Broker,
+    Acp,
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum SetupAgent {
     Opencode,
@@ -317,6 +327,56 @@ fn build_broker(reviewer: Option<Arc<dyn ChatModel>>) -> CliResult<Option<Broker
     }
 }
 
+fn build_acp() -> CliResult<Option<AcpRuntime>> {
+    let agent_raw = std::env::var("TENSORD_ACP_AGENT").unwrap_or_default();
+    let agent = agent_raw.trim();
+    let command_raw = std::env::var("TENSORD_ACP_COMMAND").unwrap_or_default();
+    let command = command_raw.trim();
+    let timeout_raw = std::env::var("TENSORD_ACP_TIMEOUT_SECS").unwrap_or_default();
+    let timeout_raw = timeout_raw.trim();
+    let timeout = if timeout_raw.is_empty() {
+        None
+    } else {
+        let seconds: u64 = timeout_raw.parse().map_err(|_| {
+            CliError(format!(
+                "TENSORD_ACP_TIMEOUT_SECS='{timeout_raw}' is not an integer number of seconds"
+            ))
+        })?;
+        if seconds == 0 || seconds > MAX_ACP_TIMEOUT_SECS {
+            return Err(Box::new(CliError(format!(
+                "TENSORD_ACP_TIMEOUT_SECS must be between 1 and {MAX_ACP_TIMEOUT_SECS} seconds"
+            ))));
+        }
+        Some(Duration::from_secs(seconds))
+    };
+    let spec = match (agent.is_empty(), command.is_empty()) {
+        (true, true) => {
+            if timeout.is_some() {
+                return Err(Box::new(CliError(
+                    "TENSORD_ACP_TIMEOUT_SECS is set but no ACP agent is configured; set \
+                     TENSORD_ACP_AGENT (opencode|claude|codex|gemini) or TENSORD_ACP_COMMAND"
+                        .to_string(),
+                )));
+            }
+            return Ok(None);
+        }
+        (false, false) => {
+            return Err(Box::new(CliError(
+                "set either TENSORD_ACP_AGENT or TENSORD_ACP_COMMAND, not both".to_string(),
+            )));
+        }
+        (false, true) => AcpAgentSpec::preset(agent)
+            .map_err(|err| CliError(format!("invalid TENSORD_ACP_AGENT: {err}")))?,
+        (true, false) => AcpAgentSpec::from_command_line(command)
+            .map_err(|err| CliError(format!("invalid TENSORD_ACP_COMMAND: {err}")))?,
+    };
+    let mut runtime = AcpRuntime::new(spec);
+    if let Some(timeout) = timeout {
+        runtime = runtime.with_timeout(timeout);
+    }
+    Ok(Some(runtime))
+}
+
 fn cli_transport_options(no_iroh: bool) -> TransportOptions {
     if no_iroh {
         TransportOptions::tcp_only()
@@ -329,6 +389,7 @@ fn open_daemon(dir: &Path, no_iroh: bool) -> CliResult<Daemon> {
     let pass = passphrase()?;
     let reviewer = build_reviewer()?;
     let broker = build_broker(reviewer.clone())?;
+    let acp = build_acp()?;
     Ok(Daemon::open_with_options(
         dir,
         &pass,
@@ -336,6 +397,7 @@ fn open_daemon(dir: &Path, no_iroh: bool) -> CliResult<Daemon> {
             reviewer,
             transport: cli_transport_options(no_iroh),
             broker,
+            acp,
         },
     )?)
 }
@@ -427,6 +489,7 @@ fn status_json(daemon: &Daemon) -> CliResult<serde_json::Value> {
         "data_dir": daemon.data_dir().display().to_string(),
         "review_mode": if daemon.has_reviewer() { "reviewer" } else { "strict" },
         "broker_mode": daemon.broker_mode(),
+        "acp_mode": daemon.acp_agent().unwrap_or("off"),
         "peers": peers.iter().map(peer_json).collect::<Vec<_>>(),
         "pending_approvals": pending.len(),
         "audit_entries": audit_entries,
@@ -538,6 +601,116 @@ args = ["mcp"]
 #        tensord_send_draft, tensord_pending, tensord_audit_verify
 "#
         .to_string(),
+    }
+}
+
+fn broker_ask_json(draft: &BrokerDraft) -> serde_json::Value {
+    let steps = draft.steps;
+    match &draft.outcome {
+        BrokerDraftOutcome::Sent { message_id } => serde_json::json!({
+            "status": "sent",
+            "runtime": "broker",
+            "steps": steps,
+            "message_id": message_id,
+        }),
+        BrokerDraftOutcome::Held {
+            approval_id,
+            reason,
+        } => serde_json::json!({
+            "status": "held",
+            "runtime": "broker",
+            "steps": steps,
+            "approval_id": approval_id,
+            "reason": reason,
+        }),
+        BrokerDraftOutcome::Denied { reason } => serde_json::json!({
+            "status": "denied",
+            "runtime": "broker",
+            "steps": steps,
+            "reason": reason,
+        }),
+        BrokerDraftOutcome::NoReply => serde_json::json!({
+            "status": "no_reply",
+            "runtime": "broker",
+            "steps": steps,
+        }),
+    }
+}
+
+fn acp_ask_json(ask: &AcpAsk) -> serde_json::Value {
+    let runtime = "acp";
+    let agent = &ask.agent;
+    let tool_calls = ask.tool_calls;
+    let permissions_denied = ask.permissions_denied;
+    match &ask.outcome {
+        BrokerDraftOutcome::Sent { message_id } => serde_json::json!({
+            "status": "sent",
+            "runtime": runtime,
+            "agent": agent,
+            "tool_calls": tool_calls,
+            "permissions_denied": permissions_denied,
+            "message_id": message_id,
+        }),
+        BrokerDraftOutcome::Held {
+            approval_id,
+            reason,
+        } => serde_json::json!({
+            "status": "held",
+            "runtime": runtime,
+            "agent": agent,
+            "tool_calls": tool_calls,
+            "permissions_denied": permissions_denied,
+            "approval_id": approval_id,
+            "reason": reason,
+        }),
+        BrokerDraftOutcome::Denied { reason } => serde_json::json!({
+            "status": "denied",
+            "runtime": runtime,
+            "agent": agent,
+            "tool_calls": tool_calls,
+            "permissions_denied": permissions_denied,
+            "reason": reason,
+        }),
+        BrokerDraftOutcome::NoReply => serde_json::json!({
+            "status": "no_reply",
+            "runtime": runtime,
+            "agent": agent,
+            "tool_calls": tool_calls,
+            "permissions_denied": permissions_denied,
+        }),
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn ask_acp_interruptible(daemon: &Daemon, peer: &str, request: &str) -> CliResult<AcpAsk> {
+    let ask = daemon.ask_acp(peer, request);
+    tokio::pin!(ask);
+    tokio::select! {
+        result = &mut ask => Ok(result?),
+        _ = shutdown_signal() => Err(Box::new(CliError(
+            "interrupted; ACP agent stopped".to_string(),
+        ))),
     }
 }
 
@@ -787,29 +960,25 @@ async fn run(cli: Cli) -> CliResult<()> {
             };
             println!("{}", serde_json::to_string_pretty(&value)?);
         }
-        Commands::Ask { peer, request } => {
-            let daemon = open_daemon(&dir, no_iroh)?;
-            let draft = daemon.ask(&peer, &request).await?;
-            let steps = draft.steps;
-            let value = match draft.outcome {
-                BrokerDraftOutcome::Sent { message_id } => {
-                    serde_json::json!({"status": "sent", "steps": steps, "message_id": message_id})
-                }
-                BrokerDraftOutcome::Held {
-                    approval_id,
-                    reason,
-                } => {
-                    serde_json::json!({"status": "held", "steps": steps, "approval_id": approval_id, "reason": reason})
-                }
-                BrokerDraftOutcome::Denied { reason } => {
-                    serde_json::json!({"status": "denied", "steps": steps, "reason": reason})
-                }
-                BrokerDraftOutcome::NoReply => {
-                    serde_json::json!({"status": "no_reply", "steps": steps})
-                }
-            };
-            println!("{}", serde_json::to_string_pretty(&value)?);
-        }
+        Commands::Ask {
+            peer,
+            request,
+            runtime,
+        } => match runtime {
+            AskRuntime::Broker => {
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let draft = daemon.ask(&peer, &request).await?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&broker_ask_json(&draft))?
+                );
+            }
+            AskRuntime::Acp => {
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let ask = ask_acp_interruptible(&daemon, &peer, &request).await?;
+                println!("{}", serde_json::to_string_pretty(&acp_ask_json(&ask))?);
+            }
+        },
         Commands::Inbox { peer } => {
             confirm_human(&format!("Show raw conversation messages with peer {peer}"))?;
             let daemon = open_daemon(&dir, no_iroh)?;
@@ -919,5 +1088,132 @@ async fn main() {
             eprintln!("error: {err}");
         }
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draft(outcome: BrokerDraftOutcome, steps: usize) -> BrokerDraft {
+        BrokerDraft { outcome, steps }
+    }
+
+    fn ask(outcome: BrokerDraftOutcome) -> AcpAsk {
+        AcpAsk {
+            outcome,
+            agent: "opencode".to_string(),
+            tool_calls: 3,
+            permissions_denied: 2,
+        }
+    }
+
+    #[test]
+    fn broker_ask_json_maps_all_outcomes() {
+        let sent = broker_ask_json(&draft(
+            BrokerDraftOutcome::Sent {
+                message_id: "m1".to_string(),
+            },
+            2,
+        ));
+        assert_eq!(
+            sent,
+            serde_json::json!({"status":"sent","runtime":"broker","steps":2,"message_id":"m1"})
+        );
+        let held = broker_ask_json(&draft(
+            BrokerDraftOutcome::Held {
+                approval_id: "a1".to_string(),
+                reason: "needs approval".to_string(),
+            },
+            1,
+        ));
+        assert_eq!(
+            held,
+            serde_json::json!({"status":"held","runtime":"broker","steps":1,"approval_id":"a1","reason":"needs approval"})
+        );
+        let denied = broker_ask_json(&draft(
+            BrokerDraftOutcome::Denied {
+                reason: "blocked".to_string(),
+            },
+            0,
+        ));
+        assert_eq!(
+            denied,
+            serde_json::json!({"status":"denied","runtime":"broker","steps":0,"reason":"blocked"})
+        );
+        let no_reply = broker_ask_json(&draft(BrokerDraftOutcome::NoReply, 0));
+        assert_eq!(
+            no_reply,
+            serde_json::json!({"status":"no_reply","runtime":"broker","steps":0})
+        );
+    }
+
+    #[test]
+    fn acp_ask_json_maps_all_outcomes() {
+        let sent = acp_ask_json(&ask(BrokerDraftOutcome::Sent {
+            message_id: "m1".to_string(),
+        }));
+        assert_eq!(
+            sent,
+            serde_json::json!({"status":"sent","runtime":"acp","agent":"opencode","tool_calls":3,"permissions_denied":2,"message_id":"m1"})
+        );
+        let held = acp_ask_json(&ask(BrokerDraftOutcome::Held {
+            approval_id: "a1".to_string(),
+            reason: "needs approval".to_string(),
+        }));
+        assert_eq!(
+            held,
+            serde_json::json!({"status":"held","runtime":"acp","agent":"opencode","tool_calls":3,"permissions_denied":2,"approval_id":"a1","reason":"needs approval"})
+        );
+        let denied = acp_ask_json(&ask(BrokerDraftOutcome::Denied {
+            reason: "blocked".to_string(),
+        }));
+        assert_eq!(
+            denied,
+            serde_json::json!({"status":"denied","runtime":"acp","agent":"opencode","tool_calls":3,"permissions_denied":2,"reason":"blocked"})
+        );
+        let no_reply = acp_ask_json(&ask(BrokerDraftOutcome::NoReply));
+        assert_eq!(
+            no_reply,
+            serde_json::json!({"status":"no_reply","runtime":"acp","agent":"opencode","tool_calls":3,"permissions_denied":2})
+        );
+    }
+
+    #[test]
+    fn ask_runtime_cli_values_parse() {
+        let cli = Cli::try_parse_from([
+            "tensord",
+            "ask",
+            "--peer",
+            "td_x",
+            "--request",
+            "hi",
+            "--runtime",
+            "acp",
+        ])
+        .unwrap();
+        let Commands::Ask { runtime, .. } = cli.command else {
+            panic!("expected ask");
+        };
+        assert_eq!(runtime, AskRuntime::Acp);
+        let default =
+            Cli::try_parse_from(["tensord", "ask", "--peer", "td_x", "--request", "hi"]).unwrap();
+        let Commands::Ask { runtime, .. } = default.command else {
+            panic!("expected ask");
+        };
+        assert_eq!(runtime, AskRuntime::Broker);
+        assert!(
+            Cli::try_parse_from([
+                "tensord",
+                "ask",
+                "--peer",
+                "td_x",
+                "--request",
+                "hi",
+                "--runtime",
+                "bogus",
+            ])
+            .is_err()
+        );
     }
 }

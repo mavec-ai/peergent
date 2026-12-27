@@ -476,7 +476,7 @@ impl Daemon {
             .await
     }
 
-    fn latest_inbound_text(&self, relationship_id: &str) -> Result<String, DaemonError> {
+    pub(crate) fn latest_inbound_text(&self, relationship_id: &str) -> Result<String, DaemonError> {
         let messages = self.lock_store()?.list_messages(relationship_id)?;
         let Some(message) = messages
             .iter()

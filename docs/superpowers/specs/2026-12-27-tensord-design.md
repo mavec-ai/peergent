@@ -1,6 +1,6 @@
 # tensord — Design Document
 
-- **Status:** M1 implemented (v0.1.0-alpha.1, 2026-12-27); M2 in progress (Tasks 1–2 delivered: iroh transport backend, broker wiring); Tasks 3+ planned
+- **Status:** M1 implemented (v0.1.0-alpha.1, 2026-12-27); M2 in progress (Tasks 1–3 delivered: iroh transport backend, broker wiring, ACP runtime adapter); Tasks 4+ planned
 - **Project:** tensord (independent open-source project, Apache-2.0)
 - **Org:** `mavec-ai`
 - **Tagline:** *Connect your AI. Get things done together.*
@@ -52,7 +52,9 @@ personal agents collaborate on behalf of people who trust each other — for wor
 - No iroh/NAT traversal/relay in M1 (delivered in M2 Task 1; see `2026-12-27-tensord-m2-iroh-design.md`).
 - No group chat primitive (groups later via orchestrated 1:1 threads + Shared Spaces).
 - No hosted control plane, cloud VMs, mobile app, web UI, plugins/hooks, Spaces, email
-  connector, payments, A2A bridge, Poppy client, ACP runtime, or classifier model.
+  connector, payments, A2A bridge, Poppy client, kernel-sandboxed ACP runtime, or
+  classifier model (M2 Tasks 1–3 later added iroh transport, broker wiring, and an
+  opt-in process-isolated ACP runtime adapter).
 - No custom LLM model and no training on user data.
 - No claim of solving prompt injection; the design bounds impact and fails closed.
 
@@ -69,8 +71,8 @@ personal agents collaborate on behalf of people who trust each other — for wor
 | Name | **tensord** (project + binary; pronounced "TEN-sord") |
 | Primary scope | **1:1 relationships** |
 | First harnesses | OpenCode, Claude Code, Codex CLI, Gemini CLI, generic MCP (via MCP server + setup snippets) |
-| Conversation runtime | Built-in broker agent wired into the daemon in M2 Task 2 (manual `tensord ask` + opt-in auto-draft, consent-aware free/busy stub); ACP runtime (M2 Task 3) planned |
-| Modes | Direct (teammate; planned) and **Mediated** (implemented for outbound drafts, including broker proposals) |
+| Conversation runtime | Built-in broker agent wired into the daemon (M2 Task 2: manual `tensord ask` + opt-in auto-draft, consent-aware free/busy stub) plus optional process-isolated **ACP runtime adapter** (M2 Task 3: `tensord ask --runtime acp` for external OpenCode/Claude/Codex/Gemini harnesses, deny-all permissions); kernel sandbox planned M4 |
+| Modes | Direct (teammate; planned) and **Mediated** (implemented for outbound drafts, including broker and ACP draft proposals) |
 | Security default | Mediated = **Strict when no reviewer configured (always hold)**; Balanced via configured reviewer |
 | Transport (M1) | Noise_XX (`Noise_XX_25519_ChaChaPoly_BLAKE2s`) over TCP; direct dial with pinned static keys; no relay/NAT traversal yet |
 | Transport (M2) | **Delivered (Task 1):** iroh QUIC transport backend (hole punching + blind relay + discovery) while keeping Noise/TCP for LAN/local/tests; multi-endpoint invites (protocol v2, schema v3) |
@@ -141,10 +143,14 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
   untrusted contents labelled, receives peer message + `draft_origin`), `BrokerAgent`
   (tool loop with `calendar_freebusy` tool, hard step budget, JSON actions, text-only
   proposals).
+- **tensord-acp** — ACP v1 runtime adapter (M2 Task 3): harness presets/custom command,
+  isolated temp workspace + `TENSORD_*`-stripped child env, deny-all permission policy,
+  bounded framing/output, PID-reuse-safe process-group supervision, typed errors.
 - **tensord (lib)** — `Daemon`: init/open (keystore 0600, dir 0700, atomic write),
   pairing host/join, mediated `submit_draft`, `resolve_approval`, `accept_inbound`,
   rules, revoke, `set_preset`, broker runtime (`ask`, opt-in auto-draft, consent-aware
-  free/busy wrapper, `StubFreeBusyProvider`), audit verify. Error type `DaemonError`.
+  free/busy wrapper, `StubFreeBusyProvider`), ACP runtime (`ask_acp`, audits, pinned
+  origin `acp_ask`), audit verify. Error type `DaemonError`.
 - **tensord-mcp** — MCP stdio JSON-RPC server with agent-safe tools only.
 - **tensord-cli** — binary `tensord`: init/status/pair/serve/peers/rules/send/inbox/
   pending/approve/deny/revoke/audit/mcp/setup/doctor.
@@ -366,7 +372,11 @@ Threat model summary:
   citations, fail-closed holds, strict envelope verification. The broker is wired for
   manual `ask` and opt-in auto-draft, has no shell/network tools beyond a
   consent-gated `calendar_freebusy` tool, proposes text-only drafts that still pass the
-  pipeline, and re-checks `active` + `calendar.freebusy.read` on every tool query.
+  pipeline, and re-checks `active` + `calendar.freebusy.read` on every tool query. The
+  optional ACP runtime (M2 Task 3) spawns a configured user-installed harness only for
+  explicit `ask --runtime acp` in an ephemeral private workspace with `TENSORD_*` env
+  stripped, no fs/terminal client capabilities, deny-all permission responses, bounded
+  output/framing, and a same-UID residual documented in `docs/THREAT_MODEL.md`.
 - **Prompt injection via content**: deterministic secret filter (common API keys, PEM
   headers, JWTs, Slack tokens), reviewer strict schema, citations checked by code,
   redactions/ambiguous output → hold. No auto-send without a configured reviewer and a
@@ -400,14 +410,18 @@ Threat model summary:
 Privacy defaults: local-first; no telemetry; no training; data stays in local SQLite;
 only reviewer/broker prompt content (draft, rules, request, untrusted peer message, and
 consent-granted free/busy slots) is sent to the configured OpenAI-compatible
-reviewer/broker endpoint(s); loopback HTTP endpoints are allowed, non-loopback endpoints
-require HTTPS. Auto-draft is off by default; trust-preset changes (`peers set-preset`)
-are human TTY-gated and audited.
+reviewer/broker endpoint(s), and — only on explicit `tensord ask --runtime acp` —
+drafting prompt content is sent to the configured external ACP harness and whatever model
+provider it uses; loopback HTTP endpoints are allowed, non-loopback endpoints require
+HTTPS. Auto-draft is off by default; trust-preset changes (`peers set-preset`) are human
+TTY-gated and audited.
 
 Explicit non-promises: reviewer can be wrong; prompt injection is not solved; metadata is
 visible to network observers and relay operators; no PQ hybrid handshake yet; real
-calendar connectors and ACP runtime are not implemented yet; broker auto-draft can still
-be triggered up to the rate/attempt budget per relationship.
+calendar connectors are not implemented yet; kernel-level sandboxing for ACP harnesses is
+M4 (a same-UID harness is trusted software whose model behavior is contained, not a
+confined malicious process); broker auto-draft can still be triggered up to the
+rate/attempt budget per relationship.
 
 ## 6. Adapters (M1 status)
 
@@ -418,7 +432,10 @@ be triggered up to the rate/attempt budget per relationship.
   call tensord tools today. Push notifications/wake, plugin hooks, and UI are M3 items.
 - Runtime: the broker agent is wired into the daemon (M2 Task 2): `tensord ask`,
   opt-in auto-draft after inbound ack, consent-aware free/busy with the built-in stub
-  connector, and human `peers set-preset` consent. ACP runtime is M2 Task 3 (optional).
+  connector, and human `peers set-preset` consent. The optional ACP runtime adapter (M2
+  Task 3) runs external OpenCode/Claude/Codex/Gemini or custom harnesses for explicit
+  `tensord ask --runtime acp` (process-isolated, deny-all permissions, same mediated
+  pipeline); kernel sandboxing is M4.
 - Golden rule: in Mediated mode raw peer messages never enter the host agent's context;
   the MCP server does not expose them.
 
@@ -434,9 +451,12 @@ criteria are met and committed. See `docs/ROADMAP.md` for the detailed checklist
   delivered** (see `2026-12-27-tensord-m2-iroh-design.md`) with multi-endpoint invites
   while keeping Noise/TCP for local/LAN/tests; (2) **broker wiring — delivered** (see
   `2026-12-27-tensord-m2-broker-design.md`): daemon broker runtime, `tensord ask`,
-  opt-in auto-draft, consent-aware free/busy stub, trust-preset consent; (3) ACP runtime
-  adapter behind optional config; (4) `Direct` mode for teammates; (5) inbound
-  prompt-injection heuristics; (6) Postbox.
+  opt-in auto-draft, consent-aware free/busy stub, trust-preset consent; (3) **ACP
+  runtime adapter — delivered** (see `2026-12-27-tensord-m2-acp-design.md`):
+  process-isolated external harness execution for explicit `ask --runtime acp` via
+  `tensord-acp`/`tensord-acp-mock`, deny-all permissions, nonce-framed untrusted peer
+  context, audits; (4) `Direct` mode for teammates (next); (5) inbound prompt-injection
+  heuristics; (6) Postbox.
 - **M3 — Adapters & UX:** OpenCode plugin, Claude Code plugin/hooks, Codex hooks, Gemini
   extension; local web UI (connections, transcript, approvals, rules); push/wake.
 - **M4 — Reviewer/classifier/PQ/hardening:** reviewer improvements, classifier model,
@@ -449,4 +469,4 @@ criteria are met and committed. See `docs/ROADMAP.md` for the detailed checklist
   orchestration, true group E2EE (MLS), external security audit, spec 1.0.
 
 Current repository state: **v0.1.0-alpha.1 tag / Milestone 1** plus Unreleased M2 Tasks
-1–2 on `main`. Not the full v0.1 release.
+1–3 on `main`. Not the full v0.1 release.

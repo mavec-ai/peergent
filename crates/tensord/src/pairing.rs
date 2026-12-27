@@ -1055,6 +1055,7 @@ mod tests {
                 reviewer: None,
                 transport: TransportOptions::with_iroh(cfg.clone()),
                 broker: None,
+                acp: None,
             },
         )
         .unwrap();
@@ -1066,6 +1067,7 @@ mod tests {
                 reviewer: None,
                 transport: TransportOptions::with_iroh(cfg.clone()),
                 broker: None,
+                acp: None,
             },
         )
         .unwrap();

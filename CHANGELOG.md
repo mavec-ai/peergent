@@ -4,6 +4,120 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project follows semantic
 versioning once 1.0 is reached.
 
+## [Unreleased] — M2 Task 3: ACP runtime adapter
+
+### Added
+
+- **New library crate `tensord-acp`** (ACP / Agent Client Protocol v1 via
+  `agent-client-protocol` 5.10.0, default features off): `AcpAgentSpec` presets
+  (`opencode` → `opencode acp`, `claude` → `claude-agent-acp`, `codex` → `codex-acp`,
+  `gemini` → `gemini --acp`, trimmed/case-insensitive; `custom` via shell-words command
+  line executed directly without a shell) and `AcpRuntime` with a 120 s default overall
+  timeout.
+- **Process-isolated, bounded harness execution**: ephemeral 0700 temp workspace
+  `tensord-acp-<uuid>` (canonicalized, `tmp/` subdir, removed on drop), child env built
+  from `vars_os()` with every `TENSORD_*` variable and `TENSORD` removed case-insensitively
+  and `TMPDIR`/`TMP`/`TEMP`/`PWD` pointed inside the workspace, own process group on
+  Unix, bounded stdout pump enforcing a 1 MiB per-message frame cap and an 8 MiB per-run
+  stream cap before the SDK line reader, 2 KiB stderr tail ring, and PID-reuse-safe
+  supervision (`timeout(wait)` + TERM → 1 s → KILL only while the child is proven
+  unreaped; wait errors move the guard to an unknown state that never signals; Drop
+  backstop probes `try_wait`; PIDs ≤ 1 never signalled; non-Unix falls back to direct
+  `start_kill`).
+- **ACP v1 drafting flow**: `initialize` (protocol v1, `clientInfo` only — no fs,
+  terminal, auth, elicitation, plan, subagent, or notice capabilities), `session/new`
+  (workspace cwd, `mcpServers: []`), `session/prompt` (one text block); streamed
+  `agent_message_chunk` text capped at 16,000 chars, tool-call ids/titles cached and
+  bounded (256 ids, ≤ 128/120 chars), `agent_thought_chunk`/plans/tool updates ignored;
+  **every** `session/request_permission` denied (`RejectAlways` > `RejectOnce` >
+  `Cancelled`; allow options never selected) with up to 64 sanitized denial records plus
+  a total count; unhandled agent→client requests (`fs/*`, `terminal/*`, elicitation)
+  receive JSON-RPC method-not-found by the SDK. Output classification: `end_turn` →
+  reply (empty or case-insensitive `NO_REPLY` → no-reply); `refusal` → no-reply; other
+  stop reasons fail closed; output-cap overflow wins over stop reason. Typed `AcpError`s
+  for invalid request, spawn, workspace, timeout, auth-required, unsupported protocol
+  version, unexpected stop, oversized output/frame/stream, process-exit (drained stderr tail),
+  and protocol errors, with control/Unicode bidi characters sanitized from all
+  harness-controlled text.
+- **Nonce-delimited prompt framing**: task, optional trusted local context (rules JSON
+  with `constraints` and `expires_at_ms`), then the untrusted peer message last inside
+  `<<<BEGIN/END UNTRUSTED PEER MESSAGE <random-nonce>>>>` markers; prompt truncation
+  budgets count the `
+[truncated]` marker inside 16k cap for peer message/context, task
+  is validated non-empty ≤ 4,000 chars, total prompt ≤ 64,000 chars.
+- **Daemon integration** (`crates/tensord/src/acp.rs`): `DaemonOptions.acp:
+  Option<AcpRuntime>` + `with_acp`, `Daemon::acp_agent()`, `Daemon::ask_acp(peer, task)
+  -> AcpAsk { outcome, agent, tool_calls, permissions_denied }`, `DaemonError::Acp`.
+  `ask_acp` validates config/active relationship/task, renders the latest inbound
+  message, passes rules JSON as context, runs the harness without holding store locks,
+  audits `acp_permission_denied` (per recorded denial), `acp_drafted` (with
+  `approval_id`/`message_id`, `tool_calls`, `permission_denied_count`), `acp_no_reply`,
+  and `acp_failed`; drafts go through `submit_draft_with_context` with origin `acp_ask`,
+  the untrusted peer message, and the relationship id pinned from before the run
+  (revocation or revoke + re-pair fails closed). Auto-draft remains built-in-broker-only
+  and never spawns the ACP harness.
+- **Reviewer context**: prompt note covers `acp_ask` as an external agentic harness
+  (alongside `broker_auto`/`broker_ask`).
+- **CLI**: `tensord ask --peer <peer> --request <task> [--runtime broker|acp]` (default
+  `broker`); ask JSON always includes `runtime` and broker `steps` / ACP `agent`,
+  `tool_calls`, `permissions_denied`. ACP env: `TENSORD_ACP_AGENT` XOR
+  `TENSORD_ACP_COMMAND` (empty/whitespace = unset; both set = error),
+  `TENSORD_ACP_TIMEOUT_SECS` (1..=3600, default 120; invalid values or timeout without an
+  agent are errors at daemon open). ACP ask races the run against Ctrl-C and Unix SIGTERM
+  and drops the ask future on signal so guards kill the child group and remove the
+  workspace. `tensord status`/`doctor` and MCP `tensord_status` include
+  `acp_mode` (`off` or agent label). No new MCP tools.
+- **Tests**: internal `tensord-acp-mock` package (`publish = false`) with a configurable
+  mock ACP v1 agent binary (typed SDK handlers + raw stdio modes) and a child-process
+  runtime probe; 22 new integration tests (12 runtime, 10 daemon) plus 21 `tensord-acp`
+  unit tests, CLI env/ask tests, pure ask-JSON mapping tests, and MCP `acp_mode`
+  assertion — 175 workspace tests total.
+- Docs: M2 Task 3 design spec + plan; PROTOCOL, THREAT_MODEL, ROADMAP, README,
+  ADAPTERS, CHANGELOG and the binding design updated.
+
+### Changed
+
+- `DaemonOptions` gains `acp: Option<AcpRuntime>` (`with_acp`); existing constructors
+  stay ACP-free.
+- `tensord` re-exports `AcpAgentSpec`, `AcpConfigError`, `AcpError`, `AcpRuntime`,
+  `DEFAULT_ACP_TIMEOUT`, `MAX_ACP_TIMEOUT_SECS`; workspace tokio enables `process` and
+  adds `tokio-util` (compat), `shell-words`, `rustix` (unix), `agent-client-protocol`
+  5.10.0.
+- `tensord ask` broker output gains `"runtime":"broker"` (existing fields unchanged).
+- Enabling `agent-client-protocol` pulls serde_json's `preserve_order` feature via
+  feature unification (JSON object key order now insertion order; tests made
+  order-independent).
+- MCP `tensord_status` gains `acp_mode` (no new tools; `protocol_version` stays 2).
+
+### Security notes
+
+- Harness never receives `TENSORD_*` variables (passphrase, data dir, reviewer/broker
+  keys); workspace is an ephemeral private temp directory, never the tensord data dir or
+  user cwd; no fs/terminal/auth/elicitation client capabilities; all permission requests
+  denied; unhandled requests get method-not-found; `mcpServers: []`.
+- Output is text-only, capped, sanitized, and always mediated by precheck → reviewer →
+  hold/approve with pinned relationship id; auto-send requires a valid cited allow rule.
+- Bounded framing/streaming (1 MiB/message, 8 MiB/run), output/tool/denial/stderr caps,
+  overall timeout, and PID-reuse-safe process-group cleanup on all paths (no group
+  signals after reap or wait error); Ctrl-C/SIGTERM drops the run future. Denial events
+  recorded before a cancellation are not audited (in-memory report dropped).
+- Explicit residual: same-UID harness is user-installed trusted software; tensord
+  contains untrusted model behavior, not a malicious local binary. Kernel sandboxing
+  (bwrap/Landlock/seccomp/cgroup) is M4.
+
+### Known limitations
+
+- ACP runtime is manual-only (`ask --runtime acp`); no auto-draft via ACP, no persistent
+  sessions, no tensord MCP attachment to the harness, no kernel sandbox yet (M4), and no
+  real harness binaries are run in CI (the mock agent exercises the protocol).
+- Process-group cleanup covers the direct child and same-group descendants while the
+  leader is unreaped; detached descendants (setsid) or descendants surviving a natural
+  leader exit are not guaranteed killed. Process-group signalling is Unix-only.
+- ACP drafts have no `steps` field in CLI JSON (runtime-owned list/deny tool_call
+  counters only).
+- Direct mode, inbound prompt-injection heuristics, Postbox (M2 tasks 4–6) and M3+
+  features remain out of scope for this task.
+
 ## [Unreleased] — M2 Task 2: broker wiring
 
 ### Added

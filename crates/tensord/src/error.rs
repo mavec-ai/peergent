@@ -20,6 +20,8 @@ pub enum DaemonError {
     Llm(#[from] LlmError),
     #[error("broker error: {0}")]
     Broker(String),
+    #[error("acp error: {0}")]
+    Acp(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]

@@ -6,6 +6,7 @@ use std::{
 };
 
 use serde_json::json;
+use tensord_acp::AcpRuntime;
 use tensord_core::{
     Approval, ApprovalStatus, Capability, Draft, DraftContext, EndpointDescriptor, MessageEnvelope,
     MessageKind, Part, PrecheckConfig, Relationship, RelationshipState, Rule, RuleConstraints,
@@ -99,6 +100,8 @@ pub struct DaemonOptions {
     pub transport: TransportOptions,
     /// Optional broker runtime (draft generation / auto-draft).
     pub broker: Option<BrokerOptions>,
+    /// Optional ACP runtime for explicit `ask_acp` drafting.
+    pub acp: Option<AcpRuntime>,
 }
 
 impl DaemonOptions {
@@ -124,6 +127,12 @@ impl DaemonOptions {
         self.broker = Some(broker);
         self
     }
+
+    /// Set the optional ACP runtime used by explicit `ask_acp` calls.
+    pub fn with_acp(mut self, acp: AcpRuntime) -> Self {
+        self.acp = Some(acp);
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -142,6 +151,7 @@ pub(crate) struct DaemonInner {
     pub(crate) broker: Option<BrokerOptions>,
     /// Relationships with an auto-draft broker run currently in flight.
     pub(crate) auto_draft_inflight: Mutex<HashSet<String>>,
+    pub(crate) acp: Option<AcpRuntime>,
 }
 
 /// The tensord daemon. Cheap to clone; all clones share the same state.
@@ -176,6 +186,7 @@ impl Daemon {
                 reviewer,
                 transport: TransportOptions::default(),
                 broker: None,
+                acp: None,
             },
         )
     }
@@ -229,6 +240,7 @@ impl Daemon {
                 iroh: tokio::sync::Mutex::new(None),
                 broker: options.broker,
                 auto_draft_inflight: Mutex::new(HashSet::new()),
+                acp: options.acp,
             }),
         })
     }
@@ -251,6 +263,7 @@ impl Daemon {
                 reviewer,
                 transport: TransportOptions::default(),
                 broker: None,
+                acp: None,
             },
         )
     }
@@ -295,6 +308,7 @@ impl Daemon {
                 iroh: tokio::sync::Mutex::new(None),
                 broker: options.broker,
                 auto_draft_inflight: Mutex::new(HashSet::new()),
+                acp: options.acp,
             }),
         })
     }

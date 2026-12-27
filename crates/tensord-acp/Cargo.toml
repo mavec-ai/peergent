@@ -1,0 +1,23 @@
+[package]
+name = "tensord-acp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "ACP (Agent Client Protocol) runtime adapter for tensord"
+
+[dependencies]
+agent-client-protocol.workspace = true
+shell-words.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[lints]
+workspace = true
