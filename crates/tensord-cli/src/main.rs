@@ -15,8 +15,8 @@ use std::{
 
 use clap::{Parser, Subcommand, ValueEnum};
 use tensord::{
-    Daemon, DaemonError, MessageDirection, PairingHost, ResolveOutcome, SubmitOutcome,
-    resolve_advertised_addr, util::now_ms,
+    Daemon, DaemonError, DaemonOptions, EndpointDescriptor, IrohConfig, MessageDirection,
+    PairingHost, ResolveOutcome, SubmitOutcome, TransportOptions, util::now_ms,
 };
 use tensord_core::{Capability, Part, RuleEffect};
 use tensord_llm::{ChatModel, OpenAiCompatClient};
@@ -47,6 +47,10 @@ struct Cli {
     #[arg(long, global = true, env = "TENSORD_DATA_DIR")]
     data_dir: Option<PathBuf>,
 
+    /// Disable iroh (QUIC/NAT traversal) and use Noise/TCP only
+    #[arg(long, global = true)]
+    no_iroh: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -69,6 +73,9 @@ enum Commands {
     Serve {
         #[arg(long, default_value = "127.0.0.1:7777")]
         listen: String,
+        /// Reachable host:port to advertise when --listen is a wildcard
+        #[arg(long)]
+        advertise: Option<String>,
     },
     /// Inspect paired peers
     Peers {
@@ -237,10 +244,25 @@ fn build_reviewer() -> CliResult<Option<Arc<dyn ChatModel>>> {
     Ok(Some(Arc::new(client)))
 }
 
-fn open_daemon(dir: &Path) -> CliResult<Daemon> {
+fn cli_transport_options(no_iroh: bool) -> TransportOptions {
+    if no_iroh {
+        TransportOptions::tcp_only()
+    } else {
+        TransportOptions::with_iroh(IrohConfig::default())
+    }
+}
+
+fn open_daemon(dir: &Path, no_iroh: bool) -> CliResult<Daemon> {
     let pass = passphrase()?;
     let reviewer = build_reviewer()?;
-    Ok(Daemon::open_with_reviewer(dir, &pass, reviewer)?)
+    Ok(Daemon::open_with_options(
+        dir,
+        &pass,
+        DaemonOptions {
+            reviewer,
+            transport: cli_transport_options(no_iroh),
+        },
+    )?)
 }
 
 fn sanitize_prompt(text: &str) -> String {
@@ -294,8 +316,30 @@ fn peer_json(peer: &tensord::StoredRelationship) -> serde_json::Value {
         "relationship_id": peer.relationship.id,
         "state": peer.relationship.state.as_str(),
         "preset": peer.relationship.preset.as_str(),
-        "listen_addr": peer.peer_listen_addr,
+        "endpoints": peer.peer_endpoints,
+        // Legacy M1 display field: first TCP endpoint, if any.
+        "listen_addr": peer.primary_tcp_addr(),
     })
+}
+
+fn describe_endpoint(endpoint: &EndpointDescriptor) -> String {
+    match endpoint {
+        EndpointDescriptor::Tcp { addr } => format!("tcp://{addr}"),
+        EndpointDescriptor::Iroh {
+            endpoint_id,
+            relay_url,
+            direct_addrs,
+        } => {
+            let mut out = format!("iroh://{endpoint_id}");
+            if let Some(relay) = relay_url {
+                out.push_str(&format!(" relay={relay}"));
+            }
+            if !direct_addrs.is_empty() {
+                out.push_str(&format!(" direct={}", direct_addrs.join(",")));
+            }
+            out
+        }
+    }
 }
 
 fn status_json(daemon: &Daemon) -> CliResult<serde_json::Value> {
@@ -313,12 +357,14 @@ fn status_json(daemon: &Daemon) -> CliResult<serde_json::Value> {
     }))
 }
 
-async fn serve_inbound_loop(daemon: &Daemon, listener: &tensord_transport::SecureListener) {
-    let addr = listener
-        .local_addr()
-        .map(|addr| addr.to_string())
-        .unwrap_or_else(|_| "?".to_string());
-    println!("Listening for inbound messages on {addr} (Ctrl-C to stop)");
+async fn serve_inbound_loop(daemon: &Daemon, listener: &tensord::TransportListener) {
+    let endpoints = listener.descriptors();
+    let summary = endpoints
+        .iter()
+        .map(describe_endpoint)
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!("Listening for inbound messages on {summary} (Ctrl-C to stop)");
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -421,6 +467,7 @@ args = ["mcp"]
 
 async fn run(cli: Cli) -> CliResult<()> {
     let dir = resolve_data_dir(&cli);
+    let no_iroh = cli.no_iroh;
     match cli.command {
         Commands::Init { name } => {
             let pass = passphrase()?;
@@ -436,7 +483,7 @@ async fn run(cli: Cli) -> CliResult<()> {
             );
         }
         Commands::Status => {
-            let daemon = open_daemon(&dir)?;
+            let daemon = open_daemon(&dir, no_iroh)?;
             println!("{}", serde_json::to_string_pretty(&status_json(&daemon)?)?);
         }
         Commands::Pair { command } => match command {
@@ -452,13 +499,20 @@ async fn run(cli: Cli) -> CliResult<()> {
                     )));
                 }
                 require_tty("pair host (SAS confirmation)")?;
-                let daemon = open_daemon(&dir)?;
+                let daemon = open_daemon(&dir, no_iroh)?;
                 let display = display_name.unwrap_or_else(|| daemon.display_name().to_string());
                 let ttl_ms = ttl_hours.saturating_mul(3_600_000);
-                let host = PairingHost::start_with_advertise(
+                let listener = daemon
+                    .transport_listener(Some((&listen, advertise.as_deref())), !no_iroh)
+                    .await?;
+                if !no_iroh && listener.iroh().is_none() {
+                    eprintln!(
+                        "warning: iroh transport unavailable; advertising TCP endpoint only (use --no-iroh to silence)"
+                    );
+                }
+                let host = PairingHost::start_with_listener(
                     &daemon,
-                    &listen,
-                    advertise.as_deref(),
+                    listener,
                     &display,
                     ttl_ms,
                     now_ms(),
@@ -469,10 +523,9 @@ async fn run(cli: Cli) -> CliResult<()> {
                     "Invite link (single use): tensord://pair#{}",
                     host.invite_code()
                 );
-                println!(
-                    "Advertised listening address: {}",
-                    host.invite_payload().listen_addr
-                );
+                for endpoint in &host.invite_payload().endpoints {
+                    println!("Advertised endpoint: {}", describe_endpoint(endpoint));
+                }
                 println!("Waiting for the invitee to connect...");
                 let peer = host.wait_for_peer(prompt_sas).await?;
                 println!(
@@ -489,12 +542,25 @@ async fn run(cli: Cli) -> CliResult<()> {
                 advertise,
             } => {
                 require_tty("pair join (SAS confirmation)")?;
-                let daemon = open_daemon(&dir)?;
-                let listener = daemon.secure_listener(&listen).await?;
-                let bound = listener.local_addr()?;
-                let my_addr = resolve_advertised_addr(&bound, advertise.as_deref())?;
-                println!("Our listening address (shared with the host): {my_addr}");
-                let peer = daemon.join_invite(&invite, &my_addr, prompt_sas).await?;
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let listener = daemon
+                    .transport_listener(Some((&listen, advertise.as_deref())), !no_iroh)
+                    .await?;
+                if !no_iroh && listener.iroh().is_none() {
+                    eprintln!(
+                        "warning: iroh transport unavailable; advertising TCP endpoint only (use --no-iroh to silence)"
+                    );
+                }
+                let my_endpoints = listener.descriptors();
+                for endpoint in &my_endpoints {
+                    println!(
+                        "Our advertised endpoint (shared with the host): {}",
+                        describe_endpoint(endpoint)
+                    );
+                }
+                let peer = daemon
+                    .join_invite_with_endpoints(&invite, &my_endpoints, prompt_sas)
+                    .await?;
                 println!(
                     "Paired with {} ({}) — relationship {} is active",
                     peer.relationship.peer_display_name,
@@ -504,15 +570,22 @@ async fn run(cli: Cli) -> CliResult<()> {
                 serve_inbound_loop(&daemon, &listener).await;
             }
         },
-        Commands::Serve { listen } => {
+        Commands::Serve { listen, advertise } => {
             confirm_human("Serve raw inbound messages to this terminal")?;
-            let daemon = open_daemon(&dir)?;
-            let listener = daemon.secure_listener(&listen).await?;
+            let daemon = open_daemon(&dir, no_iroh)?;
+            let listener = daemon
+                .transport_listener(Some((&listen, advertise.as_deref())), !no_iroh)
+                .await?;
+            if !no_iroh && listener.iroh().is_none() {
+                eprintln!(
+                    "warning: iroh transport unavailable; serving TCP only (use --no-iroh to silence)"
+                );
+            }
             serve_inbound_loop(&daemon, &listener).await;
         }
         Commands::Peers { command } => match command {
             PeersCommands::List => {
-                let daemon = open_daemon(&dir)?;
+                let daemon = open_daemon(&dir, no_iroh)?;
                 let peers = daemon.list_peers()?;
                 let values: Vec<_> = peers.iter().map(peer_json).collect();
                 println!("{}", serde_json::to_string_pretty(&values)?);
@@ -520,7 +593,7 @@ async fn run(cli: Cli) -> CliResult<()> {
         },
         Commands::Rules { command } => match command {
             RulesCommands::List { peer } => {
-                let daemon = open_daemon(&dir)?;
+                let daemon = open_daemon(&dir, no_iroh)?;
                 let rules = daemon.list_rules(&peer)?;
                 println!("{}", serde_json::to_string_pretty(&rules)?);
             }
@@ -565,7 +638,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                     None => None,
                 };
                 confirm_human("Create sharing rule")?;
-                let daemon = open_daemon(&dir)?;
+                let daemon = open_daemon(&dir, no_iroh)?;
                 let rule = daemon.set_rule(
                     &peer,
                     effect,
@@ -580,7 +653,7 @@ async fn run(cli: Cli) -> CliResult<()> {
             }
             RulesCommands::Delete { rule_id } => {
                 confirm_human(&format!("Delete rule {rule_id}"))?;
-                let daemon = open_daemon(&dir)?;
+                let daemon = open_daemon(&dir, no_iroh)?;
                 let deleted = daemon.delete_rule(&rule_id)?;
                 println!(
                     "{}",
@@ -593,7 +666,7 @@ async fn run(cli: Cli) -> CliResult<()> {
             text,
             request,
         } => {
-            let daemon = open_daemon(&dir)?;
+            let daemon = open_daemon(&dir, no_iroh)?;
             let outcome = daemon
                 .submit_draft(
                     &peer,
@@ -620,7 +693,7 @@ async fn run(cli: Cli) -> CliResult<()> {
         }
         Commands::Inbox { peer } => {
             confirm_human(&format!("Show raw conversation messages with peer {peer}"))?;
-            let daemon = open_daemon(&dir)?;
+            let daemon = open_daemon(&dir, no_iroh)?;
             let messages = daemon.messages(&peer)?;
             let values: Vec<_> = messages
                 .iter()
@@ -641,7 +714,7 @@ async fn run(cli: Cli) -> CliResult<()> {
             println!("{}", serde_json::to_string_pretty(&values)?);
         }
         Commands::Pending => {
-            let daemon = open_daemon(&dir)?;
+            let daemon = open_daemon(&dir, no_iroh)?;
             let approvals = daemon.pending_approvals()?;
             println!("{}", serde_json::to_string_pretty(&approvals)?);
         }
@@ -650,7 +723,7 @@ async fn run(cli: Cli) -> CliResult<()> {
             reason,
         } => {
             confirm_human(&format!("Approve and deliver held draft {approval_id}"))?;
-            let daemon = open_daemon(&dir)?;
+            let daemon = open_daemon(&dir, no_iroh)?;
             let outcome = daemon
                 .resolve_approval(&approval_id, true, reason.as_deref(), now_ms())
                 .await?;
@@ -667,7 +740,7 @@ async fn run(cli: Cli) -> CliResult<()> {
             reason,
         } => {
             confirm_human(&format!("Deny held draft {approval_id}"))?;
-            let daemon = open_daemon(&dir)?;
+            let daemon = open_daemon(&dir, no_iroh)?;
             daemon
                 .resolve_approval(&approval_id, false, reason.as_deref(), now_ms())
                 .await?;
@@ -678,13 +751,13 @@ async fn run(cli: Cli) -> CliResult<()> {
         }
         Commands::Revoke { peer } => {
             confirm_human(&format!("Revoke relationships with peer {peer}"))?;
-            let daemon = open_daemon(&dir)?;
+            let daemon = open_daemon(&dir, no_iroh)?;
             let peer = daemon.revoke(&peer, now_ms())?;
             println!("{}", serde_json::to_string_pretty(&peer_json(&peer))?);
         }
         Commands::Audit { command } => match command {
             AuditCommands::Verify => {
-                let daemon = open_daemon(&dir)?;
+                let daemon = open_daemon(&dir, no_iroh)?;
                 let entries = daemon.audit_verify()?;
                 println!(
                     "{}",
@@ -695,7 +768,7 @@ async fn run(cli: Cli) -> CliResult<()> {
             }
         },
         Commands::Mcp => {
-            let daemon = open_daemon(&dir)?;
+            let daemon = open_daemon(&dir, no_iroh)?;
             let server = McpServer::new(daemon);
             let stdin = tokio::io::stdin();
             let mut reader = BufReader::new(stdin);
@@ -706,7 +779,7 @@ async fn run(cli: Cli) -> CliResult<()> {
             print!("{}", setup_text(agent));
         }
         Commands::Doctor => {
-            let daemon = open_daemon(&dir)?;
+            let daemon = open_daemon(&dir, no_iroh)?;
             let mut status = status_json(&daemon)?;
             status["audit_ok"] = serde_json::json!(true);
             status["keystore"] = serde_json::json!(dir.join("identity.json").exists());

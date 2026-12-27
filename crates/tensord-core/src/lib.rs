@@ -6,6 +6,7 @@
 
 pub mod approval;
 pub mod capability;
+pub mod endpoint;
 pub mod envelope;
 pub mod error;
 pub mod filter;
@@ -16,6 +17,10 @@ pub mod verdict;
 
 pub use approval::{Approval, ApprovalStatus, Draft, draft_hash};
 pub use capability::Capability;
+pub use endpoint::{
+    EndpointDescriptor, MAX_ENDPOINTS, is_wildcard_addr, resolve_advertised_addr,
+    validate_endpoint_set, validate_reachable_addr,
+};
 pub use envelope::{MessageEnvelope, MessageKind, Part};
 pub use error::CoreError;
 pub use filter::{Precheck, PrecheckConfig, precheck_parts};

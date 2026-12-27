@@ -1,8 +1,9 @@
 use std::sync::{Arc, Barrier};
 
 use tensord_core::{
-    Approval, ApprovalStatus, Capability, Draft, MessageEnvelope, MessageKind, Part, Relationship,
-    RelationshipState, Rule, RuleConstraints, RuleEffect, TrustPreset, draft_hash,
+    Approval, ApprovalStatus, Capability, Draft, EndpointDescriptor, MessageEnvelope, MessageKind,
+    Part, Relationship, RelationshipState, Rule, RuleConstraints, RuleEffect, TrustPreset,
+    draft_hash,
 };
 use tensord_store::{MessageDirection, Store, StoredIdentity, StoredRelationship};
 
@@ -17,7 +18,7 @@ fn stored_relationship(id: &str, peer: &str) -> StoredRelationship {
         relationship: Relationship::new(id, peer, "Peer", TrustPreset::Collaborator, 100),
         peer_ed25519_pub: "peer-ed-pub".to_string(),
         peer_x25519_pub: "peer-x-pub".to_string(),
-        peer_listen_addr: Some("127.0.0.1:7000".to_string()),
+        peer_endpoints: vec![EndpointDescriptor::tcp("127.0.0.1:7000")],
     }
 }
 
@@ -106,12 +107,20 @@ fn relationship_upsert_lookup_and_state_update() {
     sr.relationship
         .transition(RelationshipState::Accepted, 200)
         .unwrap();
-    sr.peer_listen_addr = Some("127.0.0.1:7001".to_string());
+    sr.peer_endpoints = vec![
+        EndpointDescriptor::tcp("127.0.0.1:7001"),
+        EndpointDescriptor::iroh(
+            "A".repeat(43),
+            Some("https://relay.example.com".to_string()),
+            vec!["192.0.2.10:4433".to_string()],
+        ),
+    ];
     store.upsert_relationship(&sr).unwrap();
     let got = store.get_relationship("rel-1").unwrap().unwrap();
     assert_eq!(got.relationship.state, RelationshipState::Accepted);
     assert_eq!(got.relationship.revision, 2);
-    assert_eq!(got.peer_listen_addr.as_deref(), Some("127.0.0.1:7001"));
+    assert_eq!(got.peer_endpoints, sr.peer_endpoints);
+    assert_eq!(got.primary_tcp_addr(), Some("127.0.0.1:7001"));
     assert_eq!(store.list_relationships().unwrap().len(), 1);
 }
 
@@ -586,6 +595,15 @@ fn v1_database_migrates_atomically_and_recovers_legacy_rows() {
         .unwrap();
     assert_eq!(old.relationship.state, RelationshipState::Revoked);
     assert_eq!(new.relationship.state, RelationshipState::Active);
+    // Legacy listen_addr was backfilled as a TCP endpoint descriptor.
+    assert_eq!(
+        new.peer_endpoints,
+        vec![EndpointDescriptor::tcp("127.0.0.1:1")]
+    );
+    assert_eq!(
+        old.peer_endpoints,
+        vec![EndpointDescriptor::tcp("127.0.0.1:1")]
+    );
 
     // The database now enforces one live relationship per peer.
     let duplicate = stored_relationship("rel-dup", "td_bob");
@@ -673,4 +691,114 @@ fn relationship_supersede_and_revoke_are_transactional() {
         .find(|r| r.relationship.id == "rel-c")
         .unwrap();
     assert_eq!(carol.relationship.state, RelationshipState::Pending);
+}
+
+#[test]
+fn v2_database_migrates_to_v3_with_endpoint_backfill() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tensord-v2.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE identity (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                agent_id TEXT NOT NULL, display_name TEXT NOT NULL,
+                ed25519_pub TEXT NOT NULL, x25519_pub TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE relationships (
+                id TEXT PRIMARY KEY, peer_agent_id TEXT NOT NULL,
+                peer_display_name TEXT NOT NULL, peer_ed25519_pub TEXT NOT NULL,
+                peer_x25519_pub TEXT NOT NULL, peer_listen_addr TEXT,
+                preset TEXT NOT NULL, state TEXT NOT NULL, space_only INTEGER NOT NULL,
+                generation INTEGER NOT NULL, revision INTEGER NOT NULL,
+                started_at_ms INTEGER NOT NULL, created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+             );
+             CREATE INDEX idx_relationships_peer ON relationships(peer_agent_id);
+             CREATE UNIQUE INDEX idx_relationships_one_live_peer
+                ON relationships(peer_agent_id)
+                WHERE state NOT IN ('revoked', 'expired');
+             CREATE TABLE invites (
+                id TEXT PRIMARY KEY, secret_hash TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL,
+                consumed_at_ms INTEGER
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                direction TEXT NOT NULL, envelope_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE rules (
+                id TEXT PRIMARY KEY,
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                rule_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE approvals (
+                id TEXT PRIMARY KEY,
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                status TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+                resolved_at_ms INTEGER, claimed_at_ms INTEGER, claim_id TEXT,
+                payload_json TEXT NOT NULL
+             );
+             CREATE TABLE audit_log (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL,
+                actor TEXT NOT NULL, event TEXT NOT NULL, detail_json TEXT NOT NULL,
+                prev_hash TEXT NOT NULL, hash TEXT NOT NULL
+             );
+             INSERT INTO relationships VALUES
+                ('rel-v2', 'td_bob', 'Bob', 'ed', 'x', '192.0.2.7:7777',
+                 'collaborator', 'active', 0, 1, 1, 100, 100, 100);
+             INSERT INTO relationships VALUES
+                ('rel-noaddr', 'td_carol', 'Carol', 'ed2', 'x2', NULL,
+                 'collaborator', 'revoked', 0, 1, 1, 100, 100, 100);
+             INSERT INTO relationships VALUES
+                ('rel-wildcard', 'td_dave', 'Dave', 'ed3', 'x3', '0.0.0.0:7070',
+                 'collaborator', 'revoked', 0, 1, 1, 100, 100, 100);
+             INSERT INTO relationships VALUES
+                ('rel-zero-port', 'td_erin', 'Erin', 'ed4', 'x4', 'x:0',
+                 'collaborator', 'revoked', 0, 1, 1, 100, 100, 100);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        let long_addr = format!("127.0.0.1:{}", "9".repeat(300));
+        conn.execute(
+            "INSERT INTO relationships VALUES
+                ('rel-long', 'td_frank', 'Frank', 'ed5', 'x5', ?1,
+                 'collaborator', 'revoked', 0, 1, 1, 100, 100, 100)",
+            [long_addr],
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(&path).unwrap();
+    let rels = store.list_relationships().unwrap();
+    let bob = rels.iter().find(|r| r.relationship.id == "rel-v2").unwrap();
+    assert_eq!(
+        bob.peer_endpoints,
+        vec![EndpointDescriptor::tcp("192.0.2.7:7777")]
+    );
+    let carol = rels
+        .iter()
+        .find(|r| r.relationship.id == "rel-noaddr")
+        .unwrap();
+    assert!(carol.peer_endpoints.is_empty());
+    // Invalid legacy listen_addr values are not copied into unreadable
+    // descriptors: the rows stay readable with an empty endpoint list.
+    for id in ["rel-wildcard", "rel-zero-port", "rel-long"] {
+        let rel = rels
+            .iter()
+            .find(|r| r.relationship.id == id)
+            .unwrap_or_else(|| panic!("migrated row {id} must be readable"));
+        assert!(
+            rel.peer_endpoints.is_empty(),
+            "{id} invalid legacy address must not be backfilled: {:?}",
+            rel.peer_endpoints
+        );
+    }
+    drop(store);
+    // Idempotent: reopening the migrated store must not fail.
+    let reopened = Store::open(&path).unwrap();
+    assert_eq!(reopened.list_relationships().unwrap().len(), 5);
 }

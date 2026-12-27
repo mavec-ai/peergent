@@ -1,18 +1,44 @@
-# tensord Protocol v1 (M1)
+# tensord Protocol v2 (M1 + M2 iroh transport)
 
-Status: draft implemented by `v0.1.0-alpha.1` (Milestone 1). This document describes the
-wire behavior implemented in the workspace; the binding design rationale lives in
-[docs/superpowers/specs/2026-12-27-tensord-design.md](superpowers/specs/2026-12-27-tensord-design.md).
+Status: implemented by the workspace after M2 Task 1 (iroh transport backend). This
+document describes the wire behavior implemented in the workspace; the binding design
+rationale lives in
+[docs/superpowers/specs/2026-12-27-tensord-design.md](superpowers/specs/2026-12-27-tensord-design.md)
+and
+[docs/superpowers/specs/2026-12-27-tensord-m2-iroh-design.md](superpowers/specs/2026-12-27-tensord-m2-iroh-design.md).
 
 ## 1. Identity
 
 - `agent_id = "td_" + lowercase(base32(sha256(ed25519_pub || x25519_pub))[..26])`
   (base32 without padding; 29 characters total).
-- `PublicIdentity` JSON: `{ agent_id, display_name, ed25519_pub, x25519_pub, listen_addr? }`
-  where public keys are base64url (no padding) 32-byte values.
+- `PublicIdentity` JSON: `{ agent_id, display_name, ed25519_pub, x25519_pub, endpoints }`
+  where public keys are base64url (no padding) 32-byte values and `endpoints` is a list
+  of [`EndpointDescriptor`](#endpoint-descriptors).
 - Ed25519 signatures are domain separated: `tensord/sig/v1\0 || message`.
-- `x25519_pub` is the Noise static public key. A peer's Noise `remote_static` must equal
-  the `x25519_pub` in its validated `PublicIdentity`.
+- `x25519_pub` is the Noise static public key and `ed25519_pub` is both the signing key
+  and the iroh endpoint id (`EndpointId`/NodeId). Each transport authenticates the
+  matching key: Noise `remote_static == x25519_pub` (TCP), iroh QUIC `remote_id ==
+  ed25519_pub` (TLS-authenticated).
+
+### Endpoint descriptors
+
+```json
+{"transport":"tcp","addr":"127.0.0.1:7777"}
+{"transport":"iroh","endpoint_id":"<base64url 32-byte Ed25519 pub>",
+ "relay_url":"https://relay.example.com/","direct_addrs":["192.0.2.5:4433"]}
+```
+
+- `EndpointDescriptor` is internally tagged by `transport` (`tcp` or `iroh`), rejects
+  unknown fields, and is validated strictly (`validate_endpoint_set`): at least one and
+  at most one descriptor per transport; TCP `addr` is a normalized reachable `host:port`
+  (no wildcards or unspecified addresses); iroh `endpoint_id` is exactly 43 base64url
+  chars (invite/identity checks additionally require it to equal the owning identity's
+  `ed25519_pub`); `relay_url` is an
+  `http(s)://` URL; `direct_addrs` are `ip:port` socket addresses (no wildcards).
+- Iroh endpoints are dialed as `EndpointAddr` (endpoint id + optional relay URL +
+  direct addresses). `N0` endpoints also publish/resolve through n0 DNS/PKARR
+  discovery; custom-relay endpoints rely on the descriptors embedded in the invite or
+  stored relationship.
 
 ## 2. Invite
 
@@ -21,62 +47,112 @@ tensord://pair#tsd1.<base64url(payload_json)>.<base64url(secret)>
 ```
 
 - `secret`: 32 random bytes; only `sha256(secret)` (hex) is stored by the host.
-- `payload_json` fields: `v` (1), `rel_id`, `inviter` (`PublicIdentity` with
-  `listen_addr`), `listen_addr`, `expires_at_ms`, `nonce` (16 random bytes hex),
-  `space_only`, `sig`.
+- `payload_json` fields: `v` (2), `rel_id`, `inviter` (`PublicIdentity` with
+  `endpoints`), `endpoints` (same list as `inviter.endpoints`), `expires_at_ms`, `nonce`
+  (16 random bytes hex), `space_only`, `sig`. The `tsd1.` code prefix is retained; the
+  payload `v` field is the protocol version. v1 invite payloads (which carried
+  `listen_addr`) are rejected with "unsupported invite version 1".
 - `sig` is the inviter's Ed25519 signature over the payload with `sig = ""`.
+- `verify()` requires `v == 2`, a non-empty valid endpoint set, `inviter.validate()`,
+  `inviter.endpoints == endpoints`, every iroh `endpoint_id == inviter.ed25519_pub`, and
+  a valid signature.
 - Invites are single-use, expire at `expires_at_ms` (default TTL 7 days in the CLI), and
   are consumed atomically with a conditional SQLite `UPDATE` (exactly one concurrent joiner
   can win).
-- `listen_addr` must be reachable by the peer. Wildcard binds (`0.0.0.0`, `[::]`) are
-  rejected unless an explicit advertised `host:port` is supplied (`--advertise` in the
-  CLI; `PairingHost::start_with_advertise` / `resolve_advertised_addr` in the library).
+- Advertised addresses must be reachable by the peer. Wildcard binds (`0.0.0.0`, `[::]`)
+  are rejected unless an explicit advertised `host:port` is supplied (`--advertise` in
+  the CLI; `resolve_advertised_addr` in the library).
 
-## 3. Noise channel and framing
+## 3. Transport channels and framing
 
-- Pattern: `Noise_XX_25519_ChaChaPoly_BLAKE2s` (`snow` crate), using identities' X25519
-  keys as static keys.
-- Handshake frames: `u16` big-endian length prefix + Noise handshake message.
-- Initiator verifies the responder's static key equals the expected pinned X25519 key
-  **after reading message 2 and before sending message 3**; mismatch aborts.
-- Application frames: `u32` big-endian plaintext length prefix, followed by the Noise
-  ciphertext (plaintext length + 16-byte tag). Plaintext is capped at **65,519 bytes**
-  (65,535 − 16); larger sends are rejected before encryption and larger incoming lengths
-  are rejected before reading the ciphertext.
-- JSON `WireMessage` values are exchanged one per frame. `WireMessage` is internally
-  tagged with `type` and variants:
-  `invite_open`, `invite_accepted`, `pairing_confirm`, `pairing_final`,
-  `pairing_reject`, `envelope`, `ack`, `error`.
-- Timeouts: outbound pairing dial + handshake uses a 120 s total budget
-  (`connect` + Noise_XX handshake); message dialing uses 15 s; wire reads/writes on
-  message connections use 15 s.
-- Pairing host wait loop: the host keeps listening until the invite expires. Each
-  incoming connection gets up to 10 s for TCP accept + Noise handshake and then up to
-  10 s for the first wire frame (rejection writes are best-effort, bounded by 15 s).
-  Broken handshakes, stray TCP clients, non-`invite_open` frames, and opens with a wrong
-  secret or invalid pre-consume fields are rejected on that connection and never abort
-  the session (unauthenticated wrong-secret opens are not audited). Once the host
-  receives `invite_open`, it waits up to 300 s for the invitee's signed confirmation
-  (`pairing_confirm`); the invitee waits up to 300 s for the host's confirmation after
-  its own human confirms; after the host replies, the invitee sends `pairing_final`
-  immediately (15 s host read timeout).
+Two transports sit behind one `Connection`/`TransportListener` API:
+
+- **Noise/TCP** (M1 path, used for local/LAN/offline and `--no-iroh`): pattern
+  `Noise_XX_25519_ChaChaPoly_BLAKE2s` (`snow` crate), using identities' X25519 keys as
+  static keys. Handshake frames use a `u16` big-endian length prefix. The initiator
+  verifies the responder's static key equals the expected pinned X25519 key **after
+  reading message 2 and before sending message 3**. Application frames use a `u32`
+  big-endian plaintext length prefix followed by Noise ciphertext.
+- **iroh/QUIC** (M2 Task 1): iroh 1.7 QUIC (`noq`) with TLS 1.3 (`tls-ring-ml-kem`),
+  relay fallback, hole punching and optional n0 DNS/PKARR discovery. The endpoint secret
+  key is the identity's Ed25519 secret, so `EndpointId == ed25519_pub`; the dialer
+  connects to the `EndpointId` named in the signed invite and both sides verify
+  `remote_id == expected ed25519_pub`. ALPN is `tensord/transport/1`. Each connection uses
+  one bidirectional QUIC stream with the same `u32` big-endian length-prefixed frames.
+
+Both transports cap application plaintext frames at **65,519 bytes** (larger sends are
+rejected before encryption/writing; larger incoming lengths are rejected before reading
+the payload). JSON `WireMessage` values are exchanged one per frame. `WireMessage` is
+internally tagged with `type` (unknown fields rejected) and variants: `invite_open`,
+`invite_accepted`, `pairing_confirm`, `pairing_final`, `pairing_complete`,
+`pairing_reject`, `envelope`, `ack`, `error`.
+
+### Channel binding
+
+Pairing transcripts and SAS bind a 32-byte per-connection **channel binding**:
+
+- Noise/TCP: the Noise handshake hash.
+- iroh/QUIC: `sha256("tensord/iroh/channel-binding/v1\0" || exporter)` where `exporter`
+  is the 32-byte RFC 5705/8446 TLS exporter (`Connection::export_keying_material`) with
+  label `tensord/iroh/channel-binding/v1` and context `tensord/iroh/v1`.
+
+Both peers compute identical bytes bound to the actual encrypted session. The field is
+still carried in `pairing_confirm` as `binding_b64` (formerly `handshake_hash_b64`).
+
+### Timeouts and acceptance budgets
+
+- Outbound pairing dial + handshake: 120 s total (`PAIRING_TIMEOUT`). Message dialing:
+  15 s (`IO_TIMEOUT`), including lazy first-use iroh endpoint setup on that attempt.
+  Wire reads/writes: 15 s.
+- Accepted connections are buffered in bounded per-transport queues fed by persistent
+  accept loops (up to 16 concurrent pending handshakes and 16 queued connections per
+  transport), so concurrent peers are served in order and an accept timeout/select only
+  stops waiting for the caller—it never discards an already accepted connection or
+  aborts an in-progress handshake. TCP per-connection handshake budget is 10 s; iroh
+  per-connection handshake + first-stream budget is 10 s. A daemon shares one iroh
+  endpoint/accept queue across listeners; only one listener should accept from it at a
+  time (the CLI reuses its pairing listener for inbound serving).
+- Pairing host wait loop: keeps listening until the invite expires (selecting on the
+  accept queue and the invite deadline). Broken handshakes, stray clients,
+  non-`invite_open` frames, and opens with a wrong secret or invalid pre-consume fields
+  are rejected on that connection and never abort the session (unauthenticated
+  wrong-secret opens are not audited). A closed listener/endpoint ends the wait with a
+  transport error.
+- After sending `invite_open`, the host waits up to 300 s for the invitee's signed
+  `pairing_confirm`; after the invitee's own human confirms, it waits up to 300 s for the
+  host's `pairing_confirm`; after the host replies, it waits up to 15 s for
+  `pairing_final`, and the invitee waits up to 15 s for `pairing_complete`.
+- Iroh descriptors are computed from the endpoint's live addresses (bounded to a valid
+  512-byte relay URL / 16 direct addresses) so a listener that started before its relay
+  connected advertises the relay once it is online.
+- Iroh replies are kept alive on drop for up to 5 s (`LINGER_TIMEOUT`) until the peer
+  closes; the peer that read the final reply calls an immediate `close()`. A QUIC
+  connection signals `accept_bi` only when the client writes its first frame; tensord
+  clients send their first `WireMessage` immediately after connecting.
 
 ## 4. Pairing protocol
 
 Roles: **host** (inviter, listener) and **invitee** (dialer).
 
-1. Host binds its listener first (or supplies an explicit reachable `--advertise`
-   host:port for wildcard binds), then creates the invite with the advertised address.
-2. Invitee dials `payload.listen_addr`, runs Noise_XX with the inviter's pinned X25519 key.
+1. Host binds its listener(s) first (TCP, iroh, or both; wildcard TCP binds need an
+   explicit reachable `--advertise` `host:port`), then creates the invite with the
+   reachable endpoint descriptors.
+2. Invitee validates the invite, validates its own `my_endpoints` (iroh ids must equal
+   its own `ed25519_pub`), and races connection attempts against every endpoint in
+   `payload.endpoints` (TCP: Noise with pinned X25519; iroh: QUIC to the pinned
+   `EndpointId`). The first established, key-pinned connection wins; losing dials are
+   aborted before any `invite_open` is sent. The legacy `join_invite` wrapper dials only
+   the invite's TCP endpoints.
 3. Invitee sends:
 
    ```json
-   {"type":"invite_open","secret_b64":"...","identity":{...},
-    "listen_addr":"127.0.0.1:7778","transcript_sig":"..."}
+   {"type":"invite_open","secret_b64":"...","identity":{...},"transcript_sig":"..."}
    ```
 
+   `identity.endpoints` carries the invitee's own reachable endpoints (no separate
+   `listen_addr` field; a v1 `listen_addr` field is rejected by strict deserialization).
    `transcript_sig` = Ed25519 over
-   `tensord/pair/open/v1\0 || hex(handshake_hash) || "\n" || sha256_hex(secret)`.
+   `tensord/pair/open/v2\0 || hex(channel_binding) || "\n" || sha256_hex(secret)`.
 
 4. Host checks, in order (on failure: `pairing_reject` with a generic reason, or `error`
    for framing; **the invite is not consumed** when a pre-consume check fails, the host
@@ -85,51 +161,54 @@ Roles: **host** (inviter, listener) and **invitee** (dialer).
    expires the wait ends with `InviteUnavailable`):
    - the invite is unexpired, the secret decodes to 32 bytes, and its SHA-256 hex equals
      the stored invite hash;
-   - `identity.validate()` passes (agent id matches keys, non-empty display name);
+   - `identity.validate()` and endpoint validation pass (non-empty endpoint set,
+     canonical `ed25519_pub`, iroh `endpoint_id == ed25519_pub`, reachable TCP/direct
+     addresses);
    - peer is not the host itself;
-   - `identity.x25519_pub == conn.remote_static()`;
-   - `listen_addr` is non-empty and equals `identity.listen_addr`;
-   - `transcript_sig` verifies with `identity.ed25519_pub`;
+   - channel authentication matches the claimed identity: TCP Noise
+     `remote_static == identity.x25519_pub`, or iroh `remote_id == identity.ed25519_pub`;
+   - `transcript_sig` verifies with `identity.ed25519_pub` over the channel binding;
    - **last**, atomically consume the invite (`UPDATE ... WHERE id = ? AND secret_hash = ?
      AND consumed_at_ms IS NULL AND expires_at_ms > now`). A failed consume returns the
      generic "invite unavailable" rejection. Once consumed, any later rejection burns it.
 
 5. Host replies `{"type":"invite_accepted","rel_id":"..."}`.
-6. Invitee derives `SAS = derive_sas(handshake_hash)` (6 digits + 2 words) and asks its
+6. Invitee derives `SAS = derive_sas(channel_binding)` (6 digits + 2 words) and asks its
    human. On reject it sends `pairing_reject` and returns `SasRejected`. On confirm it
    sends:
 
    ```json
-   {"type":"pairing_confirm","rel_id":"...","handshake_hash_b64":"...",
-    "signature":"<ed25519 over tensord/pair/confirm/v1\\0 || hex(handshake_hash) || \\n || rel_id>"}
+   {"type":"pairing_confirm","rel_id":"...","binding_b64":"...",
+    "signature":"<ed25519 over tensord/pair/confirm/v2\0 || hex(channel_binding) || \n || rel_id>"}
    ```
 
-7. Host verifies `rel_id`, that the claimed handshake hash equals the Noise handshake
-   hash, and the signature with the invitee's Ed25519 key. It then asks its own human. On
-   reject it sends `pairing_reject` (the invite remains consumed/burned). On confirm it
-   sends its own signed `pairing_confirm` and waits up to 15 s for `pairing_final`.
-8. Invitee verifies the host confirmation (same transcript, host Ed25519 key from the
-   signed invite), sends `{"type":"pairing_final","rel_id":"..."}`, and persists the
-   relationship.
-9. Host accepts `pairing_final` with the matching `rel_id`; the relationship is
-   persisted only then. If the invitee's human confirmation window expired before the
-   host's human confirmed, the invitee has already closed the connection, `pairing_final`
-   never arrives, and the host persists nothing (no one-sided active host). Both sides
-   re-sample `now_ms()` at persistence for relationship/audit timestamps.
-10. Both sides persist the relationship as `active` (generation 1, revision after
-   pending→accepted→connecting→active transitions, preset `restricted`, pinned peer
-   Ed25519/X25519 keys, peer listen address, `started_at_ms`). Persisting a new pairing
-   first revokes any previous non-revoked relationship with the same `peer_agent_id`
-   (audited as `relationship_superseded`), so each peer has at most one live link;
-   `tensord revoke --peer` revokes every live relationship with that peer. Each side then
-   appends `pairing_completed` to the audit log.
+7. Host verifies `rel_id`, that `binding_b64` equals the channel binding, and the
+   signature with the invitee's Ed25519 key. It then asks its own human. On reject it
+   sends `pairing_reject` (the invite remains consumed/burned). On confirm it sends its
+   own signed `pairing_confirm` and waits up to 15 s for `pairing_final`.
+8. Invitee verifies the host confirmation (same `rel_id`, same channel binding, host
+   Ed25519 key from the signed invite), sends `{"type":"pairing_final","rel_id":"..."}`,
+   and waits up to 15 s for `pairing_complete`.
+9. Host accepts `pairing_final` with the matching `rel_id`, re-samples `now_ms()`,
+   persists the relationship as `active`, appends `pairing_completed`, and only then
+   sends `{"type":"pairing_complete","rel_id":"..."}`. If the invitee's human
+   confirmation window expired before the host's human confirmed, the invitee has already
+   closed the connection, `pairing_final` never arrives, and the host persists nothing.
+   Both sides re-sample `now_ms()` at persistence.
+10. Invitee accepts `pairing_complete` with the matching `rel_id`, persists the
+    relationship, appends `pairing_completed`, and calls `close()`. The host's iroh linger
+    ends when it observes that close. Stored peer endpoints are `peer_endpoints` (a JSON
+    array of `EndpointDescriptor`; schema v3). Persisting a new pairing first revokes any
+    previous non-revoked relationship with the same `peer_agent_id` (audited as
+    `relationship_superseded`), so each peer has at most one live link;
+    `tensord revoke --peer` revokes every live relationship with that peer.
 
 Nothing is pinned or activated on either side unless both humans confirmed the SAS and
-both signed confirmations were verified. The invitee persists right after sending
-`pairing_final` (after verifying the host confirmation); the host persists only after
-receiving `pairing_final`. A crash or packet loss of the final acknowledgement can
-therefore leave the invitee paired while the host did not persist; re-pairing supersedes
-any stale invitation and remains the recovery path.
+both signed confirmations were verified. The host persists first and confirms with
+`pairing_complete`; the invitee reports success only after receiving it. A crash or
+packet loss between the two commits (or a failed `pairing_complete` send, audited as
+`pairing_complete_failed`) can still leave one side paired without the other; re-pairing
+supersedes any stale invitation and remains the recovery path.
 
 ## 5. Envelope
 
@@ -162,8 +241,10 @@ any stale invitation and remains the recovery path.
 - Inbound verification order (`verify_inbound_envelope`): relationship exists and `rel`
   matches; `conv == relationship id`; `to == local agent id`; `from == pinned peer agent
   id`; relationship state is `active`; `generation` matches the relationship; channel
-  `remote_static == pinned peer X25519`; basic envelope validation; Ed25519 signature
-  valid.
+  authentication matches the pinned peer: TCP Noise `remote_static == peer_x25519_pub`
+  or iroh `remote_id == peer_ed25519_pub`; basic envelope validation; Ed25519 signature
+  valid. Outbound delivery races all stored `peer_endpoints` (dead endpoints are skipped
+  as soon as one connects) and fails closed (leaving the approval pending) if none work.
 - Storage: `INSERT OR IGNORE` by message id. A duplicate is acknowledged with
   `duplicate: true` and not stored twice. Reply: `{"type":"ack","message_id":"...",
   "duplicate":false}`; verification failures reply `{"type":"error","message":"..."}`
@@ -215,7 +296,7 @@ any stale invitation and remains the recovery path.
 - `Approval`: `{ id, relationship_id, peer_agent_id, draft_hash, draft, trigger, status:
   pending|sending|approved|denied, reason, created_at_ms, resolved_at_ms }`. The store
   additionally keeps transient `claimed_at_ms` and `claim_id` columns for `sending`
-  approvals (schema v2; v1 databases migrate in place in one transaction).
+  approvals (schema v3; v1/v2 databases migrate in place in one transaction).
 - Resolution (human CLI only). Status flow: `pending → sending → approved|denied`,
   where `sending` is a transient claim:
   - missing → `ApprovalNotFound`; non-pending → `ApprovalAlreadyResolved`;
@@ -274,17 +355,20 @@ Append-only SQLite table `audit_log(seq, ts_ms, actor, event, detail_json, prev_
 hash)`. `hash = sha256(prev_hash || "\n" || ts_ms || "\n" || actor || "\n" || event ||
 "\n" || detail_json)`; `prev_hash` starts at 64 zeros. Appends use an immediate
 transaction. `verify_audit_chain()` recomputes the entire chain and reports the first
-mismatch. Events in M1: `identity_created`, `invite_created`, `pairing_completed`,
+mismatch. Events: `identity_created`, `invite_created`, `pairing_completed`,
 `pairing_rejected`, `rule_set`, `rule_deleted`, `draft_blocked`, `draft_held`,
 `draft_denied`, `draft_sent`, `draft_delivery_failed`, `approval_approved`,
 `approval_denied`, `message_received`, `message_duplicate`, `inbound_rejected`,
 `relationship_revoked`, `relationship_superseded`, `approval_delivery_failed`,
-`approval_claim_lost`, `approvals_recovered`.
+`approval_claim_lost`, `approvals_recovered`, `pairing_complete_failed`.
 
-## 9. Transport roadmap (M2)
+## 9. Transport roadmap
 
-M1 uses direct TCP with Noise_XX and a single `listen_addr` per invite. M2 adds an iroh
-QUIC backend (hole punching, blind relay, discovery) and multi-endpoint invite payloads
-while retaining the Noise/TCP path for LAN/local tests. Envelope signing, pairing
-transcripts, and the draft/approval logic remain unchanged; iroh's Ed25519 NodeId is the
-same Ed25519 key already present in `PublicIdentity`.
+M2 Task 1 delivers the iroh QUIC backend (hole punching, blind relay, optional n0
+discovery) and multi-endpoint invite payloads while retaining Noise/TCP for LAN/local
+tests and `--no-iroh`. The relay only forwards encrypted QUIC/TLS packets and sees
+metadata (addresses, timing, sizes) only; payloads are additionally Ed25519-signed
+envelopes. Invite payloads are protocol v2 (v1 invites are rejected); SQLite schema v3
+stores `peer_endpoints_json` (v1/v2 stores migrate in place, backfilling legacy
+`listen_addr` as a `tcp` descriptor). Remaining M2 tasks (broker wiring, ACP runtime,
+Direct mode, inbound heuristics, Postbox) are unchanged.

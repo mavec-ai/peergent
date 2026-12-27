@@ -1,6 +1,7 @@
 use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tensord_core::{EndpointDescriptor, validate_endpoint_set};
 
 use crate::{
     encoding::{b64url_decode, b64url_encode},
@@ -12,15 +13,17 @@ use crate::{
 pub const INVITE_PREFIX: &str = "tsd1";
 /// Full deep-link prefix.
 pub const INVITE_SCHEME_PREFIX: &str = "tensord://pair#";
-const INVITE_VERSION: u8 = 1;
+/// Current signed invite payload version.
+pub const INVITE_VERSION: u8 = 2;
 
 /// Signed invite payload. The bearer secret travels separately in the code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InvitePayload {
     pub v: u8,
     pub rel_id: String,
     pub inviter: PublicIdentity,
-    pub listen_addr: String,
+    pub endpoints: Vec<EndpointDescriptor>,
     pub expires_at_ms: u64,
     pub nonce: String,
     pub space_only: bool,
@@ -47,14 +50,18 @@ impl InvitePayload {
         if self.rel_id.trim().is_empty() {
             return Err(CryptoError::InvalidInvite("rel_id is empty".to_string()));
         }
-        if self.listen_addr.trim().is_empty() {
-            return Err(CryptoError::InvalidInvite(
-                "listen_addr is empty".to_string(),
-            ));
-        }
+        validate_endpoint_set(&self.endpoints)
+            .map_err(|e| CryptoError::InvalidInvite(format!("invalid invite endpoints: {e}")))?;
         self.inviter
             .validate()
             .map_err(|e| CryptoError::InvalidInvite(format!("invalid inviter identity: {e}")))?;
+        if self.inviter.endpoints != self.endpoints {
+            return Err(CryptoError::InvalidInvite(
+                "inviter endpoints do not match invite endpoints".to_string(),
+            ));
+        }
+        validate_endpoints_bind_identity(&self.endpoints, &self.inviter.ed25519_pub)
+            .map_err(CryptoError::InvalidInvite)?;
         let key = self.inviter.ed25519_pub_bytes()?;
         let bytes = self.signing_bytes()?;
         verify_signature(&key, &bytes, &self.sig)
@@ -86,7 +93,7 @@ pub fn invite_secret_hash_hex(secret: &[u8; 32]) -> String {
 pub fn create_invite(
     identity: &Identity,
     display_name: &str,
-    listen_addr: &str,
+    endpoints: &[EndpointDescriptor],
     rel_id: &str,
     ttl_ms: u64,
     now_ms: u64,
@@ -97,11 +104,8 @@ pub fn create_invite(
             "display_name is empty".to_string(),
         ));
     }
-    if listen_addr.trim().is_empty() {
-        return Err(CryptoError::InvalidInvite(
-            "listen_addr is empty".to_string(),
-        ));
-    }
+    validate_endpoint_set(endpoints)
+        .map_err(|e| CryptoError::InvalidInvite(format!("invalid invite endpoints: {e}")))?;
     if rel_id.trim().is_empty() {
         return Err(CryptoError::InvalidInvite("rel_id is empty".to_string()));
     }
@@ -114,12 +118,14 @@ pub fn create_invite(
 
     let mut nonce = [0u8; 16];
     OsRng.fill_bytes(&mut nonce);
-    let inviter = identity.public_identity(display_name, Some(listen_addr.to_string()));
+    let inviter = identity.public_identity(display_name, endpoints.to_vec());
+    validate_endpoints_bind_identity(endpoints, &inviter.ed25519_pub)
+        .map_err(CryptoError::InvalidInvite)?;
     let mut payload = InvitePayload {
         v: INVITE_VERSION,
         rel_id: rel_id.to_string(),
         inviter,
-        listen_addr: listen_addr.to_string(),
+        endpoints: endpoints.to_vec(),
         expires_at_ms,
         nonce: hex::encode(nonce),
         space_only,
@@ -132,6 +138,21 @@ pub fn create_invite(
     OsRng.fill_bytes(&mut secret);
     let secret_hash = invite_secret_hash_hex(&secret);
     Ok((encode_invite(&payload, &secret), secret_hash))
+}
+
+/// Every iroh descriptor must name the identity's own Ed25519 key.
+fn validate_endpoints_bind_identity(
+    endpoints: &[EndpointDescriptor],
+    ed25519_pub: &str,
+) -> Result<(), String> {
+    for endpoint in endpoints {
+        if let EndpointDescriptor::Iroh { endpoint_id, .. } = endpoint
+            && endpoint_id != ed25519_pub
+        {
+            return Err("iroh endpoint_id does not match the identity ed25519_pub".to_string());
+        }
+    }
+    Ok(())
 }
 
 /// Encode a payload and bearer secret as `tsd1.<payload>.<secret>`.
@@ -173,7 +194,18 @@ pub fn decode_invite(input: &str) -> Result<DecodedInvite, CryptoError> {
 
     let payload_bytes = b64url_decode(payload_part)
         .map_err(|e| CryptoError::InvalidInvite(format!("invalid payload encoding: {e}")))?;
-    let payload: InvitePayload = serde_json::from_slice(&payload_bytes)
+    // Check the version before typed deserialization so older payload shapes
+    // (v1 had `listen_addr` instead of `endpoints`) get a clear error.
+    let value: serde_json::Value = serde_json::from_slice(&payload_bytes)
+        .map_err(|e| CryptoError::InvalidInvite(format!("invalid payload JSON: {e}")))?;
+    let version = value.get("v").and_then(serde_json::Value::as_u64);
+    if version != Some(u64::from(INVITE_VERSION)) {
+        return Err(CryptoError::InvalidInvite(format!(
+            "unsupported invite version {}",
+            version.map_or_else(|| "missing".to_string(), |v| v.to_string())
+        )));
+    }
+    let payload: InvitePayload = serde_json::from_value(value)
         .map_err(|e| CryptoError::InvalidInvite(format!("invalid payload JSON: {e}")))?;
     payload.verify()?;
 

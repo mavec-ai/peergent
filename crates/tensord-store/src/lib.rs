@@ -16,12 +16,12 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tensord_core::{
-    Approval, ApprovalStatus, CoreError, MessageEnvelope, Relationship, RelationshipState, Rule,
-    TrustPreset,
+    Approval, ApprovalStatus, CoreError, EndpointDescriptor, MessageEnvelope, Relationship,
+    RelationshipState, Rule, TrustPreset, validate_endpoint_set,
 };
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Errors produced by tensord-store.
@@ -51,13 +51,25 @@ pub struct StoredIdentity {
     pub created_at_ms: u64,
 }
 
-/// A relationship plus the pinned public keys and dial address of the peer.
+/// A relationship plus the pinned public keys and reachable endpoints of the peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredRelationship {
     pub relationship: Relationship,
     pub peer_ed25519_pub: String,
     pub peer_x25519_pub: String,
-    pub peer_listen_addr: Option<String>,
+    pub peer_endpoints: Vec<EndpointDescriptor>,
+}
+
+impl StoredRelationship {
+    /// First TCP endpoint, if the peer advertised one (used for legacy display fields).
+    pub fn primary_tcp_addr(&self) -> Option<&str> {
+        self.peer_endpoints
+            .iter()
+            .find_map(|endpoint| match endpoint {
+                EndpointDescriptor::Tcp { addr } => Some(addr.as_str()),
+                EndpointDescriptor::Iroh { .. } => None,
+            })
+    }
 }
 
 /// A stored invite record. `secret_hash` is the SHA-256 hex of the bearer secret.
@@ -142,7 +154,7 @@ CREATE TABLE relationships (
     peer_display_name TEXT NOT NULL,
     peer_ed25519_pub TEXT NOT NULL,
     peer_x25519_pub TEXT NOT NULL,
-    peer_listen_addr TEXT,
+    peer_endpoints_json TEXT NOT NULL DEFAULT '[]',
     preset TEXT NOT NULL,
     state TEXT NOT NULL,
     space_only INTEGER NOT NULL,
@@ -315,6 +327,12 @@ impl Store {
                          ON relationships(peer_agent_id)
                          WHERE state NOT IN ('revoked', 'expired');",
                 )?;
+                Self::migrate_v2_to_v3(&tx)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.commit()?;
+            }
+            2 => {
+                Self::migrate_v2_to_v3(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -326,6 +344,45 @@ impl Store {
                     "unsupported schema version {other}"
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// v2 -> v3: store multi-transport peer endpoints, backfilling existing
+    /// `peer_listen_addr` values as a single TCP endpoint descriptor.
+    fn migrate_v2_to_v3(tx: &Connection) -> Result<(), StoreError> {
+        tx.execute_batch(
+            "ALTER TABLE relationships ADD COLUMN peer_endpoints_json TEXT NOT NULL DEFAULT '[]';",
+        )?;
+        let legacy: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, peer_listen_addr FROM relationships
+                 WHERE peer_listen_addr IS NOT NULL AND trim(peer_listen_addr) <> ''",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        for (id, addr) in legacy {
+            // Legacy listen_addr values were never fully validated; only
+            // backfill descriptors that pass v3 validation, otherwise leave
+            // an empty list so the row remains readable (and re-pairing works).
+            let candidate = vec![EndpointDescriptor::tcp(addr.trim().to_string())];
+            let endpoints = if validate_endpoint_set(&candidate).is_ok() {
+                candidate
+            } else {
+                Vec::new()
+            };
+            let json = serde_json::to_string(&endpoints)?;
+            tx.execute(
+                "UPDATE relationships SET peer_endpoints_json = ?1 WHERE id = ?2",
+                params![json, id],
+            )?;
         }
         Ok(())
     }
@@ -401,7 +458,7 @@ impl Store {
         conn.execute(
             "INSERT INTO relationships (
                 id, peer_agent_id, peer_display_name, peer_ed25519_pub, peer_x25519_pub,
-                peer_listen_addr, preset, state, space_only, generation, revision,
+                peer_endpoints_json, preset, state, space_only, generation, revision,
                 started_at_ms, created_at_ms, updated_at_ms
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET
@@ -409,7 +466,7 @@ impl Store {
                 peer_display_name = excluded.peer_display_name,
                 peer_ed25519_pub = excluded.peer_ed25519_pub,
                 peer_x25519_pub = excluded.peer_x25519_pub,
-                peer_listen_addr = excluded.peer_listen_addr,
+                peer_endpoints_json = excluded.peer_endpoints_json,
                 preset = excluded.preset,
                 state = excluded.state,
                 space_only = excluded.space_only,
@@ -424,7 +481,7 @@ impl Store {
                 rel.peer_display_name,
                 stored.peer_ed25519_pub,
                 stored.peer_x25519_pub,
-                stored.peer_listen_addr,
+                serde_json::to_string(&stored.peer_endpoints)?,
                 rel.preset.as_str(),
                 rel.state.as_str(),
                 i64::from(rel.space_only),
@@ -530,7 +587,7 @@ impl Store {
             peer_display_name: row.get(2)?,
             peer_ed25519_pub: row.get(3)?,
             peer_x25519_pub: row.get(4)?,
-            peer_listen_addr: row.get(5)?,
+            peer_endpoints_json: row.get(5)?,
             preset: row.get(6)?,
             state: row.get(7)?,
             space_only: row.get::<_, i64>(8)?,
@@ -542,7 +599,7 @@ impl Store {
         })
     }
 
-    const RELATIONSHIP_COLUMNS: &'static str = "id, peer_agent_id, peer_display_name, peer_ed25519_pub, peer_x25519_pub, peer_listen_addr, preset, state, space_only, generation, revision, started_at_ms, created_at_ms, updated_at_ms";
+    const RELATIONSHIP_COLUMNS: &'static str = "id, peer_agent_id, peer_display_name, peer_ed25519_pub, peer_x25519_pub, peer_endpoints_json, preset, state, space_only, generation, revision, started_at_ms, created_at_ms, updated_at_ms";
 
     /// Get a relationship by its id.
     pub fn get_relationship(&self, id: &str) -> Result<Option<StoredRelationship>, StoreError> {
@@ -1279,7 +1336,7 @@ struct RelationshipRow {
     peer_display_name: String,
     peer_ed25519_pub: String,
     peer_x25519_pub: String,
-    peer_listen_addr: Option<String>,
+    peer_endpoints_json: String,
     preset: String,
     state: String,
     space_only: i64,
@@ -1294,6 +1351,15 @@ impl RelationshipRow {
     fn into_stored(self) -> Result<StoredRelationship, StoreError> {
         let preset = TrustPreset::from_str(&self.preset)?;
         let state = RelationshipState::from_str(&self.state)?;
+        let peer_endpoints: Vec<EndpointDescriptor> =
+            serde_json::from_str(&self.peer_endpoints_json).map_err(|e| {
+                StoreError::Corrupt(format!("stored peer endpoints are invalid JSON: {e}"))
+            })?;
+        if !peer_endpoints.is_empty() {
+            validate_endpoint_set(&peer_endpoints).map_err(|e| {
+                StoreError::Corrupt(format!("stored peer endpoints are invalid: {e}"))
+            })?;
+        }
         Ok(StoredRelationship {
             relationship: Relationship {
                 id: self.id,
@@ -1310,7 +1376,7 @@ impl RelationshipRow {
             },
             peer_ed25519_pub: self.peer_ed25519_pub,
             peer_x25519_pub: self.peer_x25519_pub,
-            peer_listen_addr: self.peer_listen_addr,
+            peer_endpoints,
         })
     }
 }

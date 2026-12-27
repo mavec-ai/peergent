@@ -1,8 +1,9 @@
-# tensord Threat Model (M1)
+# tensord Threat Model (M1 + M2 Task 1)
 
-This document describes what `tensord` v0.1.0-alpha.1 defends against, how, and what it
-does **not** defend against. It is meant to be read alongside
-[docs/PROTOCOL.md](PROTOCOL.md) and [SECURITY.md](../SECURITY.md).
+This document describes what `tensord` (v0.1.0-alpha.1 plus the Unreleased M2 Task 1
+iroh transport backend) defends against, how, and what it does **not** defend against.
+It is meant to be read alongside [docs/PROTOCOL.md](PROTOCOL.md) and
+[SECURITY.md](../SECURITY.md).
 
 ## Assets
 
@@ -11,7 +12,7 @@ does **not** defend against. It is meant to be read alongside
   the audit log (local SQLite database).
 - The user's attention and consent (approval decisions must reflect real user intent).
 
-## Adversaries and mitigations (M1)
+## Adversaries and mitigations
 
 ### Malicious or compromised peer agent/person
 
@@ -24,7 +25,9 @@ false approvals.
   static key must match the claimed identity during pairing.
 - Envelopes must match the stored relationship id, `conv`, generation, recipient, sender;
   must be unexpired and validly Ed25519-signed by the pinned peer key; duplicates by
-  message id are dropped.
+  message id are dropped. Endpoint descriptors are strictly validated (only TCP and iroh,
+  at most one each, normalized reachable addresses, 43-char iroh endpoint id equal to the
+  identity's `ed25519_pub`).
 - Revoked relationships reject inbound envelopes and outbound drafts/resolutions.
   Re-pairing with the same peer revokes the previous live link (`relationship_superseded`)
   and `revoke --peer` revokes every live link, so an old `rel_id` cannot stay accepted.
@@ -39,38 +42,65 @@ false approvals.
 misjudging reviewer can still leak data. This is why rules should be narrow, redactions
 are held, and the audit log + transcript allow review after the fact.
 
-### Network attacker / hostile network path
+### Network attacker / hostile network path / relay observer
 
 **Can attempt:** eavesdrop, tamper, replay, MITM, traffic analysis, connect to the
-listener and stall or flood.
+listener and stall or flood, or observe traffic at a relay server.
 
 **Mitigations:**
 - Noise_XX (`Noise_XX_25519_ChaChaPoly_BLAKE2s`) gives confidentiality, integrity,
-  mutual authentication, and forward secrecy per connection.
-- Initiator checks the responder's pinned static key before sending handshake message 3;
-  no application data is sent to an unverified responder.
+  mutual authentication, and forward secrecy on TCP. The iroh QUIC backend uses TLS 1.3
+  (iroh 1.7 with `tls-ring-ml-kem`; hybrid key exchange where negotiated) with the
+  identity's Ed25519 key as the QUIC endpoint identity (`EndpointId`). The dialer
+  connects to the `EndpointId` named in the signed invite and both sides verify the
+  TLS-authenticated `remote_id == expected ed25519_pub`; mismatches abort before any
+  application frame is trusted or answered (the accepting side must read the first
+  untrusted frame to learn the claimed identity, then verifies it against the channel).
+- Initiator checks the responder's pinned X25519 static key before sending Noise
+  handshake message 3; no application data is sent to an unverified responder.
+- Pairing SAS and transcript signatures bind a per-connection channel binding: the Noise
+  handshake hash on TCP, or `sha256(domain || TLS exporter)` (`export_keying_material`)
+  on iroh. A MITM or replayed session yields a different SAS/signature.
 - Envelope Ed25519 signatures provide end-to-end authenticity independent of the channel.
-- Frame limit 65,519 bytes; message I/O uses 15 s timeouts; pairing dial+handshake uses
-  a 120 s budget. The pairing host ignores stray/broken connections and wrong-secret
-  opens until the invite expires (each connection gets up to 10 s accept+handshake and
-  10 s first-frame; unauthenticated opens are not audited) and waits up to 300 s for the
-  human-confirmed SAS exchange on each side. The host activates only after a final
-  `pairing_final` acknowledgement from the invitee, so an invitee that timed out can
-  never leave the host active alone.
+- Frame limit 65,519 bytes on both transports; message I/O uses 15 s timeouts; pairing
+  dial+handshake uses a 120 s budget. The pairing host ignores stray/broken connections,
+  wrong-secret opens and channel/identity mismatches until the invite expires (TCP
+  handshake budget 10 s, iroh handshake+stream budget 10 s, up to 16 concurrent handshakes
+  and 16 queued connections per transport, served from bounded queues so concurrent
+  legitimate connections are not dropped; unauthenticated opens are not audited). It waits up to 300 s for each
+  human-confirmed SAS exchange. The host persists only after `pairing_final` and then
+  sends `pairing_complete`; the invitee persists only after receiving `pairing_complete`,
+  so an expired invitee can never leave a one-sided active host.
 - Invite secret is single-use, expires, is verified before consumption (a malformed open
   does not burn it), and only its hash is stored. Wildcard bind addresses are rejected
   unless an explicit reachable `--advertise host:port` is provided, and advertised
-  addresses must be syntactically valid non-zero-port `host:port` (IPv4-mapped IPv6
-  wildcards rejected). Explicit loopback addresses are still allowed for local testing;
-  a malicious invitee could therefore advertise loopback, but Noise key pinning means
-  the host's dial can only complete a handshake with the genuine pinned peer, not with
-  an arbitrary local service.
+  addresses must be valid non-zero-port forms (IPv4-mapped IPv6 wildcards rejected).
+  Descriptor validation caps lengths and rejects unspecified/wildcard iroh direct
+  addresses. Explicit loopback addresses remain allowed for local testing; a malicious
+  invitee could advertise loopback, but transport key pinning means the host's dial can
+  only complete a handshake with the genuine pinned peer, not an arbitrary local service.
+- Relay observer: iroh relays forward QUIC/TLS packets and WebSocket/HTTP control frames;
+  they cannot decrypt stream payloads. Envelopes are additionally Ed25519-signed. A
+  recording TCP proxy in front of a local relay is used in tests to assert plaintext
+  markers never appear on the relay path.
+- Discovery: the default CLI `N0` preset contacts n0 relays and publishes/resolves the
+  endpoint id + relay/direct addresses via n0 DNS/PKARR (metadata, not message content).
+  `--no-iroh` disables iroh (and all such traffic); custom relay mode performs no
+  discovery. Local/test relays use explicitly supplied DER roots
+  (`CaTlsConfig::custom_roots`); there is no insecure-skip-verify switch in production
+  code.
 
 **Residual:** traffic metadata (IP addresses, timing, sizes) is visible to network
-observers. A reachable listener can be port-scanned; it requires a valid invite for the
-invite-open flow and pinned keys for message delivery (unknown callers fail before any
-envelope is accepted). DoS protection beyond timeouts/limits is out of scope for M1.
-No relay exists yet; the iroh relay (M2) will see only ciphertext and metadata.
+observers and relay operators, including the fact that two endpoint ids connect through
+a given relay. A reachable listener can be port-scanned; it requires a valid invite for
+the pair-open flow and pinned keys for message delivery (unknown callers fail before any
+envelope is accepted). A single unauthenticated connection may occupy one accept slot
+until the 10 s handshake budget or the 15 s first-frame read timeout; DoS beyond
+these bounds is out of scope for M1/M2 Task 1. Hole punching and relay fallback depend on
+UDP/QUIC reachability and relay availability; if iroh is unavailable the peer may fall
+back to TCP descriptors, and `--no-iroh` is strictly TCP-only. A lost `pairing_complete`
+ack or a crash between the host and invitee commits can leave one side paired without
+the other; re-pairing supersedes the stale link.
 
 ### Local attacker with filesystem access (not root)
 
@@ -170,19 +200,25 @@ checks integrity.
 
 **Residual:** humans can approve bad drafts. M1 has no rate/batch UI or UI warnings.
 
-## Out of scope for M1 (explicit non-promises)
+## Out of scope / explicit non-promises (M1 + M2 Task 1)
 
 - **Prompt injection is not solved.** Defence in depth reduces impact; the reviewer can
   be wrong.
-- **No NAT traversal, relay, hole punching, or discovery** (iroh is M2). Pairing requires
-  a reachable listen address (LAN, Tailscale, port-forward, or public host).
-- **No hybrid post-quantum handshake yet** (planned after design/audit; M4).
+- **iroh transport is M2 Task 1 only.** Hole punching, blind relay fallback, optional n0
+  discovery, and multi-endpoint invites exist, but broker wiring, ACP runtime, Direct
+  mode, inbound prompt-injection heuristics, Postbox, and stored-connection pooling are
+  not implemented yet. Without a reachable iroh relay/direct path, a peer still needs a
+  reachable TCP listen address (LAN, Tailscale, port-forward, or public host).
+- **No full post-quantum handshake yet.** Noise/TCP is classical X25519; iroh uses TLS
+  1.3 via `tls-ring-ml-kem` (hybrid key exchange where negotiated), but identity
+  signatures remain Ed25519. A hybrid PQ Noise handshake is planned for M4.
 - **No sandboxed agent runtime/ACP yet**; the broker module is standalone and tested with
   mocks. It has no shell/tools beyond the calendar free/busy trait.
 - **No classifier model** for inbound prompt injection yet; heuristics/M2.
 - **No group messaging, Spaces, connectors to real calendars/email, payments, A2A, Poppy,
-  web UI, native harness plugins/hooks, or telemetry.** No data leaves the machine except
-  reviewer HTTP calls and explicit peer connections.
-- **Metadata** (who connects to whom, when, sizes) is visible to observers and is not
-  hidden.
+  web UI, native harness plugins/hooks, or telemetry.** Network data leaves the machine
+  only via reviewer HTTP calls, explicit peer transports (TCP/iroh), and the iroh
+  relays/discovery chosen by the configured mode.
+- **Metadata** (who connects to whom, when, sizes, relay/endpoint ids) is visible to
+  observers and relay operators and is not hidden.
 - **No secure enclave / confidential VM**; local OS compromise is outside the model.

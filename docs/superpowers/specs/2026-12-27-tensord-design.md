@@ -49,7 +49,7 @@ personal agents collaborate on behalf of people who trust each other — for wor
 
 ### Non-goals for M1
 
-- No iroh/NAT traversal/relay yet (see §7; M2 first task).
+- No iroh/NAT traversal/relay in M1 (delivered in M2 Task 1; see `2026-12-27-tensord-m2-iroh-design.md`).
 - No group chat primitive (groups later via orchestrated 1:1 threads + Shared Spaces).
 - No hosted control plane, cloud VMs, mobile app, web UI, plugins/hooks, Spaces, email
   connector, payments, A2A bridge, Poppy client, ACP runtime, or classifier model.
@@ -100,10 +100,10 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
  │ Daemon: identity · keystore · SQLite store · policy/verdict validation · approvals │
  │         inbound envelope verification · audit hash chain · pairing state machine   │
  └───────────────┬───────────────────────────────────────────┬────────────────────────┘
-                 │ tensord-llm (reviewer client, broker module)│ tensord-transport (Noise_XX/TCP)
+                 │ tensord-llm (reviewer client, broker module)│ tensord-transport (Noise_XX/TCP + iroh QUIC)
                  ▼                                            ▼
         OpenAI-compatible endpoint                 Peer daemon (same stack)
-        (optional reviewer; absent => Strict)      direct TCP; iroh planned for M2
+        (optional reviewer; absent => Strict)      direct TCP or iroh QUIC (relay/NAT traversal)
 ```
 
 ### Crates
@@ -117,7 +117,8 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
   td_ + base32(sha256(ed25519_pub || x25519_pub))[..26]`), encrypted keystore (Argon2id
   19 MiB t=2 p=1 + XChaCha20-Poly1305, header bound as AAD, parameter caps), signed
   single-use invites (`tsd1.<payload>.<secret>`), SAS derivation (6 digits + 2 words).
-- **tensord-store** — SQLite (WAL, foreign keys, 5 s busy timeout; schema v2): identity,
+- **tensord-store** — SQLite (WAL, foreign keys, 5 s busy timeout; schema v3 since M2 Task 1
+  adds `peer_endpoints_json` with transactional v1/v2 migration): identity,
   relationships with pinned peer keys and a partial unique index enforcing at most one
   live link per peer, invites (atomic conditional consume), messages (dedupe by id),
   rules, approvals (single-resolution transaction; `claimed_at_ms` lease timestamp and
@@ -126,7 +127,11 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
   databases migrate in place in one immediate transaction: adds `claimed_at_ms` and
   `claim_id`, revokes older duplicate live relationships, and creates the unique index.
   Relationship supersede/revoke use single store transactions.
-- **tensord-transport** — `Noise_XX_25519_ChaChaPoly_BLAKE2s` over TCP. Initiator verifies
+- **tensord-transport** — unified `Connection`/`TransportListener` over two backends:
+  `Noise_XX_25519_ChaChaPoly_BLAKE2s` over TCP (below) and the iroh 1.7 QUIC backend
+  (relay fallback, hole punching, optional n0 discovery, TLS-exporter channel binding,
+  Ed25519 `EndpointId == ed25519_pub`; detailed in `2026-12-27-tensord-m2-iroh-design.md`).
+  TCP: initiator verifies
   the responder static key **before** sending handshake message 3. Application frames:
   4-byte BE plaintext length + Noise ciphertext; plaintext cap **65,519 bytes**. Handshake
   and accept timeouts. Pinned key mismatch aborts.
@@ -143,7 +148,8 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
 
 ### Key invariants (M1)
 
-1. No relay holds plaintext or keys (M1 has no relay at all; M2 iroh relay is blind).
+1. No relay holds plaintext or keys (M1 had no relay; the M2 Task 1 iroh relay is blind:
+   it forwards QUIC/TLS ciphertext and metadata only).
 2. State, keys, and audit live locally; the daemon is the policy enforcement point.
 3. Capability is fixed to `chat.send` and data classes are derived by the daemon
    (`message`, plus `file` if a file part exists, plus `link` if any URL is present);
@@ -191,53 +197,72 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
 11. Advertised listen addresses must be reachable by peers: wildcard binds (`0.0.0.0`,
     `[::]`) are rejected unless an explicit advertised `host:port` is supplied.
 
-## 4. Protocol (v1, as-built M1)
+## 4. Protocol (v2 after M2 Task 1; M1 v1 below is superseded where noted)
+
+> As-built protocol details are in `docs/PROTOCOL.md`. M2 Task 1 upgrades the invite to
+> v2 (`endpoints` descriptors replacing `listen_addr`, iroh endpoint id bound to
+> `ed25519_pub`), makes `invite_open` transport-agnostic (endpoints in `identity`,
+> channel authentication per transport), replaces `handshake_hash_b64` with
+> `binding_b64` (channel binding: Noise handshake hash or iroh TLS exporter), bumps
+> transcript domains to `/v2`, and adds `pairing_complete` so the invitee persists only
+> after the host persisted. v1 invites are rejected. The M1 signature, envelope, draft,
+> verdict, approval, rule, audit and revocation invariants below remain binding.
 
 ### Pairing
 
 Invite code: `tsd1.<base64url(payload_json)>.<base64url(32-byte secret)>`, optionally
-prefixed `tensord://pair#`. Payload fields: `v, rel_id, inviter, listen_addr,
+prefixed `tensord://pair#`. Payload fields (v2): `v, rel_id, inviter, endpoints,
 expires_at_ms, nonce, space_only, sig`. `sig` is Ed25519 over the payload without `sig`.
 Host stores only `sha256(secret)` (and expiry); expiration is enforced by the host and
-joiner. The invite advertises the host's single TCP endpoint in M1; wildcard binds
-require an explicit advertised reachable `host:port` (`--advertise`).
+joiner. The invite advertises the host's reachable endpoint descriptors (TCP and/or
+iroh; wildcard TCP binds require an explicit advertised reachable `host:port`).
 
-Handshake messages (inside Noise_XX, each JSON `WireMessage` with a `type` tag):
+Handshake messages (inside the transport channel — Noise_XX on TCP or iroh QUIC; each
+is a JSON `WireMessage` with a `type` tag and strict unknown-field rejection):
 
-1. `invite_open { secret_b64, identity, listen_addr, transcript_sig }` — invitee signs
-   `tensord/pair/open/v1\0 || hex(handshake_hash) || "\n" || sha256_hex(secret)`.
+1. Invitee validates its own `my_endpoints` and races connection attempts against every
+   endpoint in `payload.endpoints` (TCP pinned X25519 / iroh pinned `EndpointId`); the
+   first established, key-pinned connection wins and losing dials are aborted before any
+   frame is sent. It sends
+   `invite_open { secret_b64, identity, transcript_sig }`, where `identity.endpoints` is
+   the invitee's own endpoint list, signing
+   `tensord/pair/open/v2\0 || hex(channel_binding) || "\n" || sha256_hex(secret)`.
+   `channel_binding` is the Noise handshake hash (TCP) or
+   `sha256("tensord/iroh/channel-binding/v1\0" || TLS-exporter-32)` (iroh).
 2. Host verifies (before consuming, so malformed/forged opens do not burn the invite):
-   secret hash matches stored invite; not expired; identity validates (`agent_id` matches
-   keys); not self-pairing; `identity.x25519_pub == noise remote_static`; `listen_addr`
-   matches identity and is non-empty; transcript signature valid. **Then** the invite is
+   invite unexpired; secret decodes to 32 bytes and its SHA-256 hex matches; valid
+   non-empty endpoint set (canonical `ed25519_pub`, iroh `endpoint_id == ed25519_pub`);
+   `identity.validate()` passes; not self-pairing; channel authentication matches the
+   identity (TCP Noise `remote_static == x25519_pub`, iroh `remote_id == ed25519_pub`);
+   transcript signature valid with `identity.ed25519_pub`. **Then** the invite is
    atomically consumed (`UPDATE ... WHERE consumed_at_ms IS NULL AND expires_at_ms > now`).
-   On failure host sends `pairing_reject` (generic "invite unavailable or expired" for
-   secret/expiry/consumption) and, for pre-consume failures, keeps waiting for another
+   On pre-consume failure the host sends `pairing_reject` and keeps waiting for another
    invitee (unauthenticated wrong-secret opens are not audited; waiting ends at invite
-   expiry). Before a valid `invite_open` arrives, the host ignores stray/stalled
-   connections and non-`invite_open` frames instead of aborting the session; each incoming
-   connection gets up to 10 s accept+handshake plus 10 s for the first wire frame.
+   expiry). Stray/stalled connections are ignored; TCP per-connection handshake budget is
+   10 s, iroh handshake+stream budget 10 s, and the first wire frame gets up to 10 s.
 3. Host sends `invite_accepted { rel_id }` (invalid attempts do not reveal existence).
-4. Invitee derives SAS from the Noise handshake hash; calls its human confirmation
-   callback. Reject → `pairing_reject`. Confirm → signs `tensord/pair/confirm/v1\0 ||
-   hex(handshake_hash) || "\n" || rel_id` and sends `pairing_confirm { rel_id,
-   handshake_hash_b64, signature }`.
-5. Host verifies the invitee confirmation signature, then calls its own human SAS
-   confirmation callback. Reject → `pairing_reject` (invite stays consumed/burned).
-   Confirm → host sends its own signed `pairing_confirm` and waits up to 15 s for
-   `pairing_final`.
-6. Invitee verifies the host confirmation signature, sends
-   `pairing_final { rel_id }`, and persists the relationship. Host persists only after
-   receiving `pairing_final` with the matching `rel_id`. Both sides re-sample
-   `now_ms()` at persistence, persist as `active` (generation 1, preset `restricted`,
-   pinned Ed25519 + X25519 keys and listen address), and audit `pairing_completed`.
+4. Invitee derives `SAS = derive_sas(channel_binding)`; calls its human confirmation
+   callback. Reject → `pairing_reject`. Confirm → signs `tensord/pair/confirm/v2\0 ||
+   hex(channel_binding) || "\n" || rel_id` and sends `pairing_confirm { rel_id,
+   binding_b64, signature }`.
+5. Host verifies the invitee confirmation (binding equality + signature), then calls its
+   own human SAS confirmation callback. Reject → `pairing_reject` (invite stays
+   consumed/burned). Confirm → host sends its own signed `pairing_confirm` and waits up
+   to 15 s for `pairing_final`.
+6. Invitee verifies the host confirmation, sends `pairing_final { rel_id }`, and waits up
+   to 15 s for `pairing_complete`. Host persists the relationship only after receiving
+   `pairing_final`, re-sampling `now_ms()`, then sends `pairing_complete { rel_id }`
+   (auditing `pairing_complete_failed` if that send fails). Invitee persists only after
+   receiving `pairing_complete`, re-sampling `now_ms()`, and closes the connection. Both
+   sides persist as `active` (generation 1, preset `restricted`, pinned Ed25519 + X25519
+   keys, `peer_endpoints`, `started_at_ms`) and audit `pairing_completed`.
 
 Asymmetric rejection therefore leaves nothing paired on either side. Failure/abort after
 invite consumption burns the invite (single-use by design). Waits for the peer's signed
-`pairing_confirm` after a human is involved allow 300 s each way (SAS comparison can take
-minutes); the pairing host keeps each accepted-connection pre-consume read at 10 s. A
-lost `pairing_final` ack can leave the invitee paired while the host did not persist;
-re-pairing supersedes the stale link and is the recovery path.
+`pairing_confirm` after a human is involved allow 300 s each way. The invitee reports
+success only after the host persisted (`pairing_complete`); a crash or lost ack between
+the host and invitee commits can still leave one side paired without the other, and
+re-pairing supersedes the stale link as the recovery path.
 
 Persisting the active relationship revokes any earlier non-revoked relationship with the
 same `peer_agent_id` on that side (`relationship_superseded`); `revoke` by peer id
@@ -394,7 +419,8 @@ criteria are met and committed. See `docs/ROADMAP.md` for the detailed checklist
 - **M1 — Core + safety foundation (delivered):** workspace, core, crypto, store,
   Noise/TCP transport, reviewer/broker modules, daemon pairing + mediated pipeline +
   approvals + inbound verification, MCP server, CLI, tests, docs, Apache-2.0.
-- **M2 — Reachability + mediated runtime:** (1) **iroh transport backend** with
+- **M2 — Reachability + mediated runtime (in progress):** (1) **iroh transport backend —
+  delivered** (see `2026-12-27-tensord-m2-iroh-design.md`) with
   multi-endpoint invites while keeping Noise/TCP for local/LAN/tests; (2) wire broker
   agent into daemon (inbound → broker draft → pipeline) and a consent-aware free/busy
   connector interface; (3) ACP runtime adapter behind optional config; (4) `Direct`

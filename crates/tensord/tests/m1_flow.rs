@@ -6,8 +6,8 @@ use std::{
 
 use tempfile::TempDir;
 use tensord::{
-    Daemon, DaemonError, PairingHost, ResolveOutcome, StoredRelationship, SubmitOutcome,
-    verify_inbound_envelope,
+    AuthenticatedPeer, Daemon, DaemonError, EndpointDescriptor, PairingHost, ResolveOutcome,
+    StoredRelationship, SubmitOutcome, TransportListener, verify_inbound_envelope,
 };
 use tensord_core::{
     ApprovalStatus, Capability, MessageEnvelope, MessageKind, Part, Relationship,
@@ -15,7 +15,6 @@ use tensord_core::{
 };
 use tensord_crypto::{Identity, b64url_encode};
 use tensord_llm::{ChatModel, ChatRequest, LlmError};
-use tensord_transport::SecureListener;
 
 const PASS: &str = "correct horse battery staple";
 
@@ -66,7 +65,7 @@ async fn pair(
     a: &Daemon,
     b: &Daemon,
     display_a: &str,
-) -> (PairingHost, SecureListener, TensordPair) {
+) -> (PairingHost, TransportListener, TensordPair) {
     let host = PairingHost::start(
         a,
         "127.0.0.1:0",
@@ -79,7 +78,7 @@ async fn pair(
     .unwrap();
     let code = host.invite_code().to_string();
     let b_listener = b.secure_listener("127.0.0.1:0").await.unwrap();
-    let b_addr = b_listener.local_addr().unwrap().to_string();
+    let b_addr = b_listener.tcp_local_addr().unwrap().to_string();
     let (host_result, join_result) = tokio::join!(
         host.wait_for_peer(|_| true),
         b.join_invite(&code, &b_addr, |_| true)
@@ -194,7 +193,7 @@ async fn sas_rejected_by_invitee_leaves_nothing_paired() {
     .unwrap();
     let code = host.invite_code().to_string();
     let b_listener = b.secure_listener("127.0.0.1:0").await.unwrap();
-    let b_addr = b_listener.local_addr().unwrap().to_string();
+    let b_addr = b_listener.tcp_local_addr().unwrap().to_string();
 
     let (host_result, join_result) = tokio::join!(
         host.wait_for_peer(|_| true),
@@ -222,7 +221,7 @@ async fn sas_rejected_by_host_leaves_nothing_paired() {
     .unwrap();
     let code = host.invite_code().to_string();
     let b_listener = b.secure_listener("127.0.0.1:0").await.unwrap();
-    let b_addr = b_listener.local_addr().unwrap().to_string();
+    let b_addr = b_listener.tcp_local_addr().unwrap().to_string();
 
     let (host_result, join_result) = tokio::join!(
         host.wait_for_peer(|_| false),
@@ -242,7 +241,7 @@ async fn invite_is_single_use() {
     let (host, _b_listener, _pair) = pair(&a, &b, "Alice").await;
     let code = host.invite_code().to_string();
     let c_listener = c.secure_listener("127.0.0.1:0").await.unwrap();
-    let c_addr = c_listener.local_addr().unwrap().to_string();
+    let c_addr = c_listener.tcp_local_addr().unwrap().to_string();
 
     let (host_result, join_result) = tokio::join!(
         host.wait_for_peer(|_| true),
@@ -466,7 +465,7 @@ fn active_relationship_for_test(peer: &Identity, now_ms: u64) -> StoredRelations
         relationship: rel,
         peer_ed25519_pub: b64url_encode(peer.ed25519_public()),
         peer_x25519_pub: b64url_encode(peer.x25519_public()),
-        peer_listen_addr: Some("127.0.0.1:1".to_string()),
+        peer_endpoints: vec![EndpointDescriptor::tcp("127.0.0.1:1")],
     }
 }
 
@@ -505,11 +504,43 @@ fn inbound_verification_rejects_bad_signers_generations_and_revoked_peers() {
         2_000,
     );
 
-    verify_inbound_envelope(bob.agent_id(), &stored, &alice.x25519_public(), &env, 2_100).unwrap();
+    verify_inbound_envelope(
+        bob.agent_id(),
+        &stored,
+        AuthenticatedPeer::NoiseX25519(alice.x25519_public()),
+        &env,
+        2_100,
+    )
+    .unwrap();
+
+    // A matching iroh Ed25519 channel identity also verifies.
+    verify_inbound_envelope(
+        bob.agent_id(),
+        &stored,
+        AuthenticatedPeer::IrohEd25519(alice.ed25519_public()),
+        &env,
+        2_100,
+    )
+    .unwrap();
+    let err = verify_inbound_envelope(
+        bob.agent_id(),
+        &stored,
+        AuthenticatedPeer::IrohEd25519(bob.ed25519_public()),
+        &env,
+        2_100,
+    )
+    .unwrap_err();
+    assert!(matches!(err, DaemonError::Protocol(_)));
 
     // Wrong static key on the channel.
-    let err = verify_inbound_envelope(bob.agent_id(), &stored, &bob.x25519_public(), &env, 2_100)
-        .unwrap_err();
+    let err = verify_inbound_envelope(
+        bob.agent_id(),
+        &stored,
+        AuthenticatedPeer::NoiseX25519(bob.x25519_public()),
+        &env,
+        2_100,
+    )
+    .unwrap_err();
     assert!(matches!(err, DaemonError::Protocol(_)));
 
     // Wrong conversation id.
@@ -521,7 +552,7 @@ fn inbound_verification_rejects_bad_signers_generations_and_revoked_peers() {
         verify_inbound_envelope(
             bob.agent_id(),
             &stored,
-            &alice.x25519_public(),
+            AuthenticatedPeer::NoiseX25519(alice.x25519_public()),
             &wrong_conv,
             2_100
         ),
@@ -537,7 +568,7 @@ fn inbound_verification_rejects_bad_signers_generations_and_revoked_peers() {
         verify_inbound_envelope(
             bob.agent_id(),
             &stored,
-            &alice.x25519_public(),
+            AuthenticatedPeer::NoiseX25519(alice.x25519_public()),
             &wrong_to,
             2_100
         )
@@ -553,7 +584,7 @@ fn inbound_verification_rejects_bad_signers_generations_and_revoked_peers() {
         verify_inbound_envelope(
             bob.agent_id(),
             &stored,
-            &alice.x25519_public(),
+            AuthenticatedPeer::NoiseX25519(alice.x25519_public()),
             &wrong_from,
             2_100
         )
@@ -567,7 +598,7 @@ fn inbound_verification_rejects_bad_signers_generations_and_revoked_peers() {
         verify_inbound_envelope(
             bob.agent_id(),
             &stored,
-            &alice.x25519_public(),
+            AuthenticatedPeer::NoiseX25519(alice.x25519_public()),
             &tampered,
             2_100
         )
@@ -586,7 +617,7 @@ fn inbound_verification_rejects_bad_signers_generations_and_revoked_peers() {
         verify_inbound_envelope(
             bob.agent_id(),
             &stored,
-            &alice.x25519_public(),
+            AuthenticatedPeer::NoiseX25519(alice.x25519_public()),
             &old_gen,
             2_100
         )
@@ -602,7 +633,7 @@ fn inbound_verification_rejects_bad_signers_generations_and_revoked_peers() {
         verify_inbound_envelope(
             bob.agent_id(),
             &stored,
-            &alice.x25519_public(),
+            AuthenticatedPeer::NoiseX25519(alice.x25519_public()),
             &expired,
             2_100
         )
@@ -616,7 +647,7 @@ fn inbound_verification_rejects_bad_signers_generations_and_revoked_peers() {
         verify_inbound_envelope(
             bob.agent_id(),
             &revoked,
-            &alice.x25519_public(),
+            AuthenticatedPeer::NoiseX25519(alice.x25519_public()),
             &env,
             2_100
         )
@@ -629,7 +660,7 @@ fn inbound_verification_rejects_bad_signers_generations_and_revoked_peers() {
         verify_inbound_envelope(
             bob.agent_id(),
             &stored,
-            &alice.x25519_public(),
+            AuthenticatedPeer::NoiseX25519(alice.x25519_public()),
             &unknown,
             2_100
         )
@@ -776,7 +807,7 @@ async fn pairing_tolerates_slow_human_sas_confirmation() {
     .unwrap();
     let code = host.invite_code().to_string();
     let b_listener = b.secure_listener("127.0.0.1:0").await.unwrap();
-    let b_addr = b_listener.local_addr().unwrap().to_string();
+    let b_addr = b_listener.tcp_local_addr().unwrap().to_string();
     let join_task = tokio::spawn(async move {
         b.join_invite(&code, &b_addr, |_| {
             // Simulate a human taking longer than the old 15 s wire IO timeout.
@@ -808,7 +839,7 @@ async fn stray_connections_do_not_abort_pairing() {
     )
     .await
     .unwrap();
-    let addr = host.listener().local_addr().unwrap();
+    let addr = host.listener().tcp_local_addr().unwrap();
 
     // 1. A scanner connects and immediately closes.
     let stray = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -820,7 +851,7 @@ async fn stray_connections_do_not_abort_pairing() {
 
     let code = host.invite_code().to_string();
     let b_listener = b.secure_listener("127.0.0.1:0").await.unwrap();
-    let b_addr = b_listener.local_addr().unwrap().to_string();
+    let b_addr = b_listener.tcp_local_addr().unwrap().to_string();
     let (host_result, join_result) = tokio::join!(
         host.wait_for_peer(|_| true),
         b.join_invite(&code, &b_addr, |_| true)
@@ -957,8 +988,14 @@ async fn pairing_again_supersedes_previous_relationship_and_revoke_cuts_all() {
         MessageKind::Message,
         vec![text("old relationship")],
     );
-    let err = verify_inbound_envelope(b.agent_id(), old_b, &[0u8; 32], &old_envelope, 10_001)
-        .unwrap_err();
+    let err = verify_inbound_envelope(
+        b.agent_id(),
+        old_b,
+        AuthenticatedPeer::NoiseX25519([0u8; 32]),
+        &old_envelope,
+        10_001,
+    )
+    .unwrap_err();
     assert!(matches!(err, DaemonError::RelationshipNotActive));
 
     // Revoking by peer agent id cuts every remaining live relationship.
@@ -997,7 +1034,10 @@ async fn wildcard_bind_requires_advertise_and_join_rejects_wildcards() {
     )
     .await
     .unwrap();
-    assert_eq!(host.invite_payload().listen_addr, "127.0.0.1:4444");
+    assert_eq!(
+        host.invite_payload().endpoints,
+        vec![EndpointDescriptor::tcp("127.0.0.1:4444")]
+    );
     let code = host.invite_code().to_string();
 
     for wildcard in [
@@ -1128,7 +1168,7 @@ async fn approval_retry_reuses_deterministic_message_id() {
     let (_da, a) = init("Alice");
     let (_db, b) = init("Bob");
     let (_host, b_listener, _pair) = pair(&a, &b, "Alice").await;
-    let b_addr = b_listener.local_addr().unwrap();
+    let b_addr = b_listener.tcp_local_addr().unwrap();
     drop(b_listener);
 
     let approval_id = match a
@@ -1201,9 +1241,9 @@ async fn wrong_secret_invitee_does_not_abort_host_or_burn_invite() {
     assert_ne!(code, bad_code);
 
     let b_listener = b.secure_listener("127.0.0.1:0").await.unwrap();
-    let b_addr = b_listener.local_addr().unwrap().to_string();
+    let b_addr = b_listener.tcp_local_addr().unwrap().to_string();
     let c_listener = c.secure_listener("127.0.0.1:0").await.unwrap();
-    let c_addr = c_listener.local_addr().unwrap().to_string();
+    let c_addr = c_listener.tcp_local_addr().unwrap().to_string();
 
     let (host_result, (attacker_result, join_result)) =
         tokio::join!(host.wait_for_peer(|_| true), async {

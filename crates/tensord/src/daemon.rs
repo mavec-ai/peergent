@@ -6,16 +6,20 @@ use std::{
 
 use serde_json::json;
 use tensord_core::{
-    Approval, ApprovalStatus, Capability, Draft, DraftContext, MessageEnvelope, MessageKind, Part,
-    PrecheckConfig, Relationship, RelationshipState, Rule, RuleConstraints, RuleEffect,
-    TrustPreset, VerdictDecision, draft_hash, precheck_parts, validate_verdict,
+    Approval, ApprovalStatus, Capability, Draft, DraftContext, EndpointDescriptor, MessageEnvelope,
+    MessageKind, Part, PrecheckConfig, Relationship, RelationshipState, Rule, RuleConstraints,
+    RuleEffect, TrustPreset, VerdictDecision, draft_hash, precheck_parts, validate_verdict,
 };
 use tensord_crypto::{Identity, PublicIdentity, b64url_encode, encrypt_keystore, verify_signature};
 use tensord_llm::{ChatModel, ReviewInput, Reviewer};
 use tensord_store::{
     AuditEntry, MessageDirection, Store, StoredIdentity, StoredMessage, StoredRelationship,
 };
-use tensord_transport::{SecureListener, connect};
+use tensord_transport::{
+    AuthenticatedPeer, Connection, IrohConfig, IrohTransport, TransportError, TransportListener,
+    connect_tcp,
+};
+use zeroize::Zeroizing;
 
 use crate::{
     error::DaemonError,
@@ -59,6 +63,59 @@ pub struct InboundMessage {
     pub duplicate: bool,
 }
 
+/// Transport runtime options for a daemon.
+#[derive(Debug, Clone, Default)]
+pub struct TransportOptions {
+    /// Enable iroh QUIC transport with this configuration; `None` keeps
+    /// TCP-only behavior (and avoids any iroh/relay network activity).
+    pub iroh: Option<IrohConfig>,
+}
+
+impl TransportOptions {
+    /// TCP-only transport (M1 default for library callers).
+    pub fn tcp_only() -> Self {
+        Self::default()
+    }
+
+    /// Enable iroh QUIC with the given configuration.
+    pub fn with_iroh(iroh: IrohConfig) -> Self {
+        Self { iroh: Some(iroh) }
+    }
+
+    /// Whether iroh is enabled.
+    pub fn is_iroh_enabled(&self) -> bool {
+        self.iroh.is_some()
+    }
+}
+
+/// Options used when opening or initializing a daemon.
+#[derive(Default)]
+pub struct DaemonOptions {
+    /// Optional reviewer model.
+    pub reviewer: Option<Arc<dyn ChatModel>>,
+    /// Transport runtime configuration.
+    pub transport: TransportOptions,
+}
+
+impl DaemonOptions {
+    /// TCP-only options with no reviewer.
+    pub fn tcp_only() -> Self {
+        Self::default()
+    }
+
+    /// Set the reviewer model.
+    pub fn with_reviewer(mut self, reviewer: Arc<dyn ChatModel>) -> Self {
+        self.reviewer = Some(reviewer);
+        self
+    }
+
+    /// Set transport options.
+    pub fn with_transport(mut self, transport: TransportOptions) -> Self {
+        self.transport = transport;
+        self
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct AckResult {
     duplicate: bool,
@@ -70,6 +127,8 @@ pub(crate) struct DaemonInner {
     pub(crate) identity_row: StoredIdentity,
     pub(crate) store: Mutex<Store>,
     pub(crate) reviewer: Option<Arc<dyn ChatModel>>,
+    pub(crate) transport: TransportOptions,
+    pub(crate) iroh: tokio::sync::Mutex<Option<Arc<IrohTransport>>>,
 }
 
 /// The tensord daemon. Cheap to clone; all clones share the same state.
@@ -95,6 +154,24 @@ impl Daemon {
         display_name: &str,
         passphrase: &str,
         reviewer: Option<Arc<dyn ChatModel>>,
+    ) -> Result<Self, DaemonError> {
+        Self::init_with_options(
+            data_dir,
+            display_name,
+            passphrase,
+            DaemonOptions {
+                reviewer,
+                transport: TransportOptions::default(),
+            },
+        )
+    }
+
+    /// Initialize a new identity and empty store with explicit daemon options.
+    pub fn init_with_options(
+        data_dir: &Path,
+        display_name: &str,
+        passphrase: &str,
+        options: DaemonOptions,
     ) -> Result<Self, DaemonError> {
         if display_name.trim().is_empty() {
             return Err(DaemonError::InvalidRequest(
@@ -133,7 +210,9 @@ impl Daemon {
                 identity,
                 identity_row: row,
                 store: Mutex::new(store),
-                reviewer,
+                reviewer: options.reviewer,
+                transport: options.transport,
+                iroh: tokio::sync::Mutex::new(None),
             }),
         })
     }
@@ -148,6 +227,22 @@ impl Daemon {
         data_dir: &Path,
         passphrase: &str,
         reviewer: Option<Arc<dyn ChatModel>>,
+    ) -> Result<Self, DaemonError> {
+        Self::open_with_options(
+            data_dir,
+            passphrase,
+            DaemonOptions {
+                reviewer,
+                transport: TransportOptions::default(),
+            },
+        )
+    }
+
+    /// Open an existing daemon with explicit options (reviewer and transports).
+    pub fn open_with_options(
+        data_dir: &Path,
+        passphrase: &str,
+        options: DaemonOptions,
     ) -> Result<Self, DaemonError> {
         let keystore_path = data_dir.join(KEYSTORE_FILE);
         let keystore = std::fs::read_to_string(&keystore_path)
@@ -178,7 +273,9 @@ impl Daemon {
                 identity,
                 identity_row: row,
                 store: Mutex::new(store),
-                reviewer,
+                reviewer: options.reviewer,
+                transport: options.transport,
+                iroh: tokio::sync::Mutex::new(None),
             }),
         })
     }
@@ -203,15 +300,90 @@ impl Daemon {
         self.inner.reviewer.is_some()
     }
 
-    /// Local public identity.
+    /// Local public identity (without endpoints; pairing fills those in).
     pub fn public_identity(&self) -> PublicIdentity {
-        PublicIdentity::from_identity(&self.inner.identity, self.display_name(), None)
+        PublicIdentity::from_identity(&self.inner.identity, self.display_name(), Vec::new())
     }
 
-    /// Bind a Noise listener configured with this daemon's static key.
-    pub async fn secure_listener(&self, addr: &str) -> Result<SecureListener, DaemonError> {
+    /// Bind a TCP-only transport listener configured with this daemon's static key.
+    pub async fn secure_listener(&self, addr: &str) -> Result<TransportListener, DaemonError> {
         let secret = *self.inner.identity.x25519_secret_bytes();
-        Ok(SecureListener::bind(addr, &secret).await?)
+        Ok(TransportListener::bind_tcp(addr, None, &secret).await?)
+    }
+
+    /// Bind a listener with a TCP endpoint (optional) and/or the daemon's iroh
+    /// endpoint (when configured and `use_iroh` is true).
+    ///
+    /// TCP bind/address-validation errors are fatal. An iroh bind/descriptor
+    /// failure is non-fatal when a TCP listener was requested (falls back to
+    /// TCP-only); it is fatal for an iroh-only listener.
+    ///
+    /// The daemon shares one iroh endpoint (and therefore one incoming accept
+    /// queue) across listeners. Only one listener backed by that endpoint
+    /// should be actively accepting at a time; the CLI creates one listener per
+    /// pairing/serve session and reuses it after pairing.
+    pub async fn transport_listener(
+        &self,
+        tcp: Option<(&str, Option<&str>)>,
+        use_iroh: bool,
+    ) -> Result<TransportListener, DaemonError> {
+        let mut listener = match tcp {
+            Some((listen, advertise)) => {
+                let secret = *self.inner.identity.x25519_secret_bytes();
+                Some(TransportListener::bind_tcp(listen, advertise, &secret).await?)
+            }
+            None => None,
+        };
+        if use_iroh && self.inner.transport.iroh.is_some() {
+            match self.iroh_transport().await {
+                Ok(Some(iroh)) => match listener.as_mut() {
+                    Some(existing) => {
+                        // On failure keep the TCP-only listener as fallback.
+                        if let Err(err) = existing.with_iroh(iroh)
+                            && tcp.is_none()
+                        {
+                            return Err(err.into());
+                        }
+                    }
+                    None => return Ok(TransportListener::from_iroh(iroh)?),
+                },
+                Ok(None) => {}
+                Err(err) => {
+                    if tcp.is_none() {
+                        return Err(err);
+                    }
+                    // TCP fallback: iroh runtime failed to start.
+                }
+            }
+        }
+        listener.ok_or_else(|| {
+            DaemonError::InvalidRequest(
+                "no transport listener available (provide a TCP listen address or enable iroh)"
+                    .to_string(),
+            )
+        })
+    }
+
+    /// Lazily bind and reuse this daemon's iroh endpoint.
+    pub(crate) async fn iroh_transport(&self) -> Result<Option<Arc<IrohTransport>>, DaemonError> {
+        let Some(config) = self.inner.transport.iroh.clone() else {
+            return Ok(None);
+        };
+        let mut guard = self.inner.iroh.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Some(existing.clone()));
+        }
+        let seed = Zeroizing::new(*self.inner.identity.ed25519_secret_bytes());
+        let transport = IrohTransport::bind(&seed, config).await?;
+        if transport.endpoint_id_bytes() != self.inner.identity.ed25519_public() {
+            transport.close().await;
+            return Err(DaemonError::Protocol(
+                "iroh endpoint id does not match the local Ed25519 identity".to_string(),
+            ));
+        }
+        let transport = Arc::new(transport);
+        *guard = Some(transport.clone());
+        Ok(Some(transport))
     }
 
     pub(crate) fn lock_store(&self) -> Result<MutexGuard<'_, Store>, DaemonError> {
@@ -441,27 +613,131 @@ impl Daemon {
         Ok(envelope)
     }
 
+    /// Dial the first reachable endpoint descriptor, pinning the peer's
+    /// Ed25519 and X25519 keys.
+    ///
+    /// All endpoints race concurrently; only the first established connection
+    /// is used. Iroh setup happens inside its task so an unavailable iroh
+    /// runtime can never gate or abort a reachable TCP endpoint.
+    pub(crate) async fn dial_endpoints(
+        &self,
+        endpoints: &[EndpointDescriptor],
+        expected_ed25519: &[u8; 32],
+        expected_x25519: &[u8; 32],
+        max_wait: Duration,
+    ) -> Result<Connection, DaemonError> {
+        if endpoints.is_empty() {
+            return Err(DaemonError::MissingPeerAddress);
+        }
+        let local_x25519 = *self.inner.identity.x25519_secret_bytes();
+        let mut tasks: tokio::task::JoinSet<(usize, Result<Connection, DaemonError>)> =
+            tokio::task::JoinSet::new();
+        for (index, endpoint) in endpoints.iter().enumerate() {
+            match endpoint {
+                EndpointDescriptor::Tcp { addr } => {
+                    let addr = addr.clone();
+                    let expected = *expected_x25519;
+                    tasks.spawn(async move {
+                        let result = connect_tcp(addr.as_str(), &local_x25519, &expected, max_wait)
+                            .await
+                            .map(Connection::Tcp)
+                            .map_err(DaemonError::from);
+                        (index, result)
+                    });
+                }
+                EndpointDescriptor::Iroh { .. } => {
+                    let endpoint = endpoint.clone();
+                    let expected = *expected_ed25519;
+                    let daemon = self.clone();
+                    tasks.spawn(async move {
+                        // The whole attempt, including lazy first-use iroh bind,
+                        // shares the caller's dial budget.
+                        let result = match tokio::time::timeout(max_wait, async {
+                            let Some(iroh) = daemon.iroh_transport().await? else {
+                                return Err(DaemonError::InvalidRequest(
+                                    "peer endpoint requires iroh, but iroh transport is disabled in this daemon"
+                                        .to_string(),
+                                ));
+                            };
+                            let conn = iroh.connect(&endpoint, &expected, max_wait).await?;
+                            Ok(Connection::Iroh(conn))
+                        })
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(_) => Err(DaemonError::Timeout),
+                        };
+                        (index, result)
+                    });
+                }
+            }
+        }
+        let mut errors: Vec<(usize, DaemonError)> = Vec::new();
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok((_, Ok(conn))) => {
+                    tasks.abort_all();
+                    return Ok(conn);
+                }
+                Ok((index, Err(err))) => errors.push((index, err)),
+                Err(join_err) => errors.push((
+                    usize::MAX,
+                    DaemonError::Protocol(format!("dial task failed: {join_err}")),
+                )),
+            }
+        }
+        if errors.is_empty() {
+            return Err(DaemonError::MissingPeerAddress);
+        }
+        // Prefer a deterministic, specific error (identity/address mismatch)
+        // over generic timeouts/IO failures.
+        let preferred = errors
+            .iter()
+            .position(|(_, err)| {
+                matches!(
+                    err,
+                    DaemonError::InvalidRequest(_)
+                        | DaemonError::Transport(TransportError::RemoteKeyMismatch)
+                )
+            })
+            .unwrap_or(0);
+        Err(errors.swap_remove(preferred).1)
+    }
+
     async fn deliver_envelope(
         &self,
         peer: &StoredRelationship,
         envelope: &MessageEnvelope,
     ) -> Result<AckResult, DaemonError> {
-        let addr = peer
-            .peer_listen_addr
-            .clone()
-            .ok_or(DaemonError::MissingPeerAddress)?;
-        let expected = decode_b64_32(&peer.peer_x25519_pub, "peer x25519 key")?;
-        let secret = *self.inner.identity.x25519_secret_bytes();
-        let mut conn = connect(addr.as_str(), &secret, &expected, IO_TIMEOUT).await?;
-        send_wire(
+        if peer.peer_endpoints.is_empty() {
+            return Err(DaemonError::MissingPeerAddress);
+        }
+        let expected_x25519 = decode_b64_32(&peer.peer_x25519_pub, "peer x25519 key")?;
+        let expected_ed25519 = decode_b64_32(&peer.peer_ed25519_pub, "peer ed25519 key")?;
+        let mut conn = self
+            .dial_endpoints(
+                &peer.peer_endpoints,
+                &expected_ed25519,
+                &expected_x25519,
+                IO_TIMEOUT,
+            )
+            .await?;
+        if let Err(err) = send_wire(
             &mut conn,
             &WireMessage::Envelope {
                 envelope: envelope.clone(),
             },
         )
-        .await?;
-        let reply = recv_wire(&mut conn).await?;
-        match reply {
+        .await
+        {
+            conn.close();
+            return Err(err);
+        }
+        let reply = recv_wire(&mut conn).await;
+        // This side is the last receiver of the reply: close immediately (iroh)
+        // on both success and failure paths so the peer's linger ends promptly.
+        conn.close();
+        match reply? {
             WireMessage::Ack {
                 message_id,
                 duplicate,
@@ -843,11 +1119,17 @@ impl Daemon {
     /// duplicates are acknowledged but not stored twice.
     pub async fn accept_inbound(
         &self,
-        listener: &SecureListener,
+        listener: &TransportListener,
         max_wait: Duration,
     ) -> Result<InboundMessage, DaemonError> {
         let mut conn = listener.accept_timeout(max_wait).await?;
-        let message = recv_wire(&mut conn).await?;
+        let message = match recv_wire(&mut conn).await {
+            Ok(message) => message,
+            Err(err) => {
+                conn.close();
+                return Err(err);
+            }
+        };
         match message {
             WireMessage::Envelope { envelope } => {
                 let now = now_ms();
@@ -869,7 +1151,7 @@ impl Daemon {
                 if let Err(err) = verify_inbound_envelope(
                     self.agent_id(),
                     &stored,
-                    &conn.remote_static(),
+                    conn.authenticated_peer(),
                     &envelope,
                     now,
                 ) {
@@ -972,7 +1254,7 @@ pub fn derive_data_classes(parts: &[Part]) -> Vec<String> {
 pub fn verify_inbound_envelope(
     local_agent_id: &str,
     stored: &StoredRelationship,
-    remote_static: &[u8; 32],
+    channel: AuthenticatedPeer,
     envelope: &MessageEnvelope,
     now_ms: u64,
 ) -> Result<(), DaemonError> {
@@ -1005,13 +1287,17 @@ pub fn verify_inbound_envelope(
         ));
     }
     let peer_x25519 = decode_b64_32(&stored.peer_x25519_pub, "peer x25519 key")?;
-    if &peer_x25519 != remote_static {
+    let peer_ed25519 = decode_b64_32(&stored.peer_ed25519_pub, "peer ed25519 key")?;
+    let channel_ok = match channel {
+        AuthenticatedPeer::NoiseX25519(key) => key == peer_x25519,
+        AuthenticatedPeer::IrohEd25519(key) => key == peer_ed25519,
+    };
+    if !channel_ok {
         return Err(DaemonError::Protocol(
-            "channel static key does not match the pinned peer key".to_string(),
+            "channel identity does not match the pinned peer key".to_string(),
         ));
     }
     envelope.validate_basic(now_ms)?;
-    let peer_ed25519 = decode_b64_32(&stored.peer_ed25519_pub, "peer ed25519 key")?;
     verify_signature(&peer_ed25519, &envelope.signing_bytes()?, &envelope.sig)
         .map_err(|_| DaemonError::Protocol("invalid envelope signature".to_string()))?;
     Ok(())
@@ -1023,6 +1309,7 @@ fn wire_kind(message: &WireMessage) -> &'static str {
         WireMessage::InviteAccepted { .. } => "invite_accepted",
         WireMessage::PairingConfirm { .. } => "pairing_confirm",
         WireMessage::PairingFinal { .. } => "pairing_final",
+        WireMessage::PairingComplete { .. } => "pairing_complete",
         WireMessage::PairingReject { .. } => "pairing_reject",
         WireMessage::Envelope { .. } => "envelope",
         WireMessage::Ack { .. } => "ack",

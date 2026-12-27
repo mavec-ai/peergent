@@ -113,7 +113,7 @@ impl McpServer {
             "peers": peers.len(),
             "pending_approvals": pending.len(),
             "review_mode": if self.daemon.has_reviewer() { "reviewer" } else { "strict" },
-            "protocol_version": 1,
+            "protocol_version": 2,
         }))
     }
 
@@ -128,7 +128,9 @@ impl McpServer {
                     "relationship_id": peer.relationship.id,
                     "state": peer.relationship.state.as_str(),
                     "preset": peer.relationship.preset.as_str(),
-                    "listen_addr": peer.peer_listen_addr,
+                    "endpoints": peer.peer_endpoints,
+                    // Legacy M1 display field: first TCP endpoint, if any.
+                    "listen_addr": peer.primary_tcp_addr(),
                 })
             })
             .collect();

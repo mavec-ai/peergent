@@ -7,12 +7,14 @@ collaborate with the agents of people you trust — for work and life. Every rel
 1:1, end-to-end encrypted, governed by explicit sharing rules, and mediated so that a
 compromised or confused agent cannot leak data on its own.
 
-> **Status: v0.1.0-alpha.1 (Milestone 1).** Core pairing, encrypted messaging, mediated
-> outbound review/approval, inbound verification, MCP server, and CLI are implemented and
-> tested. Not yet included: internet NAT traversal/relay (iroh, first task of M2), native
-> harness plugins/hooks, web UI, shared Spaces, classifier model, ACP runtime, iroh/PQ
-> transport. See [docs/ROADMAP.md](docs/ROADMAP.md). Do not treat this alpha as production
-> security software.
+> **Status: v0.1.0-alpha.1 + M2 Task 1 (Unreleased).** Core pairing, encrypted messaging,
+> mediated outbound review/approval, inbound verification, MCP server, CLI, and the iroh
+> QUIC transport backend (NAT traversal, relay fallback, multi-endpoint invites) are
+> implemented and tested; Noise/TCP remains available via `--no-iroh`. Not yet included:
+> broker daemon wiring, native harness plugins/hooks, web UI, shared Spaces, classifier
+> model, ACP runtime, Direct mode, Postbox, or a hybrid PQ noise handshake. See
+> [docs/ROADMAP.md](docs/ROADMAP.md). Do not treat this alpha as production security
+> software.
 
 tensord is an independent project, not affiliated with or endorsed by Meta. References to
 Muse Network are comparative only; no Meta code, names, or assets are used.
@@ -26,9 +28,16 @@ more than needed.
 
 tensord gives each person a daemon that can talk to another person's daemon with:
 
-- **1:1 pairing** via a single-use signed invite and a mutual SAS code (6 digits + 2 words).
-- **End-to-end encryption** using Noise_XX (`Noise_XX_25519_ChaChaPoly_BLAKE2s`) over TCP
-  with pinned peer keys and Ed25519-signed envelopes.
+- **1:1 pairing** via a single-use signed invite (protocol v2, multi-endpoint) and a
+  mutual SAS code (6 digits + 2 words) with an explicit host/invitee completion ack.
+- **Transport choice, end-to-end verified**: Noise_XX (`Noise_XX_25519_ChaChaPoly_BLAKE2s`)
+  over TCP for local/LAN/offline, plus an **iroh 1.7 QUIC backend** (NAT traversal, hole
+  punching, blind relay fallback, optional n0 discovery) using the same Ed25519 identity
+  as the iroh endpoint id, with pinned keys and Ed25519-signed envelopes. Pairing
+  transcripts and SAS bind a per-connection channel binding (Noise handshake hash or
+  TLS exporter over iroh). Invites carry multi-endpoint descriptors (`tcp` and `iroh`)
+  and dialing races reachable endpoints, falling back between iroh and TCP. Use
+  `--no-iroh` for strict TCP-only/offline operation.
 - **Mediated outbound drafts**: deterministic secret/size prechecks → optional reviewer
   model with strict, deterministically validated rule citations → allow, deny, or hold for
   human approval. With **no reviewer configured, every draft is held** (Strict mode).
@@ -65,7 +74,8 @@ Host agents (OpenCode, Claude Code, Codex CLI, Gemini CLI, any MCP client)
         │  MCP stdio: status, list_peers, list_rules, send_draft, pending, audit_verify
         ▼
    tensord daemon ── reviewer (optional OpenAI-compatible endpoint; absent => hold all)
-        │  Noise_XX encrypted TCP, pinned X25519 keys, Ed25519-signed envelopes
+        │  Noise_XX/TCP or iroh QUIC (relay/NAT traversal), pinned keys,
+        │  channel binding, Ed25519-signed envelopes
         ▼
    peer's tensord daemon  ◄──►  human decides via `tensord approve|deny|rules|inbox`
 ```
@@ -77,7 +87,10 @@ for the binding design.
 
 ## Quick start
 
-Requirements: Rust 1.96+ (edition 2024), macOS or Linux.
+Requirements: Rust 1.96+ (edition 2024), macOS or Linux. TCP pairing works offline;
+  iroh pairing/everything else needs UDP/QUIC and relay reachability (n0 public relays by
+  default, or your own relay via the library `IrohConfig`); pass `--no-iroh` to disable
+  iroh entirely and avoid discovery/relay traffic.
 
 ```bash
 cargo build --release
@@ -92,20 +105,24 @@ tensord status
 
 # 2. Pair with Bob (run `pair host` on Alice's machine and `pair join` on Bob's).
 #    Pairing commands need an interactive terminal for the SAS confirmation.
-#    Alice:
+#    Alice (advertises TCP + iroh by default):
 tensord pair host --listen 127.0.0.1:7777
-#    -> prints: tensord://pair#tsd1.... and the advertised address
+#    -> prints: tensord://pair#tsd1.... and every advertised endpoint (tcp/iroh)
 #    Bob:
 tensord pair join 'tensord://pair#tsd1....' --listen 127.0.0.1:7778
 #    On a LAN/VPS where you bind a wildcard, advertise a reachable address:
 #    tensord pair host --listen 0.0.0.0:7777 --advertise 192.168.1.10:7777
 #    (wildcard binds without --advertise are rejected)
+#    Strictly local/TCP-only or offline (no iroh/relay/discovery traffic):
+tensord pair host --listen 127.0.0.1:7777 --no-iroh
+#    tensord pair join 'tensord://pair#tsd1....' --listen 127.0.0.1:7778 --no-iroh
 
 # Both sides print the same SAS (e.g. `123 456 · maple · harbor`). Type `yes` on both;
-# each side has up to 5 minutes to confirm. The host only activates after the invitee
-# sends a final acknowledgement, so an expired invitee prompt cannot leave one side
-# paired alone. After pairing each side keeps listening for inbound messages on its
-# --listen address.
+# each side has up to 5 minutes to confirm. The host persists and sends a completion ack
+# only after the invitee's final acknowledgement, and the invitee persists only after
+# receiving that ack, so an expired prompt cannot leave one side paired alone. After
+# pairing each side keeps listening for inbound messages on its listener endpoints
+# (TCP and/or iroh).
 
 # 3. Propose a draft (in another terminal, with the same TENSORD_PASSPHRASE)
 tensord send --peer td_<bob_agent_id> --text "Which evenings work next week?" \
@@ -119,9 +136,10 @@ tensord inbox --peer td_<bob_agent_id>
 ```
 
 > Two people on the same machine can test pairing with different `--data-dir` directories
-> and different `--listen` ports. Internet pairing behind NAT is not yet supported without
-> a reachable address (port-forwarding, Tailscale, or a public VPS); the iroh transport is
-> the first task of M2.
+> and different `--listen` ports. Across networks, iroh (enabled by default in the CLI)
+> handles NAT traversal via hole punching and relay fallback; if iroh is disabled or
+> unavailable, a reachable TCP address (LAN, Tailscale, port-forwarding, or a public VPS)
+> is still required. Relay operators see metadata and ciphertext only.
 
 ### Reviewer configuration (Balanced mode)
 
@@ -192,16 +210,20 @@ reading raw inbound messages, revoking peers. A prompt-injected host agent canno
 its own held draft; a human uses `tensord pending` / `tensord approve <id>` /
 `tensord deny <id>` instead.
 
-## CLI reference (M1)
+## CLI reference
+
+Global flag: `--no-iroh` disables the iroh QUIC transport (and relay/discovery traffic);
+without it the CLI enables iroh with n0 relays/discovery for pairing, serving, and
+outbound delivery.
 
 | Command | Who | Description |
 |---|---|---|
 | `tensord init --name <name>` | human | Create identity + store in `--data-dir` (default `~/.tensord`) |
 | `tensord status` | human | Show identity, peers, pending approvals, review mode, audit entries |
-| `tensord pair host [--listen ADDR] [--advertise ADDR] [--ttl-hours 168]` | human (TTY) | Create invite, wait for invitee, confirm SAS, then serve inbound; `--advertise` is required for wildcard binds |
-| `tensord pair join <INVITE> [--listen ADDR] [--advertise ADDR]` | human (TTY) | Join invite, confirm SAS, then serve inbound |
-| `tensord serve --listen ADDR` | human (TTY) | Accept inbound messages from paired peers |
-| `tensord peers list` | human | List relationships |
+| `tensord pair host [--listen ADDR] [--advertise ADDR] [--ttl-hours 168]` | human (TTY) | Create multi-endpoint invite (TCP + iroh by default), wait for invitee, confirm SAS, then serve inbound; `--advertise` is required for wildcard TCP binds |
+| `tensord pair join <INVITE> [--listen ADDR] [--advertise ADDR]` | human (TTY) | Join invite (races all advertised endpoints), confirm SAS, then serve inbound |
+| `tensord serve --listen ADDR [--advertise ADDR]` | human (TTY) | Accept inbound messages from paired peers over TCP and/or iroh; `--advertise` is required for wildcard TCP binds |
+| `tensord peers list` | human | List relationships (including `endpoints` and legacy `listen_addr`) |
 | `tensord rules list --peer <peer>` | human | List rules |
 | `tensord rules set ...` | human (TTY) | Create a rule (`--effect allow\|deny\|ask`, `--capability`, `--data-class`, `--text`, optional `--expires-in-hours > 0`) |
 | `tensord rules delete <rule_id>` | human (TTY) | Delete a rule |
@@ -227,7 +249,7 @@ crates/
   tensord-core/      pure domain logic, rules, verdict validation, prechecks
   tensord-crypto/    identity, keystore, invites, SAS, signatures
   tensord-store/     SQLite persistence, atomic invite consumption, audit chain
-  tensord-transport/ Noise_XX over TCP, strict framing, pinned keys, timeouts
+  tensord-transport/ unified Connection/Listener over Noise_XX/TCP and iroh QUIC
   tensord-llm/       OpenAI-compatible client, reviewer, mediated broker module
   tensord/           daemon library (pairing, pipeline, approvals, inbound verification)
   tensord-mcp/       MCP stdio server (agent-safe tools)
@@ -245,28 +267,38 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The suite covers 80 tests across the workspace: core validation (including
-`validate_verdict` blocking empty/vacuous says-nothing contexts), crypto/keystore/invites,
+The suite covers 103 tests across the workspace: core validation (including endpoint
+descriptor/address validation and `validate_verdict` blocking empty/vacuous says-nothing
+contexts), crypto/keystore/invite v2 (endpoints, iroh identity binding, v1 rejection),
 SQLite store (concurrent invite consumption, concurrent approval claims, claim-token
-fencing, v1→v2 in-place migration, transactional relationship supersede/revoke, audit
-tampering), Noise transport (key pinning, frame bounds, handshake timeout),
-reviewer/broker mock flows, HTTP client behavior, full two-daemon pairing +
-hold/approve/deliver flows, slow human SAS confirmation, stray pairing connections,
-wrong-secret invitees not aborting/burning the pairing, host final-ack requirement,
-invite-expiry wait termination, asymmetric SAS rejection, single-use invites, reviewer
-allow/downgrade paths, rules expiring during delayed review, revocation,
-one-live-relationship supersession, inbound envelope verification, cross-process approval
-claim safety (OS lock + fencing token + lease fallback), deterministic retry message ids,
-wildcard-bind/advertise validation (IPv4-mapped IPv6, malformed advertise forms), MCP
-surface restrictions, CLI end-to-end (including TTY-gated sensitive commands), and
-stdio MCP.
+fencing, v1/v2→v3 in-place migrations with valid-endpoint backfill and invalid legacy
+address handling, transactional relationship supersede/revoke, audit tampering), Noise TCP
+transport (key pinning, frame bounds, handshake timeout, concurrent stalled-client
+handling and non-lossy concurrent connections), iroh transport (relay-only roundtrip,
+Ed25519 identity + TLS-exporter channel binding freshness, wrong-identity and malformed
+descriptor rejection, frame limits, stalled accept and non-lossy concurrent connections,
+recording-proxy relay ciphertext check), reviewer/broker mock flows, HTTP client behavior, full
+two-daemon pairing + hold/approve/deliver flows, slow human SAS confirmation, stray/
+wrong-secret pairing connections, channel-identity mismatch not burning the invite, host
+final-ack + pairing-complete flow, invite-expiry wait termination, asymmetric SAS
+rejection, wrong TCP/iroh channel identity not burning the invite, single-use invites, reviewer allow/downgrade paths, rules expiring during
+delayed review, revocation, one-live-relationship supersession, inbound envelope
+verification for Noise and iroh channel identities, cross-process approval claim safety
+(OS lock + fencing token + lease fallback), deterministic retry message ids,
+wildcard-bind/advertise validation, MCP surface restrictions, CLI end-to-end (including
+TTY-gated sensitive commands and `--no-iroh`), and stdio MCP. Additional iroh integration
+tests run a local relay: simulated-NAT (relay-only) pairing + two-way delivery,
+dual-endpoint invites falling back from dead TCP to iroh and from dead iroh to live TCP,
+concurrent inbound deliveries from two peers both accepted, and a recording proxy
+asserting relay bytes never contain plaintext markers.
 
 ## Roadmap
 
-Milestone 1 is complete. Milestone 2 starts with the **iroh transport backend** (NAT
-traversal, hole punching, blind relay, discovery) while keeping Noise/TCP for local
-networks and tests, then wires the broker agent into the daemon, adds the ACP runtime
-adapter, Direct mode, and inbound prompt-injection heuristics. See
+Milestone 1 is complete and **M2 Task 1 (iroh transport backend)** is delivered: NAT
+traversal/hole punching, blind relay fallback, multi-endpoint invites, protocol v2 and
+store schema v3, with Noise/TCP retained for local/LAN/tests and `--no-iroh`. Remaining
+M2 tasks — broker wiring, ACP runtime adapter, Direct mode, inbound prompt-injection
+heuristics, and Postbox — are gated in sequence. See
 [docs/ROADMAP.md](docs/ROADMAP.md) for exit criteria per milestone.
 
 ## Security

@@ -1,8 +1,21 @@
+use tensord_core::EndpointDescriptor;
 use tensord_crypto::{
-    CryptoError, Identity, InvitePayload, PublicIdentity, WORDLIST, b64url_decode, b64url_encode,
-    create_invite, decode_invite, decrypt_keystore, derive_sas, encode_invite, encrypt_keystore,
-    invite_secret_hash_hex, verify_signature,
+    CryptoError, INVITE_VERSION, Identity, InvitePayload, PublicIdentity, WORDLIST, b64url_decode,
+    b64url_encode, create_invite, decode_invite, decrypt_keystore, derive_sas, encode_invite,
+    encrypt_keystore, invite_secret_hash_hex, verify_signature,
 };
+
+fn tcp(addr: &str) -> EndpointDescriptor {
+    EndpointDescriptor::tcp(addr)
+}
+
+fn iroh_for(identity: &Identity, relay: Option<&str>, direct: Vec<&str>) -> EndpointDescriptor {
+    EndpointDescriptor::iroh(
+        b64url_encode(identity.ed25519_public()),
+        relay.map(str::to_string),
+        direct.into_iter().map(str::to_string).collect(),
+    )
+}
 
 #[test]
 fn identity_is_deterministic_and_signatures_verify() {
@@ -30,7 +43,7 @@ fn identity_is_deterministic_and_signatures_verify() {
     assert!(verify_signature(&bob.ed25519_public(), msg, &sig).is_err());
     assert!(verify_signature(&alice.ed25519_public(), msg, "not-base64!").is_err());
 
-    let pub_a = alice.public_identity("Alice", Some("127.0.0.1:7777".to_string()));
+    let pub_a = alice.public_identity("Alice", vec![tcp("127.0.0.1:7777")]);
     assert_eq!(pub_a.agent_id, alice.agent_id());
     pub_a.validate().unwrap();
 
@@ -43,10 +56,10 @@ fn identity_is_deterministic_and_signatures_verify() {
 #[test]
 fn public_identity_rejects_malformed_keys() {
     let alice = Identity::generate();
-    let mut pub_a = alice.public_identity("Alice", None);
+    let mut pub_a = alice.public_identity("Alice", vec![]);
     pub_a.ed25519_pub = "!!!".to_string();
     assert!(pub_a.validate().is_err());
-    pub_a = alice.public_identity("Alice", None);
+    pub_a = alice.public_identity("Alice", vec![]);
     pub_a.x25519_pub = b64url_encode([1u8; 3]);
     assert!(pub_a.validate().is_err());
 }
@@ -110,8 +123,16 @@ fn invite_roundtrip_and_verification() {
     let alice = Identity::generate();
     let now = 1_000_000u64;
     let ttl = 7 * 24 * 3600 * 1000u64;
+    let endpoints = vec![
+        tcp("127.0.0.1:7777"),
+        iroh_for(
+            &alice,
+            Some("https://relay.example.com"),
+            vec!["192.0.2.5:4433"],
+        ),
+    ];
     let (code, secret_hash) =
-        create_invite(&alice, "Alice", "127.0.0.1:7777", "rel-1", ttl, now, false).unwrap();
+        create_invite(&alice, "Alice", &endpoints, "rel-1", ttl, now, false).unwrap();
     assert!(code.starts_with("tsd1."));
     assert_eq!(secret_hash.len(), 64);
 
@@ -119,7 +140,10 @@ fn invite_roundtrip_and_verification() {
     assert_eq!(decoded.payload.rel_id, "rel-1");
     assert_eq!(decoded.payload.inviter.agent_id, alice.agent_id());
     assert_eq!(decoded.payload.inviter.display_name, "Alice");
-    assert_eq!(decoded.payload.listen_addr, "127.0.0.1:7777");
+    assert_eq!(decoded.payload.v, INVITE_VERSION);
+    assert_eq!(decoded.payload.v, 2);
+    assert_eq!(decoded.payload.endpoints, endpoints);
+    assert_eq!(decoded.payload.inviter.endpoints, endpoints);
     assert_eq!(decoded.payload.expires_at_ms, now + ttl);
     assert!(!decoded.payload.space_only);
     decoded.payload.verify().unwrap();
@@ -136,14 +160,14 @@ fn invite_roundtrip_and_verification() {
 #[test]
 fn tampered_invite_is_rejected() {
     let alice = Identity::generate();
-    let (code, _) =
-        create_invite(&alice, "Alice", "127.0.0.1:7777", "rel-1", 10_000, 1, false).unwrap();
+    let endpoints = vec![tcp("127.0.0.1:7777")];
+    let (code, _) = create_invite(&alice, "Alice", &endpoints, "rel-1", 10_000, 1, false).unwrap();
     let parts: Vec<&str> = code.split('.').collect();
     assert_eq!(parts.len(), 3);
 
     let mut payload_json: serde_json::Value =
         serde_json::from_slice(&b64url_decode(parts[1]).unwrap()).unwrap();
-    payload_json["listen_addr"] = serde_json::Value::String("10.0.0.9:1".to_string());
+    payload_json["endpoints"][0]["addr"] = serde_json::Value::String("10.0.0.9:1".to_string());
     let tampered_payload = b64url_encode(serde_json::to_vec(&payload_json).unwrap());
     let tampered = format!("{}.{}.{}", parts[0], tampered_payload, parts[2]);
     let err = decode_invite(&tampered).unwrap_err();
@@ -163,17 +187,74 @@ fn tampered_invite_is_rejected() {
 }
 
 #[test]
+fn invite_v2_rejects_mismatched_or_missing_endpoints_and_v1_payloads() {
+    let alice = Identity::generate();
+    let bob = Identity::generate();
+
+    // iroh descriptor naming someone else's key is refused at creation time.
+    let wrong_identity = vec![iroh_for(&bob, Some("https://relay.example.com"), vec![])];
+    let err =
+        create_invite(&alice, "Alice", &wrong_identity, "rel-1", 10_000, 1, false).unwrap_err();
+    assert!(matches!(err, CryptoError::InvalidInvite(_)));
+
+    // Empty endpoints are refused.
+    let err = create_invite(&alice, "Alice", &[], "rel-1", 10_000, 1, false).unwrap_err();
+    assert!(matches!(err, CryptoError::InvalidInvite(_)));
+
+    // A signed payload whose inviter identity disagrees with endpoints is rejected.
+    let endpoints = vec![tcp("127.0.0.1:7777")];
+    let (code, _) = create_invite(&alice, "Alice", &endpoints, "rel-1", 10_000, 1, false).unwrap();
+    let mut decoded = decode_invite(&code).unwrap();
+    decoded.payload.inviter.endpoints = vec![tcp("10.0.0.9:1")];
+    assert!(decoded.payload.verify().is_err());
+
+    // A signed payload with an iroh descriptor not matching inviter ed25519 is rejected.
+    let mut payload_json: serde_json::Value =
+        serde_json::from_slice(&b64url_decode(code.split('.').nth(1).unwrap()).unwrap()).unwrap();
+    payload_json["v"] = serde_json::json!(1);
+    payload_json["listen_addr"] = serde_json::json!("127.0.0.1:7777");
+    payload_json.as_object_mut().unwrap().remove("endpoints");
+    payload_json["inviter"]
+        .as_object_mut()
+        .unwrap()
+        .remove("endpoints");
+    let v1_encoded = b64url_encode(serde_json::to_vec(&payload_json).unwrap());
+    let v1_code = format!("tsd1.{v1_encoded}.{}", code.split('.').nth(2).unwrap());
+    let err = decode_invite(&v1_code).unwrap_err();
+    assert!(matches!(err, CryptoError::InvalidInvite(_)));
+    assert!(err.to_string().contains("unsupported invite version"));
+
+    // Unknown JSON fields in the invite payload are rejected strictly.
+    let mut extra_json: serde_json::Value =
+        serde_json::from_slice(&b64url_decode(code.split('.').nth(1).unwrap()).unwrap()).unwrap();
+    extra_json["unexpected"] = serde_json::json!(true);
+    let extra_encoded = b64url_encode(serde_json::to_vec(&extra_json).unwrap());
+    let extra_code = format!("tsd1.{extra_encoded}.{}", code.split('.').nth(2).unwrap());
+    assert!(decode_invite(&extra_code).is_err());
+
+    // Struct-level verify catches a swapped iroh endpoint_id even if the outer
+    // endpoints list matches the inviter (crafted deserialization).
+    let mut payload: InvitePayload = decode_invite(&code).unwrap().payload;
+    payload.endpoints = vec![iroh_for(&bob, Some("https://relay.example.com"), vec![])];
+    payload.inviter.endpoints = payload.endpoints.clone();
+    assert!(payload.verify().is_err());
+}
+
+#[test]
 fn invite_payload_serialization_shape_is_stable() {
     let alice = Identity::generate();
-    let (code, _) =
-        create_invite(&alice, "Alice", "127.0.0.1:7777", "rel-1", 10_000, 1, true).unwrap();
+    let endpoints = vec![
+        tcp("127.0.0.1:7777"),
+        iroh_for(&alice, Some("https://relay.example.com"), vec![]),
+    ];
+    let (code, _) = create_invite(&alice, "Alice", &endpoints, "rel-1", 10_000, 1, true).unwrap();
     let decoded = decode_invite(&code).unwrap();
     let value: serde_json::Value = serde_json::to_value(&decoded.payload).unwrap();
     for key in [
         "v",
         "rel_id",
         "inviter",
-        "listen_addr",
+        "endpoints",
         "expires_at_ms",
         "nonce",
         "space_only",
@@ -181,7 +262,8 @@ fn invite_payload_serialization_shape_is_stable() {
     ] {
         assert!(value.get(key).is_some(), "missing key {key}");
     }
-    assert_eq!(value["v"], 1);
+    assert!(value.get("listen_addr").is_none());
+    assert_eq!(value["v"], 2);
     assert_eq!(value["space_only"], true);
     let payload: InvitePayload = serde_json::from_value(value).unwrap();
     assert_eq!(payload, decoded.payload);
@@ -205,7 +287,7 @@ fn sas_is_deterministic_and_bounded() {
 #[test]
 fn public_identity_json_roundtrip() {
     let alice = Identity::generate();
-    let p = PublicIdentity::from_identity(&alice, "Alice", None);
+    let p = PublicIdentity::from_identity(&alice, "Alice", vec![tcp("127.0.0.1:7777")]);
     let json = serde_json::to_string(&p).unwrap();
     let back: PublicIdentity = serde_json::from_str(&json).unwrap();
     assert_eq!(back, p);

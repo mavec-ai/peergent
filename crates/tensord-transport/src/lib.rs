@@ -1,30 +1,39 @@
 #![forbid(unsafe_code)]
-//! Noise_XX encrypted TCP transport with strict framing.
+//! Transport layer for tensord: Noise_XX over TCP and iroh QUIC behind one
+//! unified connection/listener API.
 //!
-//! Pattern: `Noise_XX_25519_ChaChaPoly_BLAKE2s` (mutual authentication, forward
-//! secrecy). Handshake frames use a 2-byte big-endian length prefix; encrypted
-//! application frames use a 4-byte big-endian *plaintext* length prefix followed
-//! by the Noise ciphertext (plaintext length + 16-byte tag). Because a Noise
-//! message cannot exceed 65,535 bytes, application plaintext is capped at
-//! [`MAX_FRAME_LEN`] = 65,519 bytes and larger payloads are rejected before send.
+//! Pattern for TCP: `Noise_XX_25519_ChaChaPoly_BLAKE2s` (mutual authentication,
+//! forward secrecy), with a 4-byte big-endian plaintext length prefix on
+//! encrypted frames. The iroh backend uses QUIC/TLS authenticated by the same
+//! Ed25519 identity as the tensord agent; both backends expose a 32-byte
+//! channel binding that pairing transcripts and SAS bind to. Application
+//! plaintext frames are capped at [`MAX_FRAME_LEN`] on both transports.
 
-use std::{fmt, net::SocketAddr, time::Duration};
+use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
 
 use serde::{Serialize, de::DeserializeOwned};
-use snow::{Builder, HandshakeState, TransportState, params::NoiseParams};
+use tensord_core::{EndpointDescriptor, resolve_advertised_addr};
 use thiserror::Error;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream, ToSocketAddrs},
+    sync::{Mutex as AsyncMutex, Semaphore, mpsc},
+    task::{JoinHandle, JoinSet},
     time::timeout,
 };
 
-/// Noise protocol parameters for every tensord connection.
+pub mod iroh_transport;
+pub mod noise;
+
+pub use iroh_transport::{IROH_ALPN, IrohConfig, IrohConnection, IrohRelayMode, IrohTransport};
+pub use noise::{NoiseConnection, NoiseListener, connect_tcp};
+
+/// Noise protocol parameters for every tensord TCP connection.
 pub const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 /// Maximum plaintext bytes in one application frame (65,535 - 16-byte tag).
 pub const MAX_FRAME_LEN: usize = 65_519;
-const NOISE_TAG_LEN: usize = 16;
-const HANDSHAKE_BUF_LEN: usize = 65_535;
+
+const TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_PENDING_TCP_HANDSHAKES: usize = 16;
+const ACCEPT_QUEUE_CAPACITY: usize = 16;
 
 /// Errors produced by tensord-transport.
 #[derive(Debug, Error)]
@@ -33,276 +42,296 @@ pub enum TransportError {
     Io(#[from] std::io::Error),
     #[error("noise error: {0}")]
     Snow(String),
+    #[error("iroh error: {0}")]
+    Iroh(String),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("remote static key does not match the expected pinned key")]
     RemoteKeyMismatch,
     #[error("frame is {len} bytes (max {max})")]
     MessageTooLarge { len: usize, max: usize },
+    #[error("invalid address: {0}")]
+    InvalidAddress(String),
     #[error("protocol error: {0}")]
     Protocol(String),
     #[error("timed out")]
     Timeout,
+    #[error("connection or listener is closed")]
+    Closed,
 }
 
-fn noise_err(err: snow::Error) -> TransportError {
-    TransportError::Snow(err.to_string())
+/// Cryptographic identity authenticated by the transport channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthenticatedPeer {
+    /// Noise/TCP: the peer's pinned X25519 static key.
+    NoiseX25519([u8; 32]),
+    /// iroh/QUIC: the peer's Ed25519 endpoint id (TLS-authenticated).
+    IrohEd25519([u8; 32]),
 }
 
-fn noise_params() -> Result<NoiseParams, TransportError> {
-    NOISE_PARAMS.parse::<NoiseParams>().map_err(noise_err)
+/// Which transport carries a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportKind {
+    Tcp,
+    Iroh,
 }
 
-fn builder(local_secret: &[u8; 32]) -> Result<Builder<'_>, TransportError> {
-    Ok(Builder::new(noise_params()?).local_private_key(local_secret))
+/// A transport-agnostic, framed, encrypted peer connection.
+pub enum Connection {
+    Tcp(NoiseConnection),
+    Iroh(IrohConnection),
 }
 
-async fn write_handshake_frame(
-    stream: &mut TcpStream,
-    payload: &[u8],
-) -> Result<(), TransportError> {
-    let len = u16::try_from(payload.len())
-        .map_err(|_| TransportError::Protocol("handshake frame exceeds 65535 bytes".to_string()))?;
-    stream.write_all(&len.to_be_bytes()).await?;
-    stream.write_all(payload).await?;
-    stream.flush().await?;
-    Ok(())
-}
-
-async fn read_handshake_frame(stream: &mut TcpStream) -> Result<Vec<u8>, TransportError> {
-    let mut len_buf = [0u8; 2];
-    stream.read_exact(&mut len_buf).await?;
-    let len = usize::from(u16::from_be_bytes(len_buf));
-    let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload).await?;
-    Ok(payload)
-}
-
-fn static_key_from_handshake(hs: &HandshakeState) -> Result<[u8; 32], TransportError> {
-    let remote = hs.get_remote_static().ok_or_else(|| {
-        TransportError::Protocol("noise handshake did not yield a remote static key".to_string())
-    })?;
-    remote
-        .try_into()
-        .map_err(|_| TransportError::Protocol("unexpected remote static key length".to_string()))
-}
-
-fn hash_from_handshake(hs: &HandshakeState) -> Result<[u8; 32], TransportError> {
-    hs.get_handshake_hash()
-        .try_into()
-        .map_err(|_| TransportError::Protocol("unexpected handshake hash length".to_string()))
-}
-
-/// A Noise-encrypted, length-prefixed JSON connection.
-pub struct SecureConnection {
-    stream: TcpStream,
-    transport: TransportState,
-    remote_static: [u8; 32],
-    handshake_hash: [u8; 32],
-}
-
-impl fmt::Debug for SecureConnection {
+impl fmt::Debug for Connection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SecureConnection")
-            .field("remote_static", &self.remote_static)
-            .field("handshake_hash", &self.handshake_hash)
+        match self {
+            Self::Tcp(conn) => f.debug_tuple("Tcp").field(conn).finish(),
+            Self::Iroh(conn) => f.debug_tuple("Iroh").field(conn).finish(),
+        }
+    }
+}
+
+impl Connection {
+    /// Transport kind of this connection.
+    pub fn transport(&self) -> TransportKind {
+        match self {
+            Self::Tcp(_) => TransportKind::Tcp,
+            Self::Iroh(_) => TransportKind::Iroh,
+        }
+    }
+
+    /// Peer identity authenticated by the channel itself.
+    pub fn authenticated_peer(&self) -> AuthenticatedPeer {
+        match self {
+            Self::Tcp(conn) => AuthenticatedPeer::NoiseX25519(conn.remote_static()),
+            Self::Iroh(conn) => AuthenticatedPeer::IrohEd25519(conn.remote_ed25519()),
+        }
+    }
+
+    /// Per-connection channel binding used for pairing SAS and transcripts.
+    pub fn channel_binding(&self) -> [u8; 32] {
+        match self {
+            Self::Tcp(conn) => conn.handshake_hash(),
+            Self::Iroh(conn) => conn.channel_binding(),
+        }
+    }
+
+    /// Close immediately when supported (iroh QUIC); TCP closes on drop.
+    pub fn close(&self) {
+        if let Self::Iroh(conn) = self {
+            conn.close();
+        }
+    }
+
+    /// Send one application frame.
+    pub async fn send_bytes(&mut self, payload: &[u8]) -> Result<(), TransportError> {
+        match self {
+            Self::Tcp(conn) => conn.send_bytes(payload).await,
+            Self::Iroh(conn) => conn.send_bytes(payload).await,
+        }
+    }
+
+    /// Receive one application frame.
+    pub async fn recv_bytes(&mut self) -> Result<Vec<u8>, TransportError> {
+        match self {
+            Self::Tcp(conn) => conn.recv_bytes().await,
+            Self::Iroh(conn) => conn.recv_bytes().await,
+        }
+    }
+
+    /// Serialize `value` as JSON and send it as one frame.
+    pub async fn send_json<T: Serialize>(&mut self, value: &T) -> Result<(), TransportError> {
+        match self {
+            Self::Tcp(conn) => conn.send_json(value).await,
+            Self::Iroh(conn) => conn.send_json(value).await,
+        }
+    }
+
+    /// Receive one frame and deserialize it as JSON.
+    pub async fn recv_json<T: DeserializeOwned>(&mut self) -> Result<T, TransportError> {
+        match self {
+            Self::Tcp(conn) => conn.recv_json().await,
+            Self::Iroh(conn) => conn.recv_json().await,
+        }
+    }
+}
+
+/// A listener that can accept connections from TCP and/or iroh and exposes
+/// the reachable endpoint descriptors to advertise in invites.
+///
+/// Accepted connections are buffered in a bounded per-transport queue fed by
+/// persistent accept loops, so concurrent peers are served in order instead of
+/// the first completed handshake aborting the others.
+pub struct TransportListener {
+    tcp: Option<Arc<NoiseListener>>,
+    tcp_advertised: Option<String>,
+    tcp_rx: Option<AsyncMutex<mpsc::Receiver<Connection>>>,
+    tcp_accept_task: Option<JoinHandle<()>>,
+    iroh: Option<Arc<IrohTransport>>,
+}
+
+impl fmt::Debug for TransportListener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TransportListener")
+            .field("tcp_advertised", &self.tcp_advertised)
+            .field("iroh", &self.iroh.as_ref().map(|t| t.endpoint_id_bytes()))
             .finish_non_exhaustive()
     }
 }
 
-impl SecureConnection {
-    /// The peer's X25519 static key learned during the Noise handshake.
-    pub fn remote_static(&self) -> [u8; 32] {
-        self.remote_static
-    }
-
-    /// The Noise handshake hash (identical on both ends; used for SAS).
-    pub fn handshake_hash(&self) -> [u8; 32] {
-        self.handshake_hash
-    }
-
-    /// Encrypt and send one application frame.
-    pub async fn send_bytes(&mut self, payload: &[u8]) -> Result<(), TransportError> {
-        if payload.len() > MAX_FRAME_LEN {
-            return Err(TransportError::MessageTooLarge {
-                len: payload.len(),
-                max: MAX_FRAME_LEN,
-            });
+impl Drop for TransportListener {
+    fn drop(&mut self) {
+        if let Some(task) = &self.tcp_accept_task {
+            task.abort();
         }
-        let mut out = vec![0u8; payload.len() + NOISE_TAG_LEN];
-        let written = self
-            .transport
-            .write_message(payload, &mut out)
-            .map_err(noise_err)?;
-        let len = u32::try_from(payload.len())
-            .map_err(|_| TransportError::Protocol("frame length overflow".to_string()))?;
-        self.stream.write_all(&len.to_be_bytes()).await?;
-        self.stream.write_all(&out[..written]).await?;
-        self.stream.flush().await?;
+    }
+}
+
+/// Continuously accept TCP sockets and run Noise responder handshakes
+/// concurrently (bounded by a semaphore), queueing completed connections.
+async fn tcp_accept_loop(listener: Arc<NoiseListener>, tx: mpsc::Sender<Connection>) {
+    let mut handshakes: JoinSet<Option<NoiseConnection>> = JoinSet::new();
+    let permits = Arc::new(Semaphore::new(MAX_PENDING_TCP_HANDSHAKES));
+    loop {
+        tokio::select! {
+            stream = listener.accept_stream() => match stream {
+                Ok(stream) => {
+                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                        // Too many pending handshakes: drop the excess connection.
+                        continue;
+                    };
+                    let listener = listener.clone();
+                    handshakes.spawn(async move {
+                        let _permit = permit;
+                        match timeout(TCP_HANDSHAKE_TIMEOUT, listener.handshake_responder(stream)).await {
+                            Ok(Ok(conn)) => Some(conn),
+                            _ => None,
+                        }
+                    });
+                }
+                Err(_) => {
+                    // Transient accept error (e.g. fd pressure): back off briefly.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            },
+            Some(joined) = handshakes.join_next() => {
+                if let Ok(Some(conn)) = joined
+                    && tx.send(Connection::Tcp(conn)).await.is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+    handshakes.abort_all();
+}
+
+impl TransportListener {
+    /// Bind a Noise/TCP listener and resolve its advertised address.
+    ///
+    /// Wildcard binds (`0.0.0.0`, `[::]`) are rejected unless an explicit
+    /// reachable `advertise` host:port is provided.
+    pub async fn bind_tcp(
+        listen_addr: &str,
+        advertise: Option<&str>,
+        x25519_secret: &[u8; 32],
+    ) -> Result<Self, TransportError> {
+        let listener = Arc::new(NoiseListener::bind(listen_addr, x25519_secret).await?);
+        let bound = listener.local_addr()?;
+        let advertised =
+            resolve_advertised_addr(&bound, advertise).map_err(TransportError::InvalidAddress)?;
+        let (tx, rx) = mpsc::channel(ACCEPT_QUEUE_CAPACITY);
+        let accept_task = tokio::spawn(tcp_accept_loop(listener.clone(), tx));
+        Ok(Self {
+            tcp: Some(listener),
+            tcp_advertised: Some(advertised),
+            tcp_rx: Some(AsyncMutex::new(rx)),
+            tcp_accept_task: Some(accept_task),
+            iroh: None,
+        })
+    }
+
+    /// Create an iroh-only listener (no TCP endpoint).
+    pub fn from_iroh(iroh: Arc<IrohTransport>) -> Result<Self, TransportError> {
+        let mut empty = Self {
+            tcp: None,
+            tcp_advertised: None,
+            tcp_rx: None,
+            tcp_accept_task: None,
+            iroh: None,
+        };
+        empty.with_iroh(iroh)?;
+        Ok(empty)
+    }
+
+    /// Attach an iroh endpoint to this listener (both transports are accepted).
+    ///
+    /// On error the listener is left unchanged, so callers can keep serving
+    /// TCP-only as a fallback.
+    pub fn with_iroh(&mut self, iroh: Arc<IrohTransport>) -> Result<(), TransportError> {
+        // Validate that the endpoint can produce a dialable descriptor now.
+        let _ = iroh.descriptor()?;
+        self.iroh = Some(iroh);
         Ok(())
     }
 
-    /// Receive and decrypt one application frame.
-    pub async fn recv_bytes(&mut self) -> Result<Vec<u8>, TransportError> {
-        let mut len_buf = [0u8; 4];
-        self.stream.read_exact(&mut len_buf).await?;
-        let len = u32::from_be_bytes(len_buf) as usize;
-        validate_incoming_len(len)?;
-        let mut ciphertext = vec![0u8; len + NOISE_TAG_LEN];
-        self.stream.read_exact(&mut ciphertext).await?;
-        let mut plaintext = vec![0u8; len];
-        let read = self
-            .transport
-            .read_message(&ciphertext, &mut plaintext)
-            .map_err(noise_err)?;
-        if read != len {
-            return Err(TransportError::Protocol(format!(
-                "decrypted length {read} does not match framed length {len}"
-            )));
+    /// Reachable endpoint descriptors to advertise in an invite (TCP first,
+    /// then a live iroh descriptor).
+    pub fn descriptors(&self) -> Vec<EndpointDescriptor> {
+        let mut out = Vec::new();
+        if let Some(addr) = &self.tcp_advertised {
+            out.push(EndpointDescriptor::tcp(addr.clone()));
         }
-        Ok(plaintext)
+        if let Some(iroh) = &self.iroh
+            && let Ok(descriptor) = iroh.descriptor()
+        {
+            out.push(descriptor);
+        }
+        out
     }
 
-    /// Serialize `value` as JSON and send it as one encrypted frame.
-    pub async fn send_json<T: Serialize>(&mut self, value: &T) -> Result<(), TransportError> {
-        let bytes = serde_json::to_vec(value)?;
-        self.send_bytes(&bytes).await
+    /// Bound TCP address, if a TCP listener is attached.
+    pub fn tcp_local_addr(&self) -> Option<SocketAddr> {
+        self.tcp.as_ref().and_then(|l| l.local_addr().ok())
     }
 
-    /// Receive one encrypted frame and deserialize it as JSON.
-    pub async fn recv_json<T: DeserializeOwned>(&mut self) -> Result<T, TransportError> {
-        let bytes = self.recv_bytes().await?;
-        Ok(serde_json::from_slice(&bytes)?)
-    }
-}
-
-fn validate_incoming_len(len: usize) -> Result<(), TransportError> {
-    if len > MAX_FRAME_LEN {
-        return Err(TransportError::MessageTooLarge {
-            len,
-            max: MAX_FRAME_LEN,
-        });
-    }
-    Ok(())
-}
-
-/// Listener that performs the responder side of Noise_XX for each accepted TCP
-/// connection. The listener itself holds no mutable connection state.
-pub struct SecureListener {
-    listener: TcpListener,
-    local_secret: [u8; 32],
-}
-
-impl SecureListener {
-    /// Bind a Noise listener on `addr`.
-    pub async fn bind(
-        addr: impl ToSocketAddrs,
-        local_static_secret: &[u8; 32],
-    ) -> Result<Self, TransportError> {
-        let listener = TcpListener::bind(addr).await?;
-        Ok(Self {
-            listener,
-            local_secret: *local_static_secret,
-        })
+    /// Attached iroh transport, if any.
+    pub fn iroh(&self) -> Option<&Arc<IrohTransport>> {
+        self.iroh.as_ref()
     }
 
-    /// The bound local address (useful with port 0).
-    pub fn local_addr(&self) -> Result<SocketAddr, TransportError> {
-        Ok(self.listener.local_addr()?)
+    /// Accept the next established connection from any attached transport.
+    ///
+    /// Both sources are cancel-safe queues: dropping this future on a timeout
+    /// or `select!` never discards an already accepted connection or aborts an
+    /// in-progress handshake.
+    pub async fn accept(&self) -> Result<Connection, TransportError> {
+        match (&self.tcp_rx, &self.iroh) {
+            (Some(tcp_rx), Some(iroh)) => {
+                let mut rx = tcp_rx.lock().await;
+                tokio::select! {
+                    conn = rx.recv() => conn.ok_or(TransportError::Closed),
+                    conn = iroh.accept() => conn.map(Connection::Iroh),
+                }
+            }
+            (Some(tcp_rx), None) => {
+                let mut rx = tcp_rx.lock().await;
+                rx.recv().await.ok_or(TransportError::Closed)
+            }
+            (None, Some(iroh)) => iroh.accept().await.map(Connection::Iroh),
+            (None, None) => Err(TransportError::Protocol(
+                "no transport listener configured".to_string(),
+            )),
+        }
     }
 
-    /// Accept one connection and complete the Noise_XX responder handshake.
-    pub async fn accept(&self) -> Result<SecureConnection, TransportError> {
-        let (mut stream, _peer) = self.listener.accept().await?;
-        let _ = stream.set_nodelay(true);
-        let mut hs = builder(&self.local_secret)?
-            .build_responder()
-            .map_err(noise_err)?;
-
-        let mut buf = vec![0u8; HANDSHAKE_BUF_LEN];
-        let msg1 = read_handshake_frame(&mut stream).await?;
-        hs.read_message(&msg1, &mut buf).map_err(noise_err)?;
-
-        let len = hs.write_message(&[], &mut buf).map_err(noise_err)?;
-        write_handshake_frame(&mut stream, &buf[..len]).await?;
-
-        let msg3 = read_handshake_frame(&mut stream).await?;
-        hs.read_message(&msg3, &mut buf).map_err(noise_err)?;
-
-        let remote_static = static_key_from_handshake(&hs)?;
-        let handshake_hash = hash_from_handshake(&hs)?;
-        let transport = hs.into_transport_mode().map_err(noise_err)?;
-        Ok(SecureConnection {
-            stream,
-            transport,
-            remote_static,
-            handshake_hash,
-        })
-    }
-
-    /// Accept one connection with a timeout covering the TCP accept and handshake.
-    pub async fn accept_timeout(
-        &self,
-        max_wait: Duration,
-    ) -> Result<SecureConnection, TransportError> {
+    /// Accept one connection within an overall deadline. A timeout does not
+    /// discard connections that finish handshaking in the background.
+    pub async fn accept_timeout(&self, max_wait: Duration) -> Result<Connection, TransportError> {
         timeout(max_wait, self.accept())
             .await
             .map_err(|_| TransportError::Timeout)?
     }
-}
-
-/// Dial `addr`, run the Noise_XX initiator handshake, and require the responder's
-/// static key to equal `expected_remote_static`.
-///
-/// The pinned key is checked after reading handshake message 2 and *before*
-/// sending message 3, so no application data is ever sent to an unverified peer.
-pub async fn connect(
-    addr: impl ToSocketAddrs,
-    local_static_secret: &[u8; 32],
-    expected_remote_static: &[u8; 32],
-    max_wait: Duration,
-) -> Result<SecureConnection, TransportError> {
-    timeout(
-        max_wait,
-        connect_inner(addr, local_static_secret, expected_remote_static),
-    )
-    .await
-    .map_err(|_| TransportError::Timeout)?
-}
-
-async fn connect_inner(
-    addr: impl ToSocketAddrs,
-    local_static_secret: &[u8; 32],
-    expected_remote_static: &[u8; 32],
-) -> Result<SecureConnection, TransportError> {
-    let mut stream = TcpStream::connect(addr).await?;
-    let _ = stream.set_nodelay(true);
-    let mut hs = builder(local_static_secret)?
-        .build_initiator()
-        .map_err(noise_err)?;
-
-    let mut buf = vec![0u8; HANDSHAKE_BUF_LEN];
-    let len = hs.write_message(&[], &mut buf).map_err(noise_err)?;
-    write_handshake_frame(&mut stream, &buf[..len]).await?;
-
-    let msg2 = read_handshake_frame(&mut stream).await?;
-    hs.read_message(&msg2, &mut buf).map_err(noise_err)?;
-    let remote_static = static_key_from_handshake(&hs)?;
-    if &remote_static != expected_remote_static {
-        return Err(TransportError::RemoteKeyMismatch);
-    }
-
-    let len = hs.write_message(&[], &mut buf).map_err(noise_err)?;
-    write_handshake_frame(&mut stream, &buf[..len]).await?;
-
-    let handshake_hash = hash_from_handshake(&hs)?;
-    let transport = hs.into_transport_mode().map_err(noise_err)?;
-    Ok(SecureConnection {
-        stream,
-        transport,
-        remote_static,
-        handshake_hash,
-    })
 }
 
 #[cfg(test)]
@@ -310,11 +339,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn incoming_frame_validation_rejects_oversize() {
-        assert!(validate_incoming_len(0).is_ok());
-        assert!(validate_incoming_len(MAX_FRAME_LEN).is_ok());
+    fn noise_frame_validation_rejects_oversize() {
+        assert!(noise::validate_incoming_len(0).is_ok());
+        assert!(noise::validate_incoming_len(MAX_FRAME_LEN).is_ok());
         assert!(matches!(
-            validate_incoming_len(MAX_FRAME_LEN + 1),
+            noise::validate_incoming_len(MAX_FRAME_LEN + 1),
             Err(TransportError::MessageTooLarge { .. })
         ));
     }

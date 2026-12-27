@@ -5,6 +5,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tensord_core::EndpointDescriptor;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
@@ -109,14 +110,14 @@ impl Identity {
     pub fn public_identity(
         &self,
         display_name: impl Into<String>,
-        listen_addr: Option<String>,
+        endpoints: Vec<EndpointDescriptor>,
     ) -> PublicIdentity {
         PublicIdentity {
             agent_id: self.agent_id.clone(),
             display_name: display_name.into(),
             ed25519_pub: b64url_encode(self.ed25519_public()),
             x25519_pub: b64url_encode(self.x25519_public()),
-            listen_addr,
+            endpoints,
         }
     }
 }
@@ -155,7 +156,7 @@ pub struct PublicIdentity {
     pub ed25519_pub: String,
     pub x25519_pub: String,
     #[serde(default)]
-    pub listen_addr: Option<String>,
+    pub endpoints: Vec<EndpointDescriptor>,
 }
 
 impl PublicIdentity {
@@ -163,9 +164,9 @@ impl PublicIdentity {
     pub fn from_identity(
         identity: &Identity,
         display_name: impl Into<String>,
-        listen_addr: Option<String>,
+        endpoints: Vec<EndpointDescriptor>,
     ) -> Self {
-        identity.public_identity(display_name, listen_addr)
+        identity.public_identity(display_name, endpoints)
     }
 
     /// Decode and validate the embedded public keys and derived agent id.

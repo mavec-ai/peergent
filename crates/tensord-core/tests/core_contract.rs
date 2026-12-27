@@ -498,3 +498,192 @@ fn approval_status_roundtrip() {
     assert_eq!(back.status, ApprovalStatus::Pending);
     let _: CoreError = CoreError::Precheck("x".to_string());
 }
+
+#[test]
+fn endpoint_descriptors_serialize_strictly_and_validate() {
+    use tensord_core::{EndpointDescriptor, MAX_ENDPOINTS, validate_endpoint_set};
+
+    let tcp = EndpointDescriptor::tcp("127.0.0.1:7777");
+    assert_eq!(
+        serde_json::to_value(&tcp).unwrap(),
+        serde_json::json!({"transport": "tcp", "addr": "127.0.0.1:7777"})
+    );
+    let iroh = EndpointDescriptor::iroh(
+        "A".repeat(43),
+        Some("https://relay.example.com".to_string()),
+        vec![],
+    );
+    let json = serde_json::to_value(&iroh).unwrap();
+    assert_eq!(json["transport"], "iroh");
+    assert!(json.get("direct_addrs").is_none());
+    let back: EndpointDescriptor = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(back, iroh);
+    let mut unknown = json.clone();
+    unknown["extra"] = serde_json::Value::Bool(true);
+    assert!(serde_json::from_value::<EndpointDescriptor>(unknown).is_err());
+
+    let iroh_direct = EndpointDescriptor::iroh(
+        "B".repeat(43),
+        None,
+        vec![
+            "192.0.2.10:4433".to_string(),
+            "[2001:db8::1]:4433".to_string(),
+        ],
+    );
+    iroh_direct.validate_basic().unwrap();
+    assert!(
+        EndpointDescriptor::iroh(
+            "A".repeat(43),
+            Some("https://r.example".into()),
+            vec!["0.0.0.0:9".to_string()]
+        )
+        .validate_basic()
+        .is_err()
+    );
+    assert!(
+        EndpointDescriptor::iroh(
+            "A".repeat(43),
+            Some("https://r.example".into()),
+            vec!["192.0.2.1:0".to_string()]
+        )
+        .validate_basic()
+        .is_err()
+    );
+    assert!(
+        EndpointDescriptor::tcp(" 127.0.0.1:7777")
+            .validate_basic()
+            .is_err()
+    );
+    EndpointDescriptor::iroh(
+        "A".repeat(43),
+        Some("https://relay.example.com:443/path".into()),
+        vec![],
+    )
+    .validate_basic()
+    .unwrap();
+    EndpointDescriptor::iroh(
+        "A".repeat(43),
+        Some("https://[2001:db8::1]:443/".into()),
+        vec![],
+    )
+    .validate_basic()
+    .unwrap();
+    validate_endpoint_set(&[tcp.clone(), iroh.clone()]).unwrap();
+
+    // Empty, duplicate, over-limit, and malformed sets are rejected.
+    assert!(validate_endpoint_set(&[]).is_err());
+    let many: Vec<EndpointDescriptor> = (0..=MAX_ENDPOINTS)
+        .map(|i| {
+            EndpointDescriptor::iroh(format!("id{i}"), Some("https://r.example".into()), vec![])
+        })
+        .collect();
+    assert!(validate_endpoint_set(&many).is_err());
+    assert!(validate_endpoint_set(&[EndpointDescriptor::tcp("127.0.0.1:1"), tcp.clone()]).is_err());
+    assert!(
+        validate_endpoint_set(&[
+            iroh.clone(),
+            EndpointDescriptor::iroh("C".repeat(43), Some("https://r.example".into()), vec![]),
+        ])
+        .is_err()
+    );
+    for bad_tcp in [
+        "0.0.0.0:1",
+        "[::]:1",
+        "[::ffff:0.0.0.0]:1",
+        "",
+        "host name:1",
+        "host:0",
+        "host",
+    ] {
+        assert!(
+            EndpointDescriptor::tcp(bad_tcp).validate_basic().is_err(),
+            "tcp {bad_tcp:?} should be rejected"
+        );
+    }
+    for bad_iroh in [
+        EndpointDescriptor::iroh("", Some("https://r.example".into()), vec![]),
+        EndpointDescriptor::iroh("short", Some("https://r.example".into()), vec![]),
+        EndpointDescriptor::iroh("A".repeat(44), Some("https://r.example".into()), vec![]),
+        EndpointDescriptor::iroh(
+            "A".repeat(42) + "!",
+            Some("https://r.example".into()),
+            vec![],
+        ),
+        EndpointDescriptor::iroh(" A ", Some("https://r.example".into()), vec![]),
+        EndpointDescriptor::iroh("A", None, vec![]),
+        EndpointDescriptor::iroh("A", Some("relay.example.com".into()), vec![]),
+        EndpointDescriptor::iroh("A", Some("ftp://relay.example.com".into()), vec![]),
+        EndpointDescriptor::iroh("A", Some("https://".into()), vec![]),
+        EndpointDescriptor::iroh("A".repeat(43), Some("https://?x".into()), vec![]),
+        EndpointDescriptor::iroh("A".repeat(43), Some("https://#f".into()), vec![]),
+        EndpointDescriptor::iroh("A".repeat(43), Some("http://:80".into()), vec![]),
+        EndpointDescriptor::iroh("A".repeat(43), Some("https:///path".into()), vec![]),
+        EndpointDescriptor::iroh("A".repeat(43), Some("https://host:abc".into()), vec![]),
+        EndpointDescriptor::iroh("A".repeat(43), Some("https://[::1".into()), vec![]),
+        EndpointDescriptor::iroh("A".repeat(43), Some("https://host:0".into()), vec![]),
+        EndpointDescriptor::iroh("A".repeat(43), Some("https://u@host".into()), vec![]),
+        EndpointDescriptor::iroh(
+            "A",
+            Some("https://r.example".into()),
+            vec!["0.0.0.0:1".into()],
+        ),
+    ] {
+        assert!(
+            bad_iroh.validate_basic().is_err(),
+            "{bad_iroh:?} should be rejected"
+        );
+    }
+}
+
+#[test]
+fn address_helpers_handle_wildcards_and_reachable_forms() {
+    use tensord_core::{is_wildcard_addr, resolve_advertised_addr, validate_reachable_addr};
+
+    for wildcard in [
+        "0.0.0.0:1",
+        "[::]:1",
+        "[0:0:0:0:0:0:0:0]:1",
+        "[::ffff:0.0.0.0]:1",
+        "0.0.0.0",
+        "::",
+    ] {
+        assert!(is_wildcard_addr(wildcard), "{wildcard} should be wildcard");
+    }
+    assert!(!is_wildcard_addr("0.0.0.0.example.com:80"));
+    assert_eq!(
+        validate_reachable_addr("  127.0.0.1:7777 ").unwrap(),
+        "127.0.0.1:7777"
+    );
+    assert_eq!(validate_reachable_addr("[::1]:443").unwrap(), "[::1]:443");
+    assert_eq!(
+        validate_reachable_addr("relay.example.com:443").unwrap(),
+        "relay.example.com:443"
+    );
+    for bad in [
+        "foo",
+        "host:0",
+        "host:99999",
+        "host:abc",
+        "host name:7777",
+        ":7777",
+        "::1:7777",
+        "0.0.0.0:7777",
+        "[::]:7777",
+    ] {
+        assert!(validate_reachable_addr(bad).is_err(), "{bad:?}");
+    }
+    let wildcard_bound: std::net::SocketAddr = "0.0.0.0:7777".parse().unwrap();
+    assert!(resolve_advertised_addr(&wildcard_bound, None).is_err());
+    assert_eq!(
+        resolve_advertised_addr(&wildcard_bound, Some("10.0.0.5:7777")).unwrap(),
+        "10.0.0.5:7777"
+    );
+    assert!(resolve_advertised_addr(&wildcard_bound, Some("foo")).is_err());
+    let mapped_bound: std::net::SocketAddr = "[::ffff:0.0.0.0]:7777".parse().unwrap();
+    assert!(resolve_advertised_addr(&mapped_bound, None).is_err());
+    let loopback: std::net::SocketAddr = "127.0.0.1:7777".parse().unwrap();
+    assert_eq!(
+        resolve_advertised_addr(&loopback, None).unwrap(),
+        "127.0.0.1:7777"
+    );
+}

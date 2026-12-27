@@ -25,7 +25,7 @@ async fn pair(a: &Daemon, b: &Daemon) -> TempDir {
     .unwrap();
     let code = host.invite_code().to_string();
     let b_listener = b.secure_listener("127.0.0.1:0").await.unwrap();
-    let b_addr = b_listener.local_addr().unwrap().to_string();
+    let b_addr = b_listener.tcp_local_addr().unwrap().to_string();
     let (h, j) = tokio::join!(
         host.wait_for_peer(|_| true),
         b.join_invite(&code, &b_addr, |_| true)
@@ -144,6 +144,22 @@ async fn send_draft_is_held_and_cannot_be_resolved_via_mcp() {
     assert_eq!(status_body["agent_id"], a.agent_id());
     assert_eq!(status_body["peers"], 1);
     assert_eq!(status_body["review_mode"], "strict");
+    assert_eq!(status_body["protocol_version"], 2);
+
+    let peers = call(
+        &server,
+        json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"tensord_list_peers","arguments":{}}}),
+    )
+    .await;
+    let peers_body: Value = serde_json::from_str(&tool_text(&peers)).unwrap();
+    let peer_items = peers_body["peers"].as_array().unwrap();
+    assert_eq!(peer_items.len(), 1);
+    assert_eq!(peer_items[0]["endpoints"][0]["transport"], "tcp");
+    assert!(
+        peer_items[0]["listen_addr"]
+            .as_str()
+            .is_some_and(|addr| addr.starts_with("127.0.0.1:"))
+    );
 
     let sent = call(
         &server,

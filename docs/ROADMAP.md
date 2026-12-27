@@ -58,17 +58,25 @@ Non-goals intentionally excluded: iroh/NAT traversal, relay, plugins/hooks, web 
 Spaces, real connectors, classifier model, ACP runtime, broker daemon wiring, group
 messaging, PQ handshake.
 
-## M2 — Reachability + mediated runtime
+## M2 — Reachability + mediated runtime (in progress)
 
 Ordered tasks:
 
-1. **iroh transport backend** (first task): add an iroh QUIC backend to
-   `tensord-transport` (hole punching, relay fallback, discovery) while keeping
-   Noise_XX/TCP for local/LAN/tests. Invite payload gains multi-endpoint descriptors
-   (`tcp` and `iroh`), and iroh's Ed25519 NodeId is verified against `identity.ed25519_pub`.
-   Exit: two daemons behind simulated NAT pair and exchange envelopes over iroh in an
-   integration test; TCP tests remain green; relay sees ciphertext only.
-2. **Broker wiring**: inbound peer message → broker agent (tool loop + consent-aware
+1. **iroh transport backend — DELIVERED.** iroh 1.7 QUIC backend in
+   `tensord-transport` (unified `Connection`/`TransportListener` over Noise/TCP and iroh;
+   hole punching, relay fallback, optional n0 discovery; Ed25519 endpoint identity equals
+   `identity.ed25519_pub`; TLS-exporter channel binding for SAS/transcripts). Invite
+   payload v2 carries multi-endpoint descriptors (`tcp` and `iroh`); descriptor dialing
+   races endpoints and falls back between transports; SQLite schema v3 stores
+   `peer_endpoints` with transactional v1/v2 migration; CLI enables iroh by default with
+   global `--no-iroh`; `serve` gained `--advertise`.
+   Exit evidence (all met): `crates/tensord/tests/iroh_flow.rs` pairs and exchanges
+   envelopes over iroh relay-only mode (simulated NAT, no direct IP transports) with
+   local relay servers; dead-TCP→iroh and dead-iroh→live-TCP fallback tests; recording
+   TCP proxy tests at transport and daemon levels assert plaintext markers never appear
+   on the relay path; all TCP M1 tests remain green; store v1/v2→v3 migration tests;
+   fmt/clippy/`-D warnings`/tests clean.
+2. **Broker wiring** (next): inbound peer message → broker agent (tool loop + consent-aware
    free/busy provider) → `submit_draft` pipeline → hold/approve; add `tensord ask` and
    optional auto-draft mode; integrate the calendar free/busy stub connector with
    per-relationship capability checks.
@@ -79,8 +87,9 @@ Ordered tasks:
 5. **Inbound prompt-injection heuristics** (deterministic flags; model classifier in M4).
 6. **Postbox** blind store-and-forward mailbox for offline recipients (ciphertext only).
 
-Exit criteria: NAT scenario works; broker flow tested end to end with mock + HTTP stub;
-revocation during review tested; Direct mode explicitly opt-in; docs updated.
+M2 overall exit criteria (task 1 met): NAT scenario works; broker flow tested end to end
+with mock + HTTP stub; revocation during review tested; Direct mode explicitly opt-in;
+docs updated.
 
 ## M3 — Adapters & UX
 
@@ -115,6 +124,9 @@ revocation during review tested; Direct mode explicitly opt-in; docs updated.
 
 ## Current state
 
-- Version: `0.1.0-alpha.1` (M1).
-- Branch: `feat/m1-core` merged to `main` and pushed to `mavec-ai/tensord`.
-- Next task (M2): iroh transport backend (do not start before M1 is merged/pushed).
+- Version: `0.1.0-alpha.1` (M1 tag); M2 Task 1 changes are on `main` under Unreleased.
+- M1 complete and tagged; M2 Task 1 (iroh transport backend) delivered with protocol v2
+  and schema v3.
+- Branch: `main` (feature branches merged and pushed to `mavec-ai/tensord`).
+- Next task (M2 Task 2): broker wiring (inbound → broker agent → pipeline), gated after
+  Task 1 and not to be mixed with it.

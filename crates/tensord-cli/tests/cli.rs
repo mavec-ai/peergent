@@ -224,6 +224,27 @@ fn sensitive_commands_require_terminal_and_zero_durations_are_rejected() {
         String::from_utf8_lossy(&zero_ttl.stderr).contains("--ttl-hours must be greater than 0")
     );
 
+    // --no-iroh is a global flag and keeps offline/TCP-only commands working.
+    let init = run(path, PASS, &["init", "--name", "Tcp Only"]);
+    assert!(
+        init.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let status_tcp_only = run(path, PASS, &["status", "--no-iroh"]);
+    assert!(
+        status_tcp_only.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&status_tcp_only.stderr)
+    );
+    let pair_no_iroh = run(path, PASS, &["pair", "host", "--no-iroh"]);
+    assert!(!pair_no_iroh.status.success());
+    assert!(
+        String::from_utf8_lossy(&pair_no_iroh.stderr).contains("interactive terminal"),
+        "stderr: {}",
+        String::from_utf8_lossy(&pair_no_iroh.stderr)
+    );
+
     let zero_rule = run(
         path,
         PASS,

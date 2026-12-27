@@ -1,18 +1,18 @@
 use std::time::Duration;
 
 use serde_json::json;
+use tensord_core::{EndpointDescriptor, validate_endpoint_set};
 use tensord_crypto::{
-    InvitePayload, Sas, b64url_decode, b64url_encode, create_invite, decode_invite, derive_sas,
-    invite_secret_hash_hex, verify_signature,
+    InvitePayload, PublicIdentity, Sas, b64url_decode, b64url_encode, create_invite, decode_invite,
+    derive_sas, invite_secret_hash_hex, verify_signature,
 };
 use tensord_store::StoredRelationship;
-use tensord_transport::{SecureConnection, SecureListener, connect};
+use tensord_transport::{AuthenticatedPeer, Connection, TransportError, TransportListener};
 
 use crate::{
     daemon::{Daemon, new_relationship_for_pairing},
     error::DaemonError,
-    util::now_ms,
-    util::{resolve_advertised_addr, validate_reachable_addr},
+    util::{now_ms, validate_reachable_addr},
     wire::{
         HUMAN_CONFIRM_TIMEOUT, IO_TIMEOUT, PAIRING_ACCEPT_TIMEOUT, PAIRING_TIMEOUT, WireMessage,
         best_effort_send, pair_confirm_signing_bytes, pair_open_signing_bytes, recv_wire,
@@ -21,16 +21,16 @@ use crate::{
 };
 
 /// Host side of one pairing session. Owns the listener bound before the invite
-/// is created so the invite always embeds the real listening port.
+/// is created so the invite always embeds the real reachable endpoints.
 pub struct PairingHost {
     daemon: Daemon,
-    listener: SecureListener,
+    listener: TransportListener,
     code: String,
     payload: InvitePayload,
     secret_hash: String,
 }
 
-async fn reject_with(conn: &mut SecureConnection, reason: &str) {
+async fn reject_with(conn: &mut Connection, reason: &str) {
     best_effort_send(
         conn,
         WireMessage::PairingReject {
@@ -40,8 +40,31 @@ async fn reject_with(conn: &mut SecureConnection, reason: &str) {
     .await;
 }
 
+/// Validate an invitee's advertised endpoints against its claimed Ed25519 key.
+fn validate_peer_endpoints(identity: &PublicIdentity) -> Result<(), DaemonError> {
+    validate_endpoint_set(&identity.endpoints).map_err(DaemonError::InvalidRequest)?;
+    let peer_ed25519 = identity
+        .ed25519_pub_bytes()
+        .map_err(|e| DaemonError::InvalidRequest(e.to_string()))?;
+    if b64url_encode(peer_ed25519) != identity.ed25519_pub {
+        return Err(DaemonError::InvalidRequest(
+            "ed25519_pub is not canonical base64url".to_string(),
+        ));
+    }
+    for endpoint in &identity.endpoints {
+        if let EndpointDescriptor::Iroh { endpoint_id, .. } = endpoint
+            && endpoint_id != &identity.ed25519_pub
+        {
+            return Err(DaemonError::InvalidRequest(
+                "iroh endpoint_id does not match identity ed25519_pub".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl PairingHost {
-    /// Bind a listener and create a signed single-use invite for it.
+    /// Bind a TCP listener and create a signed single-use invite for it.
     ///
     /// `ttl_ms` is the invite lifetime; `now_ms` is the creation time. Wildcard
     /// listen addresses (`0.0.0.0`, `[::]`) are rejected here; use
@@ -78,20 +101,32 @@ impl PairingHost {
         now_ms: u64,
         space_only: bool,
     ) -> Result<Self, DaemonError> {
+        let secret = *daemon.inner.identity.x25519_secret_bytes();
+        let listener = TransportListener::bind_tcp(listen_addr, advertise_addr, &secret).await?;
+        Self::start_with_listener(daemon, listener, display_name, ttl_ms, now_ms, space_only).await
+    }
+
+    /// Create a signed single-use invite for an already-bound transport
+    /// listener (TCP and/or iroh) and wait for an invitee on any of them.
+    pub async fn start_with_listener(
+        daemon: &Daemon,
+        listener: TransportListener,
+        display_name: &str,
+        ttl_ms: u64,
+        now_ms: u64,
+        space_only: bool,
+    ) -> Result<Self, DaemonError> {
         if display_name.trim().is_empty() {
             return Err(DaemonError::InvalidRequest(
                 "display name must not be empty".to_string(),
             ));
         }
-        let secret = *daemon.inner.identity.x25519_secret_bytes();
-        let listener = SecureListener::bind(listen_addr, &secret).await?;
-        let bound = listener.local_addr()?;
-        let advertised = resolve_advertised_addr(&bound, advertise_addr)?;
+        let endpoints = listener.descriptors();
         let rel_id = format!("rel_{}", uuid::Uuid::new_v4().simple());
         let (code, secret_hash) = create_invite(
             &daemon.inner.identity,
             display_name,
-            &advertised,
+            &endpoints,
             &rel_id,
             ttl_ms,
             now_ms,
@@ -109,6 +144,7 @@ impl PairingHost {
                 "rel_id": rel_id,
                 "expires_at_ms": expires_at_ms,
                 "space_only": space_only,
+                "endpoints": endpoints,
             }),
             now_ms,
         )?;
@@ -133,7 +169,7 @@ impl PairingHost {
 
     /// The listener bound for this pairing session (can be reused for inbound
     /// message handling after pairing).
-    pub fn listener(&self) -> &SecureListener {
+    pub fn listener(&self) -> &TransportListener {
         &self.listener
     }
 
@@ -141,28 +177,42 @@ impl PairingHost {
     /// the active relationship.
     ///
     /// The relationship is only persisted after:
-    /// 1. the invite secret matches an unexpired invite and is atomically consumed,
-    /// 2. the invitee's public identity matches its Noise static key and signs
-    ///    the pairing transcript,
-    /// 3. the invitee sends a signed confirmation after seeing the SAS, and
-    /// 4. the host's own `confirm_sas` callback also accepts the SAS.
+    /// 1. the invitee's endpoints/identity authenticate the channel and its
+    ///    transcript signature verifies with the invite secret,
+    /// 2. the invite secret matches an unexpired invite and is atomically consumed,
+    /// 3. the invitee sends a signed confirmation after seeing the SAS,
+    /// 4. the host's own `confirm_sas` callback accepts the SAS, and
+    /// 5. the invitee acknowledges the host's signed confirmation
+    ///    (`pairing_final`). The host then sends `pairing_complete`.
     pub async fn wait_for_peer<F>(&self, confirm_sas: F) -> Result<StoredRelationship, DaemonError>
     where
         F: FnOnce(&Sas) -> bool,
     {
-        let (mut conn, handshake_hash, peer_ed25519, identity, listen_addr, now) = loop {
+        let (mut conn, channel_binding, peer_ed25519, identity, now) = loop {
             // Accept loop: stray, broken, or stalled connections and opens with
-            // a wrong secret must never burn the invite or abort the session;
-            // keep waiting for the legitimate invitee until the invite expires.
-            let (mut conn, secret_b64, identity, listen_addr, transcript_sig) = loop {
+            // a wrong secret/identity must never burn the invite or abort the
+            // session; keep waiting for the legitimate invitee until expiry.
+            let (mut conn, secret_b64, identity, transcript_sig) = loop {
                 let current = now_ms();
                 if current >= self.payload.expires_at_ms {
                     return Err(DaemonError::InviteUnavailable);
                 }
-                let wait = PAIRING_ACCEPT_TIMEOUT
-                    .min(Duration::from_millis(self.payload.expires_at_ms - current));
-                let mut conn = match self.listener.accept_timeout(wait).await {
+                // Wait for the next fully accepted connection, waking only when
+                // the invite expires. Do not chop acceptance into arbitrary
+                // short timeouts: that could cancel an in-progress handshake
+                // that happened to arrive near a timeout boundary.
+                let remaining = Duration::from_millis(self.payload.expires_at_ms - current);
+                let accepted = tokio::select! {
+                    result = self.listener.accept() => result,
+                    _ = tokio::time::sleep(remaining) => {
+                        return Err(DaemonError::InviteUnavailable);
+                    }
+                };
+                let mut conn = match accepted {
                     Ok(conn) => conn,
+                    Err(TransportError::Closed) => {
+                        return Err(DaemonError::Transport(TransportError::Closed));
+                    }
                     Err(_) => {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                         continue;
@@ -170,15 +220,17 @@ impl PairingHost {
                 };
                 let first = match recv_wire_timeout(&mut conn, PAIRING_ACCEPT_TIMEOUT).await {
                     Ok(message) => message,
-                    Err(_) => continue,
+                    Err(_) => {
+                        conn.close();
+                        continue;
+                    }
                 };
                 match first {
                     WireMessage::InviteOpen {
                         secret_b64,
                         identity,
-                        listen_addr,
                         transcript_sig,
-                    } => break (conn, secret_b64, identity, listen_addr, transcript_sig),
+                    } => break (conn, secret_b64, identity, transcript_sig),
                     _ => {
                         best_effort_send(
                             &mut conn,
@@ -213,7 +265,7 @@ impl PairingHost {
                 continue;
             }
 
-            if identity.validate().is_err() {
+            if identity.validate().is_err() || validate_peer_endpoints(&identity).is_err() {
                 reject_with(&mut conn, "invalid peer identity").await;
                 continue;
             }
@@ -225,24 +277,22 @@ impl PairingHost {
                 reject_with(&mut conn, "invalid peer key").await;
                 continue;
             };
-            if peer_x25519 != conn.remote_static() {
-                reject_with(&mut conn, "noise key does not match identity").await;
-                continue;
-            }
-            if listen_addr.trim().is_empty()
-                || identity.listen_addr.as_deref() != Some(listen_addr.as_str())
-            {
-                reject_with(&mut conn, "invalid listen address").await;
-                continue;
-            }
             let Ok(peer_ed25519) = identity.ed25519_pub_bytes() else {
                 reject_with(&mut conn, "invalid peer key").await;
                 continue;
             };
-            let handshake_hash = conn.handshake_hash();
+            let channel_ok = match conn.authenticated_peer() {
+                AuthenticatedPeer::NoiseX25519(key) => key == peer_x25519,
+                AuthenticatedPeer::IrohEd25519(key) => key == peer_ed25519,
+            };
+            if !channel_ok {
+                reject_with(&mut conn, "channel identity does not match identity").await;
+                continue;
+            }
+            let channel_binding = conn.channel_binding();
             if verify_signature(
                 &peer_ed25519,
-                &pair_open_signing_bytes(&handshake_hash, &secret_hash_now),
+                &pair_open_signing_bytes(&channel_binding, &secret_hash_now),
                 &transcript_sig,
             )
             .is_err()
@@ -250,14 +300,7 @@ impl PairingHost {
                 reject_with(&mut conn, "invalid pairing transcript signature").await;
                 continue;
             }
-            break (
-                conn,
-                handshake_hash,
-                peer_ed25519,
-                identity,
-                listen_addr,
-                now,
-            );
+            break (conn, channel_binding, peer_ed25519, identity, now);
         };
 
         let consumed = self.daemon.lock_store()?.consume_invite(
@@ -287,7 +330,7 @@ impl PairingHost {
         match recv_wire_timeout(&mut conn, HUMAN_CONFIRM_TIMEOUT).await? {
             WireMessage::PairingConfirm {
                 rel_id,
-                handshake_hash_b64,
+                binding_b64,
                 signature,
             } => {
                 if rel_id != self.payload.rel_id {
@@ -296,24 +339,24 @@ impl PairingHost {
                         "pairing confirmation names a different relationship".to_string(),
                     ));
                 }
-                let claimed_hash = match b64url_decode(&handshake_hash_b64) {
+                let claimed_binding = match b64url_decode(&binding_b64) {
                     Ok(bytes) => bytes,
                     Err(_) => {
                         reject_with(&mut conn, "invalid confirmation encoding").await;
                         return Err(DaemonError::PeerRejected(
-                            "invalid handshake hash encoding".to_string(),
+                            "invalid channel binding encoding".to_string(),
                         ));
                     }
                 };
-                if claimed_hash.as_slice() != handshake_hash.as_slice() {
-                    reject_with(&mut conn, "handshake hash mismatch").await;
+                if claimed_binding.as_slice() != channel_binding.as_slice() {
+                    reject_with(&mut conn, "channel binding mismatch").await;
                     return Err(DaemonError::PeerRejected(
-                        "pairing confirmation handshake hash mismatch".to_string(),
+                        "pairing confirmation channel binding mismatch".to_string(),
                     ));
                 }
                 if verify_signature(
                     &peer_ed25519,
-                    &pair_confirm_signing_bytes(&handshake_hash, &rel_id),
+                    &pair_confirm_signing_bytes(&channel_binding, &rel_id),
                     &signature,
                 )
                 .is_err()
@@ -347,7 +390,7 @@ impl PairingHost {
             }
         }
 
-        let sas = derive_sas(&handshake_hash);
+        let sas = derive_sas(&channel_binding);
         if !confirm_sas(&sas) {
             let _ = self.daemon.audit(
                 "pairing_rejected",
@@ -359,14 +402,14 @@ impl PairingHost {
         }
 
         let host_signature = self.daemon.inner.identity.sign(&pair_confirm_signing_bytes(
-            &handshake_hash,
+            &channel_binding,
             &self.payload.rel_id,
         ));
         send_wire(
             &mut conn,
             &WireMessage::PairingConfirm {
                 rel_id: self.payload.rel_id.clone(),
-                handshake_hash_b64: b64url_encode(handshake_hash),
+                binding_b64: b64url_encode(channel_binding),
                 signature: host_signature,
             },
         )
@@ -407,7 +450,7 @@ impl PairingHost {
             relationship,
             peer_ed25519_pub: identity.ed25519_pub.clone(),
             peer_x25519_pub: identity.x25519_pub.clone(),
-            peer_listen_addr: Some(listen_addr),
+            peer_endpoints: identity.endpoints.clone(),
         };
         self.daemon.persist_paired_relationship(&stored, now)?;
         self.daemon.audit(
@@ -419,21 +462,95 @@ impl PairingHost {
             }),
             now,
         )?;
+        // Tell the invitee we persisted; the invitee persists only after
+        // receiving this. On iroh, dropping `conn` lingers briefly so this
+        // final frame reaches the invitee before the connection closes.
+        if let Err(err) = send_wire(
+            &mut conn,
+            &WireMessage::PairingComplete {
+                rel_id: self.payload.rel_id.clone(),
+            },
+        )
+        .await
+        {
+            let _ = self.daemon.audit(
+                "pairing_complete_failed",
+                json!({"rel_id": stored.relationship.id, "error": err.to_string()}),
+                now,
+            );
+            return Err(err);
+        }
         Ok(stored)
     }
 }
 
 impl Daemon {
-    /// Dial an invite, run the mutual pairing protocol, and return the active
-    /// relationship. `my_listen_addr` is advertised to the host for later
-    /// inbound delivery.
+    /// Dial a TCP-only invite, run the mutual pairing protocol, and return the
+    /// active relationship. `my_listen_addr` is advertised to the host for
+    /// later inbound delivery; only TCP descriptors in the invite are dialed.
     ///
-    /// The relationship is persisted only after the host also sends a signed
-    /// confirmation; a rejection from either side leaves nothing paired.
+    /// The relationship is persisted only after the host confirms it persisted
+    /// (`pairing_complete`); a rejection from either side leaves nothing paired.
     pub async fn join_invite<F>(
         &self,
         code: &str,
         my_listen_addr: &str,
+        confirm_sas: F,
+    ) -> Result<StoredRelationship, DaemonError>
+    where
+        F: FnOnce(&Sas) -> bool,
+    {
+        let my_listen_addr = validate_reachable_addr(my_listen_addr).map_err(|_| {
+            DaemonError::InvalidRequest(
+                "listen address must be a reachable host:port, not a wildcard; pass --advertise"
+                    .to_string(),
+            )
+        })?;
+        self.join_invite_inner(
+            code,
+            &[EndpointDescriptor::tcp(my_listen_addr)],
+            true,
+            confirm_sas,
+        )
+        .await
+    }
+
+    /// Join an invite advertising multiple endpoints (TCP and/or iroh).
+    ///
+    /// `my_endpoints` are advertised to the host for later inbound delivery.
+    pub async fn join_invite_with_endpoints<F>(
+        &self,
+        code: &str,
+        my_endpoints: &[EndpointDescriptor],
+        confirm_sas: F,
+    ) -> Result<StoredRelationship, DaemonError>
+    where
+        F: FnOnce(&Sas) -> bool,
+    {
+        self.join_invite_inner(code, my_endpoints, false, confirm_sas)
+            .await
+    }
+
+    fn validate_own_endpoints(&self, endpoints: &[EndpointDescriptor]) -> Result<(), DaemonError> {
+        validate_endpoint_set(endpoints).map_err(DaemonError::InvalidRequest)?;
+        let my_ed25519 = b64url_encode(self.inner.identity.ed25519_public());
+        for endpoint in endpoints {
+            if let EndpointDescriptor::Iroh { endpoint_id, .. } = endpoint
+                && endpoint_id != &my_ed25519
+            {
+                return Err(DaemonError::InvalidRequest(
+                    "iroh endpoint_id must equal this daemon's ed25519_pub".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn join_invite_inner<F>(
+        &self,
+        code: &str,
+        my_endpoints: &[EndpointDescriptor],
+        tcp_only: bool,
         confirm_sas: F,
     ) -> Result<StoredRelationship, DaemonError>
     where
@@ -456,12 +573,23 @@ impl Daemon {
                 "cannot accept your own invite".to_string(),
             ));
         }
-        let my_listen_addr = validate_reachable_addr(my_listen_addr).map_err(|_| {
-            DaemonError::InvalidRequest(
-                "listen address must be a reachable host:port, not a wildcard; pass --advertise"
-                    .to_string(),
-            )
-        })?;
+        self.validate_own_endpoints(my_endpoints)?;
+        let dial_endpoints: Vec<EndpointDescriptor> = if tcp_only {
+            let tcp: Vec<EndpointDescriptor> = payload
+                .endpoints
+                .iter()
+                .filter(|endpoint| endpoint.is_tcp())
+                .cloned()
+                .collect();
+            if tcp.is_empty() {
+                return Err(DaemonError::InvalidRequest(
+                    "invite has no tcp endpoint; use join_invite_with_endpoints".to_string(),
+                ));
+            }
+            tcp
+        } else {
+            payload.endpoints.clone()
+        };
         let inviter_x25519 = payload
             .inviter
             .x25519_pub_bytes()
@@ -471,30 +599,39 @@ impl Daemon {
             .ed25519_pub_bytes()
             .map_err(|e| DaemonError::InvalidRequest(e.to_string()))?;
 
-        let local_secret = *self.inner.identity.x25519_secret_bytes();
-        let mut conn = connect(
-            payload.listen_addr.as_str(),
-            &local_secret,
-            &inviter_x25519,
-            PAIRING_TIMEOUT,
-        )
-        .await?;
-        let handshake_hash = conn.handshake_hash();
+        let mut conn = self
+            .dial_endpoints(
+                &dial_endpoints,
+                &inviter_ed25519,
+                &inviter_x25519,
+                PAIRING_TIMEOUT,
+            )
+            .await?;
+        let channel_ok = match conn.authenticated_peer() {
+            AuthenticatedPeer::NoiseX25519(key) => key == inviter_x25519,
+            AuthenticatedPeer::IrohEd25519(key) => key == inviter_ed25519,
+        };
+        if !channel_ok {
+            conn.close();
+            return Err(DaemonError::Protocol(
+                "paired channel identity does not match the inviter keys".to_string(),
+            ));
+        }
+        let channel_binding = conn.channel_binding();
         let secret_hash = invite_secret_hash_hex(&decoded.secret);
         let my_identity = self
             .inner
             .identity
-            .public_identity(self.display_name(), Some(my_listen_addr.clone()));
+            .public_identity(self.display_name(), my_endpoints.to_vec());
         let transcript_sig = self
             .inner
             .identity
-            .sign(&pair_open_signing_bytes(&handshake_hash, &secret_hash));
+            .sign(&pair_open_signing_bytes(&channel_binding, &secret_hash));
         send_wire(
             &mut conn,
             &WireMessage::InviteOpen {
                 secret_b64: b64url_encode(decoded.secret),
                 identity: my_identity,
-                listen_addr: my_listen_addr.clone(),
                 transcript_sig,
             },
         )
@@ -525,7 +662,7 @@ impl Daemon {
             }
         }
 
-        let sas = derive_sas(&handshake_hash);
+        let sas = derive_sas(&channel_binding);
         if !confirm_sas(&sas) {
             let _ = self.audit(
                 "pairing_rejected",
@@ -536,14 +673,14 @@ impl Daemon {
             return Err(DaemonError::SasRejected);
         }
         let confirm_sig = self.inner.identity.sign(&pair_confirm_signing_bytes(
-            &handshake_hash,
+            &channel_binding,
             &payload.rel_id,
         ));
         send_wire(
             &mut conn,
             &WireMessage::PairingConfirm {
                 rel_id: payload.rel_id.clone(),
-                handshake_hash_b64: b64url_encode(handshake_hash),
+                binding_b64: b64url_encode(channel_binding),
                 signature: confirm_sig,
             },
         )
@@ -553,7 +690,7 @@ impl Daemon {
         match recv_wire_timeout(&mut conn, HUMAN_CONFIRM_TIMEOUT).await? {
             WireMessage::PairingConfirm {
                 rel_id,
-                handshake_hash_b64,
+                binding_b64,
                 signature,
             } => {
                 if rel_id != payload.rel_id {
@@ -561,17 +698,17 @@ impl Daemon {
                         "host confirmed a different relationship id".to_string(),
                     ));
                 }
-                let claimed_hash = b64url_decode(&handshake_hash_b64).map_err(|_| {
-                    DaemonError::PeerRejected("invalid handshake hash encoding".to_string())
+                let claimed_binding = b64url_decode(&binding_b64).map_err(|_| {
+                    DaemonError::PeerRejected("invalid channel binding encoding".to_string())
                 })?;
-                if claimed_hash.as_slice() != handshake_hash.as_slice() {
+                if claimed_binding.as_slice() != channel_binding.as_slice() {
                     return Err(DaemonError::PeerRejected(
-                        "host confirmation handshake hash mismatch".to_string(),
+                        "host confirmation channel binding mismatch".to_string(),
                     ));
                 }
                 verify_signature(
                     &inviter_ed25519,
-                    &pair_confirm_signing_bytes(&handshake_hash, &rel_id),
+                    &pair_confirm_signing_bytes(&channel_binding, &rel_id),
                     &signature,
                 )
                 .map_err(|_| {
@@ -603,13 +740,46 @@ impl Daemon {
         )
         .await?;
 
+        // Wait until the host confirms it has persisted the relationship. This
+        // prevents the invitee from reporting success for an unpaired peer.
+        match recv_wire_timeout(&mut conn, IO_TIMEOUT).await? {
+            WireMessage::PairingComplete { rel_id } if rel_id == payload.rel_id => {}
+            WireMessage::PairingComplete { .. } => {
+                return Err(DaemonError::PeerRejected(
+                    "host completed a different relationship id".to_string(),
+                ));
+            }
+            WireMessage::PairingReject { reason } => {
+                let _ = self.audit(
+                    "pairing_rejected",
+                    json!({"rel_id": payload.rel_id, "reason": "host rejected"}),
+                    now,
+                );
+                return Err(DaemonError::PeerRejected(reason));
+            }
+            WireMessage::Error { message } => return Err(DaemonError::PeerRejected(message)),
+            other => {
+                best_effort_send(
+                    &mut conn,
+                    WireMessage::Error {
+                        message: "expected pairing_complete".to_string(),
+                    },
+                )
+                .await;
+                return Err(DaemonError::Protocol(format!(
+                    "expected pairing_complete, got {}",
+                    wire_kind(&other)
+                )));
+            }
+        }
+
         let now = now_ms().max(now);
         let relationship = new_relationship_for_pairing(&payload.rel_id, &payload.inviter, now)?;
         let stored = StoredRelationship {
             relationship,
             peer_ed25519_pub: payload.inviter.ed25519_pub.clone(),
             peer_x25519_pub: payload.inviter.x25519_pub.clone(),
-            peer_listen_addr: Some(payload.listen_addr.clone()),
+            peer_endpoints: payload.endpoints.clone(),
         };
         self.persist_paired_relationship(&stored, now)?;
         self.audit(
@@ -621,6 +791,8 @@ impl Daemon {
             }),
             now,
         )?;
+        // Last receiver closes explicitly so the host's iroh linger ends now.
+        conn.close();
         Ok(stored)
     }
 }
@@ -631,6 +803,7 @@ fn wire_kind(message: &WireMessage) -> &'static str {
         WireMessage::InviteAccepted { .. } => "invite_accepted",
         WireMessage::PairingConfirm { .. } => "pairing_confirm",
         WireMessage::PairingFinal { .. } => "pairing_final",
+        WireMessage::PairingComplete { .. } => "pairing_complete",
         WireMessage::PairingReject { .. } => "pairing_reject",
         WireMessage::Envelope { .. } => "envelope",
         WireMessage::Ack { .. } => "ack",
@@ -666,30 +839,39 @@ mod tests {
 
         let fake_identity = Identity::generate();
         let my_listen = "127.0.0.1:19999".to_string();
-        let my_identity = fake_identity.public_identity("Mallory", Some(my_listen.clone()));
+        let my_identity = fake_identity
+            .public_identity("Mallory", vec![EndpointDescriptor::tcp(my_listen.clone())]);
         let local_secret = *fake_identity.x25519_secret_bytes();
+        let host_addr = payload
+            .endpoints
+            .iter()
+            .find_map(|endpoint| match endpoint {
+                EndpointDescriptor::Tcp { addr } => Some(addr.clone()),
+                EndpointDescriptor::Iroh { .. } => None,
+            })
+            .unwrap();
 
         let host_task = async { host.wait_for_peer(|_| true).await };
         let invitee = async {
             let inviter_x = payload.inviter.x25519_pub_bytes().unwrap();
-            let mut conn = connect(
-                payload.listen_addr.as_str(),
+            let noise = tensord_transport::connect_tcp(
+                host_addr.as_str(),
                 &local_secret,
                 &inviter_x,
                 PAIRING_TIMEOUT,
             )
             .await
             .unwrap();
-            let handshake_hash = conn.handshake_hash();
+            let mut conn = Connection::Tcp(noise);
+            let channel_binding = conn.channel_binding();
             let secret_hash = invite_secret_hash_hex(&secret);
             let transcript_sig =
-                fake_identity.sign(&pair_open_signing_bytes(&handshake_hash, &secret_hash));
+                fake_identity.sign(&pair_open_signing_bytes(&channel_binding, &secret_hash));
             send_wire(
                 &mut conn,
                 &WireMessage::InviteOpen {
                     secret_b64: b64url_encode(secret),
                     identity: my_identity,
-                    listen_addr: my_listen,
                     transcript_sig,
                 },
             )
@@ -703,14 +885,14 @@ mod tests {
                 other => panic!("expected invite_accepted, got {other:?}"),
             }
             let signature = fake_identity.sign(&pair_confirm_signing_bytes(
-                &handshake_hash,
+                &channel_binding,
                 &payload.rel_id,
             ));
             send_wire(
                 &mut conn,
                 &WireMessage::PairingConfirm {
                     rel_id: payload.rel_id.clone(),
-                    handshake_hash_b64: b64url_encode(handshake_hash),
+                    binding_b64: b64url_encode(channel_binding),
                     signature,
                 },
             )
@@ -737,5 +919,220 @@ mod tests {
             host_daemon.list_peers().unwrap().is_empty(),
             "host must not persist a relationship the invitee did not confirm"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_rejects_channel_identity_mismatch_without_burning_invite() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let a = Daemon::init(dir_a.path(), "Alice", PASS).unwrap();
+        let b = Daemon::init(dir_b.path(), "Bob", PASS).unwrap();
+        let host = PairingHost::start(&a, "127.0.0.1:0", "Alice", 60_000, now_ms(), false)
+            .await
+            .unwrap();
+        let code = host.invite_code().to_string();
+        let decoded = decode_invite(&code).unwrap();
+        let payload = decoded.payload.clone();
+        let secret = decoded.secret;
+        let host_addr = payload
+            .endpoints
+            .iter()
+            .find_map(|endpoint| match endpoint {
+                EndpointDescriptor::Tcp { addr } => Some(addr.clone()),
+                EndpointDescriptor::Iroh { .. } => None,
+            })
+            .unwrap();
+
+        let attacker = Identity::generate();
+        let claimed = Identity::generate();
+        let inviter_x = payload.inviter.x25519_pub_bytes().unwrap();
+        let b_listener = b.secure_listener("127.0.0.1:0").await.unwrap();
+        let b_addr = b_listener.tcp_local_addr().unwrap().to_string();
+
+        let attacker_and_join = async {
+            // Attacker knows the invite secret but proves a different Noise
+            // X25519 key than the identity it claims.
+            let noise = tensord_transport::connect_tcp(
+                host_addr.as_str(),
+                &attacker.x25519_secret_bytes(),
+                &inviter_x,
+                PAIRING_TIMEOUT,
+            )
+            .await
+            .unwrap();
+            let mut conn = Connection::Tcp(noise);
+            let binding = conn.channel_binding();
+            let claimed_identity =
+                claimed.public_identity("Bob", vec![EndpointDescriptor::tcp("127.0.0.1:19998")]);
+            let transcript_sig = claimed.sign(&pair_open_signing_bytes(
+                &binding,
+                &invite_secret_hash_hex(&secret),
+            ));
+            send_wire(
+                &mut conn,
+                &WireMessage::InviteOpen {
+                    secret_b64: b64url_encode(secret),
+                    identity: claimed_identity,
+                    transcript_sig,
+                },
+            )
+            .await
+            .unwrap();
+            match recv_wire_timeout(&mut conn, Duration::from_secs(5))
+                .await
+                .unwrap()
+            {
+                WireMessage::PairingReject { .. } => {}
+                other => panic!("expected pairing_reject, got {other:?}"),
+            }
+            drop(conn);
+
+            // The invite was not consumed: the legitimate invitee still pairs.
+            b.join_invite(&code, &b_addr, |_| true).await
+        };
+
+        let (host_result, join_result) =
+            tokio::join!(host.wait_for_peer(|_| true), attacker_and_join);
+        let host_rel = host_result.expect("host must still accept the legitimate invitee");
+        let join_rel = join_result.expect("legitimate invitee pairs after rejected attacker");
+        assert_eq!(host_rel.relationship.id, join_rel.relationship.id);
+        assert_eq!(
+            host_rel.peer_endpoints,
+            vec![EndpointDescriptor::tcp(b_addr)]
+        );
+        assert_eq!(a.list_peers().unwrap().len(), 1);
+    }
+
+    struct TestRelay {
+        url: String,
+        roots: Vec<Vec<u8>>,
+        _server: iroh_relay::server::Server,
+    }
+
+    async fn start_test_relay() -> TestRelay {
+        use iroh_relay::server::{
+            AllowAll, CertConfig, RelayConfig as RelayServerConfig, RelayUrls, Server,
+            ServerConfig, TlsConfig,
+        };
+        use std::net::Ipv4Addr;
+        let (certs, server_config) =
+            iroh_relay::server::testing::self_signed_tls_certs_and_config();
+        let pre_bound = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let tls = TlsConfig::from_https_listener(pre_bound, CertConfig::Manual { server_config })
+            .unwrap();
+        let https_addr = tls.https_bind_addr;
+        let url = format!("https://{https_addr}/");
+        let relay_url: iroh::RelayUrl = url.parse().unwrap();
+        let mut relay = RelayServerConfig::new((Ipv4Addr::LOCALHOST, 0));
+        relay.tls = Some(tls);
+        relay.key_cache_capacity = Some(1024);
+        relay.access = std::sync::Arc::new(AllowAll);
+        relay.relay_urls = Some(RelayUrls::new([relay_url]).unwrap());
+        let mut config = ServerConfig::default();
+        config.relay = Some(relay);
+        let server = Server::spawn(config).await.unwrap();
+        TestRelay {
+            url,
+            roots: certs.iter().map(|c| c.as_ref().to_vec()).collect(),
+            _server: server,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_rejects_iroh_channel_identity_mismatch_without_burning_invite() {
+        use crate::daemon::{DaemonOptions, TransportOptions};
+        use tensord_transport::{IrohConfig, IrohTransport};
+
+        let relay = start_test_relay().await;
+        let cfg = IrohConfig::custom_relay(vec![relay.url.clone()], relay.roots.clone(), true);
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let a = Daemon::init_with_options(
+            dir_a.path(),
+            "Alice",
+            PASS,
+            DaemonOptions {
+                reviewer: None,
+                transport: TransportOptions::with_iroh(cfg.clone()),
+            },
+        )
+        .unwrap();
+        let b = Daemon::init_with_options(
+            dir_b.path(),
+            "Bob",
+            PASS,
+            DaemonOptions {
+                reviewer: None,
+                transport: TransportOptions::with_iroh(cfg.clone()),
+            },
+        )
+        .unwrap();
+        let a_listener = a.transport_listener(None, true).await.unwrap();
+        let host =
+            PairingHost::start_with_listener(&a, a_listener, "Alice", 60_000, now_ms(), false)
+                .await
+                .unwrap();
+        let code = host.invite_code().to_string();
+        let decoded = decode_invite(&code).unwrap();
+        let payload = decoded.payload.clone();
+        let secret = decoded.secret;
+        let host_descriptor = payload.endpoints[0].clone();
+        let host_ed25519 = payload.inviter.ed25519_pub_bytes().unwrap();
+
+        let attacker = IrohTransport::bind(&[55u8; 32], cfg).await.unwrap();
+        let claimed = Identity::generate();
+        let claimed_endpoints = vec![EndpointDescriptor::iroh(
+            b64url_encode(claimed.ed25519_public()),
+            Some(relay.url.clone()),
+            Vec::new(),
+        )];
+        let b_listener = b.transport_listener(None, true).await.unwrap();
+        let b_endpoints = b_listener.descriptors();
+
+        let attacker_and_join = async {
+            // Attacker's QUIC identity is its own key, but it claims a
+            // different Ed25519 identity in invite_open.
+            let iroh_conn = attacker
+                .connect(&host_descriptor, &host_ed25519, PAIRING_TIMEOUT)
+                .await
+                .unwrap();
+            let mut conn = Connection::Iroh(iroh_conn);
+            let binding = conn.channel_binding();
+            let claimed_identity = claimed.public_identity("Bob", claimed_endpoints);
+            let transcript_sig = claimed.sign(&pair_open_signing_bytes(
+                &binding,
+                &invite_secret_hash_hex(&secret),
+            ));
+            send_wire(
+                &mut conn,
+                &WireMessage::InviteOpen {
+                    secret_b64: b64url_encode(secret),
+                    identity: claimed_identity,
+                    transcript_sig,
+                },
+            )
+            .await
+            .unwrap();
+            match recv_wire_timeout(&mut conn, Duration::from_secs(5))
+                .await
+                .unwrap()
+            {
+                WireMessage::PairingReject { .. } => {}
+                other => panic!("expected pairing_reject, got {other:?}"),
+            }
+            conn.close();
+
+            // The invite was not consumed: the legitimate invitee still pairs.
+            b.join_invite_with_endpoints(&code, &b_endpoints, |_| true)
+                .await
+        };
+
+        let (host_result, join_result) =
+            tokio::join!(host.wait_for_peer(|_| true), attacker_and_join);
+        let host_rel = host_result.expect("host must keep waiting after rejected iroh open");
+        let join_rel = join_result.expect("legitimate invitee must still pair over iroh");
+        assert_eq!(host_rel.relationship.id, join_rel.relationship.id);
+        assert_eq!(a.list_peers().unwrap().len(), 1);
+        assert_eq!(host_rel.peer_endpoints, b_endpoints);
     }
 }

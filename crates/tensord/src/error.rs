@@ -15,7 +15,7 @@ pub enum DaemonError {
     #[error("core error: {0}")]
     Core(#[from] CoreError),
     #[error("transport error: {0}")]
-    Transport(#[from] TransportError),
+    Transport(TransportError),
     #[error("llm error: {0}")]
     Llm(#[from] LlmError),
     #[error("io error: {0}")]
@@ -48,7 +48,7 @@ pub enum DaemonError {
     ApprovalClaimLost(String),
     #[error("approval integrity check failed: {0}")]
     DraftIntegrity(String),
-    #[error("peer has no listen address")]
+    #[error("peer has no transport endpoint")]
     MissingPeerAddress,
     #[error("protocol error: {0}")]
     Protocol(String),
@@ -58,4 +58,13 @@ pub enum DaemonError {
     InvalidRequest(String),
     #[error("daemon lock poisoned")]
     LockPoisoned,
+}
+
+impl From<TransportError> for DaemonError {
+    fn from(err: TransportError) -> Self {
+        match err {
+            TransportError::InvalidAddress(message) => DaemonError::InvalidRequest(message),
+            other => DaemonError::Transport(other),
+        }
+    }
 }
