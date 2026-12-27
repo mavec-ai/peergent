@@ -1,0 +1,55 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/tensord-core",
+]
+
+[workspace.package]
+version = "0.1.0-alpha.1"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/mavec-ai/tensord"
+rust-version = "1.96"
+authors = ["Mavec AI and tensord contributors"]
+
+[workspace.dependencies]
+tensord-core = { path = "crates/tensord-core" }
+tensord-crypto = { path = "crates/tensord-crypto" }
+tensord-store = { path = "crates/tensord-store" }
+tensord-transport = { path = "crates/tensord-transport" }
+tensord-llm = { path = "crates/tensord-llm" }
+tensordd = { path = "crates/tensordd" }
+tensord-mcp = { path = "crates/tensord-mcp" }
+
+argon2 = "0.5"
+async-trait = "0.1"
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+clap = { version = "4", features = ["derive", "env"] }
+ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+hex = "0.4"
+rand = "0.8"
+regex = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+snow = "0.9"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

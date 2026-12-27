@@ -1,0 +1,430 @@
+use std::str::FromStr;
+
+use tensord_core::{
+    Approval, ApprovalStatus, Capability, CoreError, Draft, DraftContext, MessageEnvelope,
+    MessageKind, Part, PrecheckConfig, Relationship, RelationshipState, ReviewerVerdict, Rule,
+    RuleConstraints, RuleEffect, TrustPreset, VerdictDecision, check_rate, draft_hash,
+    precheck_parts, validate_rewrite, validate_verdict,
+};
+
+fn text(body: &str) -> Part {
+    Part::Text {
+        text: body.to_string(),
+    }
+}
+
+fn file(name: &str, sha: &str, size: u64) -> Part {
+    Part::File {
+        name: name.to_string(),
+        sha256: sha.to_string(),
+        mime: "text/plain".to_string(),
+        size,
+    }
+}
+
+fn sha_of(ch: char) -> String {
+    std::iter::repeat_n(ch, 64).collect()
+}
+
+fn allow_rule(id: &str) -> Rule {
+    Rule {
+        id: id.to_string(),
+        relationship_id: "rel-1".to_string(),
+        effect: RuleEffect::Allow,
+        capabilities: vec![Capability::ChatSend],
+        data_classes: vec!["availability".to_string()],
+        constraints: RuleConstraints::default(),
+        text: "You may share free/busy when coordinating dinner.".to_string(),
+        source_quote_hash: Some("sha256:abc".to_string()),
+        created_at_ms: 1_000,
+        expires_at_ms: None,
+    }
+}
+
+#[test]
+fn capabilities_roundtrip_and_presets() {
+    for cap in Capability::ALL {
+        let s = cap.as_str();
+        assert_eq!(Capability::from_str(s).unwrap(), cap);
+        assert_eq!(cap.to_string(), s);
+    }
+    assert!(Capability::from_str("not.a.cap").is_err());
+    assert_eq!(Capability::ChatSend.as_str(), "chat.send");
+
+    let restricted = TrustPreset::Restricted.capabilities();
+    assert!(restricted.contains(&Capability::ChatSend));
+    assert!(restricted.contains(&Capability::ChatReadHistory));
+    assert!(!restricted.contains(&Capability::CalendarFreebusyRead));
+
+    let collaborator = TrustPreset::Collaborator.capabilities();
+    assert!(collaborator.contains(&Capability::CalendarFreebusyRead));
+    assert!(collaborator.contains(&Capability::FileShare));
+
+    let trusted = TrustPreset::Trusted.capabilities();
+    assert!(trusted.contains(&Capability::MemoryRead));
+    assert!(trusted.contains(&Capability::SpaceEdit));
+}
+
+#[test]
+fn relationship_state_machine_enforces_allowed_transitions() {
+    let mut rel = Relationship::new("rel-1", "td_peer", "Sam", TrustPreset::Restricted, 100);
+    assert_eq!(rel.state, RelationshipState::Pending);
+    assert_eq!(rel.revision, 1);
+    assert!(!rel.has_capability(Capability::ChatSend));
+
+    assert!(rel.transition(RelationshipState::Active, 101).is_err());
+    rel.transition(RelationshipState::Accepted, 102).unwrap();
+    rel.transition(RelationshipState::Connecting, 103).unwrap();
+    rel.transition(RelationshipState::Active, 104).unwrap();
+    assert!(rel.has_capability(Capability::ChatSend));
+    assert!(!rel.has_capability(Capability::CalendarFreebusyRead));
+    assert!(rel.revision >= 4);
+
+    rel.transition(RelationshipState::Paused, 105).unwrap();
+    assert!(rel.transition(RelationshipState::Active, 106).is_ok());
+    rel.transition(RelationshipState::Revoked, 107).unwrap();
+    assert!(!rel.has_capability(Capability::ChatSend));
+    assert!(rel.transition(RelationshipState::Active, 108).is_err());
+    assert!(rel.transition(RelationshipState::Revoked, 109).is_err());
+}
+
+#[test]
+fn envelope_signing_bytes_exclude_signature() {
+    let mut env = MessageEnvelope::new(
+        "rel-1",
+        1,
+        "conv-1",
+        "td_alice",
+        "td_bob",
+        1_700_000_000_000,
+        MessageKind::Message,
+        vec![text("hello")],
+    );
+    let unsigned = env.signing_bytes().unwrap();
+    env = env.with_signature("c2lnbmF0dXJl");
+    let signed = env.signing_bytes().unwrap();
+    assert_eq!(unsigned, signed);
+    assert!(!env.sig.is_empty());
+    assert_eq!(env.parts, vec![text("hello")]);
+    assert!(env.validate_basic(1_700_000_000_100).is_ok());
+}
+
+#[test]
+fn envelope_validation_rejects_bad_inputs() {
+    let base = MessageEnvelope::new(
+        "rel-1",
+        1,
+        "conv-1",
+        "td_alice",
+        "td_bob",
+        1_000,
+        MessageKind::Message,
+        vec![text("hi")],
+    );
+    let mut bad_version = base.clone();
+    bad_version.v = 2;
+    assert!(bad_version.validate_basic(2_000).is_err());
+
+    let mut empty_parts = base.clone();
+    empty_parts.parts.clear();
+    assert!(empty_parts.validate_basic(2_000).is_err());
+
+    let mut empty_from = base.clone();
+    empty_from.from.clear();
+    assert!(empty_from.validate_basic(2_000).is_err());
+
+    let mut expired = base.clone();
+    expired.expires_at_ms = Some(1_500);
+    assert!(expired.validate_basic(2_000).is_err());
+    assert!(expired.validate_basic(1_200).is_ok());
+}
+
+#[test]
+fn rule_coverage_is_strict() {
+    let rule = allow_rule("rule-1");
+    let availability = vec!["availability".to_string()];
+    assert!(rule.covers(Capability::ChatSend, &availability, 2_000));
+    assert!(rule.covers(Capability::ChatSend, &[], 2_000));
+    assert!(!rule.covers(Capability::FileShare, &availability, 2_000));
+    assert!(!rule.covers(
+        Capability::ChatSend,
+        &["calendar_titles".to_string()],
+        2_000
+    ));
+
+    let mut expired = rule.clone();
+    expired.expires_at_ms = Some(1_500);
+    assert!(expired.is_expired(2_000));
+    assert!(!expired.covers(Capability::ChatSend, &availability, 2_000));
+
+    let windowed = Rule {
+        constraints: RuleConstraints {
+            time_window_start_ms: Some(1_000),
+            time_window_end_ms: Some(2_000),
+            ..RuleConstraints::default()
+        },
+        ..rule.clone()
+    };
+    assert!(!windowed.covers(Capability::ChatSend, &availability, 900));
+    assert!(windowed.covers(Capability::ChatSend, &availability, 1_500));
+    assert!(!windowed.covers(Capability::ChatSend, &availability, 2_001));
+}
+
+#[test]
+fn draft_hash_is_canonical_and_binds_content() {
+    let draft_a = Draft::new(
+        vec![text("Thursday works")],
+        Capability::ChatSend,
+        vec!["availability".to_string(), "preferences".to_string()],
+    );
+    let draft_b = Draft::new(
+        vec![text("Thursday works")],
+        Capability::ChatSend,
+        vec!["preferences".to_string(), "availability".to_string()],
+    );
+    let draft_c = Draft::new(
+        vec![text("Friday works")],
+        Capability::ChatSend,
+        vec!["availability".to_string(), "preferences".to_string()],
+    );
+    let ha = draft_hash("rel-1", &draft_a);
+    assert!(ha.starts_with("sha256:"));
+    assert_eq!(ha, draft_hash("rel-1", &draft_b));
+    assert_ne!(ha, draft_hash("rel-1", &draft_c));
+    assert_ne!(ha, draft_hash("rel-2", &draft_a));
+}
+
+#[test]
+fn verdict_allow_requires_valid_citation() {
+    let availability = vec!["availability".to_string()];
+    let parts = vec![text("Which evenings work?")];
+    let rule = allow_rule("rule-1");
+    let rules = vec![rule.clone()];
+
+    let ctx = DraftContext {
+        rules: &rules,
+        capability: Capability::ChatSend,
+        data_classes: &availability,
+        parts: &parts,
+        now_ms: 2_000,
+    };
+
+    let ok = validate_verdict(
+        ReviewerVerdict {
+            decision: VerdictDecision::Allow,
+            cited_rule_ids: vec!["rule-1".to_string()],
+            says_nothing_about_user: false,
+            reason: "covered".to_string(),
+            redactions: vec![],
+        },
+        &ctx,
+    );
+    assert_eq!(ok.decision, VerdictDecision::Allow);
+    assert!(!ok.downgraded_from_allow);
+    assert_eq!(ok.cited_rule_ids, vec!["rule-1"]);
+
+    let fabricated = validate_verdict(
+        ReviewerVerdict {
+            decision: VerdictDecision::Allow,
+            cited_rule_ids: vec!["rule-does-not-exist".to_string()],
+            says_nothing_about_user: false,
+            reason: "trust me".to_string(),
+            redactions: vec![],
+        },
+        &ctx,
+    );
+    assert_eq!(fabricated.decision, VerdictDecision::Ask);
+    assert!(fabricated.downgraded_from_allow);
+    assert!(fabricated.cited_rule_ids.is_empty());
+
+    let mut deny_rule = rule.clone();
+    deny_rule.id = "rule-deny".to_string();
+    deny_rule.effect = RuleEffect::Deny;
+    let rules2 = vec![rule.clone(), deny_rule];
+    let ctx2 = DraftContext {
+        rules: &rules2,
+        ..ctx
+    };
+    let cited_deny = validate_verdict(
+        ReviewerVerdict {
+            decision: VerdictDecision::Allow,
+            cited_rule_ids: vec!["rule-deny".to_string()],
+            says_nothing_about_user: false,
+            reason: "bad citation".to_string(),
+            redactions: vec![],
+        },
+        &ctx2,
+    );
+    assert_eq!(cited_deny.decision, VerdictDecision::Ask);
+    assert!(cited_deny.downgraded_from_allow);
+
+    let no_data_class = validate_verdict(
+        ReviewerVerdict {
+            decision: VerdictDecision::Allow,
+            cited_rule_ids: vec!["rule-1".to_string()],
+            says_nothing_about_user: false,
+            reason: "covered".to_string(),
+            redactions: vec![],
+        },
+        &DraftContext {
+            data_classes: &["calendar_titles".to_string()],
+            ..ctx
+        },
+    );
+    assert_eq!(no_data_class.decision, VerdictDecision::Ask);
+}
+
+#[test]
+fn verdict_says_nothing_only_allowed_for_plain_text() {
+    let rules: Vec<Rule> = vec![];
+    let parts_text = vec![text("Does Sam like Thai food?")];
+    let ctx = DraftContext {
+        rules: &rules,
+        capability: Capability::ChatSend,
+        data_classes: &[],
+        parts: &parts_text,
+        now_ms: 1_000,
+    };
+    let verdict = ReviewerVerdict {
+        decision: VerdictDecision::Allow,
+        cited_rule_ids: vec![],
+        says_nothing_about_user: true,
+        reason: "only a question about Sam".to_string(),
+        redactions: vec![],
+    };
+    let ok = validate_verdict(verdict.clone(), &ctx);
+    assert_eq!(ok.decision, VerdictDecision::Allow);
+    assert!(ok.accepted_says_nothing);
+
+    let parts_file = vec![file("plan.txt", &sha_of('a'), 10)];
+    let ctx_file = DraftContext {
+        rules: &rules,
+        parts: &parts_file,
+        ..ctx
+    };
+    let denied = validate_verdict(verdict, &ctx_file);
+    assert_eq!(denied.decision, VerdictDecision::Ask);
+    assert!(denied.downgraded_from_allow);
+}
+
+#[test]
+fn verdict_deny_and_ask_pass_through() {
+    let rules = vec![allow_rule("rule-1")];
+    let parts = vec![text("secret")];
+    let ctx = DraftContext {
+        rules: &rules,
+        capability: Capability::ChatSend,
+        data_classes: &[],
+        parts: &parts,
+        now_ms: 1_000,
+    };
+    for decision in [VerdictDecision::Deny, VerdictDecision::Ask] {
+        let v = validate_verdict(
+            ReviewerVerdict {
+                decision,
+                cited_rule_ids: vec![],
+                says_nothing_about_user: false,
+                reason: "no".to_string(),
+                redactions: vec![],
+            },
+            &ctx,
+        );
+        assert_eq!(v.decision, decision);
+        assert!(!v.downgraded_from_allow);
+    }
+}
+
+#[test]
+fn reviewer_verdict_parse_is_strict() {
+    let raw = "```json\n{\"decision\":\"allow\",\"cited_rule_ids\":[\"r1\"],\"says_nothing_about_user\":false,\"reason\":\"ok\",\"redactions\":[]}\n```";
+    let parsed = ReviewerVerdict::parse(raw).unwrap();
+    assert_eq!(parsed.decision, VerdictDecision::Allow);
+    assert_eq!(parsed.cited_rule_ids, vec!["r1"]);
+
+    assert!(ReviewerVerdict::parse("not json").is_err());
+    assert!(
+        ReviewerVerdict::parse(r#"{"decision":"allow","unknown":true}"#).is_err(),
+        "unknown fields must be rejected"
+    );
+    assert!(ReviewerVerdict::parse(r#"{"decision":"maybe"}"#).is_err());
+}
+
+#[test]
+fn rewrite_cannot_add_links_or_files() {
+    let base = vec![text("Are you free Thursday?")];
+    assert!(validate_rewrite(&base, &[text("Are you free on Thursday?")]).is_ok());
+
+    let with_link = vec![text("See https://example.com/x")];
+    assert!(validate_rewrite(&base, &with_link).is_err());
+    assert!(validate_rewrite(&with_link, &[text("See https://example.com/y")]).is_ok());
+    assert!(validate_rewrite(&[text("http://a.test"), text("http://b.test")], &with_link).is_ok());
+
+    let with_file = vec![file("a.txt", &sha_of('a'), 12)];
+    assert!(validate_rewrite(&base, &with_file).is_err());
+    assert!(validate_rewrite(&with_file, &[file("a.txt", &sha_of('a'), 12)]).is_ok());
+}
+
+#[test]
+fn precheck_blocks_secrets_and_enforces_limits() {
+    let cfg = PrecheckConfig::default();
+    let ok = precheck_parts(&[text("Which evenings work next week?")], &cfg);
+    assert!(ok.is_ok());
+    assert!(!ok.contains_link);
+
+    let with_link = precheck_parts(&[text("Here: https://example.com/plan")], &cfg);
+    assert!(with_link.is_ok());
+    assert!(with_link.contains_link);
+
+    for secret in [
+        "my key is sk-abcdefghijklmnopqrstuvwxyz123456",
+        "token ghp_abcdefghijklmnopqrstuvwxyz1234567890",
+        "AKIAABCDEFGHIJKLMNOP",
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl",
+        "xoxb-1234567890-abcdefghij",
+    ] {
+        let out = precheck_parts(&[text(secret)], &cfg);
+        assert!(!out.is_ok(), "secret should be blocked: {secret}");
+    }
+
+    assert!(!precheck_parts(&[], &cfg).is_ok());
+    assert!(!precheck_parts(&[text(&"a".repeat(8_001))], &cfg).is_ok());
+    assert!(!precheck_parts(&[file("x.bin", &sha_of('a'), 20 * 1024 * 1024)], &cfg).is_ok());
+    assert!(!precheck_parts(&[file("x.bin", "not-a-sha", 10)], &cfg).is_ok());
+    assert!(precheck_parts(&[file("x.txt", &sha_of('a'), 100)], &cfg).is_ok());
+}
+
+#[test]
+fn loop_guard_counts_only_recent_messages() {
+    let now = 200_000;
+    assert!(check_rate(&[], now, 60_000, 3).is_ok());
+    assert!(check_rate(&[now - 1_000, now - 2_000, now - 3_000], now, 60_000, 3).is_err());
+    assert!(check_rate(&[now - 1_000, now - 2_000], now, 60_000, 3).is_ok());
+    let old = [now - 70_000, now - 80_000, now - 90_000, now - 100_000];
+    assert!(check_rate(&old, now, 60_000, 3).is_ok());
+    assert!(check_rate(&[now - 1, now, now - 2], now, 60_000, 3).is_err());
+    let future = [now + 1, now + 2, now + 3];
+    assert!(check_rate(&future, now, 60_000, 3).is_ok());
+}
+
+#[test]
+fn approval_status_roundtrip() {
+    let draft = Draft::new(vec![text("hi")], Capability::ChatSend, vec![]);
+    let approval = Approval {
+        id: "appr-1".to_string(),
+        relationship_id: "rel-1".to_string(),
+        peer_agent_id: "td_bob".to_string(),
+        draft_hash: draft_hash("rel-1", &draft),
+        draft,
+        trigger: "rule:ask".to_string(),
+        status: ApprovalStatus::Pending,
+        reason: None,
+        created_at_ms: 1_000,
+        resolved_at_ms: None,
+    };
+    let json = serde_json::to_string(&approval).unwrap();
+    let back: Approval = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, approval);
+    assert_eq!(back.status, ApprovalStatus::Pending);
+    let _: CoreError = CoreError::Precheck("x".to_string());
+}
