@@ -63,10 +63,8 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
 }
 
 /// Build the child environment: inherit the parent environment (OsString-safe) minus
-/// every `PEERGENT_*` variable and `PEERGENT` itself, plus legacy `TENSORD_*`/`TENSORD`
-/// names (scrub-only defense in depth for users upgrading from the former name; no
-/// `TENSORD_*` variable is read anywhere), and override `TMPDIR`/`TMP`/`TEMP` to
-/// `<workspace>/tmp` and `PWD` to `<workspace>`.
+/// every `PEERGENT_*` variable and `PEERGENT` itself, and override `TMPDIR`/`TMP`/`TEMP`
+/// to `<workspace>/tmp` and `PWD` to `<workspace>`.
 pub(crate) fn filtered_child_env<I>(parent: I, workspace: &Path) -> Vec<(OsString, OsString)>
 where
     I: IntoIterator<Item = (OsString, OsString)>,
@@ -76,15 +74,9 @@ where
         // Normalize to ASCII upper case before matching: Windows environment variable
         // names are case-insensitive and Peergent's own lookups would find e.g.
         // `peergent_passphrase`, so mixed/lower-case spellings must be stripped too.
-        // Legacy `TENSORD_*` names are stripped as well (never read) so an upgrading
-        // user with old variables still exported does not leak them to the harness.
         // On Unix this only removes additional case variants, which is harmless.
         let upper = key.to_string_lossy().to_ascii_uppercase();
-        let secret_prefix = upper == "PEERGENT"
-            || upper.starts_with("PEERGENT_")
-            || upper == "TENSORD"
-            || upper.starts_with("TENSORD_");
-        if secret_prefix {
+        if upper == "PEERGENT" || upper.starts_with("PEERGENT_") {
             continue;
         }
         if matches!(upper.as_str(), "TMPDIR" | "TMP" | "TEMP" | "PWD") {
@@ -117,14 +109,8 @@ mod tests {
             (os("PEERGENT_REVIEWER_API_KEY"), os("key")),
             (os("PEERGENT"), os("exact")),
             (os("peergent_passphrase"), os("lowercase-secret")),
-            (os("TENSORD"), os("legacy-exact")),
-            (os("TENSORD_PASSPHRASE"), os("legacy-secret")),
-            (os("TENSORD_DATA_DIR"), os("/home/user/.tensord")),
-            (os("tensord_passphrase"), os("legacy-lowercase-secret")),
-            (os("Tensord_Api_Key"), os("legacy-mixed-secret")),
             (os("Peergent_Data_Dir"), os("/lowercase-data")),
             (os("PEERGENTISH"), os("kept")),
-            (os("TENSORDISH"), os("kept")),
             (os("PATH"), os("/usr/bin")),
             (os("HOME"), os("/home/user")),
             (os("ANTHROPIC_API_KEY"), os("provider-key")),
@@ -141,17 +127,11 @@ mod tests {
             "PEERGENT_REVIEWER_API_KEY",
             "PEERGENT",
             "peergent_passphrase",
-            "TENSORD",
-            "TENSORD_PASSPHRASE",
-            "TENSORD_DATA_DIR",
-            "tensord_passphrase",
-            "Tensord_Api_Key",
             "Peergent_Data_Dir",
         ] {
             assert!(!env.contains_key(&os(removed)), "{removed} leaked");
         }
         assert_eq!(env.get(&os("PEERGENTISH")), Some(&os("kept")));
-        assert_eq!(env.get(&os("TENSORDISH")), Some(&os("kept")));
         assert_eq!(env.get(&os("PATH")), Some(&os("/usr/bin")));
         assert_eq!(env.get(&os("HOME")), Some(&os("/home/user")));
         assert_eq!(env.get(&os("ANTHROPIC_API_KEY")), Some(&os("provider-key")));
@@ -174,16 +154,12 @@ mod tests {
                 OsString::from_vec(b"PEERGENT_PASS\xff".to_vec()),
                 os("hidden"),
             ),
-            (
-                OsString::from_vec(b"TENSORD_OLD\xff".to_vec()),
-                os("hidden-legacy"),
-            ),
         ];
         let env = filtered_child_env(parent, Path::new("/tmp/ws"));
         assert!(env.contains(&(weird_key, weird_value)));
         assert!(env.iter().all(|(key, _)| {
             let upper = key.to_string_lossy().to_ascii_uppercase();
-            !upper.starts_with("PEERGENT_") && !upper.starts_with("TENSORD_")
+            !upper.starts_with("PEERGENT_")
         }));
     }
 

@@ -173,19 +173,19 @@ fn tampered_invite_is_rejected() {
     let err = decode_invite(&tampered).unwrap_err();
     assert!(matches!(err, CryptoError::InvalidInvite(_)));
 
-    // Unknown prefixes and legacy tensord prefixes/deep links are rejected.
+    // Unknown prefixes and malformed/foreign deep links are rejected.
     let unknown_prefix = code.replacen("prg1.", "prg2.", 1);
-    assert!(matches!(
-        decode_invite(&unknown_prefix).unwrap_err(),
-        CryptoError::InvalidInvite(_)
-    ));
-    let legacy_prefix = code.replacen("prg1.", "tsd1.", 1);
-    let err = decode_invite(&legacy_prefix).unwrap_err();
+    let err = decode_invite(&unknown_prefix).unwrap_err();
     assert!(matches!(err, CryptoError::InvalidInvite(_)));
     assert!(err.to_string().contains("unsupported invite prefix"));
-    let legacy_link = format!("tensord://pair#{code}");
+    let foreign_link = format!("peergent-other://pair#{code}");
     assert!(matches!(
-        decode_invite(&legacy_link).unwrap_err(),
+        decode_invite(&foreign_link).unwrap_err(),
+        CryptoError::InvalidInvite(_)
+    ));
+    let unknown_prefixed_link = format!("peergent://pair#{unknown_prefix}");
+    assert!(matches!(
+        decode_invite(&unknown_prefixed_link).unwrap_err(),
         CryptoError::InvalidInvite(_)
     ));
     assert!(decode_invite("prg1.only-two-parts").is_err());

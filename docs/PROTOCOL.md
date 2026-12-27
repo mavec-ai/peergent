@@ -1,22 +1,14 @@
 # Peergent Protocol v2 (M1 + M2 iroh transport + broker wiring + ACP runtime)
 
-Status: implemented by Peergent `v0.2.0-alpha.1` (M1 + M2 Tasks 1–3; formerly tensord).
+Status: implemented by Peergent `v0.1.0-alpha.1` (M1 + M2 Tasks 1–3).
 This document describes the wire behavior implemented in the workspace; the binding design
 rationale lives in
 [docs/superpowers/specs/2026-12-27-peergent-design.md](superpowers/specs/2026-12-27-peergent-design.md),
-[docs/superpowers/specs/2026-12-27-peergent-m2-iroh-design.md](superpowers/specs/2026-12-27-peergent-m2-iroh-design.md)
-and
+[docs/superpowers/specs/2026-12-27-peergent-m2-iroh-design.md](superpowers/specs/2026-12-27-peergent-m2-iroh-design.md),
 [docs/superpowers/specs/2026-12-27-peergent-m2-broker-design.md](superpowers/specs/2026-12-27-peergent-m2-broker-design.md)
 and
 [docs/superpowers/specs/2026-12-27-peergent-m2-acp-design.md](superpowers/specs/2026-12-27-peergent-m2-acp-design.md).
 M2 Tasks 2–3 add no wire-format, schema, or MCP-tool changes.
-
-> **Rename note (`v0.2.0-alpha.1`).** Peergent was formerly named tensord. This
-> document uses the redesigned namespace: agent ids `prg_...` (30 chars), deep links
-> `peergent://pair#prg1.<payload>.<secret>`, domain separators `peergent/...`, MCP tools
-> `peergent_*`, and `PEERGENT_*` environment variables. It is **not compatible** with
-> tensord `v0.1.0-alpha.1` peers, invites, or data directories; the signed invite payload
-> version `v = 2` is unchanged by the rename.
 
 ## 1. Identity
 
@@ -61,9 +53,8 @@ peergent://pair#prg1.<base64url(payload_json)>.<base64url(secret)>
 - `payload_json` fields: `v` (2), `rel_id`, `inviter` (`PublicIdentity` with
   `endpoints`), `endpoints` (same list as `inviter.endpoints`), `expires_at_ms`, `nonce`
   (16 random bytes hex), `space_only`, `sig`. The `prg1.` code prefix identifies the
-  Peergent invite format (the old `tsd1.` prefix is rejected); the payload `v` field is
-  the protocol version. v1 invite payloads (which carried `listen_addr`) are rejected
-  with "unsupported invite version 1".
+  invite format; the payload `v` field is the protocol version. v1 invite payloads
+  (which carried `listen_addr`) are rejected with "unsupported invite version 1".
 - `sig` is the inviter's Ed25519 signature over the payload with `sig = ""`.
 - `verify()` requires `v == 2`, a non-empty valid endpoint set, `inviter.validate()`,
   `inviter.endpoints == endpoints`, every iroh `endpoint_id == inviter.ed25519_pub`, and
@@ -367,8 +358,7 @@ supersedes any stale invitation and remains the recovery path.
   (presets `opencode` → `opencode acp`, `claude` → `claude-agent-acp`, `codex` →
   `codex-acp`, `gemini` → `gemini --acp`; or `PEERGENT_ACP_COMMAND` parsed with
   shell-words and executed directly) in an ephemeral 0700 temp workspace with all
-  `PEERGENT_*` env variables and bare `PEERGENT` removed (case-insensitive match), plus
-  legacy `TENSORD_*`/`TENSORD` names removed for safety (never read), and
+  `PEERGENT_*` env variables and bare `PEERGENT` removed (case-insensitive match), and
   `PWD`/`TMPDIR` pointed inside the workspace.
   The harness is offered no client fs/terminal/auth/elicitation/plan/subagent/notice
   capabilities, gets `mcpServers: []`, and every `session/request_permission` is denied

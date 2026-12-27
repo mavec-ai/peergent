@@ -187,10 +187,7 @@ fn write_report(options: &Options, prompt: &str, grandchild_pid: Option<u32>) {
     peergent_env_keys.sort();
     let mut env_leak_keys: Vec<String> = env_keys
         .iter()
-        .filter(|key| {
-            let upper = key.to_ascii_uppercase();
-            upper.starts_with("PEERGENT") || upper.starts_with("TENSORD")
-        })
+        .filter(|key| key.to_ascii_uppercase().starts_with("PEERGENT"))
         .cloned()
         .collect();
     env_leak_keys.sort();

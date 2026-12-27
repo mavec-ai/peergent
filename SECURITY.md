@@ -1,8 +1,7 @@
 # Security Policy
 
-Peergent (formerly tensord) is an alpha-stage security project (`v0.2.0-alpha.1`). We take
-security reports seriously and welcome responsible disclosure. Peergent is not compatible
-with the earlier tensord `v0.1.0-alpha.1` alpha (renamed identifiers and domain separators).
+Peergent is an alpha-stage security project (`v0.1.0-alpha.1`). We take security reports
+seriously and welcome responsible disclosure.
 
 ## Reporting a vulnerability
 
@@ -29,8 +28,8 @@ multi-endpoint invites), Noise/TCP and iroh QUIC transports (relay/hole punching
 binding), envelope verification, precheck/verdict validation, approval integrity, keystore,
 audit chain, MCP tool boundary, CLI input handling, broker runtime (consent-aware free/busy
 wrapper, auto-draft guardrails, trust-preset changes), and the optional ACP runtime adapter
-(process isolation, `PEERGENT_*`/legacy env scrubbing, deny-all permission policy, bounded
-framing/output).
+(process isolation, `PEERGENT_*`/`PEERGENT` env scrubbing (case-insensitive), deny-all
+permission policy, bounded framing/output).
 
 Out of scope (known limitations, see `docs/THREAT_MODEL.md`): prompt-injection success
 against a human-approved flow, kernel-level sandboxing for ACP harnesses (bwrap/Landlock/
@@ -69,10 +68,10 @@ local OS/account.
 - Broker: calendar free/busy requires `active` + `calendar.freebusy.read` re-checked on
   every tool query; audits never contain slot contents; auto-draft is opt-in, per-run
   detached after ack, rate/attempt bounded, and stops automatic reply chains.
-- ACP runtime: ephemeral 0700 temp workspace, `PEERGENT_*` and legacy `TENSORD_*` env
-  removed, no fs/terminal client capabilities, every permission request denied, 1 MiB
-  frame and 8 MiB per-run stream caps, output cap, PID-reuse-safe timeout/process-group
-  cleanup; drafts still go through the mediated pipeline.
+- ACP runtime: ephemeral 0700 temp workspace, `PEERGENT_*`/`PEERGENT` env removed
+  (case-insensitively), no fs/terminal client capabilities, every permission request
+  denied, 1 MiB frame and 8 MiB per-run stream caps, output cap, PID-reuse-safe
+  timeout/process-group cleanup; drafts still go through the mediated pipeline.
 
 ## Non-promises
 

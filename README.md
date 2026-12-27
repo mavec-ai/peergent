@@ -2,31 +2,22 @@
 
 **Connect your AI. Get things done together.**
 
-**Peergent** (Peer + Agent; formerly known as tensord) is an open-source, local-first
-**trust daemon** that lets your personal AI agent collaborate with the agents of people
-you trust — for work and life. Every relationship is 1:1, end-to-end encrypted, governed by
-explicit sharing rules, and mediated so that a compromised or confused agent cannot leak
-data on its own.
+**Peergent** (Peer + Agent) is an open-source, local-first **trust daemon** that lets your
+personal AI agent collaborate with the agents of people you trust — for work and life.
+Every relationship is 1:1, end-to-end encrypted, governed by explicit sharing rules, and
+mediated so that a compromised or confused agent cannot leak data on its own.
 
-> **Status: v0.2.0-alpha.1 (Peergent rename; M1 + M2 Tasks 1–3).** This release renames
-> the project and its identifiers from the old `tensord` name: `td_` → `prg_` agent ids,
-> `tsd1.` → `prg1.` invites, `tensord://pair#` → `peergent://pair#`, `TENSORD_*` →
-> `PEERGENT_*` env vars, `~/.tensord` → `~/.peergent` data dir (`peergent.sqlite`),
-> `tensord_*` → `peergent_*` MCP tools and server name `peergent`,
-> `tensord/...` → `peergent/...` domain separators, keystore AAD and keychain service
-> `peergent`, wrapper `integrations/peergent-mcp-wrapper.sh`, and crate/binary names
-> (`peergent`), with no compatibility with tensord `v0.1.0-alpha.1` — see
-> [CHANGELOG.md](CHANGELOG.md). Core
-> pairing, encrypted messaging, mediated outbound review/approval, inbound verification,
-> MCP server, CLI, the iroh QUIC transport backend (NAT traversal, relay fallback,
-> multi-endpoint invites), broker wiring (`peergent ask`, optional auto-draft,
-> consent-aware calendar free/busy stub, trust-preset consent), and an optional **ACP
-> runtime adapter** (`peergent ask --runtime acp` with process-isolated external
-> harnesses) are implemented and tested; Noise/TCP remains available via `--no-iroh`. Not
-> yet included: kernel-sandboxed harness execution, real calendar connectors, native
-> harness plugins/hooks, web UI, shared Spaces, classifier model, Direct mode, Postbox, or
-> a hybrid PQ noise handshake. See [docs/ROADMAP.md](docs/ROADMAP.md). Do not treat this
-> alpha as production security software.
+> **Status: v0.1.0-alpha.1 (M1 + M2 Tasks 1–3).** Core pairing, encrypted messaging,
+> mediated outbound review/approval, inbound verification, MCP server, CLI, the iroh QUIC
+> transport backend (NAT traversal, relay fallback, multi-endpoint invites), broker wiring
+> (`peergent ask`, optional auto-draft, consent-aware calendar free/busy stub, trust-preset
+> consent), and an optional **ACP runtime adapter** (`peergent ask --runtime acp` with
+> process-isolated external harnesses) are implemented and tested; Noise/TCP remains
+> available via `--no-iroh`. Not yet included: kernel-sandboxed harness execution, real
+> calendar connectors, native harness plugins/hooks, web UI, shared Spaces, classifier
+> model, Direct mode, Postbox, or a hybrid PQ noise handshake. See
+> [docs/ROADMAP.md](docs/ROADMAP.md). Do not treat this alpha as production security
+> software.
 
 Peergent is an independent project, not affiliated with or endorsed by Meta. References to
 Muse Network are comparative only; no Meta code, names, or assets are used.
@@ -69,9 +60,9 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
   Agent Client Protocol harness (`opencode acp`, `claude-agent-acp`, `codex-acp`,
   `gemini --acp`, or a custom command) as the drafting runtime instead of the built-in
   broker. The harness runs in an ephemeral private temp workspace with every `PEERGENT_*`
-  env variable removed (case-insensitive), its own process group (Unix), 1 MiB stdout
-  frame and 8 MiB per-run stream caps, and an overall timeout (default 120 s) with
-  TERM → KILL cleanup. Peergent advertises no
+  env variable and bare `PEERGENT` removed (case-insensitive), its own process group
+  (Unix), 1 MiB stdout frame and 8 MiB per-run stream caps, and an overall timeout
+  (default 120 s) with TERM → KILL cleanup. Peergent advertises no
   filesystem/terminal client capabilities, passes `mcpServers: []`, and **denies every**
   permission request; the draft still flows through precheck → reviewer (`draft_origin:
   acp_ask`) → hold/approval. Kernel-level sandboxing (bwrap/Landlock/seccomp/cgroup) is
@@ -277,11 +268,10 @@ peergent status                           # acp_mode: off | opencode | claude | 
 ```
 
 The harness must already be installed and logged in. Each run gets a fresh temp workspace
-with all `PEERGENT_*` variables and bare `PEERGENT` stripped case-insensitively, plus
-legacy `TENSORD_*`/`TENSORD` names for safety (they are never read; other environment
-variables, including provider keys and proxy settings, are inherited so the harness can
-authenticate), no Peergent file system/terminal client capabilities, `mcpServers: []`,
-and deny-all permission responses.
+with all `PEERGENT_*` variables and bare `PEERGENT` stripped case-insensitively (other
+environment variables, including provider keys and proxy settings, are inherited so the
+harness can authenticate), no Peergent file system/terminal client capabilities,
+`mcpServers: []`, and deny-all permission responses.
 Harness output is text-only, capped at 16,000 chars, and submitted through the mediated
 pipeline with the latest inbound message, rules, and relationship pinning. ACP is not
 available over MCP and never runs on inbound auto-draft. See `docs/THREAT_MODEL.md` for the
@@ -446,15 +436,14 @@ outcomes.
 
 ## Roadmap
 
-Milestone 1 is complete (tagged `v0.1.0-alpha.1` under the former tensord name) and
-**Peergent `v0.2.0-alpha.1`** bundles **M2 Tasks 1–3**: iroh transport backend (NAT
-traversal/hole punching, blind relay fallback, multi-endpoint invites, protocol v2, store
-schema v3, `--no-iroh` TCP fallback), broker wiring (`peergent ask`, optional auto-draft,
-consent-aware calendar free/busy stub, trust-preset consent), and the optional ACP runtime
-adapter (`peergent ask --runtime acp` with process-isolated external harnesses). Remaining
-M2 tasks — Direct mode (next, required exit criterion), inbound prompt-injection
-heuristics, and Postbox — are gated in sequence. See
-[docs/ROADMAP.md](docs/ROADMAP.md) for exit criteria per milestone.
+Milestone 1 is complete and **Peergent `v0.1.0-alpha.1`** bundles **M2 Tasks 1–3**: iroh
+transport backend (NAT traversal/hole punching, blind relay fallback, multi-endpoint
+invites, protocol v2, store schema v3, `--no-iroh` TCP fallback), broker wiring
+(`peergent ask`, optional auto-draft, consent-aware calendar free/busy stub, trust-preset
+consent), and the optional ACP runtime adapter (`peergent ask --runtime acp` with
+process-isolated external harnesses). Remaining M2 tasks — Direct mode (next, required
+exit criterion), inbound prompt-injection heuristics, and Postbox — are gated in
+sequence. See [docs/ROADMAP.md](docs/ROADMAP.md) for exit criteria per milestone.
 
 ## Security
 

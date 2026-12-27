@@ -2858,7 +2858,7 @@ dependencies = [
 
 [[package]]
 name = "peergent"
-version = "0.2.0-alpha.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -2882,7 +2882,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-acp"
-version = "0.2.0-alpha.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "agent-client-protocol",
  "rustix",
@@ -2895,7 +2895,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-acp-mock"
-version = "0.2.0-alpha.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "agent-client-protocol",
  "peergent",
@@ -2912,7 +2912,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-cli"
-version = "0.2.0-alpha.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "clap",
  "peergent",
@@ -2928,7 +2928,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-core"
-version = "0.2.0-alpha.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "hex",
  "regex",
@@ -2941,7 +2941,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-crypto"
-version = "0.2.0-alpha.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -2961,7 +2961,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-llm"
-version = "0.2.0-alpha.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "peergent-core",
  "serde",
@@ -2972,7 +2972,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-mcp"
-version = "0.2.0-alpha.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "peergent",
  "peergent-core",
@@ -2984,7 +2984,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-store"
-version = "0.2.0-alpha.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "hex",
  "peergent-core",
@@ -2999,7 +2999,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-transport"
-version = "0.2.0-alpha.1"
+version = "0.1.0-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek 2.2.0",

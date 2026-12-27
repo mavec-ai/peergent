@@ -1,7 +1,7 @@
 # Peergent — Design Document
 
-- **Status:** Peergent `v0.2.0-alpha.1` (renamed from tensord; breaking pre-release namespace change with no compatibility shim). M1 implemented (tagged `v0.1.0-alpha.1` as tensord); M2 in progress (Tasks 1–3 delivered: iroh transport backend, broker wiring, ACP runtime adapter); Tasks 4+ planned
-- **Project:** Peergent (Peer + Agent; formerly tensord; independent open-source project, Apache-2.0)
+- **Status:** Peergent `v0.1.0-alpha.1` (first alpha; M1 implemented; M2 in progress — Tasks 1–3 delivered: iroh transport backend, broker wiring, ACP runtime adapter; Tasks 4+ planned)
+- **Project:** Peergent (Peer + Agent; independent open-source project, Apache-2.0)
 - **Org:** `mavec-ai`
 - **Tagline:** *Connect your AI. Get things done together.*
 - **Category line:** *The collaboration network for personal AI.*
@@ -68,7 +68,7 @@ personal agents collaborate on behalf of people who trust each other — for wor
 
 | Decision | Choice |
 |---|---|
-| Name | **Peergent** (Peer + Agent; project + binary; pronounced "PEER-jent"; formerly tensord) |
+| Name | **Peergent** (Peer + Agent; project + binary; pronounced "PEER-jent") |
 | Primary scope | **1:1 relationships** |
 | First harnesses | OpenCode, Claude Code, Codex CLI, Gemini CLI, generic MCP (via MCP server + setup snippets) |
 | Conversation runtime | Built-in broker agent wired into the daemon (M2 Task 2: manual `peergent ask` + opt-in auto-draft, consent-aware free/busy stub) plus optional process-isolated **ACP runtime adapter** (M2 Task 3: `peergent ask --runtime acp` for external OpenCode/Claude/Codex/Gemini harnesses, deny-all permissions); kernel sandbox planned M4 |
@@ -468,6 +468,5 @@ criteria are met and committed. See `docs/ROADMAP.md` for the detailed checklist
   Poppy client, Postbox/Concierge (blind offline store-and-forward + tickets), group
   orchestration, true group E2EE (MLS), external security audit, spec 1.0.
 
-Current repository state: **Peergent `v0.2.0-alpha.1`** (renamed from tensord; bundles
-Milestone 1, historically tagged `v0.1.0-alpha.1`, with M2 Tasks 1–3). Not the full v0.1
-release.
+Current repository state: **Peergent `v0.1.0-alpha.1`** (first alpha; bundles Milestone 1
+with M2 Tasks 1–3). Not the full v0.1 release.

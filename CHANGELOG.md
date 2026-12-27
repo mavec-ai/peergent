@@ -4,164 +4,173 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project follows semantic
 versioning once 1.0 is reached.
 
-## [0.2.0-alpha.1] — 2026-12-27
+## [0.1.0-alpha.1] — 2026-12-27
 
-First release under the **Peergent** name (Peer + Agent), formerly `tensord`. Bundles
-the M1 safety foundation (previously tagged `v0.1.0-alpha.1` as tensord) with M2
-Tasks 1–3. No crates.io, npm, or PyPI packages had been published under the old name.
+First alpha release of **Peergent** (Peer + Agent). It bundles the Milestone 1 safety
+foundation (pairing, encrypted messaging, mediated outbound review/approval, inbound
+verification, MCP server, CLI) with the first M2 tasks: the iroh QUIC transport backend,
+broker wiring (`peergent ask`, optional auto-draft, consent-aware calendar free/busy
+stub), and the optional ACP runtime adapter. Alpha software: see the known limitations in
+the sections below and `docs/THREAT_MODEL.md`; do not use it to protect sensitive data in
+adversarial settings.
 
-### Renamed from tensord (breaking, pre-release)
-
-- Project, repository and crates renamed: `peergent`, `peergent-core`,
-  `peergent-crypto`, `peergent-store`, `peergent-transport`, `peergent-llm`,
-  `peergent-acp`, `peergent-mcp`, `peergent-cli`, and internal test package
-  `peergent-acp-mock`; CLI binary `peergent`; repository
-  `https://github.com/mavec-ai/peergent` (old URLs redirect). Workspace version
-  bumped to `0.2.0-alpha.1`.
-- Agent ids now use the `prg_` prefix (`prg_` + 26 base32 chars = 30 characters;
-  previously `td_`).
-- Invite codes use `prg1.<payload>.<secret>` and deep links `peergent://pair#...`
-  (signed invite payload `v = 2` unchanged); invite prefix constant `prg1`.
-- Domain-separation namespaces now use `peergent/...`: signatures `peergent/sig/v1`,
-  SAS `peergent/sas/v1`, pairing transcripts `peergent/pair/open/v2` and
-  `peergent/pair/confirm/v2`, iroh ALPN `peergent/transport/1`, iroh channel-binding
-  label/domain `peergent/iroh/channel-binding/v1` with context `peergent/iroh/v1`,
-  approval message ids `peergent/approval-message/v1`.
-- Environment variables `TENSORD_*` → `PEERGENT_*` (`PEERGENT_PASSPHRASE`,
-  `PEERGENT_DATA_DIR`, `PEERGENT_REVIEWER_*`, `PEERGENT_BROKER_*`,
-  `PEERGENT_AUTO_DRAFT`, `PEERGENT_ACP_AGENT`, `PEERGENT_ACP_COMMAND`,
-  `PEERGENT_ACP_TIMEOUT_SECS`); default data dir `~/.peergent`; the ACP runtime strips
-  `PEERGENT_*`/`PEERGENT` and legacy `TENSORD_*`/`TENSORD` names (case-insensitively;
-  legacy names are scrub-only) and no `TENSORD_*` variable is read anywhere.
-- Keystore AAD domain renamed `tensord-keystore-v1|...` → `peergent-keystore-v1|...`;
-  a keystore copied from tensord cannot be decrypted even if moved into `~/.peergent`
-  (start fresh or re-pair). The MCP wrapper looks up OS keychain/secret-service entries
-  under service `peergent`; re-add old keychain entries or set `PEERGENT_PASSPHRASE`.
-- MCP server name `peergent`; tools renamed `peergent_status`, `peergent_list_peers`,
-  `peergent_list_rules`, `peergent_send_draft`, `peergent_pending`,
-  `peergent_audit_verify`. Integration configs and
-  `integrations/peergent-mcp-wrapper.sh` updated.
-- **No compatibility or migration with tensord `v0.1.0-alpha.1`**: old peers cannot
-  pair or verify envelopes (renamed domains/prefix), old invites are rejected, and old
-  data directories/keystores are not read. This is a pre-release clean break: start a
-  fresh `~/.peergent` identity or re-pair.
-- Docs, specs, plans and tests updated for the new namespace; the historical
-  `v0.1.0-alpha.1` entry below keeps the old name. Rename decision record and plan:
-  `docs/superpowers/plans/2026-12-27-peergent-rename.md`.
-
-### M2 Task 3 — ACP runtime adapter
+### Milestone 1 — core + safety foundation
 
 #### Added
 
-- **New library crate `peergent-acp`** (ACP / Agent Client Protocol v1 via
-  `agent-client-protocol` 5.10.0, default features off): `AcpAgentSpec` presets
-  (`opencode` → `opencode acp`, `claude` → `claude-agent-acp`, `codex` → `codex-acp`,
-  `gemini` → `gemini --acp`, trimmed/case-insensitive; `custom` via shell-words command
-  line executed directly without a shell) and `AcpRuntime` with a 120 s default overall
-  timeout.
-- **Process-isolated, bounded harness execution**: ephemeral 0700 temp workspace
-  `peergent-acp-<uuid>` (canonicalized, `tmp/` subdir, removed on drop), child env built
-  from `vars_os()` with every `PEERGENT_*` variable and `PEERGENT` removed case-insensitively
-  and `TMPDIR`/`TMP`/`TEMP`/`PWD` pointed inside the workspace, own process group on
-  Unix, bounded stdout pump enforcing a 1 MiB per-message frame cap and an 8 MiB per-run
-  stream cap before the SDK line reader, 2 KiB stderr tail ring, and PID-reuse-safe
-  supervision (`timeout(wait)` + TERM → 1 s → KILL only while the child is proven
-  unreaped; wait errors move the guard to an unknown state that never signals; Drop
-  backstop probes `try_wait`; PIDs ≤ 1 never signalled; non-Unix falls back to direct
-  `start_kill`).
-- **ACP v1 drafting flow**: `initialize` (protocol v1, `clientInfo` only — no fs,
-  terminal, auth, elicitation, plan, subagent, or notice capabilities), `session/new`
-  (workspace cwd, `mcpServers: []`), `session/prompt` (one text block); streamed
-  `agent_message_chunk` text capped at 16,000 chars, tool-call ids/titles cached and
-  bounded (256 ids, ≤ 128/120 chars), `agent_thought_chunk`/plans/tool updates ignored;
-  **every** `session/request_permission` denied (`RejectAlways` > `RejectOnce` >
-  `Cancelled`; allow options never selected) with up to 64 sanitized denial records plus
-  a total count; unhandled agent→client requests (`fs/*`, `terminal/*`, elicitation)
-  receive JSON-RPC method-not-found by the SDK. Output classification: `end_turn` →
-  reply (empty or case-insensitive `NO_REPLY` → no-reply); `refusal` → no-reply; other
-  stop reasons fail closed; output-cap overflow wins over stop reason. Typed `AcpError`s
-  for invalid request, spawn, workspace, timeout, auth-required, unsupported protocol
-  version, unexpected stop, oversized output/frame/stream, process-exit (drained stderr tail),
-  and protocol errors, with control/Unicode bidi characters sanitized from all
-  harness-controlled text.
-- **Nonce-delimited prompt framing**: task, optional trusted local context (rules JSON
-  with `constraints` and `expires_at_ms`), then the untrusted peer message last inside
-  `<<<BEGIN/END UNTRUSTED PEER MESSAGE <random-nonce>>>>` markers; prompt truncation
-  budgets count the `
-[truncated]` marker inside 16k cap for peer message/context, task
-  is validated non-empty ≤ 4,000 chars, total prompt ≤ 64,000 chars.
-- **Daemon integration** (`crates/peergent/src/acp.rs`): `DaemonOptions.acp:
-  Option<AcpRuntime>` + `with_acp`, `Daemon::acp_agent()`, `Daemon::ask_acp(peer, task)
-  -> AcpAsk { outcome, agent, tool_calls, permissions_denied }`, `DaemonError::Acp`.
-  `ask_acp` validates config/active relationship/task, renders the latest inbound
-  message, passes rules JSON as context, runs the harness without holding store locks,
-  audits `acp_permission_denied` (per recorded denial), `acp_drafted` (with
-  `approval_id`/`message_id`, `tool_calls`, `permission_denied_count`), `acp_no_reply`,
-  and `acp_failed`; drafts go through `submit_draft_with_context` with origin `acp_ask`,
-  the untrusted peer message, and the relationship id pinned from before the run
-  (revocation or revoke + re-pair fails closed). Auto-draft remains built-in-broker-only
-  and never spawns the ACP harness.
-- **Reviewer context**: prompt note covers `acp_ask` as an external agentic harness
-  (alongside `broker_auto`/`broker_ask`).
-- **CLI**: `peergent ask --peer <peer> --request <task> [--runtime broker|acp]` (default
-  `broker`); ask JSON always includes `runtime` and broker `steps` / ACP `agent`,
-  `tool_calls`, `permissions_denied`. ACP env: `PEERGENT_ACP_AGENT` XOR
-  `PEERGENT_ACP_COMMAND` (empty/whitespace = unset; both set = error),
-  `PEERGENT_ACP_TIMEOUT_SECS` (1..=3600, default 120; invalid values or timeout without an
-  agent are errors at daemon open). ACP ask races the run against Ctrl-C and Unix SIGTERM
-  and drops the ask future on signal so guards kill the child group and remove the
-  workspace. `peergent status`/`doctor` and MCP `peergent_status` include
-  `acp_mode` (`off` or agent label). No new MCP tools.
-- **Tests**: internal `peergent-acp-mock` package (`publish = false`) with a configurable
-  mock ACP v1 agent binary (typed SDK handlers + raw stdio modes) and a child-process
-  runtime probe; 22 new integration tests (12 runtime, 10 daemon) plus 21 `peergent-acp`
-  unit tests, CLI env/ask tests, pure ask-JSON mapping tests, and MCP `acp_mode`
-  assertion — 175 workspace tests total.
-- Docs: M2 Task 3 design spec + plan; PROTOCOL, THREAT_MODEL, ROADMAP, README,
-  ADAPTERS, CHANGELOG and the binding design updated.
+- Rust workspace crates: `peergent-core`, `peergent-crypto`, `peergent-store`,
+  `peergent-transport`, `peergent-llm`, `peergent` (daemon library), `peergent-mcp`,
+  `peergent-cli` (binary `peergent`).
+- Ed25519 + X25519 identities derived to `prg_...` agent ids.
+- Encrypted keystore: Argon2id (19 MiB, t=2, p=1) + XChaCha20-Poly1305 with KDF header as
+  AAD, atomic write, directory 0700 / file 0600; decrypted payload, hex encodings, and
+  derived keys are wrapped in `zeroize::Zeroizing` for best-effort wiping.
+- Signed single-use invites (`prg1.<payload>.<secret>`), secret-hash storage, atomic
+  conditional consumption.
+- Noise_XX (`Noise_XX_25519_ChaChaPoly_BLAKE2s`) TCP transport with pinned responder keys
+  checked before handshake message 3, strict frame limit (65,519 bytes), timeouts.
+- Mutual pairing protocol with SAS (6 digits + 2 words), signed confirmations, and a
+  final invitee acknowledgement (`pairing_final`) so the host persists only after the
+  invitee verified the host confirmation; nothing persisted unless both humans confirm.
+- SQLite store (WAL, foreign keys, busy timeout; schema v2 with transactional v1
+  migration): relationships with pinned peer keys and a partial unique index for one live
+  link per peer, invites, messages with dedupe, rules, single-resolution approvals,
+  hash-chained audit log.
+- Mediated outbound pipeline: deterministic precheck (secrets, links, size, file parts) →
+  optional reviewer → deterministic verdict validation → allow/deny/hold; no reviewer
+  means Strict hold-all.
+- Hash-pinned approvals: exact stored draft delivered, approved only after peer ack;
+  failures remain pending and retryable; fenced atomic `pending → sending →
+  approved|denied` claims (random `claim_id` + per-approval OS file lock; 120 s lease
+  fallback for in-memory stores), ownership re-check before sending, dead-owner recovery
+  on daemon open, retries reuse a deterministic message id.
+- One live relationship per peer: transactional re-pairing supersession, transactional
+  `revoke --peer`, partial unique index.
+- Wildcard-bind protection: `--advertise` required for `0.0.0.0`/`[::]` and IPv4-mapped
+  IPv6 wildcards; advertised addresses syntax-validated; pairing has an upfront TTY
+  check and tolerates stray/wrong-secret opens (rejected without burning the invite or
+  aborting the host), host final-ack requirement, invite-expiry termination, and slow
+  human SAS confirmation (300 s each way).
+- Sensitive CLI actions (`approve`, `deny`, `rules set/delete`, `revoke`, `inbox`,
+  `serve`) require an interactive terminal confirmation; `pair` requires a TTY up front;
+  documented honestly as an accidental/automation guard rather than a hard boundary,
+  with a bundled MCP wrapper script and OS-isolation guidance.
+- Keystore zeroization hardening (`Zeroizing` payload/hex/key buffers).
+- `verify_inbound_envelope` requires `conv == relationship.id`; `says_nothing_about_user`
+  requires non-empty plain-text parts and data classes exactly `{message}`; reviewer
+  clock re-sampled before error holds; `--ttl-hours 0` / `--expires-in-hours 0` rejected.
+- Inbound envelope verification (relationship, generation, sender, recipient, state,
+  pinned channel key, expiry, Ed25519 signature), dedupe, ack/error replies and audit.
+- Reviewer client for OpenAI-compatible endpoints (HTTPS or loopback HTTP, explicit
+  timeouts) and standalone broker module with tool loop and step budget.
+- MCP stdio server exposing agent-safe tools only: `peergent_status`,
+  `peergent_list_peers`, `peergent_list_rules`, `peergent_send_draft`, `peergent_pending`,
+  `peergent_audit_verify`.
+- CLI `peergent`: init, status, pair host/join, serve, peers list, rules list/set/delete,
+  send, inbox, pending, approve, deny, revoke, audit verify, mcp, setup, doctor.
+- Setup snippets and integration configs for OpenCode, Claude Code, Codex CLI, Gemini
+  CLI, generic MCP.
+- Documentation: design spec, M1 implementation plan, protocol, threat model, roadmap,
+  adapters, security policy, contributing guide.
+- Test suite covering core, crypto, store, transport, LLM client, daemon flows, MCP
+  surface, and CLI/MCP stdio (80 workspace tests at M1; 175 with M2 Tasks 1–3).
+
+#### Known limitations at M1 (superseded by M2 Tasks 1–3 where noted)
+
+- Transport was direct Noise_XX over TCP; iroh/NAT traversal/relay/discovery was added in
+  M2 Task 1.
+- The broker agent module was not yet wired into the daemon; wiring was added in M2
+  Task 2.
+- No native harness plugins/hooks, no web UI, no Spaces, no real calendar/email
+  connectors, no prompt-injection classifier model, no kernel sandbox, no PQ handshake.
+  (The ACP runtime adapter was added in M2 Task 3; remaining items stay on the roadmap.)
+- Reviewer models (and the later broker/ACP models) can be wrong; prompt injection is
+  not solved. Alpha software — do not use with sensitive data without reviewing
+  `docs/THREAT_MODEL.md`.
+
+### M2 Task 1 — iroh transport backend
+
+#### Added
+
+- **iroh 1.7 QUIC transport** in `peergent-transport`: NAT traversal, hole punching, blind
+  relay fallback, optional n0 DNS/PKARR discovery (`N0` default), custom relay mode with
+  explicit DER roots for self-hosted/test relays, relay-only mode for simulated NAT.
+  Endpoint secret key is the peergent Ed25519 identity, so iroh `EndpointId ==
+  ed25519_pub`; ALPN `peergent/transport/1`.
+- Unified transport API: `Connection` (`Tcp`/`Iroh`) with `channel_binding()`,
+  `authenticated_peer()`, JSON/byte framing (65,519-byte cap on both transports);
+  `TransportListener` with TCP + iroh accept multiplexing via `JoinSet` and concurrent
+  handshakes (10 s per-connection budget, 16 concurrent handshakes + 16 queued
+  connections per transport; persistent accept loops never abort concurrent legitimate
+  connections).
+  `AuthenticatedPeer::{NoiseX25519, IrohEd25519}`.
+- Channel binding for pairing SAS and transcript signatures: Noise handshake hash on
+  TCP; `sha256(domain || RFC 5705/8446 TLS exporter)` on iroh (`export_keying_material`).
+- `EndpointDescriptor::{Tcp, Iroh}` domain type in `peergent-core` with strict
+  validation (normalized reachable addresses, no wildcards, 43-char base64url endpoint
+  ids, IP:port iroh direct addrs, length caps) and shared address helpers.
+- Invite protocol v2 (`v = 2`, `endpoints` list, inviter endpoints equality, iroh
+  endpoint id bound to `ed25519_pub`); v1 invites are rejected with a clear unsupported
+  version error. `InviteOpen` uses `identity.endpoints` (strict wire parsing, no v1
+  `listen_addr`); `PairingConfirm.binding_b64`; transcript domains bumped to
+  `peergent/pair/{open,confirm}/v2`.
+- Symmetric pairing completion: `pairing_final` from invitee, then host persists and
+  sends `pairing_complete`; invitee persists only after receiving it. Host audits
+  `pairing_complete_failed` if the final ack send fails.
+- Multi-endpoint dialing (`dial_endpoints`): all stored/invite endpoints race
+  concurrently; first key-pinned connection wins, losing dials are aborted before any
+  `invite_open` is sent, iroh setup runs inside its task so unreachable iroh never gates
+  TCP, and deterministic preferred errors are returned when all fail.
+- `DaemonOptions`/`TransportOptions` + `Daemon::{init_with_options, open_with_options}`
+  with lazy shared iroh endpoint (`Daemon::iroh_transport`); `Daemon::transport_listener`
+  (TCP optional + iroh) and TCP-only `secure_listener`; `join_invite_with_endpoints`
+  (legacy `join_invite` remains TCP-only); `PairingHost::start_with_listener`.
+- CLI: global `--no-iroh`; iroh enabled by default for pairing/serving/delivery; `serve`
+  gains `--advertise`; pair host/join print all advertised endpoints; peers JSON adds
+  `endpoints` while keeping legacy `listen_addr` as the first TCP endpoint (CLI + MCP).
+- Store schema v3: `peer_endpoints_json` replaces legacy `peer_listen_addr` in fresh
+  schema; transactional v1→v3 and v2→v3 migrations backfill legacy listen_addr as a TCP
+  descriptor; `StoredRelationship.peer_endpoints` + `primary_tcp_addr()`.
+- Docs: M2 Task 1 design spec and implementation plan; PROTOCOL v2, THREAT_MODEL,
+  ROADMAP, README and integration notes updated.
+- 103 workspace tests (up from 80): endpoint validation, invite v2, store migrations,
+  iroh transport contract (relay-only roundtrip, channel binding freshness, identity
+  mismatch, frame cap, stalled accept, proxy ciphertext-only), daemon iroh flow
+  (simulated NAT relay-only pairing + two-way delivery, dead-TCP→iroh fallback,
+  dead-iroh→TCP without waiting, concurrent inbound deliveries from two peers, full-flow
+  proxy ciphertext-only, SAS agreement), wrong TCP and iroh channel identities not
+  burning the invite, non-lossy concurrent TCP/iroh connections, invalid legacy
+  listen_addr migration handling, strict wire parsing.
 
 #### Changed
 
-- `DaemonOptions` gains `acp: Option<AcpRuntime>` (`with_acp`); existing constructors
-  stay ACP-free.
-- `peergent` re-exports `AcpAgentSpec`, `AcpConfigError`, `AcpError`, `AcpRuntime`,
-  `DEFAULT_ACP_TIMEOUT`, `MAX_ACP_TIMEOUT_SECS`; workspace tokio enables `process` and
-  adds `tokio-util` (compat), `shell-words`, `rustix` (unix), `agent-client-protocol`
-  5.10.0.
-- `peergent ask` broker output gains `"runtime":"broker"` (existing fields unchanged).
-- Enabling `agent-client-protocol` pulls serde_json's `preserve_order` feature via
-  feature unification (JSON object key order now insertion order; tests made
-  order-independent).
-- MCP `peergent_status` gains `acp_mode` (no new tools; `protocol_version` stays 2).
+- `PublicIdentity.listen_addr` → `PublicIdentity.endpoints: Vec<EndpointDescriptor>`;
+  `Identity::public_identity`/`PublicIdentity::from_identity` take an endpoint vector.
+- `verify_inbound_envelope` takes `AuthenticatedPeer` instead of a raw X25519 key and
+  accepts `IrohEd25519` matching the pinned peer Ed25519 key.
+- `Daemon::secure_listener` now returns `TransportListener`; `tcp_local_addr()` replaces
+  `local_addr()`.
+- `TransportListener::with_iroh` takes `&mut self` (leaves listener unchanged on error).
 
 #### Security notes
 
-- Harness never receives `PEERGENT_*` variables (passphrase, data dir, reviewer/broker
-  keys); workspace is an ephemeral private temp directory, never the peergent data dir or
-  user cwd; no fs/terminal/auth/elicitation client capabilities; all permission requests
-  denied; unhandled requests get method-not-found; `mcpServers: []`.
-- Output is text-only, capped, sanitized, and always mediated by precheck → reviewer →
-  hold/approve with pinned relationship id; auto-send requires a valid cited allow rule.
-- Bounded framing/streaming (1 MiB/message, 8 MiB/run), output/tool/denial/stderr caps,
-  overall timeout, and PID-reuse-safe process-group cleanup on all paths (no group
-  signals after reap or wait error); Ctrl-C/SIGTERM drops the run future. Denial events
-  recorded before a cancellation are not audited (in-memory report dropped).
-- Explicit residual: same-UID harness is user-installed trusted software; peergent
-  contains untrusted model behavior, not a malicious local binary. Kernel sandboxing
-  (bwrap/Landlock/seccomp/cgroup) is M4.
+- Relay sees ciphertext and metadata only (verified by recording-proxy tests at transport
+  and daemon levels); `--no-iroh` avoids all iroh/relay/discovery traffic.
+- Custom relay TLS roots are explicit DER certificates (`CaTlsConfig::custom_roots`);
+  no insecure-skip-verify switch ships in production code.
+- `IrohConnection` reply linger is 5 s and holds connection + endpoint clones; explicit
+  `close()` skips linger; delivery closes on every path.
+- Descriptor/identity mismatches and malformed wire frames are rejected before invite
+  consumption; unauthenticated opens remain unaudited.
 
 #### Known limitations
 
-- ACP runtime is manual-only (`ask --runtime acp`); no auto-draft via ACP, no persistent
-  sessions, no peergent MCP attachment to the harness, no kernel sandbox yet (M4), and no
-  real harness binaries are run in CI (the mock agent exercises the protocol).
-- Process-group cleanup covers the direct child and same-group descendants while the
-  leader is unreaped; detached descendants (setsid) or descendants surviving a natural
-  leader exit are not guaranteed killed. Process-group signalling is Unix-only.
-- ACP drafts have no `steps` field in CLI JSON (runtime-owned list/deny tool_call
-  counters only).
-- Direct mode, inbound prompt-injection heuristics, Postbox (M2 tasks 4–6) and M3+
-  features remain out of scope for this task.
+- No connection pooling/reuse: each envelope delivery opens a new connection (TCP or
+  QUIC). Hole punching/relay setup depends on UDP/QUIC and relay availability.
+- A lost `pairing_complete` ack or a crash between host/invitee commits can leave one
+  side paired without the other; re-pairing supersedes the stale link.
+- Broker wiring, ACP runtime, Direct mode, inbound heuristics, Postbox (M2 tasks 2–6)
+  and M3+ features remain out of scope for this task.
 
 ### M2 Task 2 — broker wiring
 
@@ -268,158 +277,115 @@ Tasks 1–3. No crates.io, npm, or PyPI packages had been published under the ol
 - ACP runtime, Direct mode, inbound prompt-injection heuristics, Postbox (M2 tasks 3–6)
   and M3+ features remain out of scope for this task.
 
-### M2 Task 1 — iroh transport backend
+### M2 Task 3 — ACP runtime adapter
 
 #### Added
 
-- **iroh 1.7 QUIC transport** in `peergent-transport`: NAT traversal, hole punching, blind
-  relay fallback, optional n0 DNS/PKARR discovery (`N0` default), custom relay mode with
-  explicit DER roots for self-hosted/test relays, relay-only mode for simulated NAT.
-  Endpoint secret key is the peergent Ed25519 identity, so iroh `EndpointId ==
-  ed25519_pub`; ALPN `peergent/transport/1`.
-- Unified transport API: `Connection` (`Tcp`/`Iroh`) with `channel_binding()`,
-  `authenticated_peer()`, JSON/byte framing (65,519-byte cap on both transports);
-  `TransportListener` with TCP + iroh accept multiplexing via `JoinSet` and concurrent
-  handshakes (10 s per-connection budget, 16 concurrent handshakes + 16 queued
-  connections per transport; persistent accept loops never abort concurrent legitimate
-  connections).
-  `AuthenticatedPeer::{NoiseX25519, IrohEd25519}`.
-- Channel binding for pairing SAS and transcript signatures: Noise handshake hash on
-  TCP; `sha256(domain || RFC 5705/8446 TLS exporter)` on iroh (`export_keying_material`).
-- `EndpointDescriptor::{Tcp, Iroh}` domain type in `peergent-core` with strict
-  validation (normalized reachable addresses, no wildcards, 43-char base64url endpoint
-  ids, IP:port iroh direct addrs, length caps) and shared address helpers.
-- Invite protocol v2 (`v = 2`, `endpoints` list, inviter endpoints equality, iroh
-  endpoint id bound to `ed25519_pub`); v1 invites are rejected with a clear unsupported
-  version error. `InviteOpen` uses `identity.endpoints` (strict wire parsing, no v1
-  `listen_addr`); `PairingConfirm.binding_b64`; transcript domains bumped to
-  `peergent/pair/{open,confirm}/v2`.
-- Symmetric pairing completion: `pairing_final` from invitee, then host persists and
-  sends `pairing_complete`; invitee persists only after receiving it. Host audits
-  `pairing_complete_failed` if the final ack send fails.
-- Multi-endpoint dialing (`dial_endpoints`): all stored/invite endpoints race
-  concurrently; first key-pinned connection wins, losing dials are aborted before any
-  `invite_open` is sent, iroh setup runs inside its task so unreachable iroh never gates
-  TCP, and deterministic preferred errors are returned when all fail.
-- `DaemonOptions`/`TransportOptions` + `Daemon::{init_with_options, open_with_options}`
-  with lazy shared iroh endpoint (`Daemon::iroh_transport`); `Daemon::transport_listener`
-  (TCP optional + iroh) and TCP-only `secure_listener`; `join_invite_with_endpoints`
-  (legacy `join_invite` remains TCP-only); `PairingHost::start_with_listener`.
-- CLI: global `--no-iroh`; iroh enabled by default for pairing/serving/delivery; `serve`
-  gains `--advertise`; pair host/join print all advertised endpoints; peers JSON adds
-  `endpoints` while keeping legacy `listen_addr` as the first TCP endpoint (CLI + MCP).
-- Store schema v3: `peer_endpoints_json` replaces legacy `peer_listen_addr` in fresh
-  schema; transactional v1→v3 and v2→v3 migrations backfill legacy listen_addr as a TCP
-  descriptor; `StoredRelationship.peer_endpoints` + `primary_tcp_addr()`.
-- Docs: M2 Task 1 design spec and implementation plan; PROTOCOL v2, THREAT_MODEL,
-  ROADMAP, README and integration notes updated.
-- 103 workspace tests (up from 80): endpoint validation, invite v2, store migrations,
-  iroh transport contract (relay-only roundtrip, channel binding freshness, identity
-  mismatch, frame cap, stalled accept, proxy ciphertext-only), daemon iroh flow
-  (simulated NAT relay-only pairing + two-way delivery, dead-TCP→iroh fallback,
-  dead-iroh→TCP without waiting, concurrent inbound deliveries from two peers, full-flow
-  proxy ciphertext-only, SAS agreement), wrong TCP and iroh channel identities not
-  burning the invite, non-lossy concurrent TCP/iroh connections, invalid legacy
-  listen_addr migration handling, strict wire parsing.
+- **New library crate `peergent-acp`** (ACP / Agent Client Protocol v1 via
+  `agent-client-protocol` 5.10.0, default features off): `AcpAgentSpec` presets
+  (`opencode` → `opencode acp`, `claude` → `claude-agent-acp`, `codex` → `codex-acp`,
+  `gemini` → `gemini --acp`, trimmed/case-insensitive; `custom` via shell-words command
+  line executed directly without a shell) and `AcpRuntime` with a 120 s default overall
+  timeout.
+- **Process-isolated, bounded harness execution**: ephemeral 0700 temp workspace
+  `peergent-acp-<uuid>` (canonicalized, `tmp/` subdir, removed on drop), child env built
+  from `vars_os()` with every `PEERGENT_*` variable and `PEERGENT` removed case-insensitively
+  and `TMPDIR`/`TMP`/`TEMP`/`PWD` pointed inside the workspace, own process group on
+  Unix, bounded stdout pump enforcing a 1 MiB per-message frame cap and an 8 MiB per-run
+  stream cap before the SDK line reader, 2 KiB stderr tail ring, and PID-reuse-safe
+  supervision (`timeout(wait)` + TERM → 1 s → KILL only while the child is proven
+  unreaped; wait errors move the guard to an unknown state that never signals; Drop
+  backstop probes `try_wait`; PIDs ≤ 1 never signalled; non-Unix falls back to direct
+  `start_kill`).
+- **ACP v1 drafting flow**: `initialize` (protocol v1, `clientInfo` only — no fs,
+  terminal, auth, elicitation, plan, subagent, or notice capabilities), `session/new`
+  (workspace cwd, `mcpServers: []`), `session/prompt` (one text block); streamed
+  `agent_message_chunk` text capped at 16,000 chars, tool-call ids/titles cached and
+  bounded (256 ids, ≤ 128/120 chars), `agent_thought_chunk`/plans/tool updates ignored;
+  **every** `session/request_permission` denied (`RejectAlways` > `RejectOnce` >
+  `Cancelled`; allow options never selected) with up to 64 sanitized denial records plus
+  a total count; unhandled agent→client requests (`fs/*`, `terminal/*`, elicitation)
+  receive JSON-RPC method-not-found by the SDK. Output classification: `end_turn` →
+  reply (empty or case-insensitive `NO_REPLY` → no-reply); `refusal` → no-reply; other
+  stop reasons fail closed; output-cap overflow wins over stop reason. Typed `AcpError`s
+  for invalid request, spawn, workspace, timeout, auth-required, unsupported protocol
+  version, unexpected stop, oversized output/frame/stream, process-exit (drained stderr tail),
+  and protocol errors, with control/Unicode bidi characters sanitized from all
+  harness-controlled text.
+- **Nonce-delimited prompt framing**: task, optional trusted local context (rules JSON
+  with `constraints` and `expires_at_ms`), then the untrusted peer message last inside
+  `<<<BEGIN/END UNTRUSTED PEER MESSAGE <random-nonce>>>>` markers; prompt truncation
+  budgets count the `[truncated]` marker inside the 16k cap for peer message/context,
+  task is validated non-empty ≤ 4,000 chars, total prompt ≤ 64,000 chars.
+- **Daemon integration** (`crates/peergent/src/acp.rs`): `DaemonOptions.acp:
+  Option<AcpRuntime>` + `with_acp`, `Daemon::acp_agent()`, `Daemon::ask_acp(peer, task)
+  -> AcpAsk { outcome, agent, tool_calls, permissions_denied }`, `DaemonError::Acp`.
+  `ask_acp` validates config/active relationship/task, renders the latest inbound
+  message, passes rules JSON as context, runs the harness without holding store locks,
+  audits `acp_permission_denied` (per recorded denial), `acp_drafted` (with
+  `approval_id`/`message_id`, `tool_calls`, `permission_denied_count`), `acp_no_reply`,
+  and `acp_failed`; drafts go through `submit_draft_with_context` with origin `acp_ask`,
+  the untrusted peer message, and the relationship id pinned from before the run
+  (revocation or revoke + re-pair fails closed). Auto-draft remains built-in-broker-only
+  and never spawns the ACP harness.
+- **Reviewer context**: prompt note covers `acp_ask` as an external agentic harness
+  (alongside `broker_auto`/`broker_ask`).
+- **CLI**: `peergent ask --peer <peer> --request <task> [--runtime broker|acp]` (default
+  `broker`); ask JSON always includes `runtime` and broker `steps` / ACP `agent`,
+  `tool_calls`, `permissions_denied`. ACP env: `PEERGENT_ACP_AGENT` XOR
+  `PEERGENT_ACP_COMMAND` (empty/whitespace = unset; both set = error),
+  `PEERGENT_ACP_TIMEOUT_SECS` (1..=3600, default 120; invalid values or timeout without an
+  agent are errors at daemon open). ACP ask races the run against Ctrl-C and Unix SIGTERM
+  and drops the ask future on signal so guards kill the child group and remove the
+  workspace. `peergent status`/`doctor` and MCP `peergent_status` include
+  `acp_mode` (`off` or agent label). No new MCP tools.
+- **Tests**: internal `peergent-acp-mock` package (`publish = false`) with a configurable
+  mock ACP v1 agent binary (typed SDK handlers + raw stdio modes) and a child-process
+  runtime probe; 22 new integration tests (12 runtime, 10 daemon) plus 21 `peergent-acp`
+  unit tests, CLI env/ask tests, pure ask-JSON mapping tests, and MCP `acp_mode`
+  assertion — 175 workspace tests total.
+- Docs: M2 Task 3 design spec + plan; PROTOCOL, THREAT_MODEL, ROADMAP, README,
+  ADAPTERS, CHANGELOG and the binding design updated.
 
 #### Changed
 
-- `PublicIdentity.listen_addr` → `PublicIdentity.endpoints: Vec<EndpointDescriptor>`;
-  `Identity::public_identity`/`PublicIdentity::from_identity` take an endpoint vector.
-- `verify_inbound_envelope` takes `AuthenticatedPeer` instead of a raw X25519 key and
-  accepts `IrohEd25519` matching the pinned peer Ed25519 key.
-- `Daemon::secure_listener` now returns `TransportListener`; `tcp_local_addr()` replaces
-  `local_addr()`.
-- `TransportListener::with_iroh` takes `&mut self` (leaves listener unchanged on error).
+- `DaemonOptions` gains `acp: Option<AcpRuntime>` (`with_acp`); existing constructors
+  stay ACP-free.
+- `peergent` re-exports `AcpAgentSpec`, `AcpConfigError`, `AcpError`, `AcpRuntime`,
+  `DEFAULT_ACP_TIMEOUT`, `MAX_ACP_TIMEOUT_SECS`; workspace tokio enables `process` and
+  adds `tokio-util` (compat), `shell-words`, `rustix` (unix), `agent-client-protocol`
+  5.10.0.
+- `peergent ask` broker output gains `"runtime":"broker"` (existing fields unchanged).
+- Enabling `agent-client-protocol` pulls serde_json's `preserve_order` feature via
+  feature unification (JSON object key order now insertion order; tests made
+  order-independent).
+- MCP `peergent_status` gains `acp_mode` (no new tools; `protocol_version` stays 2).
 
 #### Security notes
 
-- Relay sees ciphertext and metadata only (verified by recording-proxy tests at transport
-  and daemon levels); `--no-iroh` avoids all iroh/relay/discovery traffic.
-- Custom relay TLS roots are explicit DER certificates (`CaTlsConfig::custom_roots`);
-  no insecure-skip-verify switch ships in production code.
-- `IrohConnection` reply linger is 5 s and holds connection + endpoint clones; explicit
-  `close()` skips linger; delivery closes on every path.
-- Descriptor/identity mismatches and malformed wire frames are rejected before invite
-  consumption; unauthenticated opens remain unaudited.
+- Harness never receives `PEERGENT_*` variables or bare `PEERGENT` (passphrase, data dir,
+  reviewer/broker keys); workspace is an ephemeral private temp directory, never the
+  peergent data dir or user cwd; no fs/terminal/auth/elicitation client capabilities; all
+  permission requests denied; unhandled requests get method-not-found; `mcpServers: []`.
+- Output is text-only, capped, sanitized, and always mediated by precheck → reviewer →
+  hold/approve with pinned relationship id; auto-send requires a valid cited allow rule.
+- Bounded framing/streaming (1 MiB/message, 8 MiB/run), output/tool/denial/stderr caps,
+  overall timeout, and PID-reuse-safe process-group cleanup on all paths (no group
+  signals after reap or wait error); Ctrl-C/SIGTERM drops the run future. Denial events
+  recorded before a cancellation are not audited (in-memory report dropped).
+- Explicit residual: same-UID harness is user-installed trusted software; peergent
+  contains untrusted model behavior, not a malicious local binary. Kernel sandboxing
+  (bwrap/Landlock/seccomp/cgroup) is M4.
 
 #### Known limitations
 
-- No connection pooling/reuse: each envelope delivery opens a new connection (TCP or
-  QUIC). Hole punching/relay setup depends on UDP/QUIC and relay availability.
-- A lost `pairing_complete` ack or a crash between host/invitee commits can leave one
-  side paired without the other; re-pairing supersedes the stale link.
-- Broker wiring, ACP runtime, Direct mode, inbound heuristics, Postbox (M2 tasks 2–6)
-  and M3+ features remain out of scope for this task.
-
-## [0.1.0-alpha.1] — 2026-12-27 (Milestone 1, originally released as tensord)
-
-_Originally released under the working name `tensord`; crate and identifier names in this historical entry are kept as released._
-
-### Added
-
-- Rust workspace crates: `tensord-core`, `tensord-crypto`, `tensord-store`,
-  `tensord-transport`, `tensord-llm`, `tensord` (daemon library), `tensord-mcp`,
-  `tensord-cli` (binary `tensord`).
-- Ed25519 + X25519 identities derived to `td_...` agent ids.
-- Encrypted keystore: Argon2id (19 MiB, t=2, p=1) + XChaCha20-Poly1305 with KDF header as
-  AAD, atomic write, directory 0700 / file 0600; decrypted payload, hex encodings, and
-  derived keys are wrapped in `zeroize::Zeroizing` for best-effort wiping.
-- Signed single-use invites (`tsd1.<payload>.<secret>`), secret-hash storage, atomic
-  conditional consumption.
-- Noise_XX (`Noise_XX_25519_ChaChaPoly_BLAKE2s`) TCP transport with pinned responder keys
-  checked before handshake message 3, strict frame limit (65,519 bytes), timeouts.
-- Mutual pairing protocol with SAS (6 digits + 2 words), signed confirmations, and a
-  final invitee acknowledgement (`pairing_final`) so the host persists only after the
-  invitee verified the host confirmation; nothing persisted unless both humans confirm.
-- SQLite store (WAL, foreign keys, busy timeout; schema v2 with transactional v1
-  migration): relationships with pinned peer keys and a partial unique index for one live
-  link per peer, invites, messages with dedupe, rules, single-resolution approvals,
-  hash-chained audit log.
-- Mediated outbound pipeline: deterministic precheck (secrets, links, size, file parts) →
-  optional reviewer → deterministic verdict validation → allow/deny/hold; no reviewer
-  means Strict hold-all.
-- Hash-pinned approvals: exact stored draft delivered, approved only after peer ack;
-  failures remain pending and retryable; fenced atomic `pending → sending →
-  approved|denied` claims (random `claim_id` + per-approval OS file lock; 120 s lease
-  fallback for in-memory stores), ownership re-check before sending, dead-owner recovery
-  on daemon open, retries reuse a deterministic message id.
-- One live relationship per peer: transactional re-pairing supersession, transactional
-  `revoke --peer`, partial unique index.
-- Wildcard-bind protection: `--advertise` required for `0.0.0.0`/`[::]` and IPv4-mapped
-  IPv6 wildcards; advertised addresses syntax-validated; pairing has an upfront TTY
-  check and tolerates stray/wrong-secret opens (rejected without burning the invite or
-  aborting the host), host final-ack requirement, invite-expiry termination, and slow
-  human SAS confirmation (300 s each way).
-- Sensitive CLI actions (`approve`, `deny`, `rules set/delete`, `revoke`, `inbox`,
-  `serve`) require an interactive terminal confirmation; `pair` requires a TTY up front;
-  documented honestly as an accidental/automation guard rather than a hard boundary,
-  with a bundled MCP wrapper script and OS-isolation guidance.
-- Keystore zeroization hardening (`Zeroizing` payload/hex/key buffers).
-- `verify_inbound_envelope` requires `conv == relationship.id`; `says_nothing_about_user`
-  requires non-empty plain-text parts and data classes exactly `{message}`; reviewer
-  clock re-sampled before error holds; `--ttl-hours 0` / `--expires-in-hours 0` rejected.
-- Inbound envelope verification (relationship, generation, sender, recipient, state,
-  pinned channel key, expiry, Ed25519 signature), dedupe, ack/error replies and audit.
-- Reviewer client for OpenAI-compatible endpoints (HTTPS or loopback HTTP, explicit
-  timeouts) and standalone broker module with tool loop and step budget.
-- MCP stdio server exposing agent-safe tools only: `tensord_status`,
-  `tensord_list_peers`, `tensord_list_rules`, `tensord_send_draft`, `tensord_pending`,
-  `tensord_audit_verify`.
-- CLI `tensord`: init, status, pair host/join, serve, peers list, rules list/set/delete,
-  send, inbox, pending, approve, deny, revoke, audit verify, mcp, setup, doctor.
-- Setup snippets and integration configs for OpenCode, Claude Code, Codex CLI, Gemini
-  CLI, generic MCP.
-- Documentation: design spec, M1 implementation plan, protocol, threat model, roadmap,
-  adapters, security policy, contributing guide.
-- 80 workspace tests covering core, crypto, store, transport, LLM client, daemon flows,
-  MCP surface, and CLI/MCP stdio.
-
-### Known limitations (explicit)
-
-- Transport is direct Noise_XX over TCP; no iroh/NAT traversal/relay/discovery yet.
-- Broker agent module is not yet wired into the daemon.
-- No native harness plugins/hooks, no web UI, no Spaces, no real calendar/email
-  connectors, no prompt-injection classifier model, no ACP runtime, no PQ handshake.
-- Reviewer can be wrong; prompt injection is not solved. Alpha software — do not use with
-  sensitive data without reviewing `docs/THREAT_MODEL.md`.
+- ACP runtime is manual-only (`ask --runtime acp`); no auto-draft via ACP, no persistent
+  sessions, no peergent MCP attachment to the harness, no kernel sandbox yet (M4), and no
+  real harness binaries are run in CI (the mock agent exercises the protocol).
+- Process-group cleanup covers the direct child and same-group descendants while the
+  leader is unreaped; detached descendants (setsid) or descendants surviving a natural
+  leader exit are not guaranteed killed. Process-group signalling is Unix-only.
+- ACP drafts have no `steps` field in CLI JSON (runtime-owned list/deny tool_call
+  counters only).
+- Direct mode, inbound prompt-injection heuristics, Postbox (M2 tasks 4–6) and M3+
+  features remain out of scope for this task.

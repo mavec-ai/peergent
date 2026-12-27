@@ -4,7 +4,7 @@ Milestones are sequential and gated. A milestone starts only after the previous 
 exit criteria are met, committed, and verified. No milestone claims features it has not
 shipped. See `docs/superpowers/specs/2026-12-27-peergent-design.md` for the binding design.
 
-## M1 — Core + safety foundation (delivered: v0.1.0-alpha.1, tagged as tensord)
+## M1 — Core + safety foundation (delivered: v0.1.0-alpha.1)
 
 Scope shipped:
 
@@ -204,10 +204,7 @@ docs updated.
 
 ## Current state
 
-- Version: `0.2.0-alpha.1` (Peergent rename release; bundles M1 + M2 Tasks 1–3). The M1
-  tag `v0.1.0-alpha.1` remains historical under the former tensord name; the rename is a
-  breaking pre-release namespace change with no compatibility shim (see
-  `CHANGELOG.md`).
+- Version: `0.1.0-alpha.1` (first Peergent alpha; bundles M1 + M2 Tasks 1–3).
 - M1 complete and tagged; M2 Task 1 (iroh transport backend, protocol v2, schema v3),
   M2 Task 2 (broker wiring, `peergent ask`, optional auto-draft, consent-aware free/busy
   stub, trust-preset consent), and M2 Task 3 (optional ACP runtime adapter for explicit

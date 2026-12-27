@@ -1,13 +1,9 @@
 # Peergent Threat Model (M1 + M2 Tasks 1–3)
 
-This document describes what Peergent (v0.2.0-alpha.1; formerly tensord; M1 plus M2 Task 1
-iroh transport backend, M2 Task 2 broker wiring, and M2 Task 3 ACP runtime adapter)
-defends against, how, and what it does **not** defend against. The Peergent rename changed
-every namespace identifier (agent id prefix `prg_`, invite prefix `prg1.`, domain
-separators `peergent/...`, `PEERGENT_*` env vars, `peergent_*` MCP tools) with no
-compatibility with tensord `v0.1.0-alpha.1`.
-It is meant to be read alongside [docs/PROTOCOL.md](PROTOCOL.md) and
-[SECURITY.md](../SECURITY.md).
+This document describes what Peergent (v0.1.0-alpha.1; M1 plus M2 Task 1 iroh transport
+backend, M2 Task 2 broker wiring, and M2 Task 3 ACP runtime adapter) defends against, how,
+and what it does **not** defend against. It is meant to be read alongside
+[docs/PROTOCOL.md](PROTOCOL.md) and [SECURITY.md](../SECURITY.md).
 
 ## Assets
 
@@ -268,9 +264,7 @@ outlive its run.
 - All environment variables whose name starts with `PEERGENT_` or equals `PEERGENT`
   (passphrase, data dir, reviewer/broker keys) are removed from the child environment
   before spawn, matched case-insensitively (Windows environment names are
-  case-insensitive). Legacy `TENSORD_*`/`TENSORD` names are also removed scrub-only so
-  an upgrading user with old variables still exported cannot leak them; no `TENSORD_*`
-  variable is ever read. The rest of the parent environment (harness auth/config/proxy/CA
+  case-insensitive). The rest of the parent environment (harness auth/config/proxy/CA
   variables) is inherited.
 - The ACP client advertises default capabilities only: no filesystem read/write, no
   terminal, no auth.terminal, no elicitation, no plan/subagent/notice extensions.

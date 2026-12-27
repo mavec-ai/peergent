@@ -534,9 +534,8 @@ fn runtime_env_scrubs_peergent_variables_end_to_end() {
         .env("PEERGENT_DATA_DIR", "/secret/data")
         .env("peergent_passphrase", "lowercase-leak")
         .env("Peergent_Api_Key", "mixed-case-leak")
-        .env("TENSORD_PASSPHRASE", "legacy-leak-passphrase")
-        .env("tensord_passphrase", "legacy-lowercase-leak")
-        .env("Tensord_Api_Key", "legacy-mixed-leak")
+        .env("PEERGENT", "bare-leak")
+        .env("peergent", "bare-lowercase-leak")
         .status()
         .expect("probe spawn");
     assert!(status.success(), "probe exited with {status:?}");
@@ -549,7 +548,7 @@ fn runtime_env_scrubs_peergent_variables_end_to_end() {
     assert_eq!(
         json["env_leak_keys"].as_array().map(Vec::len),
         Some(0),
-        "case-variant PEERGENT or legacy TENSORD variables reached the harness: {json}"
+        "case-variant PEERGENT variables reached the harness: {json}"
     );
     // Positive control: non-PEERGENT variables from the probe's environment are
     // inherited (HOME is reported by the mock agent).

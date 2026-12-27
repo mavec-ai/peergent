@@ -130,8 +130,7 @@ client capabilities, no approval to run their own tools, and no direct send path
 **Anti-goals**
 
 - The ACP harness must never receive `PEERGENT_PASSPHRASE`, `PEERGENT_DATA_DIR`, reviewer/
-  broker API keys, or any other `PEERGENT_*` variable (nor legacy `TENSORD_*`/`TENSORD`
-  names, which are stripped scrub-only and never read).
+  broker API keys, or any other `PEERGENT_*` variable.
 - No permission request is ever auto-approved; no client fs/terminal capability is
   advertised; a harness cannot read/write files through Peergent or execute tools with
   Peergent's consent.
@@ -273,10 +272,9 @@ prevention; the reviewer/hold pipeline remains the boundary.
 3. Build child env from `std::env::vars_os()` (OsString-safe, no UTF-8 panic): drop
    every variable whose name starts with `PEERGENT_` (or equals `PEERGENT`), matched
    case-insensitively (Windows env names are case-insensitive; on Unix this strips
-   extra case variants, harmless). Legacy `TENSORD_*`/`TENSORD` names are also stripped
-   (scrub-only; never read) so upgrading users with old variables exported do not leak
-   them. Keep the rest (harness auth/config/proxy/CA variables), and override
-   `TMPDIR`/`TMP`/`TEMP` to `<workspace>/tmp` and `PWD` to `<workspace>`.
+   extra case variants, harmless), keep the rest (harness auth/config/proxy/CA
+   variables), and override `TMPDIR`/`TMP`/`TEMP` to `<workspace>/tmp` and `PWD` to
+   `<workspace>`.
 4. Spawn `command args...` via `tokio::process::Command`: `current_dir(workspace)`,
    `env_clear` + filtered/overridden env, piped stdin/stdout/stderr, own process group on
    Unix (`process_group(0)`), `kill_on_drop(true)` as a backstop. Spawn errors map to
@@ -434,7 +432,7 @@ prevention; the reviewer/hold pipeline remains the boundary.
   denied with reject options (or cancelled); unhandled client requests get method-not-
   found. `mcpServers: []` means Peergent's MCP surface is not attached to the harness.
 - **Harness cannot obtain Peergent secrets via env**: every `PEERGENT_*` variable (and
-  legacy `TENSORD_*`/`TENSORD` name, scrub-only) is dropped before spawn; the child runs in an ephemeral temp workspace (never the Peergent
+  bare `PEERGENT`) is dropped before spawn; the child runs in an ephemeral temp workspace (never the Peergent
   data dir or user cwd) with `PWD`/`TMPDIR` overridden; workspace removed after the run.
 - **Resource safety**: overall timeout, 1 MiB frame cap, output cap, bounded
   tool-call/denial/stderr buffers, safe process-group kill (SIGTERM → SIGKILL only while
@@ -625,12 +623,10 @@ defects and three Important issues, all fixed with tests:
    asserts the bounded failure.
 3. **Case-sensitive env scrubbing**: `PEERGENT*` filtering and `TMPDIR`/`TMP`/`TEMP`/`PWD`
    overrides now match ASCII case-insensitively (Windows env names are
-   case-insensitive), and legacy `TENSORD_*`/`TENSORD` names are additionally stripped
-   scrub-only (never read); unit tests cover lowercase/mixed-case keys and a new
+   case-insensitive); unit tests cover lowercase/mixed-case `peergent_*` keys and a new
    child-process probe binary (`acp-runtime-probe`) proves end-to-end that
-   `PEERGENT_PASSPHRASE`, `PEERGENT_DATA_DIR`, `peergent_passphrase`, `Peergent_Api_Key`,
-   `TENSORD_PASSPHRASE`, `tensord_passphrase`, and `Tensord_Api_Key` from the probe's
-   environment never reach the mock harness.
+   `PEERGENT_PASSPHRASE`, `PEERGENT_DATA_DIR`, `peergent_passphrase`, and
+   `Peergent_Api_Key` from the probe's environment never reach the mock harness.
 
 Minors addressed: protocol-version extraction now parses both SDK 5.10 error-data
 wordings (tested with versions 2 and 3 via `--raw-version`); connection-error path
