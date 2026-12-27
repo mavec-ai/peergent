@@ -89,7 +89,7 @@ migration shim and no dual-name compatibility.
   (implemented: legacy `TENSORD_*` scrub-only removal, legacy invite rejection tests,
   keystore AAD/keychain docs, SECURITY non-promises, README wording, plan rewrite,
   M1-plan artifact); focused re-review; re-verify.
-- [ ] **Step 8:** Commit `chore(rename): rename project from tensord to Peergent`;
+- [x] **Step 8:** Commit `chore(rename): rename project from tensord to Peergent` (6ff8bdf);
   `gh repo rename peergent --repo mavec-ai/tensord --yes`; update local remote to
   `https://github.com/mavec-ai/peergent.git`; push `main`; wait CI green on ubuntu +
   macOS; tag `v0.2.0-alpha.1` and push tag; rename local folder; update ledger; report.
