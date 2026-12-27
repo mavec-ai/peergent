@@ -73,7 +73,9 @@ async fn loopback_roundtrip_pins_keys_and_matches_handshake_hash() {
 
 #[tokio::test]
 async fn wrong_expected_remote_key_is_rejected() {
-    let listener = SecureListener::bind("127.0.0.1:0", &[7u8; 32]).await.unwrap();
+    let listener = SecureListener::bind("127.0.0.1:0", &[7u8; 32])
+        .await
+        .unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let _ = listener.accept_timeout(Duration::from_secs(2)).await;
@@ -88,7 +90,9 @@ async fn wrong_expected_remote_key_is_rejected() {
 
 #[tokio::test]
 async fn frame_size_limit_is_enforced_on_send_and_receive() {
-    let listener = SecureListener::bind("127.0.0.1:0", &[3u8; 32]).await.unwrap();
+    let listener = SecureListener::bind("127.0.0.1:0", &[3u8; 32])
+        .await
+        .unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let mut conn = listener.accept().await.unwrap();
@@ -98,9 +102,14 @@ async fn frame_size_limit_is_enforced_on_send_and_receive() {
         conn.recv_bytes().await
     });
 
-    let mut client = connect(addr, &[5u8; 32], &public_key(&[3u8; 32]), Duration::from_secs(3))
-        .await
-        .unwrap();
+    let mut client = connect(
+        addr,
+        &[5u8; 32],
+        &public_key(&[3u8; 32]),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
     let max_payload = vec![0xABu8; MAX_FRAME_LEN];
     client.send_bytes(&max_payload).await.unwrap();
     let err = client
@@ -121,14 +130,15 @@ async fn frame_size_limit_is_enforced_on_send_and_receive() {
 
 #[tokio::test]
 async fn stalled_handshake_times_out() {
-    let listener = SecureListener::bind("127.0.0.1:0", &[7u8; 32]).await.unwrap();
+    let listener = SecureListener::bind("127.0.0.1:0", &[7u8; 32])
+        .await
+        .unwrap();
     let addr = listener.local_addr().unwrap();
     let _stalled = TcpStream::connect(addr).await.unwrap();
 
     let err = listener
         .accept_timeout(Duration::from_millis(120))
         .await
-        .err()
-        .expect("accept must time out");
+        .unwrap_err();
     assert!(matches!(err, TransportError::Timeout));
 }
