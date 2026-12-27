@@ -23,6 +23,11 @@ use crate::{
     wire::{IO_TIMEOUT, WireMessage, best_effort_send, decode_b64_32, recv_wire, send_wire},
 };
 
+/// Lease duration for an approval claim (`sending`). A claim older than this is
+/// considered stale and is recovered to `pending` when a daemon opens the store.
+/// Must exceed the worst-case delivery attempt (connect + send + ack timeouts).
+pub const APPROVAL_CLAIM_LEASE_MS: u64 = 120_000;
+
 pub(crate) const KEYSTORE_FILE: &str = "identity.json";
 pub(crate) const STORE_FILE: &str = "tensord.sqlite";
 
@@ -149,15 +154,6 @@ impl Daemon {
             .map_err(|_| DaemonError::NotInitialized(keystore_path.display().to_string()))?;
         let identity = tensord_crypto::decrypt_keystore(&keystore, passphrase)?;
         let mut store = Store::open(&data_dir.join(STORE_FILE))?;
-        let recovered = store.recover_in_flight_approvals()?;
-        if recovered > 0 {
-            store.append_audit(
-                identity.agent_id(),
-                "approvals_recovered",
-                &json!({"count": recovered}).to_string(),
-                now_ms(),
-            )?;
-        }
         let row = store
             .get_identity()?
             .ok_or_else(|| DaemonError::NotInitialized("store has no identity row".to_string()))?;
@@ -166,6 +162,15 @@ impl Daemon {
             || row.x25519_pub != b64url_encode(identity.x25519_public())
         {
             return Err(DaemonError::IdentityMismatch);
+        }
+        let recovered = store.recover_stale_approvals(now_ms(), APPROVAL_CLAIM_LEASE_MS)?;
+        if recovered > 0 {
+            store.append_audit(
+                identity.agent_id(),
+                "approvals_recovered",
+                &json!({"count": recovered}).to_string(),
+                now_ms(),
+            )?;
         }
         Ok(Self {
             inner: Arc::new(DaemonInner {
@@ -322,22 +327,46 @@ impl Daemon {
         Ok(self.lock_store()?.verify_audit_chain()?)
     }
 
-    /// Revoke a relationship immediately.
-    pub fn revoke(&self, peer_agent_id: &str, now: u64) -> Result<StoredRelationship, DaemonError> {
-        let mut peer = self.peer(peer_agent_id)?;
-        peer.relationship
-            .transition(RelationshipState::Revoked, now)
-            .map_err(DaemonError::Core)?;
-        {
-            let mut store = self.lock_store()?;
-            store.upsert_relationship(&peer)?;
+    /// Persist a newly paired relationship, revoking any previous live
+    /// relationship with the same peer so exactly one live link exists per peer.
+    pub(crate) fn persist_paired_relationship(
+        &self,
+        stored: &StoredRelationship,
+        now: u64,
+    ) -> Result<(), DaemonError> {
+        let superseded = self
+            .lock_store()?
+            .upsert_relationship_superseding(stored, now)?;
+        for old_rel_id in superseded {
+            self.audit(
+                "relationship_superseded",
+                json!({
+                    "old_rel_id": old_rel_id,
+                    "new_rel_id": stored.relationship.id,
+                    "peer_agent_id": stored.relationship.peer_agent_id,
+                }),
+                now,
+            )?;
         }
-        self.audit(
-            "relationship_revoked",
-            json!({"rel_id": peer.relationship.id, "peer_agent_id": peer_agent_id}),
-            now,
-        )?;
-        Ok(peer)
+        Ok(())
+    }
+
+    /// Revoke every live relationship with a peer immediately.
+    ///
+    /// Returns the newest relationship for that peer. Idempotent if everything
+    /// is already revoked/expired.
+    pub fn revoke(&self, peer_agent_id: &str, now: u64) -> Result<StoredRelationship, DaemonError> {
+        let (newest, revoked_count) = self
+            .lock_store()?
+            .revoke_relationships_for_peer(peer_agent_id, now)?;
+        if revoked_count > 0 {
+            self.audit(
+                "relationship_revoked",
+                json!({"peer_agent_id": peer_agent_id, "count": revoked_count}),
+                now,
+            )?;
+        }
+        newest.ok_or_else(|| DaemonError::RelationshipNotFound(peer_agent_id.to_string()))
     }
 
     fn hold_approval(
@@ -386,6 +415,16 @@ impl Daemon {
         parts: &[Part],
         now: u64,
     ) -> Result<MessageEnvelope, DaemonError> {
+        self.build_signed_envelope_with_id(peer, parts, now, uuid::Uuid::new_v4().to_string())
+    }
+
+    fn build_signed_envelope_with_id(
+        &self,
+        peer: &StoredRelationship,
+        parts: &[Part],
+        now: u64,
+        message_id: String,
+    ) -> Result<MessageEnvelope, DaemonError> {
         let rel = &peer.relationship;
         let mut envelope = MessageEnvelope::new(
             rel.id.clone(),
@@ -397,6 +436,7 @@ impl Daemon {
             MessageKind::Message,
             parts.to_vec(),
         );
+        envelope.id = message_id;
         envelope.sig = self.inner.identity.sign(&envelope.signing_bytes()?);
         Ok(envelope)
     }
@@ -497,6 +537,12 @@ impl Daemon {
             })
         })
         .await;
+
+        // Re-sample the clock after the (blocking) review so rule expiry/time
+        // windows, holds, and the envelope timestamp reflect the moment of
+        // sending, not the moment the draft was submitted.
+        let now = now_ms().max(now);
+
         let verdict = match review {
             Ok(Ok(verdict)) => verdict,
             Ok(Err(err)) => {
@@ -519,8 +565,8 @@ impl Daemon {
             }
         };
 
-        // Re-read the relationship and rules after the (blocking) review so a
-        // revocation or rule change during review is respected.
+        // Re-read the relationship and rules after the review so a revocation
+        // or rule change during review is respected.
         peer = self.peer(peer_agent_id)?;
         if peer.relationship.state != RelationshipState::Active {
             return Err(DaemonError::RelationshipNotActive);
@@ -596,10 +642,11 @@ impl Daemon {
     }
 
     /// Resolve a held approval. Approving re-verifies the draft hash and
-    /// relationship state, claims the approval (`pending -> sending`) so it can
-    /// never be delivered twice, delivers the exact stored draft, and finishes
-    /// the approval only after the peer acknowledges. Delivery failures release
-    /// the claim so the approval is pending and retryable.
+    /// relationship state, claims the approval (`pending -> sending`) under a
+    /// fenced lease so it can never be delivered twice, re-checks claim
+    /// ownership immediately before sending, delivers the exact stored draft,
+    /// and finishes the approval only after the peer acknowledges. Delivery
+    /// failures release the claim so the approval is pending and retryable.
     pub async fn resolve_approval(
         &self,
         approval_id: &str,
@@ -623,23 +670,29 @@ impl Daemon {
             approval
         };
 
+        // The lease timestamp is always real wall-clock time, independent of
+        // the caller-supplied logical `now` used for envelope/audit timestamps.
+        let lease_now = now_ms();
+
         if !approve {
-            let claimed = self.lock_store()?.claim_approval(approval_id, now)?;
-            if !claimed {
-                return Err(DaemonError::ApprovalAlreadyResolved(
-                    approval_id.to_string(),
-                ));
-            }
+            let claim = self
+                .lock_store()?
+                .claim_approval(approval_id, lease_now)?
+                .ok_or_else(|| DaemonError::ApprovalAlreadyResolved(approval_id.to_string()))?;
             let finished = self.lock_store()?.finish_approval(
                 approval_id,
+                claim.claim_id(),
                 ApprovalStatus::Denied,
                 reason,
                 now,
             )?;
             if !finished {
-                return Err(DaemonError::ApprovalAlreadyResolved(
-                    approval_id.to_string(),
-                ));
+                self.audit(
+                    "approval_claim_lost",
+                    json!({"approval_id": approval.id, "op": "deny"}),
+                    now,
+                )?;
+                return Err(DaemonError::ApprovalClaimLost(approval_id.to_string()));
             }
             self.audit(
                 "approval_denied",
@@ -654,13 +707,13 @@ impl Daemon {
         }
 
         // Claim before delivering so concurrent or repeated resolutions can
-        // never deliver the same approval twice.
-        let claimed = self.lock_store()?.claim_approval(approval_id, now)?;
-        if !claimed {
-            return Err(DaemonError::ApprovalAlreadyResolved(
-                approval_id.to_string(),
-            ));
-        }
+        // never deliver the same approval twice. The claim guard holds an OS
+        // lock and a fencing token for the whole resolution.
+        let claim = self
+            .lock_store()?
+            .claim_approval(approval_id, lease_now)?
+            .ok_or_else(|| DaemonError::ApprovalAlreadyResolved(approval_id.to_string()))?;
+        let claim_id = claim.claim_id().to_string();
 
         let deliver_result: Result<(MessageEnvelope, AckResult, StoredRelationship), DaemonError> =
             async {
@@ -678,7 +731,21 @@ impl Daemon {
                 if peer.relationship.state != RelationshipState::Active {
                     return Err(DaemonError::RelationshipNotActive);
                 }
-                let envelope = self.build_signed_envelope(&peer, &approval.draft.parts, now)?;
+                let envelope = self.build_signed_envelope_with_id(
+                    &peer,
+                    &approval.draft.parts,
+                    now,
+                    approval_message_id(&approval.id),
+                )?;
+                // Fencing re-check immediately before touching the network: if
+                // this claim was lost (for example to a recovery, deny, or a
+                // newer claim), a denied draft must never be delivered.
+                if !self
+                    .lock_store()?
+                    .approval_claim_matches(approval_id, &claim_id)?
+                {
+                    return Err(DaemonError::ApprovalClaimLost(approval_id.to_string()));
+                }
                 let ack = self.deliver_envelope(&peer, &envelope).await?;
                 Ok((envelope, ack, peer))
             }
@@ -687,12 +754,27 @@ impl Daemon {
         let (envelope, ack, peer) = match deliver_result {
             Ok(value) => value,
             Err(err) => {
+                if matches!(err, DaemonError::ApprovalClaimLost(_)) {
+                    self.audit(
+                        "approval_claim_lost",
+                        json!({"approval_id": approval.id, "op": "deliver"}),
+                        now,
+                    )?;
+                    return Err(err);
+                }
                 // Delivery failed: release the claim so the approval stays pending.
-                let _ = self.lock_store().and_then(|mut store| {
+                let released = self.lock_store().and_then(|mut store| {
                     store
-                        .release_approval(approval_id)
+                        .release_approval(approval_id, &claim_id)
                         .map_err(DaemonError::from)
                 });
+                if !matches!(released, Ok(true)) {
+                    let _ = self.audit(
+                        "approval_claim_lost",
+                        json!({"approval_id": approval.id, "op": "release"}),
+                        now,
+                    );
+                }
                 self.audit(
                     "approval_delivery_failed",
                     json!({"approval_id": approval.id, "error": err.to_string()}),
@@ -704,8 +786,13 @@ impl Daemon {
 
         let finished = {
             let mut store = self.lock_store()?;
-            let finished =
-                store.finish_approval(approval_id, ApprovalStatus::Approved, reason, now)?;
+            let finished = store.finish_approval(
+                approval_id,
+                &claim_id,
+                ApprovalStatus::Approved,
+                reason,
+                now,
+            )?;
             if finished {
                 store.insert_message(
                     &peer.relationship.id,
@@ -717,9 +804,12 @@ impl Daemon {
             finished
         };
         if !finished {
-            return Err(DaemonError::ApprovalAlreadyResolved(
-                approval_id.to_string(),
-            ));
+            self.audit(
+                "approval_claim_lost",
+                json!({"approval_id": approval.id, "op": "finish"}),
+                now,
+            )?;
+            return Err(DaemonError::ApprovalClaimLost(approval_id.to_string()));
         }
         self.audit(
             "approval_approved",
@@ -848,6 +938,17 @@ impl Daemon {
     }
 }
 
+/// Deterministic envelope id for an approval so delivery retries after a lost
+/// ack reuse the same message id and are deduplicated by the receiving store.
+pub fn approval_message_id(approval_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"tensord/approval-message/v1\0");
+    hasher.update(approval_id.as_bytes());
+    let digest = hasher.finalize();
+    format!("apmsg_{}", hex::encode(&digest[..16]))
+}
+
 /// Derive the data classes of a draft deterministically from its content.
 /// Callers cannot supply arbitrary labels to dodge rule coverage.
 pub fn derive_data_classes(parts: &[Part]) -> Vec<String> {
@@ -878,6 +979,11 @@ pub fn verify_inbound_envelope(
     if envelope.rel != stored.relationship.id {
         return Err(DaemonError::Protocol(
             "envelope relationship does not match a local relationship".to_string(),
+        ));
+    }
+    if envelope.conv != stored.relationship.id {
+        return Err(DaemonError::Protocol(
+            "envelope conversation does not match the relationship".to_string(),
         ));
     }
     if envelope.to != local_agent_id {
@@ -916,6 +1022,7 @@ fn wire_kind(message: &WireMessage) -> &'static str {
         WireMessage::InviteOpen { .. } => "invite_open",
         WireMessage::InviteAccepted { .. } => "invite_accepted",
         WireMessage::PairingConfirm { .. } => "pairing_confirm",
+        WireMessage::PairingFinal { .. } => "pairing_final",
         WireMessage::PairingReject { .. } => "pairing_reject",
         WireMessage::Envelope { .. } => "envelope",
         WireMessage::Ack { .. } => "ack",

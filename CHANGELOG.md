@@ -13,21 +13,42 @@ versioning once 1.0 is reached.
   `tensord-cli` (binary `tensord`).
 - Ed25519 + X25519 identities derived to `td_...` agent ids.
 - Encrypted keystore: Argon2id (19 MiB, t=2, p=1) + XChaCha20-Poly1305 with KDF header as
-  AAD, atomic write, directory 0700 / file 0600.
+  AAD, atomic write, directory 0700 / file 0600; decrypted payload, hex encodings, and
+  derived keys are wrapped in `zeroize::Zeroizing` for best-effort wiping.
 - Signed single-use invites (`tsd1.<payload>.<secret>`), secret-hash storage, atomic
   conditional consumption.
 - Noise_XX (`Noise_XX_25519_ChaChaPoly_BLAKE2s`) TCP transport with pinned responder keys
   checked before handshake message 3, strict frame limit (65,519 bytes), timeouts.
-- Mutual pairing protocol with SAS (6 digits + 2 words) and signed confirmations; nothing
-  persisted unless both humans confirm.
-- SQLite store (WAL, foreign keys, busy timeout): relationships with pinned peer keys,
-  invites, messages with dedupe, rules, single-resolution approvals, hash-chained audit
-  log.
+- Mutual pairing protocol with SAS (6 digits + 2 words), signed confirmations, and a
+  final invitee acknowledgement (`pairing_final`) so the host persists only after the
+  invitee verified the host confirmation; nothing persisted unless both humans confirm.
+- SQLite store (WAL, foreign keys, busy timeout; schema v2 with transactional v1
+  migration): relationships with pinned peer keys and a partial unique index for one live
+  link per peer, invites, messages with dedupe, rules, single-resolution approvals,
+  hash-chained audit log.
 - Mediated outbound pipeline: deterministic precheck (secrets, links, size, file parts) →
   optional reviewer → deterministic verdict validation → allow/deny/hold; no reviewer
   means Strict hold-all.
 - Hash-pinned approvals: exact stored draft delivered, approved only after peer ack;
-  failures remain pending and retryable.
+  failures remain pending and retryable; fenced atomic `pending → sending →
+  approved|denied` claims (random `claim_id` + per-approval OS file lock; 120 s lease
+  fallback for in-memory stores), ownership re-check before sending, dead-owner recovery
+  on daemon open, retries reuse a deterministic message id.
+- One live relationship per peer: transactional re-pairing supersession, transactional
+  `revoke --peer`, partial unique index.
+- Wildcard-bind protection: `--advertise` required for `0.0.0.0`/`[::]` and IPv4-mapped
+  IPv6 wildcards; advertised addresses syntax-validated; pairing has an upfront TTY
+  check and tolerates stray/wrong-secret opens (rejected without burning the invite or
+  aborting the host), host final-ack requirement, invite-expiry termination, and slow
+  human SAS confirmation (300 s each way).
+- Sensitive CLI actions (`approve`, `deny`, `rules set/delete`, `revoke`, `inbox`,
+  `serve`) require an interactive terminal confirmation; `pair` requires a TTY up front;
+  documented honestly as an accidental/automation guard rather than a hard boundary,
+  with a bundled MCP wrapper script and OS-isolation guidance.
+- Keystore zeroization hardening (`Zeroizing` payload/hex/key buffers).
+- `verify_inbound_envelope` requires `conv == relationship.id`; `says_nothing_about_user`
+  requires non-empty plain-text parts and data classes exactly `{message}`; reviewer
+  clock re-sampled before error holds; `--ttl-hours 0` / `--expires-in-hours 0` rejected.
 - Inbound envelope verification (relationship, generation, sender, recipient, state,
   pinned channel key, expiry, Ed25519 signature), dedupe, ack/error replies and audit.
 - Reviewer client for OpenAI-compatible endpoints (HTTPS or loopback HTTP, explicit
@@ -41,7 +62,7 @@ versioning once 1.0 is reached.
   CLI, generic MCP.
 - Documentation: design spec, M1 implementation plan, protocol, threat model, roadmap,
   adapters, security policy, contributing guide.
-- 67 workspace tests covering core, crypto, store, transport, LLM client, daemon flows,
+- 80 workspace tests covering core, crypto, store, transport, LLM client, daemon flows,
   MCP surface, and CLI/MCP stdio.
 
 ### Known limitations (explicit)

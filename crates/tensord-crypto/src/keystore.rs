@@ -5,7 +5,7 @@ use chacha20poly1305::{
 };
 use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     encoding::{b64url_decode, b64url_encode},
@@ -37,7 +37,7 @@ struct KeystoreFile {
     ciphertext: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Zeroize)]
 #[serde(deny_unknown_fields)]
 struct SecretPayload {
     ed25519_secret_hex: String,
@@ -58,11 +58,11 @@ fn derive_key(
     let params = Params::new(m_cost_kib, t_cost, p_cost, Some(32))
         .map_err(|e| CryptoError::Kdf(e.to_string()))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut key = [0u8; 32];
+    let mut key = Zeroizing::new([0u8; 32]);
     argon2
-        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
+        .hash_password_into(passphrase.as_bytes(), salt, &mut key[..])
         .map_err(|e| CryptoError::Kdf(e.to_string()))?;
-    Ok(Zeroizing::new(key))
+    Ok(key)
 }
 
 /// Encrypt an identity into a JSON keystore document.
@@ -75,12 +75,17 @@ pub fn encrypt_keystore(identity: &Identity, passphrase: &str) -> Result<String,
     let mut nonce_bytes = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut nonce_bytes);
 
-    let payload = SecretPayload {
-        ed25519_secret_hex: hex::encode(*identity.ed25519_secret_bytes()),
-        x25519_secret_hex: hex::encode(*identity.x25519_secret_bytes()),
-    };
-    let plaintext =
-        serde_json::to_vec(&payload).map_err(|e| CryptoError::Serialization(e.to_string()))?;
+    let ed_secret = Zeroizing::new(*identity.ed25519_secret_bytes());
+    let x_secret = Zeroizing::new(*identity.x25519_secret_bytes());
+    let ed_hex = Zeroizing::new(hex::encode(ed_secret.as_slice()));
+    let x_hex = Zeroizing::new(hex::encode(x_secret.as_slice()));
+    let payload = Zeroizing::new(SecretPayload {
+        ed25519_secret_hex: ed_hex.to_string(),
+        x25519_secret_hex: x_hex.to_string(),
+    });
+    let plaintext = Zeroizing::new(
+        serde_json::to_vec(&*payload).map_err(|e| CryptoError::Serialization(e.to_string()))?,
+    );
 
     let key = derive_key(
         passphrase,
@@ -96,7 +101,7 @@ pub fn encrypt_keystore(identity: &Identity, passphrase: &str) -> Result<String,
         .encrypt(
             XNonce::from_slice(&nonce_bytes),
             Payload {
-                msg: &plaintext,
+                msg: plaintext.as_slice(),
                 aad: aad.as_bytes(),
             },
         )
@@ -161,24 +166,31 @@ pub fn decrypt_keystore(json: &str, passphrase: &str) -> Result<Identity, Crypto
     let cipher = XChaCha20Poly1305::new_from_slice(&*key)
         .map_err(|e| CryptoError::Keystore(e.to_string()))?;
     let aad = aad_for(file.m_cost_kib, file.t_cost, file.p_cost);
-    let plaintext = cipher
-        .decrypt(
-            XNonce::from_slice(&nonce),
-            Payload {
-                msg: &ciphertext,
-                aad: aad.as_bytes(),
-            },
-        )
-        .map_err(|_| CryptoError::DecryptionFailed)?;
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &ciphertext,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| CryptoError::DecryptionFailed)?,
+    );
 
-    let payload: SecretPayload =
-        serde_json::from_slice(&plaintext).map_err(|_| CryptoError::DecryptionFailed)?;
-    let ed = decode_secret_hex(&payload.ed25519_secret_hex)?;
-    let x = decode_secret_hex(&payload.x25519_secret_hex)?;
+    let payload: Zeroizing<SecretPayload> = Zeroizing::new(
+        serde_json::from_slice(&plaintext).map_err(|_| CryptoError::DecryptionFailed)?,
+    );
+    let ed = Zeroizing::new(decode_secret_hex(&payload.ed25519_secret_hex)?);
+    let x = Zeroizing::new(decode_secret_hex(&payload.x25519_secret_hex)?);
     Identity::from_secret_bytes(&ed, &x)
 }
 
 fn decode_secret_hex(value: &str) -> Result<[u8; 32], CryptoError> {
-    let bytes = hex::decode(value).map_err(|_| CryptoError::DecryptionFailed)?;
-    bytes.try_into().map_err(|_| CryptoError::DecryptionFailed)
+    let bytes = Zeroizing::new(hex::decode(value).map_err(|_| CryptoError::DecryptionFailed)?);
+    let out: [u8; 32] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| CryptoError::DecryptionFailed)?;
+    Ok(out)
 }

@@ -5,7 +5,12 @@
 //! WAL mode, foreign keys, and a five second busy timeout are enabled on open.
 //! All multi-step mutations use explicit transactions.
 
-use std::{path::Path, str::FromStr, time::Duration};
+use std::{
+    fs::{File, OpenOptions, TryLockError},
+    path::{Path, PathBuf},
+    str::FromStr,
+    time::Duration,
+};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
@@ -16,7 +21,7 @@ use tensord_core::{
 };
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Errors produced by tensord-store.
@@ -24,6 +29,8 @@ const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000
 pub enum StoreError {
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("core error: {0}")]
@@ -146,6 +153,10 @@ CREATE TABLE relationships (
     updated_at_ms INTEGER NOT NULL
 );
 CREATE INDEX idx_relationships_peer ON relationships(peer_agent_id);
+-- At most one live relationship per peer agent id.
+CREATE UNIQUE INDEX idx_relationships_one_live_peer
+    ON relationships(peer_agent_id)
+    WHERE state NOT IN ('revoked', 'expired');
 
 CREATE TABLE invites (
     id TEXT PRIMARY KEY,
@@ -178,6 +189,8 @@ CREATE TABLE approvals (
     status TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
     resolved_at_ms INTEGER,
+    claimed_at_ms INTEGER,
+    claim_id TEXT,
     payload_json TEXT NOT NULL
 );
 CREATE INDEX idx_approvals_status ON approvals(status, created_at_ms);
@@ -193,16 +206,51 @@ CREATE TABLE audit_log (
 );
 "#;
 
+/// A claimed in-flight approval (`pending -> sending`).
+///
+/// The claim is fenced by a random `claim_id` stored in the database and by an
+/// OS advisory lock on a per-approval lock file held for the lifetime of this
+/// guard. The lock is released automatically if the owning process dies, which
+/// lets recovery distinguish a crashed resolver from a live (possibly
+/// suspended) one without relying only on wall-clock leases.
+#[derive(Debug)]
+pub struct ApprovalClaim {
+    claim_id: String,
+    _lock: Option<File>,
+}
+
+impl ApprovalClaim {
+    /// Fencing token that must be presented to finish or release the claim.
+    pub fn claim_id(&self) -> &str {
+        &self.claim_id
+    }
+}
+
+enum ApprovalLock {
+    /// Lock acquired; `Some(file)` for file-backed stores, `None` for in-memory.
+    Acquired(Option<File>),
+    /// Another live resolver holds the lock.
+    Busy,
+}
+
 /// SQLite-backed state store.
 pub struct Store {
     conn: Connection,
+    lock_dir: Option<PathBuf>,
 }
 
 impl Store {
     /// Open (or create) a store at `path`.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let conn = Connection::open(path)?;
-        let store = Self { conn };
+        let lock_dir = path.parent().map(|parent| {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("tensord.sqlite");
+            parent.join(format!("{name}.locks"))
+        });
+        let mut store = Self { conn, lock_dir };
         store.configure(true)?;
         store.migrate()?;
         Ok(store)
@@ -211,7 +259,10 @@ impl Store {
     /// Open an ephemeral in-memory store (used by tests and `doctor`).
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
-        let store = Self { conn };
+        let mut store = Self {
+            conn,
+            lock_dir: None,
+        };
         store.configure(false)?;
         store.migrate()?;
         Ok(store)
@@ -227,22 +278,56 @@ impl Store {
         Ok(())
     }
 
-    fn migrate(&self) -> Result<(), StoreError> {
-        let version: i64 = self
+    fn migrate(&mut self) -> Result<(), StoreError> {
+        // BEGIN IMMEDIATE serializes concurrent openers so the version check
+        // and schema changes happen atomically and only once.
+        let tx = self
             .conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
             0 => {
-                self.conn.execute_batch(SCHEMA)?;
-                self.conn
-                    .pragma_update(None, "user_version", SCHEMA_VERSION)?;
-                Ok(())
+                tx.execute_batch(SCHEMA)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.commit()?;
             }
-            SCHEMA_VERSION => Ok(()),
-            other => Err(StoreError::Corrupt(format!(
-                "unsupported schema version {other}"
-            ))),
+            1 => {
+                // v1 -> v2: approval claim lease/token columns and at most one
+                // live relationship per peer. Older duplicate live links (from
+                // before supersession existed) keep the newest row and revoke
+                // the rest before the unique index is created.
+                tx.execute_batch(
+                    "ALTER TABLE approvals ADD COLUMN claimed_at_ms INTEGER;
+                     ALTER TABLE approvals ADD COLUMN claim_id TEXT;
+                     UPDATE relationships SET state = 'revoked'
+                     WHERE state NOT IN ('revoked', 'expired')
+                       AND id NOT IN (
+                           SELECT id FROM (
+                               SELECT id, ROW_NUMBER() OVER (
+                                   PARTITION BY peer_agent_id
+                                   ORDER BY updated_at_ms DESC, created_at_ms DESC, id DESC
+                               ) AS rn
+                               FROM relationships
+                               WHERE state NOT IN ('revoked', 'expired')
+                           ) WHERE rn = 1
+                       );
+                     CREATE UNIQUE INDEX idx_relationships_one_live_peer
+                         ON relationships(peer_agent_id)
+                         WHERE state NOT IN ('revoked', 'expired');",
+                )?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.commit()?;
+            }
+            SCHEMA_VERSION => {
+                tx.commit()?;
+            }
+            other => {
+                return Err(StoreError::Corrupt(format!(
+                    "unsupported schema version {other}"
+                )));
+            }
         }
+        Ok(())
     }
 
     // ----- identity -----
@@ -305,8 +390,15 @@ impl Store {
 
     /// Insert or update a relationship and its pinned peer data.
     pub fn upsert_relationship(&mut self, stored: &StoredRelationship) -> Result<(), StoreError> {
+        Self::upsert_relationship_conn(&self.conn, stored)
+    }
+
+    fn upsert_relationship_conn(
+        conn: &Connection,
+        stored: &StoredRelationship,
+    ) -> Result<(), StoreError> {
         let rel = &stored.relationship;
-        self.conn.execute(
+        conn.execute(
             "INSERT INTO relationships (
                 id, peer_agent_id, peer_display_name, peer_ed25519_pub, peer_x25519_pub,
                 peer_listen_addr, preset, state, space_only, generation, revision,
@@ -344,6 +436,91 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    fn relationships_for_peer_conn(
+        conn: &Connection,
+        peer_agent_id: &str,
+    ) -> Result<Vec<StoredRelationship>, StoreError> {
+        let sql = format!(
+            "SELECT {} FROM relationships WHERE peer_agent_id = ?1 \
+             ORDER BY (state IN ('revoked', 'expired')) ASC, \
+                      updated_at_ms DESC, created_at_ms DESC, id DESC",
+            Self::RELATIONSHIP_COLUMNS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![peer_agent_id], Self::map_relationship_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?.into_stored()?);
+        }
+        Ok(out)
+    }
+
+    /// Insert or update a relationship in one transaction, revoking every other
+    /// live relationship with the same peer first. Returns the ids of the
+    /// superseded relationships (newest first, excluding the stored one).
+    pub fn upsert_relationship_superseding(
+        &mut self,
+        stored: &StoredRelationship,
+        now_ms: u64,
+    ) -> Result<Vec<String>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = Self::relationships_for_peer_conn(&tx, &stored.relationship.peer_agent_id)?;
+        let mut superseded = Vec::new();
+        for mut old in existing {
+            if old.relationship.id == stored.relationship.id
+                || matches!(
+                    old.relationship.state,
+                    RelationshipState::Revoked | RelationshipState::Expired
+                )
+            {
+                continue;
+            }
+            old.relationship
+                .transition(RelationshipState::Revoked, now_ms)?;
+            Self::upsert_relationship_conn(&tx, &old)?;
+            superseded.push(old.relationship.id);
+        }
+        Self::upsert_relationship_conn(&tx, stored)?;
+        tx.commit()?;
+        Ok(superseded)
+    }
+
+    /// Revoke every live relationship with `peer_agent_id` in one transaction.
+    ///
+    /// Returns the newest relationship for that peer (whether or not it was
+    /// already revoked) and the number of rows transitioned to `revoked`.
+    pub fn revoke_relationships_for_peer(
+        &mut self,
+        peer_agent_id: &str,
+        now_ms: u64,
+    ) -> Result<(Option<StoredRelationship>, usize), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = Self::relationships_for_peer_conn(&tx, peer_agent_id)?;
+        let mut newest = None;
+        let mut revoked = 0usize;
+        for peer in existing {
+            let mut peer = peer;
+            if !matches!(
+                peer.relationship.state,
+                RelationshipState::Revoked | RelationshipState::Expired
+            ) {
+                peer.relationship
+                    .transition(RelationshipState::Revoked, now_ms)?;
+                Self::upsert_relationship_conn(&tx, &peer)?;
+                revoked += 1;
+            }
+            if newest.is_none() {
+                newest = Some(peer);
+            }
+        }
+        tx.commit()?;
+        Ok((newest, revoked))
     }
 
     fn map_relationship_row(row: &rusqlite::Row<'_>) -> Result<RelationshipRow, rusqlite::Error> {
@@ -691,12 +868,77 @@ impl Store {
             .map_err(|e| StoreError::Corrupt(format!("stored approval is invalid JSON: {e}")))
     }
 
+    fn approval_lock_path(&self, id: &str) -> Option<PathBuf> {
+        self.lock_dir.as_ref().map(|dir| {
+            let safe: String = id
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            dir.join(format!("{safe}.lock"))
+        })
+    }
+
+    fn acquire_approval_lock(&self, id: &str) -> Result<ApprovalLock, StoreError> {
+        let Some(path) = self.approval_lock_path(id) else {
+            // In-memory stores cannot be shared across processes.
+            return Ok(ApprovalLock::Acquired(None));
+        };
+        if let Some(dir) = &self.lock_dir {
+            std::fs::create_dir_all(dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        match file.try_lock() {
+            Ok(()) => Ok(ApprovalLock::Acquired(Some(file))),
+            Err(TryLockError::WouldBlock) => Ok(ApprovalLock::Busy),
+            Err(TryLockError::Error(err)) => Err(err.into()),
+        }
+    }
+
+    /// Try to take the advisory lock for `id` without blocking.
+    fn probe_approval_lock(&self, id: &str) -> Result<ApprovalLock, StoreError> {
+        self.acquire_approval_lock(id)
+    }
+
     /// Atomically claim a pending approval for resolution (`pending -> sending`).
     ///
-    /// Exactly one concurrent caller can win this compare-and-swap. The claim is
-    /// released back to `pending` on delivery failure and recovered to `pending`
-    /// on daemon restart, so a crash never strands an approval in `sending`.
-    pub fn claim_approval(&mut self, id: &str, _now_ms: u64) -> Result<bool, StoreError> {
+    /// Exactly one concurrent caller (in-process or across processes) can win
+    /// this compare-and-swap. The returned [`ApprovalClaim`] carries a random
+    /// fencing token (`claim_id`) and holds a per-approval OS file lock; keep it
+    /// alive for the whole resolution and pass `claim_id()` to
+    /// [`Store::finish_approval`] / [`Store::release_approval`]. A live claim
+    /// (even a suspended one) is never recovered by
+    /// [`Store::recover_stale_approvals`] while its lock is held.
+    pub fn claim_approval(
+        &mut self,
+        id: &str,
+        now_ms: u64,
+    ) -> Result<Option<ApprovalClaim>, StoreError> {
+        let lock = match self.acquire_approval_lock(id)? {
+            ApprovalLock::Acquired(lock) => lock,
+            ApprovalLock::Busy => return Ok(None),
+        };
+        let claim_id = format!("claim_{}", uuid::Uuid::new_v4().simple());
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -709,25 +951,48 @@ impl Store {
             .optional()?;
         let Some(payload) = payload else {
             tx.commit()?;
-            return Ok(false);
+            return Ok(None);
         };
         let mut approval = Self::parse_approval_json(&payload)?;
         approval.status = ApprovalStatus::Sending;
         approval.resolved_at_ms = None;
         let new_payload = serde_json::to_string(&approval)?;
         let changed = tx.execute(
-            "UPDATE approvals SET status = 'sending', resolved_at_ms = NULL, payload_json = ?1
-             WHERE id = ?2 AND status = 'pending'",
-            params![new_payload, id],
+            "UPDATE approvals SET status = 'sending', resolved_at_ms = NULL,
+                claimed_at_ms = ?1, claim_id = ?2, payload_json = ?3
+             WHERE id = ?4 AND status = 'pending'",
+            params![u64_to_i64(now_ms)?, claim_id, new_payload, id],
         )?;
         tx.commit()?;
-        Ok(changed == 1)
+        if changed == 1 {
+            Ok(Some(ApprovalClaim {
+                claim_id,
+                _lock: lock,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Whether `claim_id` is still the live owner of a `sending` approval.
+    pub fn approval_claim_matches(&self, id: &str, claim_id: &str) -> Result<bool, StoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM approvals
+             WHERE id = ?1 AND status = 'sending' AND claim_id = ?2",
+            params![id, claim_id],
+            |row| row.get(0),
+        )?;
+        Ok(count == 1)
     }
 
     /// Finish a claimed approval (`sending -> approved|denied`) exactly once.
+    ///
+    /// Requires the fencing token returned by [`Store::claim_approval`]; a stale
+    /// resolver whose claim was recovered cannot finish another claim.
     pub fn finish_approval(
         &mut self,
         id: &str,
+        claim_id: &str,
         status: ApprovalStatus,
         reason: Option<&str>,
         now_ms: u64,
@@ -742,8 +1007,9 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let payload: Option<String> = tx
             .query_row(
-                "SELECT payload_json FROM approvals WHERE id = ?1 AND status = 'sending'",
-                params![id],
+                "SELECT payload_json FROM approvals
+                 WHERE id = ?1 AND status = 'sending' AND claim_id = ?2",
+                params![id, claim_id],
                 |row| row.get(0),
             )
             .optional()?;
@@ -757,13 +1023,15 @@ impl Store {
         approval.resolved_at_ms = Some(now_ms);
         let new_payload = serde_json::to_string(&approval)?;
         let changed = tx.execute(
-            "UPDATE approvals SET status = ?1, resolved_at_ms = ?2, payload_json = ?3
-             WHERE id = ?4 AND status = 'sending'",
+            "UPDATE approvals SET status = ?1, resolved_at_ms = ?2,
+                claimed_at_ms = NULL, claim_id = NULL, payload_json = ?3
+             WHERE id = ?4 AND status = 'sending' AND claim_id = ?5",
             params![
                 approval_status_str(status),
                 u64_to_i64(now_ms)?,
                 new_payload,
-                id
+                id,
+                claim_id
             ],
         )?;
         tx.commit()?;
@@ -771,14 +1039,18 @@ impl Store {
     }
 
     /// Release a claimed approval back to `pending` (`sending -> pending`).
-    pub fn release_approval(&mut self, id: &str) -> Result<bool, StoreError> {
+    ///
+    /// Requires the fencing token; a stale resolver cannot release a newer
+    /// claim owned by another process.
+    pub fn release_approval(&mut self, id: &str, claim_id: &str) -> Result<bool, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let payload: Option<String> = tx
             .query_row(
-                "SELECT payload_json FROM approvals WHERE id = ?1 AND status = 'sending'",
-                params![id],
+                "SELECT payload_json FROM approvals
+                 WHERE id = ?1 AND status = 'sending' AND claim_id = ?2",
+                params![id, claim_id],
                 |row| row.get(0),
             )
             .optional()?;
@@ -791,28 +1063,42 @@ impl Store {
         approval.resolved_at_ms = None;
         let new_payload = serde_json::to_string(&approval)?;
         let changed = tx.execute(
-            "UPDATE approvals SET status = 'pending', resolved_at_ms = NULL, payload_json = ?1
-             WHERE id = ?2 AND status = 'sending'",
-            params![new_payload, id],
+            "UPDATE approvals SET status = 'pending', resolved_at_ms = NULL,
+                claimed_at_ms = NULL, claim_id = NULL, payload_json = ?1
+             WHERE id = ?2 AND status = 'sending' AND claim_id = ?3",
+            params![new_payload, id, claim_id],
         )?;
         tx.commit()?;
         Ok(changed == 1)
     }
 
-    /// Reset every in-flight (`sending`) approval back to `pending`.
+    /// Recover in-flight (`sending`) approvals whose resolver is no longer alive.
     ///
-    /// Called when the daemon opens the store so a crash or kill during delivery
-    /// never strands an approval. Returns the number of recovered approvals.
-    pub fn recover_in_flight_approvals(&mut self) -> Result<u64, StoreError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let rows: Vec<(String, String)> = {
-            let mut stmt = tx.prepare(
-                "SELECT id, payload_json FROM approvals WHERE status = 'sending' ORDER BY id ASC",
+    /// For file-backed stores this takes each approval's OS advisory lock
+    /// non-blocking: if the lock is still held, a live resolver owns the claim
+    /// (even if it is suspended or its wall-clock lease elapsed) and the row is
+    /// left untouched; if the lock can be acquired, the previous owner crashed
+    /// or exited and the row is reset to `pending`. For in-memory stores (no
+    /// cross-process locking) the `now_ms`/`lease_ms` lease is used instead.
+    /// Returns the number of recovered approvals.
+    pub fn recover_stale_approvals(
+        &mut self,
+        now_ms: u64,
+        lease_ms: u64,
+    ) -> Result<u64, StoreError> {
+        let cutoff = now_ms.saturating_sub(lease_ms);
+        let rows: Vec<(String, Option<i64>, Option<String>, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, claimed_at_ms, claim_id, payload_json FROM approvals
+                 WHERE status = 'sending' ORDER BY id ASC",
             )?;
             let mapped = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
             })?;
             let mut out = Vec::new();
             for row in mapped {
@@ -821,20 +1107,53 @@ impl Store {
             out
         };
         let mut recovered = 0u64;
-        for (id, payload) in rows {
+        for (id, claimed_at, claim_id, payload) in rows {
+            let lock = match self.probe_approval_lock(&id)? {
+                ApprovalLock::Acquired(lock) => lock,
+                ApprovalLock::Busy => continue,
+            };
+            if lock.is_none() {
+                // In-memory fallback: honor the wall-clock lease.
+                let stale =
+                    claimed_at.is_none_or(|at| at <= u64_to_i64(cutoff).unwrap_or(i64::MAX));
+                if !stale {
+                    continue;
+                }
+            }
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT payload_json FROM approvals
+                     WHERE id = ?1 AND status = 'sending'
+                       AND COALESCE(claim_id, '') = ?2",
+                    params![id, claim_id.as_deref().unwrap_or("")],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(current_payload) = current else {
+                tx.commit()?;
+                continue;
+            };
+            if current_payload != payload {
+                tx.commit()?;
+                continue;
+            }
             let mut approval = Self::parse_approval_json(&payload)?;
             approval.status = ApprovalStatus::Pending;
             approval.resolved_at_ms = None;
             let new_payload = serde_json::to_string(&approval)?;
-            recovered += u64::from(
-                tx.execute(
-                    "UPDATE approvals SET status = 'pending', resolved_at_ms = NULL, payload_json = ?1
-                     WHERE id = ?2 AND status = 'sending'",
-                    params![new_payload, id],
-                )? == 1,
-            );
+            let changed = tx.execute(
+                "UPDATE approvals SET status = 'pending', resolved_at_ms = NULL,
+                    claimed_at_ms = NULL, claim_id = NULL, payload_json = ?1
+                 WHERE id = ?2 AND status = 'sending' AND COALESCE(claim_id, '') = ?3",
+                params![new_payload, id, claim_id.as_deref().unwrap_or("")],
+            )?;
+            tx.commit()?;
+            recovered += changed as u64;
+            drop(lock);
         }
-        tx.commit()?;
         Ok(recovered)
     }
 

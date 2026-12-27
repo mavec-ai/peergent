@@ -117,9 +117,15 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
   td_ + base32(sha256(ed25519_pub || x25519_pub))[..26]`), encrypted keystore (Argon2id
   19 MiB t=2 p=1 + XChaCha20-Poly1305, header bound as AAD, parameter caps), signed
   single-use invites (`tsd1.<payload>.<secret>`), SAS derivation (6 digits + 2 words).
-- **tensord-store** — SQLite (WAL, foreign keys, 5 s busy timeout): identity, relationships
-  with pinned peer keys, invites (atomic conditional consume), messages (dedupe by id),
-  rules, approvals (single-resolution transaction), append-only hash-chained audit log.
+- **tensord-store** — SQLite (WAL, foreign keys, 5 s busy timeout; schema v2): identity,
+  relationships with pinned peer keys and a partial unique index enforcing at most one
+  live link per peer, invites (atomic conditional consume), messages (dedupe by id),
+  rules, approvals (single-resolution transaction; `claimed_at_ms` lease timestamp and
+  random `claim_id` fencing token; a per-approval OS advisory file lock under
+  `<db>.locks/` held by `ApprovalClaim`), append-only hash-chained audit log. v1
+  databases migrate in place in one immediate transaction: adds `claimed_at_ms` and
+  `claim_id`, revokes older duplicate live relationships, and creates the unique index.
+  Relationship supersede/revoke use single store transactions.
 - **tensord-transport** — `Noise_XX_25519_ChaChaPoly_BLAKE2s` over TCP. Initiator verifies
   the responder static key **before** sending handshake message 3. Application frames:
   4-byte BE plaintext length + Noise ciphertext; plaintext cap **65,519 bytes**. Handshake
@@ -143,22 +149,47 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
    (`message`, plus `file` if a file part exists, plus `link` if any URL is present);
    callers cannot relabel a draft.
 4. With no reviewer configured, every draft that passes precheck is held (fail closed).
-5. Reviewer output never directly sends: citations are validated deterministically;
-   `allow` requires a cited, unexpired `allow` rule covering capability and all data
-   classes; `says_nothing_about_user` is accepted only for all-text drafts with no
-   redactions; any non-empty `redactions` downgrades to ask (v0.1 never auto-sends edits).
-6. Held drafts are hash-pinned; resolution first claims the approval atomically
-   (`pending → sending → approved|denied`), re-verifies the hash and active relationship,
-   delivers the exact stored parts, and flips to approved only after peer ack. Claims are
-   released on failure; leftover claims recover to pending when the daemon opens the store.
-7. Inbound envelopes must pass pinned-key, relationship-active, generation, sender,
-   recipient, expiry/structure, and Ed25519 signature checks before storage.
+5. Reviewer output never directly sends: citations are validated deterministically after
+   re-sampling the clock and re-reading the relationship (the re-sampled clock is also
+   used for reviewer-error holds); `allow` requires a cited, unexpired `allow` rule
+   covering capability and all data classes; `says_nothing_about_user` is accepted only
+   for non-empty all-text drafts whose non-empty derived data classes are a subset of
+   `{message}` (no links/files) with no redactions; any non-empty `redactions` downgrades
+   to ask (v0.1 never auto-sends edits).
+6. Held drafts are hash-pinned; resolution first claims the approval atomically with a
+   random `claim_id` fencing token and a per-approval OS file lock held for the whole
+   resolution (`pending → sending (claimed_at_ms, claim_id) → approved|denied`),
+   re-verifies the hash and active relationship, re-checks claim ownership immediately
+   before sending, delivers the exact stored parts with a deterministic message id
+   (`apmsg_<sha256("tensord/approval-message/v1\0" || approval_id)[..16]>`) so lost-ack
+   retries deduplicate, and flips to approved only after peer ack. `finish`/`release`
+   require the matching `claim_id`; a stale resolver audits `approval_claim_lost` and
+   cannot finalize or release a newer claim. When a daemon opens the store, only claims
+   whose OS lock is free (owner crashed/exited) are recovered to pending
+   (`approvals_recovered`); a live, even suspended, resolver is never preempted
+   (in-memory stores fall back to the 120 s lease).
+7. Inbound envelopes must pass relationship exists, `rel` and `conv` equal the
+   relationship, pinned-key, relationship-active, generation, sender, recipient,
+   expiry/structure, and Ed25519 signature checks before storage.
 8. The host agent (MCP) cannot approve drafts, change rules, or read raw inbound
-   messages; those are human CLI actions.
-9. Invites are single-use (atomic conditional update), expire, and are only persisted as
-   a secret hash. Pairing becomes active only after both sides sign confirmations after
-   both humans accept the SAS.
+   messages; those are human CLI actions. Sensitive CLI actions (approve/deny, rule
+   set/delete, revoke, inbox, serve) require an interactive terminal confirmation and the
+   keystore passphrase; `pair` requires a TTY up front. The TTY check is an
+   accidental/automation guard, not proof a human is present (any PTY satisfies it; a
+   same-user shell agent can read the keychain/MCP child env and `~/.tensord`). The
+   boundary is the MCP tool surface plus OS-level isolation (separate account/sandbox,
+   passphrase scoped to the `tensord mcp` child via
+   `integrations/tensord-mcp-wrapper.sh` or the MCP config env).
+9. Invites are single-use (atomic conditional update after pre-consume verification),
+   expire, and are only persisted as a secret hash. Pairing becomes active only after both
+   sides sign confirmations after both humans accept the SAS, and the host persists only
+   after the invitee's final `pairing_final` acknowledgement (an expired invitee prompt
+   cannot leave the host active alone). Persisting a new pairing
+   revokes any previous live relationship with the same peer (`relationship_superseded`);
+   each peer has at most one live link and `revoke --peer` revokes every live link.
 10. Audit log is append-only and hash-chained; verification detects tampering.
+11. Advertised listen addresses must be reachable by peers: wildcard binds (`0.0.0.0`,
+    `[::]`) are rejected unless an explicit advertised `host:port` is supplied.
 
 ## 4. Protocol (v1, as-built M1)
 
@@ -168,17 +199,24 @@ Invite code: `tsd1.<base64url(payload_json)>.<base64url(32-byte secret)>`, optio
 prefixed `tensord://pair#`. Payload fields: `v, rel_id, inviter, listen_addr,
 expires_at_ms, nonce, space_only, sig`. `sig` is Ed25519 over the payload without `sig`.
 Host stores only `sha256(secret)` (and expiry); expiration is enforced by the host and
-joiner. The invite advertises the host's single TCP endpoint in M1.
+joiner. The invite advertises the host's single TCP endpoint in M1; wildcard binds
+require an explicit advertised reachable `host:port` (`--advertise`).
 
 Handshake messages (inside Noise_XX, each JSON `WireMessage` with a `type` tag):
 
 1. `invite_open { secret_b64, identity, listen_addr, transcript_sig }` — invitee signs
    `tensord/pair/open/v1\0 || hex(handshake_hash) || "\n" || sha256_hex(secret)`.
-2. Host verifies: secret hash matches stored invite; not expired; invite atomically
-   consumed; identity validates (`agent_id` matches keys); `identity.x25519_pub ==
-   noise remote_static`; `listen_addr` matches identity and is non-empty; transcript
-   signature valid; not self-pairing. On failure host sends `pairing_reject` (generic
-   "invite unavailable or expired" for secret/expiry/consumption) and returns an error.
+2. Host verifies (before consuming, so malformed/forged opens do not burn the invite):
+   secret hash matches stored invite; not expired; identity validates (`agent_id` matches
+   keys); not self-pairing; `identity.x25519_pub == noise remote_static`; `listen_addr`
+   matches identity and is non-empty; transcript signature valid. **Then** the invite is
+   atomically consumed (`UPDATE ... WHERE consumed_at_ms IS NULL AND expires_at_ms > now`).
+   On failure host sends `pairing_reject` (generic "invite unavailable or expired" for
+   secret/expiry/consumption) and, for pre-consume failures, keeps waiting for another
+   invitee (unauthenticated wrong-secret opens are not audited; waiting ends at invite
+   expiry). Before a valid `invite_open` arrives, the host ignores stray/stalled
+   connections and non-`invite_open` frames instead of aborting the session; each incoming
+   connection gets up to 10 s accept+handshake plus 10 s for the first wire frame.
 3. Host sends `invite_accepted { rel_id }` (invalid attempts do not reveal existence).
 4. Invitee derives SAS from the Noise handshake hash; calls its human confirmation
    callback. Reject → `pairing_reject`. Confirm → signs `tensord/pair/confirm/v1\0 ||
@@ -186,13 +224,24 @@ Handshake messages (inside Noise_XX, each JSON `WireMessage` with a `type` tag):
    handshake_hash_b64, signature }`.
 5. Host verifies the invitee confirmation signature, then calls its own human SAS
    confirmation callback. Reject → `pairing_reject` (invite stays consumed/burned).
-   Confirm → host sends its own signed `pairing_confirm`.
-6. Invitee verifies the host confirmation signature. Only then do both sides persist the
-   relationship as `active` (generation 1, preset `restricted`, pinned Ed25519 + X25519
-   keys and listen address) and audit `pairing_completed`.
+   Confirm → host sends its own signed `pairing_confirm` and waits up to 15 s for
+   `pairing_final`.
+6. Invitee verifies the host confirmation signature, sends
+   `pairing_final { rel_id }`, and persists the relationship. Host persists only after
+   receiving `pairing_final` with the matching `rel_id`. Both sides re-sample
+   `now_ms()` at persistence, persist as `active` (generation 1, preset `restricted`,
+   pinned Ed25519 + X25519 keys and listen address), and audit `pairing_completed`.
 
 Asymmetric rejection therefore leaves nothing paired on either side. Failure/abort after
-invite consumption burns the invite (single-use by design).
+invite consumption burns the invite (single-use by design). Waits for the peer's signed
+`pairing_confirm` after a human is involved allow 300 s each way (SAS comparison can take
+minutes); the pairing host keeps each accepted-connection pre-consume read at 10 s. A
+lost `pairing_final` ack can leave the invitee paired while the host did not persist;
+re-pairing supersedes the stale link and is the recovery path.
+
+Persisting the active relationship revokes any earlier non-revoked relationship with the
+same `peer_agent_id` on that side (`relationship_superseded`); `revoke` by peer id
+revokes every live relationship with that peer.
 
 ### Message envelope
 
@@ -212,8 +261,9 @@ Limits: 1..=32 parts, total text ≤ 32,000 chars, ≤ 10 file parts, file ≤ 1
 non-empty, sha256 64 hex chars. Envelopes with `expires_at_ms <= now` are rejected.
 
 Inbound `accept_inbound`: reads `envelope`, looks up `rel`, verifies (relationship exists,
-rel matches, to == local agent, from == pinned peer, state active, generation matches,
-channel static key == pinned peer X25519, envelope valid at now, Ed25519 signature),
+rel matches, `conv == relationship id`, to == local agent, from == pinned peer, state
+active, generation matches, channel static key == pinned peer X25519, envelope valid at
+now, Ed25519 signature),
 inserts with `INSERT OR IGNORE` (duplicate id → not stored again), replies
 `ack { message_id, duplicate }`, audits `message_received`/`message_duplicate`. Failures
 reply `error` and audit `inbound_rejected`.
@@ -243,30 +293,42 @@ Rules are per relationship. No message-count or task-scoped constraints in M1.
   The reviewer prompt labels peer message/draft as untrusted, forbids invented rule ids,
   and forbids rewriting in v0.1.
 - `validate_verdict`: deny/ask pass through; allow with `says_nothing_about_user` accepted
-  only if all parts are text and `redactions` is empty; otherwise allow requires at least
-  one cited rule that exists, has effect allow, and covers capability + data classes;
-  non-empty `redactions` or no valid citation downgrades to ask.
+  only if parts are non-empty and all text, the draft's data classes are non-empty and a
+  subset of `{message}` (no links/files), and `redactions` is empty; otherwise allow
+  requires at least one cited
+  rule that exists, has effect allow, and covers capability + data classes; non-empty
+  `redactions` or no valid citation downgrades to ask.
 - Pipeline: precheck → (no reviewer → hold with trigger `no_reviewer`) → reviewer call in
-  `spawn_blocking` (model error/malformed verdict → hold `reviewer_error`) → re-read
-  relationship (still active) and fresh rules → validate verdict → allow: deliver and
-  store outbound message (peer ack required; delivery failure returns error and audits
-  `draft_delivery_failed`); deny: audit + `Denied`; ask/downgraded: hold approval.
+  `spawn_blocking` (model error/malformed verdict → hold `reviewer_error`) → re-sample
+  clock (`now_ms()`) → re-read relationship (still active) and fresh rules → validate
+  verdict → allow: deliver and store outbound message (peer ack required; delivery failure
+  returns error and audits `draft_delivery_failed`); deny: audit + `Denied`;
+  ask/downgraded: hold approval.
 - `Approval { id, relationship_id, peer_agent_id, draft_hash, draft, trigger, status:
-  pending|sending|approved|denied, reason, created_at_ms, resolved_at_ms }`. Integrity
-  check recomputes the hash. `resolve_approval` (human CLI only): missing/non-pending
-  checks + hash check; the resolver atomically claims the approval (`pending → sending`)
-  so concurrent resolutions cannot double-send; deny finishes as `denied`; approve
+  pending|sending|approved|denied, reason, created_at_ms, resolved_at_ms }`; transient
+  `claimed_at_ms`/`claim_id` live in the store. Integrity check recomputes the hash.
+  `resolve_approval` (human CLI only): missing/non-pending checks + hash check; the
+  resolver atomically claims the approval (`pending → sending`) with a random `claim_id`
+  and per-approval OS file lock; deny finishes as `denied` with the token; approve
   requires an active relationship, re-checks integrity, builds and signs the envelope
-  from stored parts, delivers, requires ack, then finishes as `approved` and records the
-  outbound message. Any failure after claiming releases the claim back to `pending`
-  (retryable); `Daemon::open` resets leftover `sending` approvals to `pending` (audit
-  `approvals_recovered`).
+  from stored parts using deterministic message id `approval_message_id(approval.id)`,
+  re-checks claim ownership immediately before sending, delivers, requires ack, then
+  finishes with the token as `approved` and records the outbound message. Any failure
+  after claiming releases the claim only with the matching token (retryable); a lost
+  claim audits `approval_claim_lost`. `Daemon::open` recovers only claims whose OS lock
+  is free (owner dead) to `pending` (`approvals_recovered`); in-memory stores fall back
+  to the 120 s lease. A live (even suspended) resolver's claim is never stolen, and a
+  stale owner cannot finish/release another process's claim.
 
 ### Wire messages
 
 `WireMessage` (internally tagged `type`): `invite_open`, `invite_accepted`,
-`pairing_confirm`, `pairing_reject`, `envelope`, `ack`, `error`. Reads/writes after
-handshake use a 15 s timeout; pairing accept timeout is 120 s.
+`pairing_confirm`, `pairing_final`, `pairing_reject`, `envelope`, `ack`, `error`.
+Normal message reads/writes use a 15 s timeout; outbound pairing dial + handshake uses a
+120 s budget; pairing host accept loop allows up to 10 s accept+handshake and 10 s first
+frame per connection and ignores broken/stray/wrong-secret connections before a valid
+`invite_open`; waiting for a signed `pairing_confirm` once humans are involved allows
+300 s each way, and the host waits 15 s for `pairing_final`.
 
 ## 5. Security and privacy (as-built)
 
@@ -284,14 +346,25 @@ Threat model summary:
   in M1. No iroh/NAT traversal yet (M2).
 - **Local attacker**: keystore encrypted at rest (Argon2id + XChaCha20-Poly1305; KDF header
   authenticated as AAD; KDF params bounds checked), dir 0700 / keystore 0600, atomic
-  rename; `Identity` Debug redacts secrets; passphrases never logged.
-- **Revocation**: `revoke` transitions to `revoked`, persisted; pending approvals for that
-  relationship refuse delivery; inbound envelopes rejected; outbound drafts rejected.
+  rename; `Identity` Debug redacts secrets; decrypted payload/hex/derived keys use
+  `zeroize::Zeroizing` (best effort); passphrases never logged. Approval claims hold an
+  OS file lock and fencing token as described in invariant 6.
+- **Revocation**: `revoke` transitions every live relationship with that peer to
+  `revoked`, persisted; pending approvals for a revoked relationship refuse delivery;
+  inbound envelopes (including `rel_old` superseded links) rejected; outbound drafts
+  rejected. Re-pairing supersedes the previous live link for that peer.
 - **Reviewer errors**: deterministic citation checks; fail closed to hold; audit; public
   red-team evals are planned.
 - **Host agent overreach**: MCP exposes only `tensord_status`, `tensord_list_peers`,
   `tensord_list_rules`, `tensord_send_draft`, `tensord_pending`, `tensord_audit_verify`.
-  Approve/deny, rule mutation, raw inbox, revoke are CLI-only.
+  Approve/deny, rule mutation, raw inbox, revoke are CLI-only and sensitive CLI actions
+  require an interactive terminal confirmation plus the passphrase; `pair` requires a TTY
+  up front. The TTY check is an accidental/automation guard, not proof a human is
+  present (any PTY passes; a same-user shell agent can query the keychain, read the MCP
+  child env, and access the data dir). The boundary is the MCP surface plus OS-level
+  isolation: scope the passphrase to the `tensord mcp` child
+  (`integrations/tensord-mcp-wrapper.sh` or MCP config env), keep it out of the agent's
+  shell, and for strong isolation run the agent under a separate OS account/sandbox.
 
 Privacy defaults: local-first; no telemetry; no training; data stays in local SQLite;
 only reviewer prompt content (draft, rules, request) is sent to the configured reviewer

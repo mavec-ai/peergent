@@ -96,9 +96,15 @@ pub fn validate_verdict(verdict: ReviewerVerdict, ctx: &DraftContext<'_>) -> Val
             accepted_says_nothing: false,
         },
         VerdictDecision::Allow => {
-            let plain_text = ctx.parts.iter().all(Part::is_text);
+            let plain_text = !ctx.parts.is_empty() && ctx.parts.iter().all(Part::is_text);
+            let message_only = !ctx.data_classes.is_empty()
+                && ctx.data_classes.iter().all(|class| class == "message");
 
-            if verdict.says_nothing_about_user && plain_text && verdict.redactions.is_empty() {
+            if verdict.says_nothing_about_user
+                && plain_text
+                && message_only
+                && verdict.redactions.is_empty()
+            {
                 return ValidatedVerdict {
                     decision: VerdictDecision::Allow,
                     cited_rule_ids: Vec::new(),
@@ -134,6 +140,11 @@ pub fn validate_verdict(verdict: ReviewerVerdict, ctx: &DraftContext<'_>) -> Val
                 }
                 if verdict.says_nothing_about_user && !plain_text {
                     notes.push("says-nothing verdict rejected: draft is not plain text");
+                }
+                if verdict.says_nothing_about_user && !message_only {
+                    notes.push(
+                        "says-nothing verdict rejected: draft must carry exactly message data",
+                    );
                 }
                 ValidatedVerdict {
                     decision: VerdictDecision::Ask,

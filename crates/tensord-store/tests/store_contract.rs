@@ -295,8 +295,8 @@ fn approvals_claim_finish_and_release_once() {
             .is_empty()
     );
 
-    assert!(store.claim_approval("appr-1", 2_000).unwrap());
-    assert!(!store.claim_approval("appr-1", 2_001).unwrap());
+    let claim1 = store.claim_approval("appr-1", 2_000).unwrap().unwrap();
+    assert!(store.claim_approval("appr-1", 2_001).unwrap().is_none());
     assert!(
         store
             .list_approvals(Some(ApprovalStatus::Pending))
@@ -307,27 +307,52 @@ fn approvals_claim_finish_and_release_once() {
         store.get_approval("appr-1").unwrap().unwrap().status,
         ApprovalStatus::Sending
     );
+    assert!(
+        store
+            .approval_claim_matches("appr-1", claim1.claim_id())
+            .unwrap()
+    );
 
-    // Releasing makes it pending again (delivery failed).
-    assert!(store.release_approval("appr-1").unwrap());
-    assert!(!store.release_approval("appr-1").unwrap());
+    // A caller without the fencing token cannot release or finish the claim.
+    assert!(!store.release_approval("appr-1", "wrong-claim").unwrap());
+    assert!(
+        !store
+            .finish_approval("appr-1", "wrong-claim", ApprovalStatus::Denied, None, 2_050)
+            .unwrap()
+    );
+
+    // Releasing with the right token makes it pending again (delivery failed).
+    assert!(store.release_approval("appr-1", claim1.claim_id()).unwrap());
+    assert!(!store.release_approval("appr-1", claim1.claim_id()).unwrap());
     assert_eq!(
         store.get_approval("appr-1").unwrap().unwrap().status,
         ApprovalStatus::Pending
     );
 
-    assert!(store.claim_approval("appr-1", 2_100).unwrap());
+    let claim2 = store.claim_approval("appr-1", 2_100).unwrap().unwrap();
     assert!(
         store
-            .finish_approval("appr-1", ApprovalStatus::Approved, Some("ok"), 2_200)
+            .finish_approval(
+                "appr-1",
+                claim2.claim_id(),
+                ApprovalStatus::Approved,
+                Some("ok"),
+                2_200
+            )
             .unwrap()
     );
     assert!(
         !store
-            .finish_approval("appr-1", ApprovalStatus::Denied, None, 2_300)
+            .finish_approval(
+                "appr-1",
+                claim2.claim_id(),
+                ApprovalStatus::Denied,
+                None,
+                2_300
+            )
             .unwrap()
     );
-    assert!(!store.claim_approval("appr-1", 2_400).unwrap());
+    assert!(store.claim_approval("appr-1", 2_400).unwrap().is_none());
     let finished = store.get_approval("appr-1").unwrap().unwrap();
     assert_eq!(finished.status, ApprovalStatus::Approved);
     assert_eq!(finished.reason.as_deref(), Some("ok"));
@@ -350,17 +375,51 @@ fn approvals_claim_finish_and_release_once() {
     store.create_approval(&second).unwrap();
     assert!(
         !store
-            .finish_approval("appr-2", ApprovalStatus::Denied, None, 2_500)
+            .finish_approval("appr-2", "any", ApprovalStatus::Denied, None, 2_500)
             .unwrap()
     );
-    assert!(!store.claim_approval("missing", 2_500).unwrap());
+    assert!(store.claim_approval("missing", 2_500).unwrap().is_none());
 
-    // Recovery resets in-flight (sending) approvals to pending after a crash.
-    assert!(store.claim_approval("appr-2", 2_600).unwrap());
-    assert_eq!(store.recover_in_flight_approvals().unwrap(), 1);
+    // In-memory stores (no cross-process file lock) recover only stale claims.
+    let claim3 = store.claim_approval("appr-2", 2_600).unwrap().unwrap();
+    assert_eq!(store.recover_stale_approvals(2_650, 100).unwrap(), 0);
+    assert_eq!(
+        store.get_approval("appr-2").unwrap().unwrap().status,
+        ApprovalStatus::Sending
+    );
+    assert!(
+        store
+            .approval_claim_matches("appr-2", claim3.claim_id())
+            .unwrap()
+    );
+    assert_eq!(store.recover_stale_approvals(2_700, 100).unwrap(), 1);
     assert_eq!(
         store.get_approval("appr-2").unwrap().unwrap().status,
         ApprovalStatus::Pending
+    );
+    // The recovered claim's fencing token is dead: it can no longer finish or
+    // release a newer claim on the same approval.
+    let claim4 = store.claim_approval("appr-2", 2_800).unwrap().unwrap();
+    assert!(
+        !store
+            .finish_approval(
+                "appr-2",
+                claim3.claim_id(),
+                ApprovalStatus::Denied,
+                None,
+                2_850
+            )
+            .unwrap()
+    );
+    assert!(!store.release_approval("appr-2", claim3.claim_id()).unwrap());
+    assert_eq!(
+        store.get_approval("appr-2").unwrap().unwrap().status,
+        ApprovalStatus::Sending
+    );
+    assert!(
+        store
+            .approval_claim_matches("appr-2", claim4.claim_id())
+            .unwrap()
     );
 
     assert!(
@@ -391,7 +450,7 @@ fn concurrent_claim_has_exactly_one_winner() {
         handles.push(std::thread::spawn(move || {
             let mut store = Store::open(&path).unwrap();
             barrier.wait();
-            store.claim_approval("appr-race", 2_000).unwrap()
+            store.claim_approval("appr-race", 2_000).unwrap().is_some()
         }));
     }
     let wins: usize = handles
@@ -433,4 +492,185 @@ fn audit_chain_is_tamper_evident() {
     .unwrap();
     drop(raw);
     assert!(store.verify_audit_chain().is_err());
+}
+
+#[test]
+fn v1_database_migrates_atomically_and_recovers_legacy_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tensord.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE identity (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                agent_id TEXT NOT NULL, display_name TEXT NOT NULL,
+                ed25519_pub TEXT NOT NULL, x25519_pub TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE relationships (
+                id TEXT PRIMARY KEY, peer_agent_id TEXT NOT NULL,
+                peer_display_name TEXT NOT NULL, peer_ed25519_pub TEXT NOT NULL,
+                peer_x25519_pub TEXT NOT NULL, peer_listen_addr TEXT,
+                preset TEXT NOT NULL, state TEXT NOT NULL, space_only INTEGER NOT NULL,
+                generation INTEGER NOT NULL, revision INTEGER NOT NULL,
+                started_at_ms INTEGER NOT NULL, created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+             );
+             CREATE INDEX idx_relationships_peer ON relationships(peer_agent_id);
+             CREATE TABLE invites (
+                id TEXT PRIMARY KEY, secret_hash TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL,
+                consumed_at_ms INTEGER
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                direction TEXT NOT NULL, envelope_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE rules (
+                id TEXT PRIMARY KEY,
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                rule_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE approvals (
+                id TEXT PRIMARY KEY,
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                status TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+                resolved_at_ms INTEGER, payload_json TEXT NOT NULL
+             );
+             CREATE TABLE audit_log (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL,
+                actor TEXT NOT NULL, event TEXT NOT NULL, detail_json TEXT NOT NULL,
+                prev_hash TEXT NOT NULL, hash TEXT NOT NULL
+             );
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        let rel = |id: &str, updated: u64| {
+            format!(
+                "('{id}', 'td_bob', 'Bob', 'ed', 'x', '127.0.0.1:1', 'collaborator', 'active',
+                  0, 1, 1, 100, {updated}, {updated})"
+            )
+        };
+        conn.execute_batch(&format!(
+            "INSERT INTO relationships VALUES {};
+             INSERT INTO relationships VALUES {};",
+            rel("rel-old", 100),
+            rel("rel-new", 200)
+        ))
+        .unwrap();
+        let mut approval = sample_approval("appr-legacy", "rel-new", "td_bob");
+        approval.status = ApprovalStatus::Sending;
+        conn.execute(
+            "INSERT INTO approvals (id, relationship_id, status, created_at_ms, resolved_at_ms, payload_json)
+             VALUES ('appr-legacy', 'rel-new', 'sending', 100, NULL, ?1)",
+            [serde_json::to_string(&approval).unwrap()],
+        )
+        .unwrap();
+    }
+
+    // Opening the migrated database twice must succeed (no duplicate column).
+    drop(Store::open(&path).unwrap());
+    let mut store = Store::open(&path).unwrap();
+
+    // Older duplicate live relationship was revoked; the newest stays active.
+    let rels = store.list_relationships().unwrap();
+    let old = rels
+        .iter()
+        .find(|r| r.relationship.id == "rel-old")
+        .unwrap();
+    let new = rels
+        .iter()
+        .find(|r| r.relationship.id == "rel-new")
+        .unwrap();
+    assert_eq!(old.relationship.state, RelationshipState::Revoked);
+    assert_eq!(new.relationship.state, RelationshipState::Active);
+
+    // The database now enforces one live relationship per peer.
+    let duplicate = stored_relationship("rel-dup", "td_bob");
+    assert!(store.upsert_relationship(&duplicate).is_err());
+    let superseding = stored_relationship("rel-dup", "td_bob");
+    let superseded = store
+        .upsert_relationship_superseding(&superseding, 300)
+        .unwrap();
+    assert_eq!(superseded, vec!["rel-new".to_string()]);
+    let rels = store.list_relationships().unwrap();
+    assert_eq!(
+        rels.iter()
+            .filter(|r| !matches!(
+                r.relationship.state,
+                RelationshipState::Revoked | RelationshipState::Expired
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(
+        rels.iter()
+            .find(|r| r.relationship.id == "rel-dup")
+            .unwrap()
+            .relationship
+            .state,
+        RelationshipState::Pending
+    );
+    assert_eq!(
+        rels.iter()
+            .find(|r| r.relationship.id == "rel-new")
+            .unwrap()
+            .relationship
+            .state,
+        RelationshipState::Revoked
+    );
+
+    // Legacy in-flight approval (NULL claimed_at_ms/claim_id) is recovered once
+    // no live resolver holds its lock, even under a long lease.
+    assert_eq!(store.recover_stale_approvals(1_000, 120_000).unwrap(), 1);
+    assert_eq!(
+        store.get_approval("appr-legacy").unwrap().unwrap().status,
+        ApprovalStatus::Pending
+    );
+    let claim = store.claim_approval("appr-legacy", 2_000).unwrap().unwrap();
+    assert!(
+        store
+            .approval_claim_matches("appr-legacy", claim.claim_id())
+            .unwrap()
+    );
+}
+
+#[test]
+fn relationship_supersede_and_revoke_are_transactional() {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .upsert_relationship(&stored_relationship("rel-1", "td_bob"))
+        .unwrap();
+    let other = store
+        .upsert_relationship_superseding(&stored_relationship("rel-2", "td_bob"), 200)
+        .unwrap();
+    assert_eq!(other, vec!["rel-1".to_string()]);
+    // Idempotent upsert of the current relationship does not revoke itself.
+    let again = store
+        .upsert_relationship_superseding(&stored_relationship("rel-2", "td_bob"), 300)
+        .unwrap();
+    assert!(again.is_empty());
+    // Another peer is unaffected.
+    store
+        .upsert_relationship(&stored_relationship("rel-c", "td_carol"))
+        .unwrap();
+
+    let (newest, revoked) = store.revoke_relationships_for_peer("td_bob", 400).unwrap();
+    assert_eq!(revoked, 1);
+    let newest = newest.unwrap();
+    assert_eq!(newest.relationship.id, "rel-2");
+    assert_eq!(newest.relationship.state, RelationshipState::Revoked);
+    // Idempotent revoke reports zero newly revoked rows.
+    let (newest, revoked) = store.revoke_relationships_for_peer("td_bob", 500).unwrap();
+    assert_eq!(revoked, 0);
+    assert_eq!(newest.unwrap().relationship.id, "rel-2");
+    let carol = store
+        .list_relationships()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.relationship.id == "rel-c")
+        .unwrap();
+    assert_eq!(carol.relationship.state, RelationshipState::Pending);
 }

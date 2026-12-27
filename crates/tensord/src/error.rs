@@ -44,6 +44,8 @@ pub enum DaemonError {
     ApprovalNotFound(String),
     #[error("approval already resolved: {0}")]
     ApprovalAlreadyResolved(String),
+    #[error("approval claim was lost to another resolver: {0}")]
+    ApprovalClaimLost(String),
     #[error("approval integrity check failed: {0}")]
     DraftIntegrity(String),
     #[error("peer has no listen address")]

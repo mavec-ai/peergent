@@ -13,6 +13,7 @@ description = "tensord daemon library"
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tensord-core.workspace = true
 tensord-crypto.workspace = true
 tensord-llm.workspace = true

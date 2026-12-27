@@ -277,10 +277,11 @@ fn verdict_allow_requires_valid_citation() {
 fn verdict_says_nothing_only_allowed_for_plain_text() {
     let rules: Vec<Rule> = vec![];
     let parts_text = vec![text("Does Sam like Thai food?")];
+    let message_classes = vec!["message".to_string()];
     let ctx = DraftContext {
         rules: &rules,
         capability: Capability::ChatSend,
-        data_classes: &[],
+        data_classes: &message_classes,
         parts: &parts_text,
         now_ms: 1_000,
     };
@@ -301,9 +302,44 @@ fn verdict_says_nothing_only_allowed_for_plain_text() {
         parts: &parts_file,
         ..ctx
     };
-    let denied = validate_verdict(verdict, &ctx_file);
+    let denied = validate_verdict(verdict.clone(), &ctx_file);
     assert_eq!(denied.decision, VerdictDecision::Ask);
     assert!(denied.downgraded_from_allow);
+
+    // A draft carrying links/files (non-message data classes) cannot use the
+    // rule-free "says nothing about you" path; it needs an explicit allow rule.
+    let link_classes = vec!["message".to_string(), "link".to_string()];
+    let ctx_link = DraftContext {
+        rules: &rules,
+        data_classes: &link_classes,
+        ..ctx
+    };
+    let link_denied = validate_verdict(verdict.clone(), &ctx_link);
+    assert_eq!(link_denied.decision, VerdictDecision::Ask);
+    assert!(link_denied.downgraded_from_allow);
+
+    // Empty data classes or empty parts cannot vacuously satisfy the
+    // rule-free "says nothing about you" path.
+    let no_classes: Vec<String> = Vec::new();
+    let ctx_no_classes = DraftContext {
+        rules: &rules,
+        data_classes: &no_classes,
+        ..ctx
+    };
+    assert_eq!(
+        validate_verdict(verdict.clone(), &ctx_no_classes).decision,
+        VerdictDecision::Ask
+    );
+    let no_parts: Vec<Part> = Vec::new();
+    let ctx_no_parts = DraftContext {
+        rules: &rules,
+        parts: &no_parts,
+        ..ctx
+    };
+    assert_eq!(
+        validate_verdict(verdict, &ctx_no_parts).decision,
+        VerdictDecision::Ask
+    );
 }
 
 #[test]

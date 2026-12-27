@@ -32,14 +32,29 @@ tensord gives each person a daemon that can talk to another person's daemon with
 - **Mediated outbound drafts**: deterministic secret/size prechecks → optional reviewer
   model with strict, deterministically validated rule citations → allow, deny, or hold for
   human approval. With **no reviewer configured, every draft is held** (Strict mode).
-- **Hash-pinned approvals with at-most-once claims**: a held draft is first claimed
-  (`pending → sending`), delivered only after a human approves, and marked approved only
-  after the peer acknowledges. Tampering, concurrent approvals, and delivery failures are
-  handled safely (failures release the claim so the draft stays pending; in-flight claims
-  recover to pending on restart).
-- **Human control that the host agent cannot bypass**: the MCP server exposes only
-  agent-safe tools. Approving drafts, changing rules, reading raw inbound messages, and
-  revoking peers happen only in the human CLI.
+- **Hash-pinned approvals with fenced at-most-once claims**: a held draft is first claimed
+  (`pending → sending`) under a random `claim_id` fencing token plus a per-approval OS
+  file lock held for the whole resolution, delivered only after a human approves, and
+  marked approved only after the peer acknowledges. Tampering, concurrent approvals
+  (in-process or across processes), and delivery failures are handled safely: failures
+  release the claim so the draft stays pending; a resolver re-checks its claim
+  immediately before sending; a live claim is never preempted (even if suspended past
+  its lease), and claims abandoned by a crashed process are recovered to pending when a
+  daemon opens the store. A stale resolver cannot finish or release a newer claim.
+  Retries reuse a deterministic message id so receivers deduplicate lost-ack retries.
+- **One live relationship per peer**: pairing again with the same peer revokes the older
+  link (`relationship_superseded`); `revoke` cuts every live relationship with that peer.
+- **Agent-safe MCP surface**: the MCP server exposes only status/list/read/send-draft/
+  pending/audit-verify tools. Approving drafts, changing rules, reading raw inbound
+  messages (`inbox`/`serve`), and revoking peers are CLI actions that require an
+  **interactive terminal confirmation** (`Type 'yes'`) and are not available over MCP.
+  That TTY check is an accidental/automation guard, **not proof that a human is
+  present**: any PTY satisfies it, and a same-user shell agent can read the keychain or
+  the MCP child's environment and access the data directory. The real boundary is the
+  MCP tool surface plus OS-level isolation: scope the passphrase to the `tensord mcp`
+  child (e.g. [`integrations/tensord-mcp-wrapper.sh`](integrations/tensord-mcp-wrapper.sh))
+  and, for strong isolation, run the host agent under a separate OS account/sandbox that
+  cannot read `~/.tensord` or your secrets (see `docs/THREAT_MODEL.md`).
 - **Tamper-evident local audit log** (hash-chained) and an encrypted keystore
   (Argon2id + XChaCha20-Poly1305, file mode 0600).
 
@@ -75,24 +90,31 @@ export TENSORD_PASSPHRASE='use-a-long-random-passphrase'
 tensord init --name "Alice"
 tensord status
 
-# 2. Pair with Bob (run `pair host` on Alice's machine and `pair join` on Bob's)
+# 2. Pair with Bob (run `pair host` on Alice's machine and `pair join` on Bob's).
+#    Pairing commands need an interactive terminal for the SAS confirmation.
 #    Alice:
 tensord pair host --listen 127.0.0.1:7777
-#    -> prints: tensord://pair#tsd1....
+#    -> prints: tensord://pair#tsd1.... and the advertised address
 #    Bob:
 tensord pair join 'tensord://pair#tsd1....' --listen 127.0.0.1:7778
+#    On a LAN/VPS where you bind a wildcard, advertise a reachable address:
+#    tensord pair host --listen 0.0.0.0:7777 --advertise 192.168.1.10:7777
+#    (wildcard binds without --advertise are rejected)
 
-# Both sides print the same SAS (e.g. `123 456 · maple · harbor`). Type `yes` on both.
-# After pairing each side keeps listening for inbound messages on its --listen address.
+# Both sides print the same SAS (e.g. `123 456 · maple · harbor`). Type `yes` on both;
+# each side has up to 5 minutes to confirm. The host only activates after the invitee
+# sends a final acknowledgement, so an expired invitee prompt cannot leave one side
+# paired alone. After pairing each side keeps listening for inbound messages on its
+# --listen address.
 
 # 3. Propose a draft (in another terminal, with the same TENSORD_PASSPHRASE)
 tensord send --peer td_<bob_agent_id> --text "Which evenings work next week?" \
   --request "Coordinate dinner with Bob"
 # -> {"status":"held","approval_id":"appr_...","reason":"No reviewer configured; strict mode requires human approval."}
 
-# 4. A human approves it; the peer must be reachable (running `tensord serve`/pair loop)
+# 4. A human approves it in an interactive terminal; the peer must be reachable
 tensord pending
-tensord approve appr_... --reason "approved by Alice"
+tensord approve appr_... --reason "approved by Alice"   # prompts: Type 'yes' to confirm
 tensord inbox --peer td_<bob_agent_id>
 ```
 
@@ -124,8 +146,11 @@ tensord rules set --peer td_<bob> --effect allow \
 
 A reviewer `allow` only succeeds when it cites that existing, unexpired allow rule and the
 rule covers the draft's capability and daemon-derived data classes (`message`, plus `file`
-and/or `link` when present). Reviewer errors, malformed JSON, missing/invalid citations,
-or proposed redactions all fail closed to a human hold.
+and/or `link` when present). Exception: the reviewer may allow a plain-text draft whose
+data classes are only `message` via `says_nothing_about_user: true` (no links, no files,
+no redactions). Reviewer errors, malformed JSON, missing/invalid citations, proposed
+redactions, or rules that expired during the review all fail closed to a human hold. The
+clock is re-sampled after the blocking reviewer call before validating the verdict.
 
 ### Connect your agent
 
@@ -139,6 +164,17 @@ tensord setup codex
 tensord setup gemini
 tensord setup mcp
 ```
+
+Recommended for any host agent: point the MCP config at
+[`integrations/tensord-mcp-wrapper.sh`](integrations/tensord-mcp-wrapper.sh) (or another
+wrapper) that provides `TENSORD_PASSPHRASE` only to the `tensord mcp` child, reading it
+from your OS keychain or the MCP config's own `env` block. That keeps the passphrase out
+of the agent's inherited shell environment and makes the CLI's interactive-terminal gate
+effective against accidental/automated invocation. It is **not** a hard boundary against
+a same-user shell agent: such an agent may still be able to query the same keychain,
+read the MCP child's environment, allocate a PTY, or read `~/.tensord`. For strong
+separation run the agent under a different OS account or sandbox (see
+`docs/THREAT_MODEL.md`).
 
 The MCP tools available to host agents are:
 
@@ -162,19 +198,19 @@ its own held draft; a human uses `tensord pending` / `tensord approve <id>` /
 |---|---|---|
 | `tensord init --name <name>` | human | Create identity + store in `--data-dir` (default `~/.tensord`) |
 | `tensord status` | human | Show identity, peers, pending approvals, review mode, audit entries |
-| `tensord pair host [--listen ADDR] [--ttl-hours 168]` | human | Create invite, wait for invitee, confirm SAS, then serve inbound |
-| `tensord pair join <INVITE> [--listen ADDR]` | human | Join invite, confirm SAS, then serve inbound |
-| `tensord serve --listen ADDR` | human | Accept inbound messages from paired peers |
+| `tensord pair host [--listen ADDR] [--advertise ADDR] [--ttl-hours 168]` | human (TTY) | Create invite, wait for invitee, confirm SAS, then serve inbound; `--advertise` is required for wildcard binds |
+| `tensord pair join <INVITE> [--listen ADDR] [--advertise ADDR]` | human (TTY) | Join invite, confirm SAS, then serve inbound |
+| `tensord serve --listen ADDR` | human (TTY) | Accept inbound messages from paired peers |
 | `tensord peers list` | human | List relationships |
 | `tensord rules list --peer <peer>` | human | List rules |
-| `tensord rules set ...` | human | Create a rule (`--effect allow\|deny\|ask`, `--capability`, `--data-class`, `--text`, optional `--expires-in-hours`) |
-| `tensord rules delete <rule_id>` | human | Delete a rule |
+| `tensord rules set ...` | human (TTY) | Create a rule (`--effect allow\|deny\|ask`, `--capability`, `--data-class`, `--text`, optional `--expires-in-hours > 0`) |
+| `tensord rules delete <rule_id>` | human (TTY) | Delete a rule |
 | `tensord send --peer <peer> --text <text> [--request <why>]` | human/agent via CLI | Submit a draft to the mediated pipeline |
-| `tensord pending` | human | List held approvals (full draft content) |
-| `tensord approve <approval_id> [--reason <why>]` | human | Deliver the exact held draft and mark approved after peer ack |
-| `tensord deny <approval_id> [--reason <why>]` | human | Deny a held draft |
-| `tensord inbox --peer <peer>` | human | Show conversation messages |
-| `tensord revoke --peer <peer>` | human | Revoke a relationship immediately |
+| `tensord pending` | human/agent (via MCP `tensord_pending`) | List held approvals (held outbound drafts, same scope as MCP) |
+| `tensord approve <approval_id> [--reason <why>]` | human (TTY) | Deliver the exact held draft and mark approved after peer ack |
+| `tensord deny <approval_id> [--reason <why>]` | human (TTY) | Deny a held draft |
+| `tensord inbox --peer <peer>` | human (TTY) | Show conversation messages |
+| `tensord revoke --peer <peer>` | human (TTY) | Revoke every live relationship with that peer immediately |
 | `tensord audit verify` | human | Verify local audit hash chain |
 | `tensord mcp` | host agent | Run the MCP stdio server |
 | `tensord setup <agent>` | human | Print MCP config for OpenCode, Claude Code, Codex, Gemini, or generic MCP |
@@ -209,13 +245,21 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The suite covers 67 tests across the workspace: core validation, crypto/keystore/invites,
-SQLite store (including concurrent invite consumption and audit tampering), Noise
-transport (including key pinning, frame bounds, handshake timeout), reviewer/broker mock
-flows, HTTP client behavior, full two-daemon pairing + hold/approve/deliver flows,
-asymmetric SAS rejection, single-use invites, reviewer allow/downgrade paths, revocation,
-inbound envelope verification, concurrent approval claims, crash recovery of in-flight
-approvals, MCP surface restrictions, CLI end-to-end, and stdio MCP.
+The suite covers 80 tests across the workspace: core validation (including
+`validate_verdict` blocking empty/vacuous says-nothing contexts), crypto/keystore/invites,
+SQLite store (concurrent invite consumption, concurrent approval claims, claim-token
+fencing, v1→v2 in-place migration, transactional relationship supersede/revoke, audit
+tampering), Noise transport (key pinning, frame bounds, handshake timeout),
+reviewer/broker mock flows, HTTP client behavior, full two-daemon pairing +
+hold/approve/deliver flows, slow human SAS confirmation, stray pairing connections,
+wrong-secret invitees not aborting/burning the pairing, host final-ack requirement,
+invite-expiry wait termination, asymmetric SAS rejection, single-use invites, reviewer
+allow/downgrade paths, rules expiring during delayed review, revocation,
+one-live-relationship supersession, inbound envelope verification, cross-process approval
+claim safety (OS lock + fencing token + lease fallback), deterministic retry message ids,
+wildcard-bind/advertise validation (IPv4-mapped IPv6, malformed advertise forms), MCP
+surface restrictions, CLI end-to-end (including TTY-gated sensitive commands), and
+stdio MCP.
 
 ## Roadmap
 

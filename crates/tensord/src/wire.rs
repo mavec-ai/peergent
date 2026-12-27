@@ -11,6 +11,11 @@ use crate::error::DaemonError;
 pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(15);
 /// Timeout for the pairing handshake exchange.
 pub(crate) const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
+/// Timeout for a single incoming pairing connection handshake + first frame.
+pub(crate) const PAIRING_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Human confirmation (SAS) can take minutes; wait this long for the peer's
+/// signed confirmation once a human is involved.
+pub(crate) const HUMAN_CONFIRM_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Messages exchanged over a Noise connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +34,13 @@ pub enum WireMessage {
         rel_id: String,
         handshake_hash_b64: String,
         signature: String,
+    },
+    /// Final acknowledgement from the invitee after it verified the host's
+    /// signed confirmation. The host persists the relationship only after
+    /// receiving it, so a host whose human confirmed after the invitee timed
+    /// out can never end up active alone.
+    PairingFinal {
+        rel_id: String,
     },
     PairingReject {
         reason: String,
@@ -78,7 +90,14 @@ pub(crate) async fn send_wire(
 }
 
 pub(crate) async fn recv_wire(conn: &mut SecureConnection) -> Result<WireMessage, DaemonError> {
-    let message: WireMessage = tokio::time::timeout(IO_TIMEOUT, conn.recv_json())
+    recv_wire_timeout(conn, IO_TIMEOUT).await
+}
+
+pub(crate) async fn recv_wire_timeout(
+    conn: &mut SecureConnection,
+    max_wait: Duration,
+) -> Result<WireMessage, DaemonError> {
+    let message: WireMessage = tokio::time::timeout(max_wait, conn.recv_json())
         .await
         .map_err(|_| DaemonError::Timeout)?
         .map_err(DaemonError::Transport)?;

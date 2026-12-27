@@ -14,12 +14,23 @@ Scope shipped:
 - Signed single-use invites + SAS with **mutual** confirmation and transcript signatures.
 - Noise_XX TCP transport with pinned static keys, frame limits (65,519 bytes), timeouts.
 - SQLite store (WAL, foreign keys, atomic invite consumption, dedupe, single-resolution
-  approvals, hash-chained audit log).
+  approvals, partial unique index for one live link per peer, hash-chained audit log;
+  schema v2 with transactional in-place v1 migration).
 - Mediated outbound pipeline: precheck → reviewer (optional) → deterministic verdict
   validation → allow/deny/hold; no reviewer ⇒ Strict hold-all.
-- Hash-pinned approvals with atomic claims (`pending → sending → approved|denied`): exact
-  stored draft delivered, approved only after peer ack; failures release back to pending;
-  concurrent resolutions cannot double-send; crash recovery resets in-flight claims.
+- Hash-pinned approvals with fenced atomic claims (`pending → sending → approved|denied`,
+  random `claim_id` token + per-approval OS file lock, 120 s lease fallback for in-memory
+  stores): exact stored draft delivered, approved only after peer ack; failures release
+  back to pending; a claim re-checks ownership before sending; live claims are never
+  preempted; finish/release require the token; dead-owner claims recover on open; retries
+  reuse a deterministic message id so receivers deduplicate.
+- One live relationship per peer: transactional supersede on re-pairing and transactional
+  `revoke --peer` cutting all live links; enforced by a partial unique index.
+- Wildcard bind protection: `--advertise` required for wildcard binds (including
+  IPv4-mapped IPv6); advertised addresses are syntax-validated; upfront TTY check for
+  pairing; stray/wrong-secret pairing connections tolerated without burning the invite;
+  host persists only after the invitee's final `pairing_final` acknowledgement; slow
+  human SAS confirmation (300 s each way) supported.
 - Inbound envelope verification (relationship, state, generation, sender, recipient,
   pinned channel key, expiry, signature) + dedupe + ack.
 - MCP stdio server with **agent-safe** tools only; human-only CLI for approvals, rules,
@@ -28,7 +39,7 @@ Scope shipped:
   standalone broker module with tool loop and step budget.
 - Docs: design spec, implementation plan, protocol, threat model, roadmap, adapters;
   integration configs for OpenCode, Claude Code, Codex CLI, Gemini CLI, generic MCP.
-- Tests: 67 workspace tests; clippy `-D warnings`; fmt check.
+- Tests: 80 workspace tests; clippy `-D warnings`; fmt check.
 
 Exit criteria (all met):
 
@@ -37,7 +48,10 @@ Exit criteria (all met):
 - Two-daemon pairing + hold → approve → deliver flow passes end to end.
 - Asymmetric SAS rejection, invite reuse, revocation, reviewer allow/downgrade, inbound
   verifier, MCP restrictions, CLI and MCP stdio tests pass.
-- Independent code review performed; Critical/Important findings fixed with tests.
+- Independent code review performed twice; Critical/Important findings fixed with tests
+  (pairing timeouts/stray/wrong-secret connections, cross-process approval claim
+  fencing/lock, one-live-link-per-peer supersession, wildcard-bind advertise, TTY-gated
+  sensitive CLI commands and honest residual-risk docs, host final-ack pairing).
 - Apache-2.0 repository pushed to `github.com/mavec-ai/tensord`.
 
 Non-goals intentionally excluded: iroh/NAT traversal, relay, plugins/hooks, web UI,

@@ -9,11 +9,12 @@ pub mod util;
 pub mod wire;
 
 pub use daemon::{
-    Daemon, InboundMessage, ResolveOutcome, SubmitOutcome, derive_data_classes,
-    verify_inbound_envelope,
+    APPROVAL_CLAIM_LEASE_MS, Daemon, InboundMessage, ResolveOutcome, SubmitOutcome,
+    approval_message_id, derive_data_classes, verify_inbound_envelope,
 };
 pub use error::DaemonError;
 pub use pairing::PairingHost;
 pub use tensord_store::{
     AuditEntry, MessageDirection, StoredIdentity, StoredMessage, StoredRelationship,
 };
+pub use util::{is_wildcard_addr, resolve_advertised_addr, validate_reachable_addr};

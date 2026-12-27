@@ -178,3 +178,73 @@ fn mcp_command_speaks_jsonrpc_over_stdio() {
     assert_eq!(second["id"], 2);
     assert_eq!(second["result"], serde_json::json!({}));
 }
+
+#[test]
+fn sensitive_commands_require_terminal_and_zero_durations_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+
+    for args in [
+        vec!["approve", "appr_x"],
+        vec!["deny", "appr_x"],
+        vec!["revoke", "--peer", "td_x"],
+        vec!["inbox", "--peer", "td_x"],
+        vec!["serve", "--listen", "127.0.0.1:0"],
+        vec!["pair", "host"],
+        vec!["pair", "join", "tensord://pair#tsd1.invalid.invalid"],
+        vec!["rules", "delete", "rule_x"],
+        vec![
+            "rules",
+            "set",
+            "--peer",
+            "td_x",
+            "--effect",
+            "allow",
+            "--capability",
+            "chat.send",
+            "--text",
+            "hello",
+        ],
+    ] {
+        let output = run(path, PASS, &args);
+        assert!(
+            !output.status.success(),
+            "args {args:?} must fail without a TTY"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("interactive terminal"),
+            "args {args:?}: {stderr}"
+        );
+    }
+
+    let zero_ttl = run(path, PASS, &["pair", "host", "--ttl-hours", "0"]);
+    assert!(!zero_ttl.status.success());
+    assert!(
+        String::from_utf8_lossy(&zero_ttl.stderr).contains("--ttl-hours must be greater than 0")
+    );
+
+    let zero_rule = run(
+        path,
+        PASS,
+        &[
+            "rules",
+            "set",
+            "--peer",
+            "td_x",
+            "--effect",
+            "allow",
+            "--capability",
+            "chat.send",
+            "--text",
+            "hello",
+            "--expires-in-hours",
+            "0",
+        ],
+    );
+    assert!(!zero_rule.status.success());
+    assert!(
+        String::from_utf8_lossy(&zero_rule.stderr)
+            .contains("--expires-in-hours must be greater than 0")
+    );
+}

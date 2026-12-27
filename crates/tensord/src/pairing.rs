@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use serde_json::json;
 use tensord_crypto::{
     InvitePayload, Sas, b64url_decode, b64url_encode, create_invite, decode_invite, derive_sas,
@@ -10,9 +12,11 @@ use crate::{
     daemon::{Daemon, new_relationship_for_pairing},
     error::DaemonError,
     util::now_ms,
+    util::{resolve_advertised_addr, validate_reachable_addr},
     wire::{
-        PAIRING_TIMEOUT, WireMessage, best_effort_send, pair_confirm_signing_bytes,
-        pair_open_signing_bytes, recv_wire, send_wire,
+        HUMAN_CONFIRM_TIMEOUT, IO_TIMEOUT, PAIRING_ACCEPT_TIMEOUT, PAIRING_TIMEOUT, WireMessage,
+        best_effort_send, pair_confirm_signing_bytes, pair_open_signing_bytes, recv_wire,
+        recv_wire_timeout, send_wire,
     },
 };
 
@@ -39,10 +43,36 @@ async fn reject_with(conn: &mut SecureConnection, reason: &str) {
 impl PairingHost {
     /// Bind a listener and create a signed single-use invite for it.
     ///
-    /// `ttl_ms` is the invite lifetime; `now_ms` is the creation time.
+    /// `ttl_ms` is the invite lifetime; `now_ms` is the creation time. Wildcard
+    /// listen addresses (`0.0.0.0`, `[::]`) are rejected here; use
+    /// [`PairingHost::start_with_advertise`] to advertise a reachable address.
     pub async fn start(
         daemon: &Daemon,
         listen_addr: &str,
+        display_name: &str,
+        ttl_ms: u64,
+        now_ms: u64,
+        space_only: bool,
+    ) -> Result<Self, DaemonError> {
+        Self::start_with_advertise(
+            daemon,
+            listen_addr,
+            None,
+            display_name,
+            ttl_ms,
+            now_ms,
+            space_only,
+        )
+        .await
+    }
+
+    /// Like [`PairingHost::start`], but optionally advertises a different
+    /// reachable `host:port` (required when binding a wildcard address).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_with_advertise(
+        daemon: &Daemon,
+        listen_addr: &str,
+        advertise_addr: Option<&str>,
         display_name: &str,
         ttl_ms: u64,
         now_ms: u64,
@@ -55,12 +85,13 @@ impl PairingHost {
         }
         let secret = *daemon.inner.identity.x25519_secret_bytes();
         let listener = SecureListener::bind(listen_addr, &secret).await?;
-        let local = listener.local_addr()?.to_string();
+        let bound = listener.local_addr()?;
+        let advertised = resolve_advertised_addr(&bound, advertise_addr)?;
         let rel_id = format!("rel_{}", uuid::Uuid::new_v4().simple());
         let (code, secret_hash) = create_invite(
             &daemon.inner.identity,
             display_name,
-            &local,
+            &advertised,
             &rel_id,
             ttl_ms,
             now_ms,
@@ -119,104 +150,115 @@ impl PairingHost {
     where
         F: FnOnce(&Sas) -> bool,
     {
-        let mut conn = self.listener.accept_timeout(PAIRING_TIMEOUT).await?;
-        let first = recv_wire(&mut conn).await?;
-        let (secret_b64, identity, listen_addr, transcript_sig) = match first {
-            WireMessage::InviteOpen {
-                secret_b64,
+        let (mut conn, handshake_hash, peer_ed25519, identity, listen_addr, now) = loop {
+            // Accept loop: stray, broken, or stalled connections and opens with
+            // a wrong secret must never burn the invite or abort the session;
+            // keep waiting for the legitimate invitee until the invite expires.
+            let (mut conn, secret_b64, identity, listen_addr, transcript_sig) = loop {
+                let current = now_ms();
+                if current >= self.payload.expires_at_ms {
+                    return Err(DaemonError::InviteUnavailable);
+                }
+                let wait = PAIRING_ACCEPT_TIMEOUT
+                    .min(Duration::from_millis(self.payload.expires_at_ms - current));
+                let mut conn = match self.listener.accept_timeout(wait).await {
+                    Ok(conn) => conn,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                };
+                let first = match recv_wire_timeout(&mut conn, PAIRING_ACCEPT_TIMEOUT).await {
+                    Ok(message) => message,
+                    Err(_) => continue,
+                };
+                match first {
+                    WireMessage::InviteOpen {
+                        secret_b64,
+                        identity,
+                        listen_addr,
+                        transcript_sig,
+                    } => break (conn, secret_b64, identity, listen_addr, transcript_sig),
+                    _ => {
+                        best_effort_send(
+                            &mut conn,
+                            WireMessage::Error {
+                                message: "expected invite_open".to_string(),
+                            },
+                        )
+                        .await;
+                        continue;
+                    }
+                }
+            };
+
+            let now = now_ms();
+            if now >= self.payload.expires_at_ms {
+                reject_with(&mut conn, "invite unavailable or expired").await;
+                return Err(DaemonError::InviteUnavailable);
+            }
+            // Do not audit unauthenticated opens with a bad secret: an
+            // attacker without the invite secret must not be able to grow the
+            // audit log or learn whether the invite exists.
+            let Some(secret) = b64url_decode(&secret_b64)
+                .ok()
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            else {
+                reject_with(&mut conn, "invite unavailable or expired").await;
+                continue;
+            };
+            let secret_hash_now = invite_secret_hash_hex(&secret);
+            if secret_hash_now != self.secret_hash {
+                reject_with(&mut conn, "invite unavailable or expired").await;
+                continue;
+            }
+
+            if identity.validate().is_err() {
+                reject_with(&mut conn, "invalid peer identity").await;
+                continue;
+            }
+            if identity.agent_id == self.daemon.agent_id() {
+                reject_with(&mut conn, "cannot pair with self").await;
+                continue;
+            }
+            let Ok(peer_x25519) = identity.x25519_pub_bytes() else {
+                reject_with(&mut conn, "invalid peer key").await;
+                continue;
+            };
+            if peer_x25519 != conn.remote_static() {
+                reject_with(&mut conn, "noise key does not match identity").await;
+                continue;
+            }
+            if listen_addr.trim().is_empty()
+                || identity.listen_addr.as_deref() != Some(listen_addr.as_str())
+            {
+                reject_with(&mut conn, "invalid listen address").await;
+                continue;
+            }
+            let Ok(peer_ed25519) = identity.ed25519_pub_bytes() else {
+                reject_with(&mut conn, "invalid peer key").await;
+                continue;
+            };
+            let handshake_hash = conn.handshake_hash();
+            if verify_signature(
+                &peer_ed25519,
+                &pair_open_signing_bytes(&handshake_hash, &secret_hash_now),
+                &transcript_sig,
+            )
+            .is_err()
+            {
+                reject_with(&mut conn, "invalid pairing transcript signature").await;
+                continue;
+            }
+            break (
+                conn,
+                handshake_hash,
+                peer_ed25519,
                 identity,
                 listen_addr,
-                transcript_sig,
-            } => (secret_b64, identity, listen_addr, transcript_sig),
-            other => {
-                best_effort_send(
-                    &mut conn,
-                    WireMessage::Error {
-                        message: "expected invite_open".to_string(),
-                    },
-                )
-                .await;
-                return Err(DaemonError::Protocol(format!(
-                    "expected invite_open, got {}",
-                    wire_kind(&other)
-                )));
-            }
-        };
-
-        let now = now_ms();
-        let secret_bytes =
-            b64url_decode(&secret_b64).map_err(|_| DaemonError::InviteUnavailable)?;
-        let secret: [u8; 32] = secret_bytes
-            .try_into()
-            .map_err(|_| DaemonError::InviteUnavailable)?;
-        let secret_hash_now = invite_secret_hash_hex(&secret);
-        if secret_hash_now != self.secret_hash || now >= self.payload.expires_at_ms {
-            let _ = self.daemon.audit(
-                "pairing_rejected",
-                json!({"rel_id": self.payload.rel_id, "reason": "invite unavailable"}),
                 now,
             );
-            reject_with(&mut conn, "invite unavailable or expired").await;
-            return Err(DaemonError::InviteUnavailable);
-        }
-
-        if let Err(err) = identity.validate() {
-            reject_with(&mut conn, "invalid peer identity").await;
-            return Err(DaemonError::PeerRejected(format!(
-                "invalid peer identity: {err}"
-            )));
-        }
-        if identity.agent_id == self.daemon.agent_id() {
-            reject_with(&mut conn, "cannot pair with self").await;
-            return Err(DaemonError::PeerRejected(
-                "cannot pair an agent with itself".to_string(),
-            ));
-        }
-        let peer_x25519 = match identity.x25519_pub_bytes() {
-            Ok(key) => key,
-            Err(err) => {
-                reject_with(&mut conn, "invalid peer key").await;
-                return Err(DaemonError::PeerRejected(format!(
-                    "invalid peer x25519 key: {err}"
-                )));
-            }
         };
-        if peer_x25519 != conn.remote_static() {
-            reject_with(&mut conn, "noise key does not match identity").await;
-            return Err(DaemonError::PeerRejected(
-                "peer Noise static key does not match its claimed identity".to_string(),
-            ));
-        }
-        if listen_addr.trim().is_empty()
-            || identity.listen_addr.as_deref() != Some(listen_addr.as_str())
-        {
-            reject_with(&mut conn, "invalid listen address").await;
-            return Err(DaemonError::PeerRejected(
-                "peer listen address is missing or inconsistent".to_string(),
-            ));
-        }
-        let peer_ed25519 = match identity.ed25519_pub_bytes() {
-            Ok(key) => key,
-            Err(err) => {
-                reject_with(&mut conn, "invalid peer key").await;
-                return Err(DaemonError::PeerRejected(format!(
-                    "invalid peer ed25519 key: {err}"
-                )));
-            }
-        };
-        let handshake_hash = conn.handshake_hash();
-        if verify_signature(
-            &peer_ed25519,
-            &pair_open_signing_bytes(&handshake_hash, &secret_hash_now),
-            &transcript_sig,
-        )
-        .is_err()
-        {
-            reject_with(&mut conn, "invalid pairing transcript signature").await;
-            return Err(DaemonError::PeerRejected(
-                "invalid pairing transcript signature".to_string(),
-            ));
-        }
 
         let consumed = self.daemon.lock_store()?.consume_invite(
             &self.payload.rel_id,
@@ -241,7 +283,8 @@ impl PairingHost {
         )
         .await?;
 
-        match recv_wire(&mut conn).await? {
+        // A human is reading the SAS on the invitee side; allow minutes.
+        match recv_wire_timeout(&mut conn, HUMAN_CONFIRM_TIMEOUT).await? {
             WireMessage::PairingConfirm {
                 rel_id,
                 handshake_hash_b64,
@@ -329,6 +372,36 @@ impl PairingHost {
         )
         .await?;
 
+        // The invitee must acknowledge our signed confirmation before we go
+        // active. If its human confirmation window expired it has already
+        // closed the connection, so the write above (or this read) fails and no
+        // one-sided relationship is persisted.
+        match recv_wire_timeout(&mut conn, IO_TIMEOUT).await? {
+            WireMessage::PairingFinal { rel_id } if rel_id == self.payload.rel_id => {}
+            WireMessage::PairingFinal { .. } => {
+                return Err(DaemonError::Protocol(
+                    "pairing final acknowledgement names a different relationship".to_string(),
+                ));
+            }
+            WireMessage::PairingReject { reason } => {
+                return Err(DaemonError::PeerRejected(reason));
+            }
+            other => {
+                best_effort_send(
+                    &mut conn,
+                    WireMessage::Error {
+                        message: "expected pairing_final".to_string(),
+                    },
+                )
+                .await;
+                return Err(DaemonError::Protocol(format!(
+                    "expected pairing_final, got {}",
+                    wire_kind(&other)
+                )));
+            }
+        }
+        let now = now_ms().max(now);
+
         let relationship = new_relationship_for_pairing(&self.payload.rel_id, &identity, now)?;
         let stored = StoredRelationship {
             relationship,
@@ -336,10 +409,7 @@ impl PairingHost {
             peer_x25519_pub: identity.x25519_pub.clone(),
             peer_listen_addr: Some(listen_addr),
         };
-        {
-            let mut store = self.daemon.lock_store()?;
-            store.upsert_relationship(&stored)?;
-        }
+        self.daemon.persist_paired_relationship(&stored, now)?;
         self.daemon.audit(
             "pairing_completed",
             json!({
@@ -386,11 +456,12 @@ impl Daemon {
                 "cannot accept your own invite".to_string(),
             ));
         }
-        if my_listen_addr.trim().is_empty() {
-            return Err(DaemonError::InvalidRequest(
-                "listen address must not be empty".to_string(),
-            ));
-        }
+        let my_listen_addr = validate_reachable_addr(my_listen_addr).map_err(|_| {
+            DaemonError::InvalidRequest(
+                "listen address must be a reachable host:port, not a wildcard; pass --advertise"
+                    .to_string(),
+            )
+        })?;
         let inviter_x25519 = payload
             .inviter
             .x25519_pub_bytes()
@@ -413,7 +484,7 @@ impl Daemon {
         let my_identity = self
             .inner
             .identity
-            .public_identity(self.display_name(), Some(my_listen_addr.to_string()));
+            .public_identity(self.display_name(), Some(my_listen_addr.clone()));
         let transcript_sig = self
             .inner
             .identity
@@ -423,7 +494,7 @@ impl Daemon {
             &WireMessage::InviteOpen {
                 secret_b64: b64url_encode(decoded.secret),
                 identity: my_identity,
-                listen_addr: my_listen_addr.to_string(),
+                listen_addr: my_listen_addr.clone(),
                 transcript_sig,
             },
         )
@@ -478,7 +549,8 @@ impl Daemon {
         )
         .await?;
 
-        match recv_wire(&mut conn).await? {
+        // The host may still be reading the SAS with its human; allow minutes.
+        match recv_wire_timeout(&mut conn, HUMAN_CONFIRM_TIMEOUT).await? {
             WireMessage::PairingConfirm {
                 rel_id,
                 handshake_hash_b64,
@@ -523,6 +595,15 @@ impl Daemon {
             }
         }
 
+        send_wire(
+            &mut conn,
+            &WireMessage::PairingFinal {
+                rel_id: payload.rel_id.clone(),
+            },
+        )
+        .await?;
+
+        let now = now_ms().max(now);
         let relationship = new_relationship_for_pairing(&payload.rel_id, &payload.inviter, now)?;
         let stored = StoredRelationship {
             relationship,
@@ -530,10 +611,7 @@ impl Daemon {
             peer_x25519_pub: payload.inviter.x25519_pub.clone(),
             peer_listen_addr: Some(payload.listen_addr.clone()),
         };
-        {
-            let mut store = self.lock_store()?;
-            store.upsert_relationship(&stored)?;
-        }
+        self.persist_paired_relationship(&stored, now)?;
         self.audit(
             "pairing_completed",
             json!({
@@ -552,9 +630,112 @@ fn wire_kind(message: &WireMessage) -> &'static str {
         WireMessage::InviteOpen { .. } => "invite_open",
         WireMessage::InviteAccepted { .. } => "invite_accepted",
         WireMessage::PairingConfirm { .. } => "pairing_confirm",
+        WireMessage::PairingFinal { .. } => "pairing_final",
         WireMessage::PairingReject { .. } => "pairing_reject",
         WireMessage::Envelope { .. } => "envelope",
         WireMessage::Ack { .. } => "ack",
         WireMessage::Error { .. } => "error",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::recv_wire_timeout;
+    use tensord_crypto::Identity;
+
+    const PASS: &str = "unit-test-passphrase-12345";
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_persists_only_after_final_invitee_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let host_daemon = Daemon::init(dir.path(), "Alice", PASS).unwrap();
+        let host = PairingHost::start(
+            &host_daemon,
+            "127.0.0.1:0",
+            "Alice",
+            60_000,
+            now_ms(),
+            false,
+        )
+        .await
+        .unwrap();
+        let decoded = decode_invite(host.invite_code()).unwrap();
+        let payload = decoded.payload;
+        let secret = decoded.secret;
+
+        let fake_identity = Identity::generate();
+        let my_listen = "127.0.0.1:19999".to_string();
+        let my_identity = fake_identity.public_identity("Mallory", Some(my_listen.clone()));
+        let local_secret = *fake_identity.x25519_secret_bytes();
+
+        let host_task = async { host.wait_for_peer(|_| true).await };
+        let invitee = async {
+            let inviter_x = payload.inviter.x25519_pub_bytes().unwrap();
+            let mut conn = connect(
+                payload.listen_addr.as_str(),
+                &local_secret,
+                &inviter_x,
+                PAIRING_TIMEOUT,
+            )
+            .await
+            .unwrap();
+            let handshake_hash = conn.handshake_hash();
+            let secret_hash = invite_secret_hash_hex(&secret);
+            let transcript_sig =
+                fake_identity.sign(&pair_open_signing_bytes(&handshake_hash, &secret_hash));
+            send_wire(
+                &mut conn,
+                &WireMessage::InviteOpen {
+                    secret_b64: b64url_encode(secret),
+                    identity: my_identity,
+                    listen_addr: my_listen,
+                    transcript_sig,
+                },
+            )
+            .await
+            .unwrap();
+            match recv_wire_timeout(&mut conn, Duration::from_secs(5))
+                .await
+                .unwrap()
+            {
+                WireMessage::InviteAccepted { rel_id } => assert_eq!(rel_id, payload.rel_id),
+                other => panic!("expected invite_accepted, got {other:?}"),
+            }
+            let signature = fake_identity.sign(&pair_confirm_signing_bytes(
+                &handshake_hash,
+                &payload.rel_id,
+            ));
+            send_wire(
+                &mut conn,
+                &WireMessage::PairingConfirm {
+                    rel_id: payload.rel_id.clone(),
+                    handshake_hash_b64: b64url_encode(handshake_hash),
+                    signature,
+                },
+            )
+            .await
+            .unwrap();
+            match recv_wire_timeout(&mut conn, Duration::from_secs(5))
+                .await
+                .unwrap()
+            {
+                WireMessage::PairingConfirm { rel_id, .. } => assert_eq!(rel_id, payload.rel_id),
+                other => panic!("expected host pairing_confirm, got {other:?}"),
+            }
+            // Close without sending pairing_final, simulating an invitee whose
+            // human confirmation window expired before the host confirmed.
+            drop(conn);
+        };
+
+        let (host_result, ()) = tokio::join!(host_task, invitee);
+        assert!(
+            host_result.is_err(),
+            "host must not activate without the final invitee ack"
+        );
+        assert!(
+            host_daemon.list_peers().unwrap().is_empty(),
+            "host must not persist a relationship the invitee did not confirm"
+        );
     }
 }

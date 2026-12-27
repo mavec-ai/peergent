@@ -341,8 +341,12 @@ async fn reviewer_allow_requires_covering_rule_and_delivers() {
         .unwrap();
     assert!(matches!(held, SubmitOutcome::Held { .. }));
     let pending = a.pending_approvals().unwrap();
-    let last = pending.last().unwrap();
-    assert!(last.draft.data_classes.contains(&"link".to_string()));
+    assert!(
+        pending
+            .iter()
+            .any(|approval| approval.draft.data_classes.contains(&"link".to_string())),
+        "link draft must be held with derived data class 'link'"
+    );
     assert_eq!(b.messages(a.agent_id()).unwrap().len(), 1);
 }
 
@@ -476,7 +480,7 @@ fn signed_envelope(
     let mut env = MessageEnvelope::new(
         rel_id,
         generation,
-        "conv-test",
+        rel_id,
         sender.agent_id(),
         recipient.agent_id(),
         ts_ms,
@@ -507,6 +511,22 @@ fn inbound_verification_rejects_bad_signers_generations_and_revoked_peers() {
     let err = verify_inbound_envelope(bob.agent_id(), &stored, &bob.x25519_public(), &env, 2_100)
         .unwrap_err();
     assert!(matches!(err, DaemonError::Protocol(_)));
+
+    // Wrong conversation id.
+    let mut wrong_conv = env.clone();
+    wrong_conv.conv = "conv-other".to_string();
+    let sig = alice.sign(&wrong_conv.signing_bytes().unwrap());
+    wrong_conv.sig = sig;
+    assert!(matches!(
+        verify_inbound_envelope(
+            bob.agent_id(),
+            &stored,
+            &alice.x25519_public(),
+            &wrong_conv,
+            2_100
+        ),
+        Err(DaemonError::Protocol(_))
+    ));
 
     // Wrong recipient.
     let mut wrong_to = env.clone();
@@ -709,11 +729,21 @@ async fn in_flight_approvals_recover_to_pending_on_reopen() {
     drop(a);
     {
         let mut store = tensord_store::Store::open(&dir.path().join("tensord.sqlite")).unwrap();
-        assert!(store.claim_approval(&approval_id, 2_100).unwrap());
+        let claim = store
+            .claim_approval(&approval_id, tensord::util::now_ms())
+            .unwrap()
+            .expect("pending approval can be claimed");
         assert_eq!(
             store.get_approval(&approval_id).unwrap().unwrap().status,
             ApprovalStatus::Sending
         );
+        assert!(
+            store
+                .approval_claim_matches(&approval_id, claim.claim_id())
+                .unwrap()
+        );
+        // Dropping the claim guard (as when the resolving process crashes)
+        // releases the OS lock so the next open can recover the row.
     }
     let reopened = Daemon::open(dir.path(), PASS).unwrap();
     let pending = reopened.pending_approvals().unwrap();
@@ -727,4 +757,493 @@ async fn in_flight_approvals_recover_to_pending_on_reopen() {
         .map(|entry| entry.event)
         .collect();
     assert!(events.contains(&"approvals_recovered".to_string()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pairing_tolerates_slow_human_sas_confirmation() {
+    let (_da, a) = init("Alice");
+    let dir_b = tempfile::tempdir().unwrap();
+    let b = Daemon::init(dir_b.path(), "Bob", PASS).unwrap();
+    let host = PairingHost::start(
+        &a,
+        "127.0.0.1:0",
+        "Alice",
+        60_000,
+        tensord::util::now_ms(),
+        false,
+    )
+    .await
+    .unwrap();
+    let code = host.invite_code().to_string();
+    let b_listener = b.secure_listener("127.0.0.1:0").await.unwrap();
+    let b_addr = b_listener.local_addr().unwrap().to_string();
+    let join_task = tokio::spawn(async move {
+        b.join_invite(&code, &b_addr, |_| {
+            // Simulate a human taking longer than the old 15 s wire IO timeout.
+            std::thread::sleep(Duration::from_secs(16));
+            true
+        })
+        .await
+    });
+    let host_result = host.wait_for_peer(|_| true).await;
+    let join_result = join_task.await.unwrap();
+    assert!(host_result.is_ok(), "host: {host_result:?}");
+    assert!(join_result.is_ok(), "join: {join_result:?}");
+    assert_eq!(a.list_peers().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn stray_connections_do_not_abort_pairing() {
+    use tokio::io::AsyncWriteExt;
+
+    let (_da, a) = init("Alice");
+    let (_db, b) = init("Bob");
+    let host = PairingHost::start(
+        &a,
+        "127.0.0.1:0",
+        "Alice",
+        60_000,
+        tensord::util::now_ms(),
+        false,
+    )
+    .await
+    .unwrap();
+    let addr = host.listener().local_addr().unwrap();
+
+    // 1. A scanner connects and immediately closes.
+    let stray = tokio::net::TcpStream::connect(addr).await.unwrap();
+    drop(stray);
+    // 2. A stray client sends non-Noise garbage and closes.
+    let mut garbage = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let _ = garbage.write_all(b"GET / HTTP/1.0\r\n\r\n").await;
+    drop(garbage);
+
+    let code = host.invite_code().to_string();
+    let b_listener = b.secure_listener("127.0.0.1:0").await.unwrap();
+    let b_addr = b_listener.local_addr().unwrap().to_string();
+    let (host_result, join_result) = tokio::join!(
+        host.wait_for_peer(|_| true),
+        b.join_invite(&code, &b_addr, |_| true)
+    );
+    host_result.unwrap();
+    join_result.unwrap();
+    assert_eq!(a.list_peers().unwrap().len(), 1);
+    assert_eq!(b.list_peers().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn live_claim_lock_blocks_recovery_even_past_lease_and_blocks_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Daemon::init(dir.path(), "Alice", PASS).unwrap();
+    let (_db, b) = init("Bob");
+    let (_host, _listener, _pair) = pair(&a, &b, "Alice").await;
+    let approval_id = match a
+        .submit_draft(b.agent_id(), vec![text("Fresh claim")], "Coordinate", 2_000)
+        .await
+        .unwrap()
+    {
+        SubmitOutcome::Held { approval_id, .. } => approval_id,
+        other => panic!("expected Held, got {other:?}"),
+    };
+    drop(a);
+
+    let db_path = dir.path().join("tensord.sqlite");
+    // Even with a claimed_at far past the lease, the OS lock held by the live
+    // resolver (here simulated by keeping the claim guard in scope) prevents
+    // another process from recovering the row.
+    let old_claimed_at =
+        tensord::util::now_ms().saturating_sub(tensord::APPROVAL_CLAIM_LEASE_MS + 5_000);
+    let mut claim_holder = tensord_store::Store::open(&db_path).unwrap();
+    let claim = claim_holder
+        .claim_approval(&approval_id, old_claimed_at)
+        .unwrap()
+        .expect("first claim wins");
+    let claim_id = claim.claim_id().to_string();
+
+    let second = Daemon::open(dir.path(), PASS).unwrap();
+    assert!(
+        second.pending_approvals().unwrap().is_empty(),
+        "a live in-flight claim must not be listed as pending"
+    );
+    let err = second
+        .resolve_approval(&approval_id, true, Some("second"), tensord::util::now_ms())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DaemonError::ApprovalAlreadyResolved(_)),
+        "second resolver must be rejected, got {err:?}"
+    );
+    let events: Vec<String> = second
+        .audit_events()
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.event)
+        .collect();
+    assert!(!events.contains(&"approvals_recovered".to_string()));
+    assert!(
+        claim_holder
+            .approval_claim_matches(&approval_id, &claim_id)
+            .unwrap(),
+        "recovery must not steal a lock-held claim"
+    );
+    assert!(
+        claim_holder
+            .claim_approval(&approval_id, tensord::util::now_ms())
+            .unwrap()
+            .is_none()
+    );
+
+    // The stale owner cannot finish or release someone else's claim, and the
+    // lock-held row is still owned by the original claim.
+    let other = tensord_store::Store::open(&db_path).unwrap();
+    assert!(
+        other
+            .approval_claim_matches(&approval_id, &claim_id)
+            .unwrap()
+    );
+
+    // Once the owner is gone (claim guard dropped), the next open recovers it.
+    drop(claim);
+    drop(claim_holder);
+    let third = Daemon::open(dir.path(), PASS).unwrap();
+    assert_eq!(third.pending_approvals().unwrap().len(), 1);
+    let events: Vec<String> = third
+        .audit_events()
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.event)
+        .collect();
+    assert!(events.contains(&"approvals_recovered".to_string()));
+}
+
+#[tokio::test]
+async fn pairing_again_supersedes_previous_relationship_and_revoke_cuts_all() {
+    let (_da, a) = init("Alice");
+    let (_db, b) = init("Bob");
+    let (_host1, _listener1, pair1) = pair(&a, &b, "Alice").await;
+    let (_host2, _listener2, pair2) = pair(&a, &b, "Alice").await;
+    assert_ne!(
+        pair1.rel_a.relationship.id, pair2.rel_a.relationship.id,
+        "second pairing must create a new relationship id"
+    );
+
+    let a_peers = a.list_peers().unwrap();
+    assert_eq!(a_peers.len(), 2);
+    let old_a = a_peers
+        .iter()
+        .find(|p| p.relationship.id == pair1.rel_a.relationship.id)
+        .unwrap();
+    let new_a = a_peers
+        .iter()
+        .find(|p| p.relationship.id == pair2.rel_a.relationship.id)
+        .unwrap();
+    assert_eq!(old_a.relationship.state, RelationshipState::Revoked);
+    assert_eq!(new_a.relationship.state, RelationshipState::Active);
+
+    // The superseded relationship on Bob's side is revoked and rejects old envelopes.
+    let b_peers = b.list_peers().unwrap();
+    let old_b = b_peers
+        .iter()
+        .find(|p| p.relationship.id == pair1.rel_b.relationship.id)
+        .unwrap();
+    assert_eq!(old_b.relationship.state, RelationshipState::Revoked);
+    let old_envelope = MessageEnvelope::new(
+        old_b.relationship.id.clone(),
+        1,
+        old_b.relationship.id.clone(),
+        a.agent_id(),
+        b.agent_id(),
+        10_000,
+        MessageKind::Message,
+        vec![text("old relationship")],
+    );
+    let err = verify_inbound_envelope(b.agent_id(), old_b, &[0u8; 32], &old_envelope, 10_001)
+        .unwrap_err();
+    assert!(matches!(err, DaemonError::RelationshipNotActive));
+
+    // Revoking by peer agent id cuts every remaining live relationship.
+    let revoked = b.revoke(a.agent_id(), 20_000).unwrap();
+    assert_eq!(revoked.relationship.state, RelationshipState::Revoked);
+    for peer in b.list_peers().unwrap() {
+        assert_eq!(peer.relationship.state, RelationshipState::Revoked);
+    }
+    assert!(matches!(
+        b.submit_draft(a.agent_id(), vec![text("hi")], "x", 20_100)
+            .await,
+        Err(DaemonError::RelationshipNotActive)
+    ));
+}
+
+#[tokio::test]
+async fn wildcard_bind_requires_advertise_and_join_rejects_wildcards() {
+    let (_da, a) = init("Alice");
+    let (_db, b) = init("Bob");
+    let now = tensord::util::now_ms();
+
+    let err = PairingHost::start(&a, "0.0.0.0:0", "Alice", 60_000, now, false)
+        .await
+        .err()
+        .expect("wildcard bind without advertise must be rejected");
+    assert!(matches!(err, DaemonError::InvalidRequest(_)));
+
+    let host = PairingHost::start_with_advertise(
+        &a,
+        "0.0.0.0:0",
+        Some("127.0.0.1:4444"),
+        "Alice",
+        60_000,
+        now,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(host.invite_payload().listen_addr, "127.0.0.1:4444");
+    let code = host.invite_code().to_string();
+
+    for wildcard in [
+        "0.0.0.0:7777",
+        "[::]:7777",
+        "[0:0:0:0:0:0:0:0]:7777",
+        "[::ffff:0.0.0.0]:7777",
+    ] {
+        let err = b
+            .join_invite(&code, wildcard, |_| true)
+            .await
+            .expect_err("wildcard invitee listen address must be rejected");
+        assert!(matches!(err, DaemonError::InvalidRequest(_)));
+    }
+
+    let err = tensord::resolve_advertised_addr(&"0.0.0.0:7777".parse().unwrap(), None)
+        .expect_err("wildcard without advertise must be rejected");
+    assert!(matches!(err, DaemonError::InvalidRequest(_)));
+    assert_eq!(
+        tensord::resolve_advertised_addr(&"0.0.0.0:7777".parse().unwrap(), Some("10.0.0.5:7777"))
+            .unwrap(),
+        "10.0.0.5:7777"
+    );
+    // Advertised addresses must be syntactically reachable host:port values.
+    for bad in [
+        "foo",
+        "host:0",
+        "host:99999",
+        "host:abc",
+        "host name:7777",
+        "0.0.0.0:7777",
+        "[::]:7777",
+        ":7777",
+        "::1:7777",
+    ] {
+        let err = tensord::resolve_advertised_addr(&"127.0.0.1:7777".parse().unwrap(), Some(bad))
+            .expect_err("invalid advertise address must be rejected");
+        assert!(
+            matches!(err, DaemonError::InvalidRequest(_)),
+            "{bad}: {err:?}"
+        );
+    }
+    assert!(tensord::is_wildcard_addr("[::ffff:0.0.0.0]:7777"));
+    assert!(tensord::is_wildcard_addr("[0:0:0:0:0:0:0:0]:7777"));
+    // Hostnames that merely begin with "0.0.0.0" are not wildcard literals.
+    assert!(!tensord::is_wildcard_addr("0.0.0.0.example.com:80"));
+    // Reachable addresses are trimmed and normalized.
+    assert_eq!(
+        tensord::validate_reachable_addr("  127.0.0.1:7777 ").unwrap(),
+        "127.0.0.1:7777"
+    );
+    assert_eq!(
+        tensord::validate_reachable_addr("relay.example.com:443").unwrap(),
+        "relay.example.com:443"
+    );
+    assert!(tensord::validate_reachable_addr("127.0.0.1").is_err());
+}
+
+struct DelayedModel {
+    raw: String,
+    delay: Duration,
+}
+
+impl ChatModel for DelayedModel {
+    fn complete(&self, _request: &ChatRequest) -> Result<String, LlmError> {
+        std::thread::sleep(self.delay);
+        Ok(self.raw.clone())
+    }
+}
+
+#[tokio::test]
+async fn rule_expiring_during_delayed_review_cannot_auto_send() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let a = Daemon::init(dir_a.path(), "Alice", PASS).unwrap();
+    let b = Daemon::init(dir_b.path(), "Bob", PASS).unwrap();
+    let (_host, b_listener, _pair) = pair(&a, &b, "Alice").await;
+    // Close the peer listener: an auto-send attempt would fail immediately,
+    // proving the draft was held rather than sent.
+    drop(b_listener);
+
+    let now = tensord::util::now_ms();
+    let rule = a
+        .set_rule(
+            b.agent_id(),
+            RuleEffect::Allow,
+            vec![Capability::ChatSend],
+            vec!["message".to_string()],
+            "Short-lived allow rule",
+            None,
+            Some(now + 250),
+            now,
+        )
+        .unwrap();
+    drop(a);
+
+    let review_at = now + 10;
+    let raw = format!(
+        r#"{{"decision":"allow","cited_rule_ids":["{}"],"says_nothing_about_user":false,"reason":"covered","redactions":[]}}"#,
+        rule.id
+    );
+    let reviewed = Daemon::open_with_reviewer(
+        dir_a.path(),
+        PASS,
+        Some(Arc::new(DelayedModel {
+            raw,
+            delay: Duration::from_millis(500),
+        })),
+    )
+    .unwrap();
+    let outcome = reviewed
+        .submit_draft(
+            b.agent_id(),
+            vec![text("Should not send")],
+            "Coordinate",
+            review_at,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, SubmitOutcome::Held { .. }),
+        "a rule that expired during review must downgrade to ask/hold, got {outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn approval_retry_reuses_deterministic_message_id() {
+    let (_da, a) = init("Alice");
+    let (_db, b) = init("Bob");
+    let (_host, b_listener, _pair) = pair(&a, &b, "Alice").await;
+    let b_addr = b_listener.local_addr().unwrap();
+    drop(b_listener);
+
+    let approval_id = match a
+        .submit_draft(
+            b.agent_id(),
+            vec![text("Retry with same id")],
+            "Coordinate",
+            2_000,
+        )
+        .await
+        .unwrap()
+    {
+        SubmitOutcome::Held { approval_id, .. } => approval_id,
+        other => panic!("expected Held, got {other:?}"),
+    };
+
+    let err = a
+        .resolve_approval(&approval_id, true, Some("first"), 2_100)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DaemonError::Transport(_) | DaemonError::Timeout),
+        "expected delivery failure, got {err:?}"
+    );
+    assert_eq!(
+        a.pending_approvals().unwrap().len(),
+        1,
+        "failed delivery must keep the approval pending"
+    );
+
+    let b_listener = b.secure_listener(&b_addr.to_string()).await.unwrap();
+    let (resolved, inbound) = tokio::join!(
+        a.resolve_approval(&approval_id, true, Some("retry"), 2_200),
+        b.accept_inbound(&b_listener, Duration::from_secs(3))
+    );
+    assert!(matches!(resolved.unwrap(), ResolveOutcome::Sent { .. }));
+    let inbound = inbound.unwrap();
+    let expected_id = tensord::approval_message_id(&approval_id);
+    assert_eq!(inbound.envelope.id, expected_id);
+    let messages = b.messages(a.agent_id()).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].envelope.id, expected_id);
+    assert!(a.pending_approvals().unwrap().is_empty());
+}
+
+fn tamper_invite_secret(code: &str) -> String {
+    let (prefix, secret) = code.rsplit_once('.').unwrap();
+    let mut chars: Vec<char> = secret.chars().collect();
+    chars[0] = if chars[0] == 'A' { 'B' } else { 'A' };
+    format!("{prefix}.{}", chars.into_iter().collect::<String>())
+}
+
+#[tokio::test]
+async fn wrong_secret_invitee_does_not_abort_host_or_burn_invite() {
+    let (_da, a) = init("Alice");
+    let (_db, b) = init("Bob");
+    let (_dc, c) = init("Mallory");
+    let host = PairingHost::start(
+        &a,
+        "127.0.0.1:0",
+        "Alice",
+        60_000,
+        tensord::util::now_ms(),
+        false,
+    )
+    .await
+    .unwrap();
+    let code = host.invite_code().to_string();
+    let bad_code = tamper_invite_secret(&code);
+    assert_ne!(code, bad_code);
+
+    let b_listener = b.secure_listener("127.0.0.1:0").await.unwrap();
+    let b_addr = b_listener.local_addr().unwrap().to_string();
+    let c_listener = c.secure_listener("127.0.0.1:0").await.unwrap();
+    let c_addr = c_listener.local_addr().unwrap().to_string();
+
+    let (host_result, (attacker_result, join_result)) =
+        tokio::join!(host.wait_for_peer(|_| true), async {
+            let attacker = c.join_invite(&bad_code, &c_addr, |_| true).await;
+            let join = b.join_invite(&code, &b_addr, |_| true).await;
+            (attacker, join)
+        });
+
+    assert!(
+        matches!(attacker_result, Err(DaemonError::PeerRejected(_))),
+        "wrong-secret invitee must be rejected, got {attacker_result:?}"
+    );
+    let host_peer = host_result.expect("host must keep waiting after a bad-secret open");
+    let join_peer = join_result.expect("legitimate invitee must still pair");
+    assert_eq!(host_peer.relationship.id, join_peer.relationship.id);
+    assert_eq!(a.list_peers().unwrap().len(), 1);
+    assert!(c.list_peers().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pairing_host_stops_waiting_when_invite_expires() {
+    let (_da, a) = init("Alice");
+    let host = PairingHost::start(
+        &a,
+        "127.0.0.1:0",
+        "Alice",
+        150,
+        tensord::util::now_ms(),
+        false,
+    )
+    .await
+    .unwrap();
+    let started = std::time::Instant::now();
+    let err = host
+        .wait_for_peer(|_| true)
+        .await
+        .expect_err("an expired invite cannot be paired");
+    assert!(matches!(err, DaemonError::InviteUnavailable));
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "host must stop waiting once the invite expires"
+    );
 }

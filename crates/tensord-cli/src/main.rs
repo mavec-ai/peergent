@@ -6,7 +6,7 @@
 //! exposed over the MCP server used by host agents.
 
 use std::{
-    io::Write as StdIoWrite,
+    io::{IsTerminal, Write as StdIoWrite},
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
@@ -15,7 +15,8 @@ use std::{
 
 use clap::{Parser, Subcommand, ValueEnum};
 use tensord::{
-    Daemon, DaemonError, MessageDirection, PairingHost, ResolveOutcome, SubmitOutcome, util::now_ms,
+    Daemon, DaemonError, MessageDirection, PairingHost, ResolveOutcome, SubmitOutcome,
+    resolve_advertised_addr, util::now_ms,
 };
 use tensord_core::{Capability, Part, RuleEffect};
 use tensord_llm::{ChatModel, OpenAiCompatClient};
@@ -136,6 +137,9 @@ enum PairCommands {
         display_name: Option<String>,
         #[arg(long, default_value = "127.0.0.1:0")]
         listen: String,
+        /// Reachable host:port to embed in the invite when --listen is a wildcard
+        #[arg(long)]
+        advertise: Option<String>,
         #[arg(long, default_value_t = 168)]
         ttl_hours: u64,
     },
@@ -144,6 +148,9 @@ enum PairCommands {
         invite: String,
         #[arg(long, default_value = "127.0.0.1:0")]
         listen: String,
+        /// Reachable host:port advertised to the host when --listen is a wildcard
+        #[arg(long)]
+        advertise: Option<String>,
     },
 }
 
@@ -236,7 +243,40 @@ fn open_daemon(dir: &Path) -> CliResult<Daemon> {
     Ok(Daemon::open_with_reviewer(dir, &pass, reviewer)?)
 }
 
+fn sanitize_prompt(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+fn require_tty(action: &str) -> CliResult<()> {
+    if !std::io::stdin().is_terminal() {
+        return Err(Box::new(CliError(format!(
+            "{action} requires an interactive terminal (human confirmation); host agents must not run this command"
+        ))));
+    }
+    Ok(())
+}
+
+fn confirm_human(action: &str) -> CliResult<()> {
+    require_tty(action)?;
+    let action = sanitize_prompt(action);
+    eprint!("{action}. Type 'yes' to confirm: ");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    if line.trim().eq_ignore_ascii_case("yes") {
+        Ok(())
+    } else {
+        Err(Box::new(CliError(format!("{action} was not confirmed"))))
+    }
+}
+
 fn prompt_sas(sas: &tensord_crypto::Sas) -> bool {
+    if !std::io::stdin().is_terminal() {
+        eprintln!("SAS confirmation requires an interactive terminal");
+        return false;
+    }
     println!("SAS: {}", sas.display());
     print!("Do both sides show the same code? Type 'yes' to confirm: ");
     let _ = std::io::stdout().flush();
@@ -403,16 +443,35 @@ async fn run(cli: Cli) -> CliResult<()> {
             PairCommands::Host {
                 display_name,
                 listen,
+                advertise,
                 ttl_hours,
             } => {
+                if ttl_hours == 0 {
+                    return Err(Box::new(CliError(
+                        "--ttl-hours must be greater than 0".to_string(),
+                    )));
+                }
+                require_tty("pair host (SAS confirmation)")?;
                 let daemon = open_daemon(&dir)?;
                 let display = display_name.unwrap_or_else(|| daemon.display_name().to_string());
-                let ttl_ms = ttl_hours.saturating_mul(3_600_000).max(1);
-                let host =
-                    PairingHost::start(&daemon, &listen, &display, ttl_ms, now_ms(), false).await?;
+                let ttl_ms = ttl_hours.saturating_mul(3_600_000);
+                let host = PairingHost::start_with_advertise(
+                    &daemon,
+                    &listen,
+                    advertise.as_deref(),
+                    &display,
+                    ttl_ms,
+                    now_ms(),
+                    false,
+                )
+                .await?;
                 println!(
                     "Invite link (single use): tensord://pair#{}",
                     host.invite_code()
+                );
+                println!(
+                    "Advertised listening address: {}",
+                    host.invite_payload().listen_addr
                 );
                 println!("Waiting for the invitee to connect...");
                 let peer = host.wait_for_peer(prompt_sas).await?;
@@ -424,10 +483,16 @@ async fn run(cli: Cli) -> CliResult<()> {
                 );
                 serve_inbound_loop(&daemon, host.listener()).await;
             }
-            PairCommands::Join { invite, listen } => {
+            PairCommands::Join {
+                invite,
+                listen,
+                advertise,
+            } => {
+                require_tty("pair join (SAS confirmation)")?;
                 let daemon = open_daemon(&dir)?;
                 let listener = daemon.secure_listener(&listen).await?;
-                let my_addr = listener.local_addr()?.to_string();
+                let bound = listener.local_addr()?;
+                let my_addr = resolve_advertised_addr(&bound, advertise.as_deref())?;
                 println!("Our listening address (shared with the host): {my_addr}");
                 let peer = daemon.join_invite(&invite, &my_addr, prompt_sas).await?;
                 println!(
@@ -440,6 +505,7 @@ async fn run(cli: Cli) -> CliResult<()> {
             }
         },
         Commands::Serve { listen } => {
+            confirm_human("Serve raw inbound messages to this terminal")?;
             let daemon = open_daemon(&dir)?;
             let listener = daemon.secure_listener(&listen).await?;
             serve_inbound_loop(&daemon, &listener).await;
@@ -466,6 +532,11 @@ async fn run(cli: Cli) -> CliResult<()> {
                 text,
                 expires_in_hours,
             } => {
+                if expires_in_hours == Some(0) {
+                    return Err(Box::new(CliError(
+                        "--expires-in-hours must be greater than 0".to_string(),
+                    )));
+                }
                 let effect = match effect.to_ascii_lowercase().as_str() {
                     "allow" => RuleEffect::Allow,
                     "deny" => RuleEffect::Deny,
@@ -493,6 +564,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                     ),
                     None => None,
                 };
+                confirm_human("Create sharing rule")?;
                 let daemon = open_daemon(&dir)?;
                 let rule = daemon.set_rule(
                     &peer,
@@ -507,6 +579,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                 println!("{}", serde_json::to_string_pretty(&rule)?);
             }
             RulesCommands::Delete { rule_id } => {
+                confirm_human(&format!("Delete rule {rule_id}"))?;
                 let daemon = open_daemon(&dir)?;
                 let deleted = daemon.delete_rule(&rule_id)?;
                 println!(
@@ -546,6 +619,7 @@ async fn run(cli: Cli) -> CliResult<()> {
             println!("{}", serde_json::to_string_pretty(&value)?);
         }
         Commands::Inbox { peer } => {
+            confirm_human(&format!("Show raw conversation messages with peer {peer}"))?;
             let daemon = open_daemon(&dir)?;
             let messages = daemon.messages(&peer)?;
             let values: Vec<_> = messages
@@ -575,6 +649,7 @@ async fn run(cli: Cli) -> CliResult<()> {
             approval_id,
             reason,
         } => {
+            confirm_human(&format!("Approve and deliver held draft {approval_id}"))?;
             let daemon = open_daemon(&dir)?;
             let outcome = daemon
                 .resolve_approval(&approval_id, true, reason.as_deref(), now_ms())
@@ -591,6 +666,7 @@ async fn run(cli: Cli) -> CliResult<()> {
             approval_id,
             reason,
         } => {
+            confirm_human(&format!("Deny held draft {approval_id}"))?;
             let daemon = open_daemon(&dir)?;
             daemon
                 .resolve_approval(&approval_id, false, reason.as_deref(), now_ms())
@@ -601,6 +677,7 @@ async fn run(cli: Cli) -> CliResult<()> {
             );
         }
         Commands::Revoke { peer } => {
+            confirm_human(&format!("Revoke relationships with peer {peer}"))?;
             let daemon = open_daemon(&dir)?;
             let peer = daemon.revoke(&peer, now_ms())?;
             println!("{}", serde_json::to_string_pretty(&peer_json(&peer))?);
