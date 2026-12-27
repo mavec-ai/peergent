@@ -1,10 +1,10 @@
 //! Daemon-side ACP runtime wiring: explicit `ask_acp` drafts through precheck and
 //! the Mediated reviewer/hold pipeline (or direct delivery for Direct-mode
-//! relationships), with audit events for permission denials, drafts, no-replies and
-//! failures.
+//! relationships, except flagged-inbound turns which always hold for human approval),
+//! with audit events for permission denials, drafts, no-replies and failures.
 
 use peergent_acp::{AcpDraftRequest, AcpDraftText, AcpRunReport, AcpRuntime};
-use peergent_core::{Part, RelationshipState, Rule};
+use peergent_core::{InboundAssessment, Part, RelationshipState, Rule};
 use serde_json::json;
 
 use crate::{
@@ -18,7 +18,8 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpAsk {
     /// Pipeline outcome (or `NoReply`): Mediated relationships review/hold; Direct
-    /// relationships send directly after precheck with origin `acp_ask` audited.
+    /// relationships send directly after precheck with origin `acp_ask` audited,
+    /// except flagged-inbound turns which hold as `flagged_inbound`.
     pub outcome: BrokerDraftOutcome,
     /// Agent label (`opencode`, `claude`, `codex`, `gemini`, or `custom`).
     pub agent: String,
@@ -42,7 +43,9 @@ impl Daemon {
     /// permission requests denied; its text-only reply is submitted to precheck and
     /// then either the Mediated reviewer → hold/approve → deliver pipeline or direct
     /// delivery for a Direct-mode relationship, with origin `acp_ask` and pinned to the
-    /// relationship id resolved before the run.
+    /// relationship id resolved before the run. Deterministic inbound flags are passed
+    /// to the harness, and a flagged latest inbound turn is always held as
+    /// `flagged_inbound` (even in Direct mode or after a reviewer allow).
     pub async fn ask_acp(&self, peer_agent_id: &str, task: &str) -> Result<AcpAsk, DaemonError> {
         let Some(runtime) = self.inner.acp.clone() else {
             return Err(DaemonError::Acp(
@@ -67,7 +70,8 @@ impl Daemon {
             )));
         }
         let rel_id = peer.relationship.id;
-        let peer_message = self.latest_inbound_text(&rel_id)?;
+        let context = self.latest_inbound_context(&rel_id)?;
+        let peer_message = context.peer_message;
         let rules = self.rules_context(&rel_id)?;
         let agent = runtime.agent_label().to_string();
         self.acp_draft(
@@ -78,6 +82,7 @@ impl Daemon {
             &peer_message,
             &rules,
             &agent,
+            context.assessment,
         )
         .await
     }
@@ -97,12 +102,15 @@ impl Daemon {
         peer_message: &str,
         rules: &str,
         agent: &str,
+        assessment: InboundAssessment,
     ) -> Result<AcpAsk, DaemonError> {
+        let flag_codes = assessment.codes();
         let report = runtime
             .run(&AcpDraftRequest {
                 task,
                 peer_message,
                 context: Some(rules),
+                inbound_flags: &flag_codes,
             })
             .await;
 
@@ -184,6 +192,7 @@ impl Daemon {
                         vec![Part::Text { text }],
                         task,
                         peer_message,
+                        assessment.flags(),
                         DraftOrigin::AcpAsk,
                         Some(rel_id),
                         now_after,
@@ -213,6 +222,7 @@ impl Daemon {
                     "outcome": outcome.status(),
                     "tool_calls": tool_calls,
                     "permission_denied_count": permission_denied_count,
+                    "inbound_flags": assessment.codes(),
                 });
                 if let BrokerDraftOutcome::Held { approval_id, .. } = &outcome {
                     detail["approval_id"] = json!(approval_id);

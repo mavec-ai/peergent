@@ -10,6 +10,8 @@ pub const MAX_TOTAL_TEXT_CHARS: usize = 32_000;
 pub const MAX_FILE_PARTS: usize = 10;
 /// Maximum filename length.
 pub const MAX_FILE_NAME_CHARS: usize = 255;
+/// Maximum file MIME metadata length.
+pub const MAX_FILE_MIME_CHARS: usize = 255;
 
 /// One content part of a message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +179,11 @@ impl MessageEnvelope {
                         return Err(CoreError::InvalidEnvelope(
                             "file mime must not be empty".to_string(),
                         ));
+                    }
+                    if mime.chars().count() > MAX_FILE_MIME_CHARS
+                        || !mime.chars().all(|ch| ch == ' ' || ch.is_ascii_graphic())
+                    {
+                        return Err(CoreError::InvalidEnvelope("invalid file mime".to_string()));
                     }
                     if *size > 10 * 1024 * 1024 {
                         return Err(CoreError::InvalidEnvelope(

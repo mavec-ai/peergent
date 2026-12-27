@@ -1,12 +1,15 @@
 # Peergent M2 Task 4 — Direct mode (design)
 
 Status: **implemented** (see §7 As-built notes and the reviewed implementation in
-`docs/superpowers/plans/2026-12-27-peergent-m2-direct.md`). This is the binding design
-for M2 Task 4 and builds on `2026-12-27-peergent-design.md`,
+`docs/superpowers/plans/2026-12-27-peergent-m2-direct.md`), **amended by M2 Task 5**
+(flagged-inbound model-origin drafts hold as `flagged_inbound` instead of direct send;
+see `2026-12-27-peergent-m2-inbound-defense-design.md`). This is the binding design for
+M2 Task 4 and builds on `2026-12-27-peergent-design.md`,
 `2026-12-27-peergent-m2-iroh-design.md`, `2026-12-27-peergent-m2-broker-design.md` and
 `2026-12-27-peergent-m2-acp-design.md`. Scope is limited to the fourth gated task of
 `docs/ROADMAP.md` M2: an explicit, per-relationship, human-opt-in **Direct mode** for
-teammates. Inbound prompt-injection defenses and Postbox remain Tasks 5 and 6.
+teammates. Postbox remains Task 6; deterministic inbound prompt-injection defenses were
+added by Task 5.
 
 ## 1. Intent
 
@@ -50,7 +53,11 @@ weaken the transport/crypto/integrity floor or the daemon's authority boundary:
   broker `ask`, ACP `ask_acp`, future UI) gets the same policy:
   - Direct: precheck → (chat.send capability guard) → sign envelope → deliver → store
     outbound message → audit `draft_sent` with `trigger: "direct"`, `mode: "direct"`,
-    `origin` and `duplicate_ack`. No reviewer call, no rule lookup, no pending approval.
+    `origin` and `duplicate_ack`. No reviewer call, no rule lookup, no pending approval
+    for benign turns. Exception (M2 Task 5): model-origin drafts (`BrokerAsk`/`AcpAsk`)
+    whose latest inbound turn is deterministically flagged (including flags from an
+    optional additive `InboundDetector`) hold as `flagged_inbound` for human approval;
+    human/MCP drafts carry no peer context and are unaffected.
   - Direct with `origin == "broker_auto"`: never auto-sends; audited as `draft_blocked`
     (`reasons`, `mode: "direct"`, `origin: "broker_auto"`) and returns `Denied`.
   - Mediated: unchanged behavior (precheck → reviewer/strict hold → allow/hold/deny;
@@ -61,9 +68,10 @@ weaken the transport/crypto/integrity floor or the daemon's authority boundary:
   `auto_draft_inbound` / in the submit guard for the race where mode flips while a broker
   run is in flight).
 - Manual broker/ACP `ask` remains available in Direct mode as a human-initiated draft: it
-  goes through precheck and sends directly (no reviewer/hold), audited with the normal
-  broker/ACP events plus `draft_sent` `trigger: "direct"`, `origin: "broker_ask"` /
-  `"acp_ask"`.
+  goes through precheck and sends directly (no reviewer/hold) for benign turns, audited
+  with the normal broker/ACP events plus `draft_sent` `trigger: "direct"`,
+  `origin: "broker_ask"` / `"acp_ask"`. Flagged inbound turns hold as `flagged_inbound`
+  (Task 5).
 - Re-pairing creates a fresh relationship in `mediated` mode (Direct is never inherited
   across re-pairing); revoking ends delivery immediately (active check fails closed).
 - Switching modes leaves existing pending approvals untouched (they stay in the inbox,
@@ -78,7 +86,9 @@ weaken the transport/crypto/integrity floor or the daemon's authority boundary:
 - No new MCP tools and no mode mutation through MCP; `peergent_send_draft` schema is
   unchanged (direct behavior follows the relationship's mode; its description mentions
   this).
-- No reviewer/classifier replacement, no inbound prompt-injection heuristics yet (Task 5).
+- No reviewer/classifier replacement. Task 4 originally shipped no inbound
+  prompt-injection heuristics; M2 Task 5 later added deterministic inbound screening,
+  force-hold, tool denial, and prompt/CLI labels (see the inbound defense spec).
 - No automatic background sends in Direct (neither broker auto-draft nor any new queue).
 - No change to mediated behavior, rule validation, approvals, transport, or pairing
   cryptography.
@@ -191,6 +201,10 @@ pre-v4 stores migrate to `mediated`.
        origin, duplicate_ack}`; returns `Sent { message_id }`.
      - No reviewer call, no rules snapshot, no approval, no draft hash, no outbound rate
        cap (the auto-draft 5/10-min budget is suppression only).
+     - Exception added by M2 Task 5: manual model-origin drafts (`BrokerAsk`/`AcpAsk`)
+       whose latest inbound turn is deterministically flagged are held with trigger
+       `flagged_inbound` (human approval) instead of direct send; human/MCP drafts carry
+       no inbound flags and are unchanged.
   4. Else (Mediated): existing code unchanged (reviewer/strict hold, verdict validation,
      reviewer-allow delivery, downgrade/ask holds, reviewer-error holds, revocation
      re-checks).
@@ -273,12 +287,17 @@ Direct mode is a user-visible lower tier (documented in `docs/THREAT_MODEL.md`,
   its own outbound policy.
 - Auto-draft is disabled in Direct, so untrusted inbound messages cannot trigger
   automatic outbound sends. Manual broker/ACP `ask` is human-initiated and sends directly
-  in Direct (audited with origin); this is the main accepted residual.
+  in Direct for benign turns (audited with origin); flagged inbound turns hold as
+  `flagged_inbound` (Task 5), but other untrusted content/links remain the main accepted
+  residual.
 - Pending approvals from before the switch remain inert until a human resolves them;
   approval resolution still requires human TTY and exact draft hash.
 - Re-pairing resets to mediated; revocation fails closed immediately.
-- No read/send separation or per-conversation container yet (M2 Task 5 / M4); Direct's
-  blast radius is limited by the existing broker/ACP capability and precheck boundaries.
+- No read/send separation or per-conversation container yet (M4); deterministic inbound
+  flag screening / force-hold / tool denial landed in M2 Task 5, while taint-aware
+  policy/Rule of Two, kernel sandbox + egress mediation, and the optional local
+  multilingual classifier remain M4. Direct's blast radius is limited by the existing
+  broker/ACP capability and precheck boundaries.
 
 ### 4.8 Audit events and invariants
 
@@ -339,11 +358,14 @@ Direct mode is a user-visible lower tier (documented in `docs/THREAT_MODEL.md`,
 
 - Direct mode is intentionally lower security: no reviewer/hold, so outbound content can
   leak whatever the human's agent can access if driven by prompt injection; users must
-  only enable it for trusted teammates.
+  only enable it for trusted teammates. Deterministic flagged inbound turns still force
+  human approval for manual model-origin drafts (M2 Task 5).
 - Mode is local to this daemon; a remote peer's mode does not restrict what this side
   sends to it (and vice versa).
-- No per-conversation read/send separation or inbound injection classifier yet (M2 Task 5
-  / M4); auto-draft suppression is the main guard against untrusted inbound → direct send.
+- No per-conversation read/send separation or inbound injection classifier yet (M4);
+  M2 Task 5 deterministic screening forces flagged model-origin turns to human review,
+  and auto-draft suppression remains the main guard against untrusted inbound → direct
+  send. Multi-turn taint, Rule of Two, and classifier evaluation are M4.
 - Pending approvals are not cleared on switch to Direct; they remain inert until a human
   resolves/denies them. Multiple pending approvals for a peer across a Direct period can
   exist from earlier mediated use.

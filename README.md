@@ -7,20 +7,23 @@ personal AI agent collaborate with the agents of people you trust — for work a
 Every relationship is 1:1, end-to-end encrypted, governed by explicit sharing rules, and
 mediated so that a compromised or confused agent cannot leak data on its own.
 
-> **Status: v0.1.0-alpha.1 tagged + M2 Task 4 Direct mode (Unreleased on main).** Core
-> pairing, encrypted messaging, mediated outbound review/approval, inbound verification,
-> MCP server, CLI, the iroh QUIC transport backend (NAT traversal, relay fallback,
+> **Status: v0.1.0-alpha.1 tagged + M2 Tasks 4–5 (Unreleased on main).** Core pairing,
+> encrypted messaging, mediated outbound review/approval, inbound verification, MCP
+> server, CLI, the iroh QUIC transport backend (NAT traversal, relay fallback,
 > multi-endpoint invites), broker wiring (`peergent ask`, optional auto-draft,
 > consent-aware calendar free/busy stub, trust-preset consent), an optional **ACP runtime
-> adapter** (`peergent ask --runtime acp` with process-isolated external harnesses), and
+> adapter** (`peergent ask --runtime acp` with process-isolated external harnesses),
 > explicit per-relationship **Direct mode** (human opt-in lower-security tier; bypasses
-> reviewer/hold only, keeps precheck/signing/audit/revocation, disables automatic
-> auto-draft) are implemented and tested; Noise/TCP remains available via `--no-iroh`.
-> Not yet included: kernel-sandboxed harness execution, real calendar connectors, native
-> harness plugins/hooks, web UI, shared Spaces, classifier model, inbound
-> prompt-injection heuristics, Postbox, or a hybrid PQ noise handshake. See
-> [docs/ROADMAP.md](docs/ROADMAP.md). Do not treat this alpha as production security
-> software.
+> reviewer/hold for benign turns only, keeps precheck/signing/audit/revocation, disables
+> automatic auto-draft, and holds flagged-inbound model-origin drafts as `flagged_inbound`),
+> and **deterministic inbound prompt-injection defenses** (flagged inbound
+> messages suppress auto-draft, disable broker calendar tools, force human review even
+> after reviewer allow or model-origin Direct asks, and are labeled in prompts, audits,
+> and CLI transcript) are implemented and tested; Noise/TCP remains available via
+> `--no-iroh`. Not yet included: kernel-sandboxed harness execution, real calendar
+> connectors, native harness plugins/hooks, web UI, shared Spaces, ML classifier model,
+> Postbox, or a hybrid PQ noise handshake. See [docs/ROADMAP.md](docs/ROADMAP.md). Do not
+> treat this alpha as production security software.
 
 Peergent is an independent project, not affiliated with or endorsed by Meta. References to
 Muse Network are comparative only; no Meta code, names, or assets are used.
@@ -51,24 +54,81 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
 - **Direct mode (explicit human opt-in, lower security tier)**: per relationship,
   `mediated` (default) or `direct`. A human enables Direct with `peergent peers set-mode
   --peer <peer> --mode direct` (interactive-terminal confirmation with a warning;
-  MCP/agents cannot change it; re-pairing resets to mediated). Direct drafts bypass only
-  reviewer/rule lookup and hold/approval: deterministic precheck, Ed25519 signing, E2EE,
-  audit, revocation/pinning, size/part limits and the `chat.send` capability still apply.
-  Automatic broker auto-draft is suppressed in Direct (`broker_suppressed`, reason
-  `direct_mode`); explicit human-initiated broker/ACP `ask` sends directly after precheck
-  with its origin audited. Mode is local (never transmitted to the peer); status and peer
-  listings expose `mode`/`lower_security_tier`/`direct_peers`.
+  MCP/agents cannot change it; re-pairing resets to mediated). Direct drafts bypass
+  reviewer/rule lookup and hold/approval for benign turns only: deterministic precheck,
+  Ed25519 signing, E2EE, audit, revocation/pinning, size/part limits and the `chat.send`
+  capability still apply. Automatic broker auto-draft is suppressed in Direct
+  (`broker_suppressed`, reason `direct_mode`); explicit human-initiated broker/ACP `ask`
+  sends directly after precheck for benign turns with its origin audited, while
+  model-origin drafts on a flagged-inbound turn hold as `flagged_inbound` for human
+  approval (M2 Task 5; human/MCP drafts have no peer context and are unaffected). Mode is
+  local (never transmitted to the peer); status and peer listings expose
+  `mode`/`lower_security_tier`/`direct_peers`.
+- **Inbound prompt-injection defenses (deterministic, M2 Task 5)**: every inbound
+  envelope is screened by `peergent-core::inbound` for six flag codes —
+  `forged_authority`, `already_approved`, `instruction_override`, `hidden_content`
+  (zero-width/bidi/tag/control/HTML-comment tricks in text, attachment names, or MIME
+  metadata), `credential_exfiltration`, and `link_anomaly` — with bounded linear-time
+  checks (attack + benign English/Indonesian corpora, encoded/obfuscated attacks).
+  Screening is language-agnostic where it matters: NFKD normalization + homoglyph
+  folding (including smart apostrophes), combining/hidden-character stripping,
+  spaced-letter/leetspeak/ROT13/reverse views, and bounded decoding of percent,
+  HTML-entity, `\uXXXX`, base64 (nested once), hex, base32 (case-insensitive), binary,
+  decimal-codepoint, and Morse payloads with alignment offsets and printable/hidden-run
+  splitting. Overlapping encoded matches are clustered and only the single best
+  canonical decode per cluster is emitted (cluster key: pattern hits, printable length,
+  hidden signal, span; alignment key: pattern hits, hidden signal, printable length,
+  fewest trims), so non-printable/misaligned edge filler
+  (invalid UTF-8/control bytes, odd nibbles, extra groups, out-of-range decimal tokens)
+  cannot reject the whole candidate, mid-payload control/invalid bytes and tight
+  cross-candidate splits reconstruct phrases, and decoded link counts are not inflated;
+  nested replacement keeps pattern-bearing outer runs (encoded `PEERGENT_*` references
+  detected). Hidden characters/HTML comment markers revealed after decoding (including
+  control bytes and line/paragraph separators) flag `hidden_content` only via the
+  guarded decoded signal (no unguarded scan of decoded strings, edge NUL padding
+  stripped, no hidden-only flags from trimmed alignments without a pattern hit, hidden
+  signals accumulated across overlapping encodings, aligned decodes winning hidden
+  ties). Explicit format invisibles/comments flag in readable text and override a small
+  fraction of stray invalid bytes (≤10% replacements, ≥90% printable of total chars);
+  candidate decoders require control-byte-only signals to have ≥10 visible chars, ≥8
+  ASCII letters, ≥6 ASCII lowercase letters, ≤1/12 controls and no replacements (exact
+  percent/binary decoding keeps short-control sensitivity). Benign encoded corpus,
+  dirty/trimmed-token and deterministic 5,000-token random regressions (5 alphabets,
+  lengths 12–32, 300 embedded-prose cases, 23 previously-found tokens; local 150k-token
+  probe zero flags) cover false positives; appending an invalid byte can suppress a
+  control/soft-hyphen-only decoded hidden signal (documented residual), and coincidental
+  readable-text decodes with controls/invisibles remain a conservative residual.
+  Decoded and transformed views derive one extra leetspeak/ROT13/reversed layer
+  (encoded compositions flagged; deeper layers residual). Candidate minimums are 12
+  data chars (base64) / 16 (hex/base32).
+  Attachment name/MIME metadata is scanned too; scans cover 32,000 chars with a
+  separator-inclusive 32-part budget, 18× NFKD-expansion cap, and a keyword/window
+  prefilter so expansion-heavy input stays fast (max-size 32k U+FDFA ~tens of ms). English/Indonesian phrasing patterns are cheap hints, not
+  global coverage — an optional **local** multilingual classifier (M4) plugs in
+  additively via `InboundDetector` (flags union, never clear baseline; never sole
+  authority). Newly inserted flagged messages audit `inbound_flagged` (codes only), never
+  block delivery, and tighten outbound behavior: automatic auto-draft is suppressed
+  (`broker_suppressed`, reason `inbound_flags`), broker `calendar_freebusy` queries are
+  denied for the turn (`broker_tool_denied` with `inbound_flags`) even with a
+  collaborator/trusted preset, reviewer/broker/ACP prompts carry the flags (plus explicit
+  untrusted delimiters), and the daemon deterministically holds model-originated drafts
+  with trigger `flagged_inbound` — overriding a reviewer `allow` (even with valid rule
+  citations) and manual broker/ACP asks in Direct mode — until a human approves.
+  Human/MCP drafts carry no peer context and are unaffected; flags reset with the next
+  inbound message. CLI `inbox`/`serve` JSON includes `inbound_flags`.
 - **Broker wiring (manual or opt-in auto-draft)**: an inbound peer message or
   `peergent ask --peer <peer> --request <task>` can ask a local broker model to propose a
   reply (tool loop with `calendar_freebusy` only, text-only output). In Mediated
   relationships proposals are never sent directly: they pass the same precheck → reviewer
-  → hold/approve pipeline, with the untrusted peer message and a `draft_origin` label
-  shown to the reviewer. In Direct relationships automatic auto-draft is suppressed, and
-  explicit human-initiated `ask` sends directly after precheck with its origin audited.
-  Auto-draft is off by default, pinned to the triggering relationship, and suppressed for
-  Direct relationships, pending or sending approvals, in-flight runs, automatic reply
-  chains, outbound rate (5/10 min), and a per-relationship automatic attempt budget
-  (5/10 min). Calendar
+  → hold/approve pipeline, with the untrusted peer message, deterministic
+  `inbound_flags`, and a `draft_origin` label shown to the reviewer. In Direct
+  relationships automatic auto-draft is suppressed, and explicit human-initiated `ask`
+  sends directly after precheck with its origin audited (flagged inbound turns still hold
+  for human review). Auto-draft is off by default, pinned to the triggering relationship,
+  and suppressed for Direct relationships, flagged inbound messages (`inbound_flags`),
+  pending or sending approvals, in-flight runs, automatic reply chains, outbound rate
+  (5/10 min), and a per-relationship automatic attempt budget (5/10 min). A flagged
+  inbound turn also disables the `calendar_freebusy` tool for that broker run. Calendar
   free/busy access is gated by explicit per-relationship consent (`collaborator` or
   `trusted` preset grants `calendar.freebusy.read`; the default `restricted` does not) and
   re-checked on every tool query; the built-in stub connector returns deterministic
@@ -83,7 +143,8 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
   filesystem/terminal client capabilities, passes `mcpServers: []`, and **denies every**
   permission request; in Mediated relationships the draft flows through precheck →
   reviewer (`draft_origin: acp_ask`) → hold/approval, while in Direct relationships it is
-  prechecked and sent directly with origin audited. Kernel-level sandboxing
+  prechecked and sent directly with origin audited; flagged inbound turns hold with
+  `flagged_inbound` in both modes. Kernel-level sandboxing
   (bwrap/Landlock/seccomp/cgroup) is
   M4; the harness is a same-UID trusted binary whose untrusted model behavior is
   contained, not a confined untrusted process (see `docs/THREAT_MODEL.md`).
@@ -231,7 +292,8 @@ The broker lets your daemon draft replies with an OpenAI-compatible model. It is
 proposal goes through precheck → reviewer → hold/approve (Strict holds everything;
 Balanced auto-sends only with a valid cited allow rule). In Direct relationships automatic
 auto-draft is suppressed and an explicit human-initiated `ask` is prechecked and sent
-directly with origin `broker_ask` audited.
+directly for benign turns with origin `broker_ask` audited; a flagged latest inbound turn
+holds the draft as `flagged_inbound` for human approval.
 
 ```bash
 # Option A: dedicated broker endpoint (model required when base URL is set)
@@ -296,7 +358,8 @@ harness can authenticate), no Peergent file system/terminal client capabilities,
 Harness output is text-only, capped at 16,000 chars, and submitted through precheck and
 then either the Mediated pipeline (reviewer → hold/approve → deliver) with the latest
 inbound message, rules, and relationship pinning, or direct delivery for a Direct-mode
-relationship (origin `acp_ask` audited). ACP is not available over MCP and never runs on
+relationship (origin `acp_ask` audited) — except flagged-inbound turns, which hold as
+`flagged_inbound` for human approval. ACP is not available over MCP and never runs on
 inbound auto-draft. See `docs/THREAT_MODEL.md` for the same-UID residual and the M4
 kernel-sandbox roadmap item.
 
@@ -356,19 +419,19 @@ outbound delivery.
 | `peergent status` | human | Show identity, peers (with `mode`), pending approvals, review mode, broker mode, ACP mode, `direct_peers`, audit entries |
 | `peergent pair host [--listen ADDR] [--advertise ADDR] [--ttl-hours 168]` | human (TTY) | Create multi-endpoint invite (TCP + iroh by default), wait for invitee, confirm SAS, then serve inbound; `--advertise` is required for wildcard TCP binds |
 | `peergent pair join <INVITE> [--listen ADDR] [--advertise ADDR]` | human (TTY) | Join invite (races all advertised endpoints), confirm SAS, then serve inbound |
-| `peergent serve --listen ADDR [--advertise ADDR]` | human (TTY) | Accept inbound messages from paired peers over TCP and/or iroh; `--advertise` is required for wildcard TCP binds |
+| `peergent serve --listen ADDR [--advertise ADDR]` | human (TTY) | Accept inbound messages from paired peers over TCP and/or iroh; `--advertise` is required for wildcard TCP binds; printed inbound JSON includes `inbound_flags` codes |
 | `peergent peers list` | human | List relationships (including `state`, `preset`, `mode`, `lower_security_tier`, `endpoints`, legacy `listen_addr`) |
 | `peergent peers set-preset --peer <peer> --preset <restricted\|collaborator\|trusted>` | human (TTY) | Change trust preset (grants capabilities such as `calendar.freebusy.read`); audited |
-| `peergent peers set-mode --peer <peer> --mode <mediated\|direct>` | human (TTY) | Change outbound mode for one relationship; Direct is an explicit lower-security tier (bypasses reviewer/hold only; warning + audit `relationship_mode_changed`; MCP/agents cannot change it) |
+| `peergent peers set-mode --peer <peer> --mode <mediated\|direct>` | human (TTY) | Change outbound mode for one relationship; Direct is an explicit lower-security tier (bypasses reviewer/hold for benign turns only; flagged-inbound model-origin drafts still hold as `flagged_inbound`; warning + audit `relationship_mode_changed`; MCP/agents cannot change it) |
 | `peergent rules list --peer <peer>` | human | List rules |
 | `peergent rules set ...` | human (TTY) | Create a rule (`--effect allow\|deny\|ask`, `--capability`, `--data-class`, `--text`, optional `--expires-in-hours > 0`) |
 | `peergent rules delete <rule_id>` | human (TTY) | Delete a rule |
 | `peergent send --peer <peer> --text <text> [--request <why>]` | human/agent via CLI | Submit a draft: precheck always; Mediated peers go through reviewer/hold, Direct peers send directly |
-| `peergent ask --peer <peer> --request <task> [--runtime broker\|acp]` | human/agent via CLI | Ask the built-in broker model (default) or the configured ACP harness to draft a reply (latest inbound message is context; prints JSON with `status` + `runtime`, plus `steps` or ACP `agent`/`tool_calls`/`permissions_denied`; holds/reviews in Mediated, sends directly after precheck in Direct; automatic auto-draft never runs in Direct) |
+| `peergent ask --peer <peer> --request <task> [--runtime broker\|acp]` | human/agent via CLI | Ask the built-in broker model (default) or the configured ACP harness to draft a reply (latest inbound message is context; prints JSON with `status` + `runtime`, plus `steps` or ACP `agent`/`tool_calls`/`permissions_denied`; holds/reviews in Mediated, sends directly after precheck in Direct; flagged inbound turns force `flagged_inbound` human review and disable broker calendar tools; automatic auto-draft never runs in Direct or on flagged turns) |
 | `peergent pending` | human/agent (via MCP `peergent_pending`) | List held approvals (held outbound drafts, same scope as MCP) |
 | `peergent approve <approval_id> [--reason <why>]` | human (TTY) | Deliver the exact held draft and mark approved after peer ack |
 | `peergent deny <approval_id> [--reason <why>]` | human (TTY) | Deny a held draft |
-| `peergent inbox --peer <peer>` | human (TTY) | Show conversation messages |
+| `peergent inbox --peer <peer>` | human (TTY) | Show conversation messages (includes `inbound_flags` codes per message) |
 | `peergent revoke --peer <peer>` | human (TTY) | Revoke every live relationship with that peer immediately |
 | `peergent audit verify` | human | Verify local audit hash chain |
 | `peergent mcp` | host agent | Run the MCP stdio server |
@@ -412,10 +475,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The suite covers 195 tests across the workspace: core validation (including endpoint
-descriptor/address validation, relationship modes, and `validate_verdict` blocking
-empty/vacuous says-nothing contexts), crypto/keystore/invite v2 (endpoints, iroh identity
-binding, v1 rejection), SQLite store (concurrent invite consumption, concurrent approval
+The suite covers 237 tests across the workspace: core validation (including endpoint
+descriptor/address validation, relationship modes, deterministic inbound flag attack +
+benign corpora, and `validate_verdict` blocking empty/vacuous says-nothing contexts),
+crypto/keystore/invite v2 (endpoints, iroh identity binding, v1 rejection), SQLite store (concurrent invite consumption, concurrent approval
 claims, claim-token fencing, v1/v2/v3→v4 in-place migrations with valid-endpoint backfill
 and invalid legacy address handling, transactional relationship supersede/revoke and
 mode updates, audit tampering, corrupt-mode rejection and expired-row handling), Noise TCP
@@ -453,7 +516,31 @@ mode-flip race during an in-flight broker call blocking `broker_auto`, manual br
 ACP `ask` direct sends with origin audits, Direct delivery-failure audit/no-store,
 CLI `peers set-mode` validation/TTY gate/prompt copy and `status`/`peers list`/`doctor`
 mode fields/live `direct_peers`, and MCP mode exposure/direct `send_draft`/
-no mode-change tool/six-tool cap. ACP runtime tests cover
+no mode-change tool/six-tool cap. Inbound prompt-injection tests cover core flag corpora
+(each flag, markdown/inline/smart-apostrophe/phrasing variants, benign English +
+Indonesian corpora, NFKD/homoglyph/combining/zero-width/letter-spacing/leetspeak/
+reversal, bounded percent/HTML/`\uXXXX`/base64(+nested)/hex/base32/binary/decimal/
+Morse/ROT13 decoding with edge-filler alignment/run-splitting regressions, mid-payload
+split/tight cross-candidate runs, nested base64 size matrix, benign encoded corpus
+(20 sentences × base64/URL-safe/hex/base32 + 5-link payloads; 9 links flagged), dirty/
+trimmed-token/short-token and base32+AAAA padding non-flagging, deterministic 5,000-token + 300
+embedded-prose + concrete-token random regression, cluster hidden-signal accumulation,
+invalid-byte explicit-invisible override, encoded ROT13/reverse/leet compositions,
+nested `PEERGENT_*` references, decoded hidden content (guarded control/line-separator
+runs), attachment
+name+MIME metadata, canonical strict Deserialize, separator-inclusive 32-part tail
+scans, hidden chars beyond raw index 32,000, NFKD expansion padding + max-size
+expansion/keyword-sprinkle bounded-time test (20 s debug guard), long-input bound,
+sorted/dedup codes), envelope/filter MIME
+validation, reviewer/broker/ACP prompt flag labeling and untrusted delimiters,
+`inbound_flagged` audit without raw content, auto-draft suppression (`broker_suppressed`
+reason `inbound_flags`) even with preset/rules, manual broker forced `flagged_inbound`
+hold despite reviewer allow + valid rule (then human approval delivers), reviewer
+deny/ask/error flag propagation, broker calendar tool denial with connector-not-queried
+assertion, Direct-mode flagged manual ask hold, benign next-turn flag reset, no-reviewer
+flagged hold, additive `InboundDetector` union semantics (baseline cannot be cleared),
+duplicate flagged envelope acked without re-audit (real Noise channel unit test), ACP
+flagged hold/reviewer flags, and CLI inbox label helper. ACP runtime tests cover
 preset/command parsing, OsString-safe `PEERGENT_*` env scrubbing, prompt bounds and
 nonce-delimited untrusted framing, output classification, deny-all permission selection
 (never allow options, allow-only → cancelled), collector caps, workspace 0700/removal,
@@ -478,11 +565,13 @@ invites, protocol v2, store schema v3, `--no-iroh` TCP fallback), broker wiring
 (`peergent ask`, optional auto-draft, consent-aware calendar free/busy stub, trust-preset
 consent), and the optional ACP runtime adapter (`peergent ask --runtime acp` with
 process-isolated external harnesses). The roadmap then continues in gated order:
-**M2 Tasks 4–6** (Task 4 Direct mode delivered on `main`, Unreleased; remaining inbound
-prompt-injection defenses and Postbox) → **M3** (hybrid PQ crypto v3,
-identity/multi-device recovery, rule/approval UX, local web UI, adapters) → **M4**
-(reviewer eval, classifier, ACP sandbox + egress mediation, connector vault, audit) →
-**M5** (Shared Spaces, real connectors, packaging, v0.1 launch) → **M6** (ecosystem) →
+**M2 Tasks 4–6** (Tasks 4–5 Direct mode and deterministic inbound prompt-injection
+defenses delivered on `main`, Unreleased; remaining Postbox) → **M3** (hybrid PQ crypto
+v3, identity/multi-device recovery, rule/approval UX, local web UI, adapters) → **M4**
+(adaptive reviewer red-team, optional local multilingual classifier via `InboundDetector`,
+taint-aware policy/Rule of Two + read/send separation, ACP sandbox + egress mediation
+hard gate, connector vault, audit) → **M5** (Shared Spaces, real connectors, safe
+attachment/image/link handling, packaging, v0.1 launch) → **M6** (ecosystem) →
 **M7** stabilization gate before v1.0. Breaking changes
 are fine during 0.x; v1.0 waits for a measured stabilization gate. See
 [docs/ROADMAP.md](docs/ROADMAP.md) for the detailed scope, exit criteria, competitive

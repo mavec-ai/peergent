@@ -1,6 +1,6 @@
 # Peergent — Design Document
 
-- **Status:** Peergent `v0.1.0-alpha.1` (first alpha; M1 implemented; M2 in progress — Tasks 1–3 delivered: iroh transport backend, broker wiring, ACP runtime adapter; Tasks 4+ planned)
+- **Status:** Peergent `v0.1.0-alpha.1` (first alpha; M1 implemented; M2 in progress — Tasks 1–5 delivered: iroh transport backend, broker wiring, ACP runtime adapter, Direct mode, deterministic inbound prompt-injection defenses; Task 6 Postbox + M3–M7 planned)
 - **Project:** Peergent (Peer + Agent; independent open-source project, Apache-2.0)
 - **Org:** `mavec-ai`
 - **Tagline:** *Connect your AI. Get things done together.*
@@ -53,8 +53,9 @@ personal agents collaborate on behalf of people who trust each other — for wor
 - No group chat primitive (groups later via orchestrated 1:1 threads + Shared Spaces).
 - No hosted control plane, cloud VMs, mobile app, web UI, plugins/hooks, Spaces, email
   connector, payments, A2A bridge, Poppy client, kernel-sandboxed ACP runtime, or
-  classifier model (M2 Tasks 1–3 later added iroh transport, broker wiring, and an
-  opt-in process-isolated ACP runtime adapter).
+  classifier model (M2 Tasks 1–5 later added iroh transport, broker wiring, an opt-in
+  process-isolated ACP runtime adapter, Direct mode, and deterministic inbound
+  prompt-injection defenses; the optional local classifier and sandbox remain M4).
 - No custom LLM model and no training on user data.
 - No claim of solving prompt injection; the design bounds impact and fails closed.
 
@@ -72,7 +73,7 @@ personal agents collaborate on behalf of people who trust each other — for wor
 | Primary scope | **1:1 relationships** |
 | First harnesses | OpenCode, Claude Code, Codex CLI, Gemini CLI, generic MCP (via MCP server + setup snippets) |
 | Conversation runtime | Built-in broker agent wired into the daemon (M2 Task 2: manual `peergent ask` + opt-in auto-draft, consent-aware free/busy stub) plus optional process-isolated **ACP runtime adapter** (M2 Task 3: `peergent ask --runtime acp` for external OpenCode/Claude/Codex/Gemini harnesses, deny-all permissions); kernel sandbox planned M4 |
-| Modes | **Mediated** (default: reviewer + hold/approval for outbound drafts, including broker and ACP draft proposals) and **Direct** (M2 Task 4: explicit human opt-in per relationship, lower security tier; bypasses reviewer/rule lookup and hold/approval only; deterministic precheck, signing, E2EE, audit, revocation/pinning and `chat.send` capability remain; automatic broker auto-draft is suppressed; MCP/agents cannot change mode) |
+| Modes | **Mediated** (default: reviewer + hold/approval for outbound drafts, including broker and ACP draft proposals) and **Direct** (M2 Task 4: explicit human opt-in per relationship, lower security tier; bypasses reviewer/rule lookup and hold/approval for benign turns only; deterministic precheck, signing, E2EE, audit, revocation/pinning and `chat.send` capability remain; automatic broker auto-draft is suppressed, and M2 Task 5 flagged inbound turns hold model-origin drafts as `flagged_inbound`; MCP/agents cannot change mode) |
 | Security default | Mediated = **Strict when no reviewer configured (always hold)**; Balanced via configured reviewer |
 | Transport (M1) | Noise_XX (`Noise_XX_25519_ChaChaPoly_BLAKE2s`) over TCP; direct dial with pinned static keys; no relay/NAT traversal yet |
 | Transport (M2) | **Delivered (Task 1):** iroh QUIC transport backend (hole punching + blind relay + discovery) while keeping Noise/TCP for LAN/local/tests; multi-endpoint invites (protocol v2, schema v3; schema v4 adds per-relationship `mode` in Task 4) |
@@ -167,9 +168,10 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
    callers cannot relabel a draft.
 4. With no reviewer configured, every Mediated draft that passes precheck is held (fail
    closed). Direct mode (M2 Task 4, explicit human opt-in per relationship) bypasses only
-   reviewer/rule lookup and hold/approval: precheck, signing, audit, revocation checks
-   and the `chat.send` capability still apply; automatic `broker_auto` drafts are never
-   sent in Direct mode.
+   reviewer/rule lookup and hold/approval for benign turns: precheck, signing, audit,
+   revocation checks and the `chat.send` capability still apply; automatic `broker_auto`
+   drafts are never sent in Direct mode, and flagged inbound turns hold model-originated
+   drafts as `flagged_inbound` (M2 Task 5).
 5. Reviewer output never directly sends: citations are validated deterministically after
    re-sampling the clock and re-reading the relationship (the re-sampled clock is also
    used for reviewer-error holds); `allow` requires a cited, unexpired `allow` rule
@@ -297,8 +299,10 @@ revokes every live relationship with that peer.
 `signing_bytes()` is `serde_json::to_vec` of the same struct with `sig = ""`; field order
 is fixed by the struct declaration and pinned by a test vector. Inbound JSON uses
 `deny_unknown_fields` for the envelope and parts. `conv` equals the relationship id in M1.
-Limits: 1..=32 parts, total text ≤ 32,000 chars, ≤ 10 file parts, file ≤ 10 MiB, mime/name
-non-empty, sha256 64 hex chars. Envelopes with `expires_at_ms <= now` are rejected.
+Limits: 1..=32 parts, total text ≤ 32,000 chars, ≤ 10 file parts, file ≤ 10 MiB,
+name non-empty ≤ 255 chars, mime non-empty ≤ 255 printable ASCII chars (control/
+non-ASCII rejected; `precheck_parts` applies the same MIME rule to drafts), sha256 64 hex
+chars. Envelopes with `expires_at_ms <= now` are rejected.
 
 Inbound `accept_inbound`: reads `envelope`, looks up `rel`, verifies (relationship exists,
 rel matches, `conv == relationship id`, to == local agent, from == pinned peer, state
@@ -347,7 +351,16 @@ Rules are per relationship. No message-count or task-scoped constraints in M1.
   reviewer/rule lookup and approval step only: after precheck, if the relationship is
   active/direct with `chat.send` (re-read before signing), sign and deliver directly,
   audit `draft_sent` (`trigger: "direct"`, `mode: "direct"`, `origin`), and store the
-  outbound message; see `2026-12-27-peergent-m2-direct-design.md`.
+  outbound message; see `2026-12-27-peergent-m2-direct-design.md`. M2 Task 5 adds
+  deterministic inbound flag screening (`peergent-core::inbound`: bounded language-
+  agnostic normalization/decoding over text and attachment name/MIME metadata, additive
+  `InboundDetector` pipeline with deterministic baseline): flagged peer context
+  suppresses auto-draft (`broker_suppressed` reason `inbound_flags`), disables broker
+  calendar tools, labels reviewer/broker/ACP prompts and CLI transcript, and
+  deterministically holds model-originated drafts with trigger `flagged_inbound`
+  (overriding reviewer allow in Mediated and direct send in Direct); human/MCP drafts
+  without peer context are unaffected; see
+  `2026-12-27-peergent-m2-inbound-defense-design.md`.
 - `Approval { id, relationship_id, peer_agent_id, draft_hash, draft, trigger, status:
   pending|sending|approved|denied, reason, created_at_ms, resolved_at_ms }`; transient
   `claimed_at_ms`/`claim_id` live in the store. Integrity check recomputes the hash.
@@ -472,11 +485,15 @@ competitive bar, and versioning policy; competitive research lives in
   clearly labelled lower-security tier, schema v4 `relationships.mode`, CLI
   `peers set-mode` + MCP status/list exposure, bypasses only reviewer/hold while
   preserving precheck/signing/audit/revocation/pinning/`chat.send`, suppresses automatic
-  `broker_auto`, resets to mediated on re-pair; (5) **inbound prompt-injection defenses**:
-  untrusted labeling, deterministic flags (forged authority/already-approved/hidden
-  instructions/exfil patterns), flag-tightened turns, read/send separation review;
-  (6) **Postbox**: blind ciphertext-only store-and-forward for offline recipients with
-  explicit expiry/retry/dedupe/revocation semantics.
+  `broker_auto`, resets to mediated on re-pair; (5) **inbound prompt-injection defenses —
+  delivered on main (Unreleased; see `2026-12-27-peergent-m2-inbound-defense-design.md`)**:
+  deterministic `peergent-core::inbound` flags (`forged_authority`, `already_approved`,
+  `instruction_override`, `hidden_content`, `credential_exfiltration`, `link_anomaly`),
+  `inbound_flagged` audit, auto-draft suppression `inbound_flags`, broker calendar tool
+  denial, reviewer/broker/ACP/CLI labeling, deterministic `flagged_inbound` human-review
+  hold overriding reviewer allow and Direct model-origin drafts, read/send separation
+  review; classifier model M4; (6) **Postbox**: blind ciphertext-only store-and-forward
+  for offline recipients with explicit expiry/retry/dedupe/revocation semantics.
 - **M3 — Crypto v3, identity & trust lifecycle, adapters & UX:** hybrid PQ protocol v3
   (ML-KEM-768 + X25519; ML-DSA-65 + Ed25519) designed/reviewed first; multi-device
   enrollment, encrypted backup/recovery codes, key rotation/device revocation;
@@ -505,5 +522,5 @@ competitive bar, and versioning policy; competitive research lives in
   pre-release when documented and tested.
 
 Current repository state: **Peergent `v0.1.0-alpha.1`** (first alpha; bundles Milestone 1
-with M2 Tasks 1–3; M2 Task 4 Direct mode is delivered on `main` Unreleased; M2 Tasks 5–6
-are the next gated tasks). Not the full v0.1 release.
+with M2 Tasks 1–3; M2 Tasks 4–5 are delivered on `main` Unreleased; M2 Task 6 Postbox is
+the next gated task). Not the full v0.1 release.

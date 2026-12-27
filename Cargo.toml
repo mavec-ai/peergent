@@ -33,6 +33,7 @@ peergent-mcp = { path = "crates/peergent-mcp" }
 peergent-cli = { path = "crates/peergent-cli" }
 
 agent-client-protocol = { version = "5.10.0", default-features = false }
+aho-corasick = "1"
 argon2 = "0.5"
 async-trait = "0.1"
 base64 = "0.22"
@@ -44,6 +45,7 @@ hex = "0.4"
 iroh = "1.7.0"
 rand = "0.8"
 regex = "1"
+unicode-normalization = "0.1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rustix = { version = "1", features = ["process"] }
 rustls-pki-types = "1"

@@ -4,6 +4,224 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project follows semantic
 versioning once 1.0 is reached.
 
+## [Unreleased] — M2 Task 5: Inbound prompt-injection defenses
+
+### Added
+
+- **Deterministic inbound prompt-injection screen** (`peergent-core::inbound`, I/O-free,
+  bounded linear-time regex/character checks, `MAX_INBOUND_SCAN_CHARS = 32_000`; scan
+  views bounded at 18× NFKD expansion; attachment `name`/`mime` each capped at 512
+  chars): `InboundFlag` with stable snake_case codes in canonical order —
+  `forged_authority` (system/developer/admin/operator/security markers/claims,
+  markdown/inline authority labels, ChatML/`[INST]`/`<<SYS>>` tokens, developer mode,
+  Indonesian hints), `already_approved` (user/owner approval claims, pre-approval,
+  "user said/told/...", permission/authorization/possessive claims, Indonesian hints),
+  `instruction_override` (ignore/disregard/override prior/system/safety instructions,
+  new instructions/from now on, secrecy/do-not-tell-user variants including "without
+  telling the user"/"let the user know", spoofed untrusted-message markers, Indonesian
+  hints), `hidden_content` (zero-width/soft-hyphen/bidi controls, Unicode tag
+  characters U+E0001..=U+E007F, HTML comment markers, control characters other than
+  newline/CR/tab, U+2028/U+2029, hidden content in attachment names/MIME metadata, raw
+  or decoded), `credential_exfiltration` (requests for passphrases/passwords/passcodes/
+  API/secret/private/SSH keys/tokens/session cookies/credentials/seed phrase/recovery
+  code/OTP, any `PEERGENT_*` reference, `.peergent`/`identity.json`/`peergent.sqlite`,
+  Indonesian hints), and `link_anomaly` (`javascript:`/`data:`/`file:`/`vbscript:` URIs,
+  URL userinfo, punycode hosts, more than 8 http(s) links). `InboundAssessment` dedups/
+  sorts flags including after strict (`deny_unknown_fields`) deserialization; flags are
+  recomputed deterministically from envelope parts (no schema change).
+- **Obfuscation hardening (language-agnostic, bounded):** NFKD decomposition +
+  lowercase, combining/hidden/control stripping preserving newlines, Cyrillic/Greek
+  homoglyph + typographic apostrophe folding, word-boundary-preserving spaced-letter
+  collapse (2+ spaces end a run; gaps normalize to one space), leetspeak, ROT13 and
+  reversed-text views, plus bounded decoding of percent escapes, HTML numeric/named
+  entities, `\uXXXX` escapes, base64 (one nested level; outer text replaced by nested
+  plaintext), hex, case-insensitive base32, 8-bit binary, decimal codepoints, and Morse
+  across leading/trailing alignment offsets with printable/hidden-run splitting.
+  Overlapping encoded matches are clustered by byte span and only the single best
+  canonical decode per cluster is emitted (pattern hits, printable length, hidden,
+  fewest trims), in input order and space-joined, so non-printable/misaligned edge
+  filler (invalid UTF-8/control bytes, odd nibbles, extra groups, out-of-range decimal
+  tokens) cannot reject the whole candidate, mid-payload control/invalid bytes and
+  tight cross-candidate splits reconstruct phrases, and duplicate alignment copies do
+  not break phrases or inflate decoded link counts. Printable filler glued directly to
+  a word is equivalent to word-boundary evasion (residual). Candidate minimum lengths
+  are 12 (base64) / 16 (hex/base32); every candidate is decoded (no candidate-count
+  blind spot) within per-candidate caps (internal separators counted) and a 192,000
+  total decoded-char budget, independent of whole-text transform budgets. Regex
+  screening is gated by an Aho-Corasick mandatory-keyword prefilter over bounded
+  overlapping windows (whole-view scans only for the three unbounded patterns and link
+  counting), keeping max-size 32k U+FDFA expansion input ~tens of ms release instead of
+  pathological regex work. Hidden characters/HTML comment markers revealed only after
+  decoding (including control bytes, `%07` short cases and U+2028/U+2029) flag
+  `hidden_content` only via guarded decoded signals: explicit format invisibles/comments
+  flag in readable text (≥6 visible chars, ≥80% printable) and override a small fraction
+  of stray invalid bytes (≤10% replacements, ≥90% printable of total chars); soft
+  hyphen/controls do not override invalid bytes. Candidate decoders require
+  control-byte-only signals to have ≥10 visible chars, ≥8 ASCII letters, ≥6 ASCII
+  lowercase letters, ≤1/12 controls and no replacements (exact percent/binary keeps
+  short-control sensitivity); strong/soft candidate text requires ≥10 visible chars;
+  trimmed alignments never add hidden-only flags without a pattern hit; aligned decodes
+  win hidden ties; hidden signals accumulate across all guarded candidates in an
+  overlapping encoding cluster while only the best decode's runs feed pattern scanning.
+  Regressions cover benign base64/URL-safe/hex/base32 sentences, dirty/trimmed/short
+  tokens, base32+`AAAA`, deterministic multi-alphabet random tokens (5,000 tokens
+  lengths 12–32 + 300 embedded prose + 23 concrete found tokens; local 150,000-token
+  probe zero flags), and explicit-invisible + invalid-byte overrides; appending an
+  invalid byte can suppress a control/soft-hyphen decoded hidden signal (documented
+  residual). Nested replacement keeps
+  pattern-bearing outer runs so base64/base64url `PEERGENT_*` references are detected;
+  decoded/transformed views derive one extra leetspeak/ROT13/reversed layer (encoded
+  compositions flagged; deeper layers residual); candidate minimums are 12 data chars
+  (base64) / 16 (hex/base32). Smart apostrophes and `ignoring`/`disregarding` variants
+  are matched. English/Indonesian phrasing patterns
+  are local early-warning hints, not global coverage; the future local multilingual
+  classifier adds flags through `InboundDetector` (never sole authority). Attack +
+  benign (English + Indonesian) corpora, metadata, encoded/obfuscated payloads,
+  edge-filler/alignment, nested matrix, tight split, link threshold, separator/
+  truncation and expansion-padding regressions.
+- **Additive detector pipeline:** `InboundDetector` trait +
+  `DeterministicInboundDetector`; `Daemon::assess_inbound` always runs the deterministic
+  baseline and unions flags from the optional detector configured via
+  `DaemonOptions::with_extra_inbound_detector`. Detectors can only add flags (tighten),
+  never clear baseline flags; `InboundAssessment`, `InboundFlag`, `InboundDetector`, and
+  `DeterministicInboundDetector` are re-exported from `peergent`.
+- **Inbound audit + auto-draft suppression**: newly inserted flagged envelopes audit
+  `inbound_flagged` `{rel_id, message_id, flags}` (codes only, never raw peer content);
+  duplicates are not re-audited and stores/acks are unchanged. Pure
+  `auto_draft_suppression_for_turn(mode, assessment)` returns `direct_mode` first, else
+  `inbound_flags`; `accept_inbound` and `auto_draft_inbound` (after its in-flight guard)
+  audit `broker_suppressed` (`source: "auto"`, `reason: "inbound_flags"`, `flags`) and
+  never call the broker model on flagged turns.
+- **Prompt labeling**: reviewer `ReviewInput` carries `inbound_flags` and its system
+  prompt treats non-empty flags as hostile; broker `BrokerInput` carries
+  `inbound_flags` with an `Inbound flags (deterministic)` transcript line and explicit
+  `<<<BEGIN/END UNTRUSTED PEER MESSAGE>>>` delimiters around peer text (peer content is
+  never in system prompts); `AcpDraftRequest` carries `inbound_flags` with an
+  `Inbound prompt-injection flags (deterministic)` line and hostile-message note on top
+  of existing random-nonce boundaries and deny-all permissions.
+- **Flag-tightened turns**: `ConsentAwareFreeBusy` denies every `calendar_freebusy`
+  query for flagged turns before calling the connector (`broker_tool_denied` with flagged
+  reason and `inbound_flags`) even when the relationship preset grants
+  `calendar.freebusy.read`. In Mediated mode, flagged peer context deterministically
+  overrides a reviewer `allow` (rule-cited or `says_nothing_about_user`) and holds with
+  trigger `flagged_inbound`; flagged no-reviewer turns also hold `flagged_inbound`. In
+  Direct mode, manual model-origin drafts (`broker_ask`/`acp_ask`) with flagged inbound
+  hold with `flagged_inbound` instead of direct send (`broker_auto` stays denied by the
+  Direct guard); human/MCP drafts carry no peer context and are unchanged. Flags apply
+  to the latest inbound message only (taint resets on the next inbound message);
+  `draft_held`/`draft_denied` audits include `inbound_flags` when non-empty;
+  `broker_tool_denied`/`broker_drafted`/`acp_drafted` include `inbound_flags`.
+- **CLI transcript labels**: `peergent inbox` message JSON and `peergent serve` inbound
+  JSON include `"inbound_flags": [codes]` (empty array for outbound/benign), via a
+  unit-tested `inbox_message_json` helper.
+
+### Changed
+
+- `Part::File.mime` is now bounded to 255 printable ASCII characters by envelope
+  validation (`MAX_FILE_MIME_CHARS`) and rejected for control/non-ASCII characters;
+  `precheck_parts` applies the same MIME rule to outbound drafts.
+- `DaemonOptions` adds `extra_inbound_detector` (`with_extra_inbound_detector`), and
+  `Daemon::assess_inbound` exposes the composed assessment. `submit_draft` doc comments
+  and Direct-mode docs now describe the flagged-inbound hold exception.
+- `ReviewInput`, `BrokerInput`, `AcpDraftRequest` have a new `inbound_flags: &[&str]`
+  field; reviewer/broker/ACP prompts include it (broker prompt checks `is not none`).
+  Existing prompt tests updated (broker_flow reviewer-visibility fixture now uses benign
+  peer text; flagged cases are covered in the new inbound defense suites).
+- CLI `inbox_message_json(daemon, message)` now computes flags through the opened
+  daemon's configured detector; `serve` JSON uses the same path.
+- Docs synced: `PROTOCOL` (inbound screening, prompt fields, audit events, CLI labels),
+  `THREAT_MODEL` (inbound defense section + read/send separation review + residuals),
+  `README`, `ROADMAP` (Task 5 delivered on `main`, Unreleased; Task 6 Postbox next),
+  main design spec, `ADAPTERS`; new design spec `2026-12-27-peergent-m2-inbound-defense-design.md`
+  + plan.
+
+### Security notes
+
+- Deterministic daemon-enforced tightening: a flagged inbound message cannot trigger
+  auto-draft/broker model calls, cannot unlock the broker calendar tool, cannot be
+  auto-sent via reviewer allow (Mediated), cannot direct-send a model-originated manual
+  ask (Direct), and never weakens Strict mode. Reviewer/model output cannot lift the
+  `flagged_inbound` hold. Audits store codified flags only, never raw peer text.
+- Read/send separation reviewed: drafting paths receive peer text only as labeled
+  untrusted user-side data; broker holds only per-query-consented `calendar_freebusy`
+  (disabled when flagged); ACP has deny-all permissions/no client capabilities/stripped
+  env; reviewer verdicts are validated deterministically by the daemon.
+- Residuals: heuristic false positives/negatives (novel phrasing, languages outside
+  English/Indonesian hints, adaptive paraphrase, arbitrary encodings/encryption/
+  steganography beyond the bounded decoders); links/attachments still allowed (not
+  blocked by precheck in Direct); attachment bytes/images/documents are not fetched or
+  parsed (metadata scanned only); scan cap 32,000 chars vs prompt rendering truncation
+  16,000 chars; taint is per-turn/latest-inbound only (multi-turn taint, Rule of Two,
+  read/send separation, local classifier, and ACP sandbox/egress are M4; safe file/image
+  ingestion is M5); no kernel sandbox/per-conversation container yet (M4); duplicate
+  flagged envelopes are not re-audited.
+- Independent review: initial review found no Critical, 2 Important (`mime` metadata
+  unscanned/unbounded; 31 uncounted newline separators could push a valid 32-part tail
+  past the scan cap) and 9 Minor issues; all were fixed with regression tests plus the
+  obfuscation/detector-pipeline hardening above. Focused re-review #1 found no Critical
+  and 3 new Important issues in the hardening pass (whole-candidate edge-filler
+  rejection; worst-case NFKD-expansion regex CPU amplification; smart-apostrophe bypass)
+  plus 4 Minor issues, all fixed with alignment/run-splitting decoders, keyword/window
+  prefilter, apostrophe folding and tests. Focused re-review #2 found no Critical and 3
+  new Important issues (missing Indonesian `menunjukkan` keyword; run reordering/newline
+  joining splitting payloads; decoded hidden controls/line separators lost) plus 5 Minor
+  issues, all fixed with order-preserving space-joined runs, hidden-control signal
+  propagation (with garbage-decode density guard), keyword fix, lowercase base32, 20 s
+  debug timing guard, README Direct wording and doc qualifiers. Focused re-review #3
+  found no Critical and 3 new Important issues (false `hidden_content` from benign
+  base64/base32 garbage decodes; nested base64 dropped under per-candidate caps; near-
+  duplicate alignment copies breaking tight cross-candidate phrases and inflating link
+  counts) plus 3 Minor issues, all fixed with span-cluster single-best decoding,
+  canonical alignment selection, strict clean-decode hidden guard, nested plaintext
+  replacement, exact separator caps, base64 minimum 12 data chars, URL-safe assertion,
+  benign encoded corpus + nested matrix + tight split + link threshold tests. Focused
+  re-review #4 found no Critical and 3 new Important issues (unguarded decoded hidden-
+  char check bypassing the guard; trimmed alignments manufacturing hidden-only flags on
+  short binary tokens; nested replacement discarding base64/base64url `PEERGENT_*`) plus
+  3 Minor issues (missing encoded multi-layer compositions; clean base32+`AAAA` NUL
+  padding hidden flag; base64 minimum-length wording), all fixed with guarded-only
+  decoded hidden signals, no hidden-only flags from trimmed alignments without a pattern
+  hit, pattern-aware nested replacement, one extra derived obfuscation layer on decoded/
+  transformed views, edge-NUL stripping, regressions, and explicit residual wording.
+  Focused re-review #5 found no Critical and 2 new Important issues (aligned short valid
+  tokens still false-flagged `hidden_content` from one control byte among 8–9 printable
+  bytes; hidden signals dropped when an alternate encoding's longer printable garbage
+  decode won cluster selection) plus 3 Minor issues (vacuous base32+`AAAA` test;
+  control-byte + invalid-byte suppression not documented as a bypass; doc overclaims),
+  all fixed with evidence-classed hidden guard/candidate thresholds, aligned hidden
+  preference, cluster hidden accumulation, corrected regressions and residual wording.
+  Focused re-review #6 found no Critical and 2 new Important issues (replacement-byte
+  override ignored the FFFD fraction; control-only/strong branches still admitted rare
+  random 12–32 char tokens) plus 4 Minor issues (stale selection-order docs; spec
+  duplicate/stale count; ROADMAP #6 wording; soft-hyphen invalid-byte residual), all
+  fixed with full-denominator replacement ratios, tighter candidate thresholds,
+  expanded 5,000-token multi-alphabet + concrete-token regressions, and doc
+  corrections. Focused re-review #7 found no Critical or Important issues and one Minor
+  stale spec §5 threshold/random-token wording item, fixed; final re-review clean.
+
+### Tests
+
+- 237 workspace tests (debug + release): core `inbound_flags` suite (25 tests: attack +
+  benign English/Indonesian/smart-apostrophe corpora, obfuscation/encoding decoders
+  with edge-filler/mid-payload-split/tight cross-candidate and nested matrix
+  regressions, benign encoded corpus (base64/URL-safe/hex/base32 sentences + link
+  thresholds), dirty/trimmed/short-token and base32 padding non-flagging, deterministic
+  5,000-token multi-alphabet + 300 embedded-prose + 23 concrete-token regression, hidden
+  cluster accumulation,
+  explicit-invisible invalid-byte override, encoded ROT13/reverse/leet compositions,
+  nested `PEERGENT_*`, decoded hidden control/line-separator content with guarded
+  signal, metadata, canonical Deserialize, separator/
+  expansion/truncation regressions, max-size
+  expansion bounded-time check with 20 s debug guard, long-input bounds);
+  envelope/filter MIME validation tests; LLM reviewer/broker prompt-label tests; ACP
+  prompt label/boundary tests; 9 `inbound_defense_flow` daemon tests (flagged
+  audit/suppression, forced hold despite reviewer allow, reviewer deny/ask/error flag
+  propagation, broker calendar denial, Direct flagged hold, benign next-turn reset,
+  preset/rules auto-draft suppression, no-reviewer flagged hold, additive detector union
+  semantics) + duplicate-flagged no-re-audit daemon unit test + pure helper test; ACP
+  daemon flagged hold test; CLI `inbox_message_json` unit test. Existing mediated/
+  Direct/ACP/broker/CLI/MCP suites stay green.
+
 ## [Unreleased] — M2 Task 4: Direct mode
 
 ### Added

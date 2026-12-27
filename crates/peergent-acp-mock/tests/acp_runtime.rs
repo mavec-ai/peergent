@@ -31,6 +31,7 @@ async fn run(runtime: &AcpRuntime, task: &str, peer: &str, context: Option<&str>
         task,
         peer_message: peer,
         context,
+        inbound_flags: &[],
     };
     tokio::time::timeout(OUTER_TIMEOUT, runtime.run(&request))
         .await
@@ -303,6 +304,7 @@ async fn dropping_run_future_cancels_child_and_removes_workspace() {
         task: "task",
         peer_message: "peer",
         context: None,
+        inbound_flags: &[],
     };
     let outcome = tokio::time::timeout(OUTER_TIMEOUT, async {
         let run_future = runtime.run(&request);
@@ -492,11 +494,13 @@ async fn concurrent_runs_are_isolated() {
                 task: "task a",
                 peer_message: "peer a",
                 context: None,
+                inbound_flags: &[],
             }),
             runtime_b.run(&AcpDraftRequest {
                 task: "task b",
                 peer_message: "peer b",
                 context: None,
+                inbound_flags: &[],
             })
         )
     })

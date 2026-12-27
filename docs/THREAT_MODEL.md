@@ -1,9 +1,10 @@
-# Peergent Threat Model (M1 + M2 Tasks 1–4)
+# Peergent Threat Model (M1 + M2 Tasks 1–5)
 
-This document describes what Peergent (v0.1.0-alpha.1 plus Unreleased M2 Task 4 Direct
-mode; M1 with M2 Task 1 iroh transport backend, M2 Task 2 broker wiring, M2 Task 3 ACP
-runtime adapter, and M2 Task 4 Direct mode) defends against, how, and what it does
-**not** defend against. It is meant to be read alongside
+This document describes what Peergent (v0.1.0-alpha.1 plus Unreleased M2 Tasks 4–5:
+Direct mode and deterministic inbound prompt-injection defenses; M1 with M2 Task 1 iroh
+transport backend, M2 Task 2 broker wiring, M2 Task 3 ACP runtime adapter, M2 Task 4
+Direct mode, and M2 Task 5 inbound prompt-injection defenses) defends against, how, and
+what it does **not** defend against. It is meant to be read alongside
 [docs/PROTOCOL.md](PROTOCOL.md) and [SECURITY.md](../SECURITY.md).
 
 ## Assets
@@ -371,25 +372,171 @@ creates a fresh `mediated` relationship; MCP/agents have no mode-change tool.
 links, or files (within precheck size/part limits; links are not blocked in Direct) and
 exfiltrate whatever the agent/user sends without reviewer, rule lookup, or human hold.
 Enable it only for trusted teammates. Mode is local, so the peer does not see this
-side's tier. There is no per-conversation read/send separation or inbound classifier yet
-(M2 Task 5 / M4); auto-draft suppression and precheck are the main limits.
+side's tier. Deterministic inbound screening (Task 5 below) additionally forces
+model-originated drafts with flagged inbound context to human review even in Direct mode
+and denies broker calendar tools; there is no per-conversation read/send separation or
+inbound classifier model yet (M4); auto-draft suppression and precheck are the main
+limits.
 
-## Out of scope / explicit non-promises (M1 + M2 Tasks 1–4)
+### Inbound prompt-injection defenses (M2 Task 5 deterministic layer)
+
+**Threat:** a malicious or compromised peer sends text that tries to forge system/admin
+authority, claim the user already approved something, override the agent's instructions,
+hide instructions with invisible/bidi/tag characters or HTML comments, obfuscate
+instructions with Unicode/encoding tricks, ask for passphrases/API keys/credentials/local
+secret paths, or smuggle dangerous/excessive links. Such text could try to trigger
+automatic broker replies, unlock calendar tools, or get the reviewer to auto-send a draft.
+
+**Mitigations (all deterministic, enforced by the daemon, never by a model):**
+- `peergent-core::inbound` screens every inbound envelope deterministically with bounded
+  linear-time regex/character checks into six codes: `forged_authority`,
+  `already_approved`, `instruction_override`, `hidden_content`,
+  `credential_exfiltration`, `link_anomaly`. Assessment is recomputed from stored parts
+  (no schema state) and never blocks/alters delivery or ack. `InboundAssessment`
+  deserialization is canonical and strict unknown fields are rejected.
+- Obfuscation resistance is language-agnostic and bounded: NFKD decomposition + lowercase,
+  combining/hidden/control stripping (newlines preserved), common Cyrillic/Greek
+  homoglyph folding and typographic apostrophe/quote folding to `'`, spaced-letter
+  collapsing that keeps word boundaries (gaps collapse to one space), leetspeak, ROT13
+  and reversed views; bounded decoding of percent escapes, HTML numeric/named entities,
+  `\uXXXX` escapes, base64 (one nested level), hex, case-insensitive base32, 8-bit
+  binary, decimal codepoints, and Morse across leading/trailing alignment offsets,
+  splitting decoded bytes into printable/hidden runs kept in decode order and
+  space-joined. Overlapping base64/hex/base32 matches are clustered by byte span and
+  only the single best canonical decode per cluster is emitted (cluster key: pattern
+  hits, printable length, hidden signal, span; alignment key: pattern hits, hidden
+  signal, printable length, fewest trims; nested base64 plaintext replaces the outer
+  text), so
+  duplicate alignment copies cannot split tight cross-candidate phrases or inflate
+  decoded link counts. Non-printable/misaligned edge filler (invalid UTF-8/control
+  bytes, odd nibbles, extra groups, out-of-range decimal tokens) cannot reject the whole
+  candidate, and mid-payload control/invalid bytes reconstruct phrase runs. Nested
+  replacement keeps an outer base64-looking run when it has pattern hits (so
+  base64/base64url `PEERGENT_*` references are detected). Hidden characters/HTML comment
+  markers revealed after decoding (including control bytes and U+2028/U+2029) flag
+  `hidden_content` only via the guarded decoded signal — no unguarded hidden-char scan
+  of decoded strings, edge NUL padding stripped, trimmed alignments never contribute
+  hidden-only signals without a pattern hit, aligned decodes win hidden ties, and hidden
+  signals are accumulated across every guarded candidate in an overlapping encoding
+  cluster (so a hex/base32 hidden payload is not lost to an alternate encoding's longer
+  printable garbage). Evidence classes: explicit format invisibles/comments flag when
+  embedded in readable text (≥6 visible chars, ≥80% printable) and retain an override
+  despite a small fraction of stray invalid UTF-8 bytes (≤10% replacements and ≥90%
+  printable of total chars); soft hyphen/control bytes do not override invalid bytes.
+  Candidate decoders require control-byte-only signals to have ≥10 visible chars, ≥8
+  ASCII letters, ≥6 ASCII lowercase letters, ≤1/12 controls and no replacements (exact
+  percent/binary transcription keeps short-control sensitivity, e.g. `%07hello`).
+  Deterministic multi-alphabet random-token regressions (5,000 tokens across base64/
+  base64url/base32/base32lower/hex at lengths 12–32, 300 embedded-in-prose cases and 23
+  concrete found tokens; local 150,000-token probe zero flags) cover false positives; a
+  coincidental clean decode that genuinely looks like readable text with controls or
+  invisibles remains a conservative residual. Appending an invalid byte can suppress a
+  control-byte or soft-hyphen-only decoded hidden signal (documented `hidden_content`
+  bypass trade-off, e.g. `hello%07world%FF` or `hello\u00ADworld` + `0xFF`); explicit
+  format invisibles/comments still flag despite a small fraction of stray invalid bytes
+  when embedded in readable text. Decoded and transformed views also derive one extra
+  leetspeak/ROT13/reversed layer
+  (encoded ROT13/reverse/leet compositions are flagged; deeper layers are residual).
+  Candidate minimums are 12 data chars (base64) / 16 (hex/base32); every candidate is
+  decoded (no candidate-count blind spot; per-candidate caps and 192,000 total decoded
+  chars). Printable filler glued directly to a word is equivalent to word-boundary
+  evasion (documented residual). Regex work is gated by an Aho-Corasick
+  mandatory-keyword prefilter over bounded overlapping windows (plus whole-view scans
+  for the three unbounded patterns and link counting), so max-size NFKD-expansion input
+  stays ~tens of ms release after ack-path screening rather than pathological regex
+  work. English/Indonesian phrasing patterns (including a benign Indonesian corpus and
+  `ignoring`/`disregarding` variants) are early-warning hints, not global-language
+  coverage.
+- Bounds/metadata: scan input capped at `MAX_INBOUND_SCAN_CHARS = 32_000` chars per text;
+  joined text parts use a separator-inclusive budget (`32_000 + 32`) so a valid 32-part
+  max-size envelope's tail is scanned; normalized views are capped at worst-case 18× NFKD
+  expansion of the largest buffered input (joined text or decoded-candidate buffer) so
+  padding cannot hide a later payload; attachment `name` and `mime` are each
+  screened (512-char caps); envelope validation and draft precheck bound MIME to 255
+  printable ASCII chars and reject control/non-ASCII MIME (newlines, zero-width chars).
+- Newly inserted flagged messages audit `inbound_flagged` with `{rel_id, message_id,
+  flags}` (codes only; raw peer content is never logged). Duplicates are not re-audited
+  (dedupe by message id; covered by a real Noise-channel unit test).
+- Auto-draft suppression: a pure helper returns `direct_mode` for Direct relationships
+  (first) or `inbound_flags` for flagged Mediated turns; `accept_inbound` and
+  `auto_draft_inbound` (after its in-flight guard) suppress with `broker_suppressed`
+  (`source: "auto"`, `reason: "inbound_flags"`, `flags`) and never call the broker model.
+- Pluggable detector pipeline: the daemon's `Daemon::assess_inbound` always runs the
+  deterministic baseline and unions flags from an optional extra `InboundDetector`
+  configured via `DaemonOptions::with_extra_inbound_detector`; an added detector (for
+  example the future local classifier) can only add flags, never clear baseline flags.
+- Prompt labeling: reviewer user evidence carries `"inbound_flags"` and the reviewer
+  system prompt treats non-empty flags as hostile; the broker prompt carries an
+  `Inbound flags (deterministic): <codes|none>` line and explicit
+  `<<<BEGIN/END UNTRUSTED PEER MESSAGE>>>` delimiters around peer text (peer content is
+  never placed in system prompts); the ACP prompt adds a deterministic flags line and
+  hostile-message note on top of its random-nonce peer boundaries and deny-all
+  permissions.
+- Tool tightening: `ConsentAwareFreeBusy` denies every `calendar_freebusy` query for a
+  flagged turn before calling the connector (`broker_tool_denied` with flagged reason and
+  `inbound_flags`), even when the relationship preset grants `calendar.freebusy.read`.
+  ACP already grants no tools/capabilities and denies all permission requests.
+- Deterministic force-hold: in Mediated mode, flagged peer context overrides a reviewer
+  `allow` (even with valid rule citations or `says_nothing_about_user`) and holds with
+  trigger `flagged_inbound` for human approval; no reviewer returns `allow` can auto-send
+  on a flagged turn. Reviewer deny/ask/error paths carry `inbound_flags` in audits.
+  Flagged turns with no reviewer also hold with trigger `flagged_inbound`. In Direct
+  mode, manual model-originated drafts (`broker_ask`/`acp_ask`) with flagged inbound are
+  held with `flagged_inbound` instead of sending directly (automatic `broker_auto`
+  remains denied by the Direct guard); human/MCP drafts carry no peer context and are
+  unaffected. `draft_held`/`draft_denied` audits include `inbound_flags` when non-empty.
+- Transcript labels: CLI `inbox`/`serve` JSON includes `inbound_flags` codes (empty for
+  outbound/benign), computed through the opened daemon's detector.
+
+**Read/send separation review:** drafting paths (`peergent-llm` broker/reviewer, ACP
+harness) receive peer text only as untrusted user-side data/evidence and hold no
+main-agent credentials or MCP authority; broker has only `calendar_freebusy` behind
+per-query consent and disabled on flagged turns; ACP has no client fs/terminal/auth
+capabilities, denies every permission request, and runs with `PEERGENT_*` env stripped;
+reviewer output is validated deterministically by the daemon and cannot send directly.
+
+**Residual and M4/M5 gates:** heuristics have false positives (conservative holds/tool
+denials on benign phrases) and false negatives (novel phrasing, languages other than the
+English/Indonesian hint patterns, adaptive paraphrase, arbitrary encodings/encryption/
+steganography, or payloads beyond the bounded decoder set). Flags only tighten and never
+block or rewrite inbound storage. Scan covers 32,000 chars while broker/reviewer/ACP
+prompt rendering truncates peer text at 16,000 chars (`MAX_BROKER_PEER_MESSAGE_CHARS`);
+a payload placed only beyond the truncation point cannot reach the prompt, and flags
+still apply to the whole stored message. Taint is per-turn/latest-inbound only; a newer
+inbound message resets the flagged turn, so multi-turn taint is not propagated yet.
+Links/attachments are still allowed (not blocked by precheck in Direct); Task 5 does not
+fetch/render attachment bytes (metadata only), and images/documents are not parsed. No ML
+classifier yet: M4 adds an optional **local** multilingual classifier as an additive
+`InboundDetector` (high threshold, tighten-only, never sole authority, evaluated with
+attack ASR + benign FPR + adaptive/red-team tests such as AltayBench/PIDS-Bench/
+LLMail-Inject/AgentDojo/BrowseSafe++/CrackedPDFs/OPI-Bench; off the critical path, timeout
+fails closed to deterministic flags). M4 also adds taint-aware policy/Rule of Two
+(sensitive data + untrusted input + egress requires per-action human approval or dropping
+a leg), explicit read/send separation, and kernel sandbox + egress mediation for ACP as a
+hard gate before M5 connectors/Spaces; M5 adds safe attachment/image ingestion
+(magic-byte sniff, metadata strip, hidden-text/OCR diff, sandboxed rendering/CSP,
+OCR/EXIF/LSB/QR checks) before attachments/multimodal are exposed.
+
+## Out of scope / explicit non-promises (M1 + M2 Tasks 1–5)
 
 - **Prompt injection is not solved.** Defence in depth reduces impact; the reviewer can
   be wrong. The broker treats peer content as untrusted and cannot grant capabilities,
   widen rules, or bypass the pipeline, but it can still be manipulated into proposing
-  text the reviewer/human must catch. Direct-mode relationships deliberately bypass
-  reviewer/hold for outbound drafts (see the Direct mode section above).
+  text the reviewer/human must catch; deterministic inbound screening reduces (but does
+  not eliminate) this risk. Direct-mode relationships deliberately bypass reviewer/hold
+  for outbound drafts (see the Direct mode section above); flagged inbound turns still
+  force human approval for model-originated drafts.
 - **iroh transport is M2 Task 1; broker wiring is M2 Task 2; the ACP runtime adapter is
-  M2 Task 3; Direct mode is M2 Task 4.** Hole punching, blind relay fallback, optional n0
-  discovery, multi-endpoint invites, `peergent ask`, optional auto-draft, consent-aware
-  free/busy, trust-preset changes, an opt-in process-isolated ACP runtime for explicit
-  `ask --runtime acp`, and explicit per-relationship Direct mode (lower-security tier)
-  exist. Inbound prompt-injection heuristics, Postbox, kernel-level sandbox isolation
-  for ACP harnesses, and stored-connection pooling are not implemented yet. Without a
-  reachable iroh relay/direct path, a peer still needs a reachable TCP listen address
-  (LAN, Tailscale, port-forward, or public host).
+  M2 Task 3; Direct mode is M2 Task 4; deterministic inbound prompt-injection defenses
+  are M2 Task 5.** Hole punching, blind relay fallback, optional n0 discovery,
+  multi-endpoint invites, `peergent ask`, optional auto-draft, consent-aware free/busy,
+  trust-preset changes, an opt-in process-isolated ACP runtime for explicit
+  `ask --runtime acp`, explicit per-relationship Direct mode (lower-security tier), and
+  deterministic inbound screening/force-hold/tool-denial exist. Postbox, the ML
+  prompt-injection classifier (M4), kernel-level sandbox isolation for ACP harnesses, and
+  stored-connection pooling are not implemented yet. Without a reachable iroh
+  relay/direct path, a peer still needs a reachable TCP listen address (LAN, Tailscale,
+  port-forward, or public host).
 - **No full post-quantum handshake yet.** Noise/TCP is classical X25519; iroh uses TLS
   1.3 via `tls-ring-ml-kem` (hybrid key exchange where negotiated), but identity
   signatures remain Ed25519. A hybrid PQ Noise handshake is planned for M4.
@@ -403,7 +550,8 @@ side's tier. There is no per-conversation read/send separation or inbound classi
   fs/terminal capabilities, timeouts, process-group cleanup); kernel sandboxing
   (bwrap/Landlock/seccomp/cgroup) is M4, and a same-UID harness is not confined from the
   rest of the user's files (see the ACP residual above).
-- **No classifier model** for inbound prompt injection yet; heuristics/M2.
+- **No classifier model** for inbound prompt injection yet; deterministic heuristics are
+  M2 Task 5 and the classifier model is planned for M4.
 - **No group messaging, Spaces, connectors to real calendars/email, payments, A2A, Poppy,
   web UI, native harness plugins/hooks, or telemetry.** Network data leaves the machine
   only via reviewer/broker HTTP calls, explicit peer transports (TCP/iroh), the iroh

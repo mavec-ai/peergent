@@ -50,8 +50,11 @@ own held drafts, widening its own sharing rules, or granting itself
   process-isolated; MCP surface unchanged apart from `broker_mode`/`acp_mode` in
   `peergent_status`). M2 Task 4 Direct mode is delivered on `main` (Unreleased; human
   opt-in per relationship; MCP surface only gains `mode`/`lower_security_tier` in
-  `peergent_list_peers` and `direct_peers` in `peergent_status`); next: inbound
-  prompt-injection heuristics.
+  `peergent_list_peers` and `direct_peers` in `peergent_status`). M2 Task 5 deterministic
+  inbound prompt-injection defenses are delivered on `main` (Unreleased; flagged inbound
+  messages suppress auto-draft, disable broker calendar tools, force human review, and
+  are labeled in reviewer/broker/ACP prompts/audits/CLI; MCP surface unchanged); next:
+  Postbox.
 - **M3:** native OpenCode plugin v2 (hooks + MCP), Claude Code plugin/hooks, Codex hooks,
   Gemini extension; push/wake notifications; local web UI.
 - **M6:** OpenClaw, Cursor CLI, Copilot CLI, Hermes, Pi, OpenBot/OpenMausBot adapters.

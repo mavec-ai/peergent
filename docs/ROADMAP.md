@@ -75,7 +75,7 @@ Peergent's principles:
 | Milestone | Theme | Status | Gate |
 |---|---|---|---|
 | **M1** | Core + safety foundation | **Delivered** (`v0.1.0-alpha.1`) | Met |
-| **M2** | Reachability + mediated runtime | In progress: Tasks 1–3 in `v0.1.0-alpha.1`; Task 4 delivered on `main` (Unreleased); Tasks 5–6 next | Tasks 1–6 + evidence |
+| **M2** | Reachability + mediated runtime | In progress: Tasks 1–3 in `v0.1.0-alpha.1`; Tasks 4–5 delivered on `main` (Unreleased); Task 6 next | Tasks 1–6 + evidence |
 | **M3** | Crypto v3 (hybrid PQ), identity & trust lifecycle, adapters & UX | Planned | Specs + crypto identity/UX exit evidence |
 | **M4** | Reviewer/classifier, sandbox, connector security, audit & hardening | Planned | Eval + sandbox/egress tests + audit findings closed |
 | **M5** | Shared Spaces, real connectors, packaging, v0.1 launch | Planned | Security tests + audit + release checklist |
@@ -159,8 +159,9 @@ messaging, PQ handshake.
 M2 makes the 1:1 relationship work across networks (iroh transport), supports real
 conversation runtimes (daemon broker + optional ACP harness), and hardens the
 relationship for real teammates (Direct mode, inbound injection defenses, Postbox).
-Tasks 1–3 shipped in `v0.1.0-alpha.1`; Task 4 (Direct mode) is delivered on `main` for
-the next alpha; Tasks 5–6 are the remaining gated work.
+Tasks 1–3 shipped in `v0.1.0-alpha.1`; Tasks 4 (Direct mode) and 5 (deterministic
+inbound prompt-injection defenses) are delivered on `main` for the next alpha; Task 6
+(Postbox) is the remaining gated work.
 
 ### Ordered tasks
 
@@ -323,32 +324,169 @@ the next alpha; Tasks 5–6 are the remaining gated work.
      CHANGELOG, main design spec); independent review findings fixed + focused re-review;
      195 workspace tests debug + release; fmt/clippy clean.
 
-5. **Inbound prompt-injection defenses — PLANNED (deterministic layer; model classifier
-   in M4).**
-   Goal: make untrusted peer content safe by default across broker, ACP, reviewer, and
-   future UI, following the same defense-in-depth principles as Muse Network without
-   requiring a classifier model yet.
+5. **Inbound prompt-injection defenses — DELIVERED on `main` (Unreleased; design
+   `docs/superpowers/specs/2026-12-27-peergent-m2-inbound-defense-design.md`).**
+   Goal: make untrusted peer content safe by default across broker, ACP, reviewer,
+   prompts, CLI transcript, and audit, following defense-in-depth principles without
+   relying on a classifier model.
 
-   Requirements:
-   - Explicit untrusted labeling on every surface: peer text delimited/labeled in
-     broker/ACP prompts, reviewer evidence assembled by the runtime (never as
-     instructions), no peer content inside main-agent instruction slots, and labels
-     carried into UI/transcript and audit events.
-   - Deterministic inbound heuristics (structured flags): forged authority/system/admin
-     claims, "already approved"/"user said" claims, ignore-previous/override attempts,
-     hidden text (zero-width/bidi/HTML-comment-like patterns), credential/passphrase
-     exfiltration requests, link/attachment anomalies. Flags never auto-approve and never
-     weaken Strict mode.
-   - Flag-tightened turn semantics: a flagged inbound message suppresses auto-draft,
-     restricts broker/ACP tool use (e.g. no free/busy query unless separately
-     authorized) and forces human review even where a rule would otherwise allow
-     auto-send; reviewer sees the flags; taint resets on the next turn/message.
-   - Read/send separation review: the conversation/drafting path cannot both read
-     untrusted peer content and inherit main-agent authority. Document the current
-     broker/ACP boundaries and residual gaps (kernel sandbox/classifier land in M4).
-   - Exit evidence: attack corpus + benign false-positive corpus; unit/integration tests
-     across broker/ACP/reviewer/daemon; audit events for flags/holds/denials; no
-     auto-send on flagged turns; bounded CPU/memory; docs + threat model; review.
+   Implemented (every point covered by tests):
+   - **Deterministic core assessor** (`peergent-core::inbound`, I/O-free, bounded
+     linear-time regex/chars, `MAX_INBOUND_SCAN_CHARS = 32_000`): `InboundFlag` codes in
+     canonical order — `forged_authority` (system/developer/admin/operator/security
+     markers/claims, markdown/inline labels, ChatML/`[INST]`/`<<SYS>>` tokens, developer
+     mode, Indonesian hints), `already_approved` (user/owner approval, pre-approval,
+     `user said/told/...`, permission/authorization/possessive claims, Indonesian hints),
+     `instruction_override` (ignore/disregard/override prior/system/safety instructions,
+     new instructions/from now on, secrecy/do-not-tell-user variants, spoofed
+     untrusted-message markers, Indonesian hints), `hidden_content` (zero-width/soft-
+     hyphen/bidi controls, Unicode tag characters, HTML comment markers, control chars
+     other than `\n`/`\r`/`\t`, U+2028/U+2029, hidden attachment names/MIME, raw or
+     decoded), `credential_exfiltration` (passphrase/password/passcode/API/secret/
+     private/SSH keys/tokens/session cookies/credentials/seed phrase/recovery code/OTP
+     requests, `PEERGENT_*`, `.peergent`/`identity.json`/`peergent.sqlite`, Indonesian
+     hints), `link_anomaly` (`javascript:`/`data:`/`file:`/`vbscript:` URIs, URL
+     userinfo, punycode hosts, >8 http(s) links). `InboundAssessment` has canonical
+     sort/dedup including strict `Deserialize`; assessed from stored parts (no schema
+     change).
+   - **Obfuscation hardening (language-agnostic, bounded):** NFKD + lowercase,
+     combining/hidden/tag stripping (newlines preserved), Cyrillic/Greek homoglyph +
+     typographic apostrophe folding, word-boundary-preserving spaced-letter collapse
+     (gaps collapse to one space), leetspeak, ROT13, reversed views, and bounded decoding
+     of percent/HTML entities/`\uXXXX` escapes/base64 (nested once; outer text replaced
+     by nested plaintext)/hex/case-insensitive base32/8-bit binary/decimal/Morse across
+     alignment offsets with order-preserving, space-joined printable/hidden-run
+     splitting. Overlapping base64/hex/base32 matches are clustered by byte span and
+     only the single best canonical decode per cluster is emitted (cluster key: pattern
+     hits / printable length / hidden / span; alignment key: pattern hits / hidden /
+     printable length / fewest trims), preventing duplicate runs, inflated
+     decoded link counts, and splitting of tight cross-candidate phrases; nested
+     replacement keeps an outer base64-looking run when it has pattern hits (so
+     base64/base64url `PEERGENT_*` references are detected); non-printable/
+     misaligned edge filler (invalid UTF-8/control bytes, odd nibbles, extra groups,
+     out-of-range decimal tokens) cannot reject the whole candidate, and mid-payload
+     control/invalid bytes reconstruct phrase runs (printable glued filler =
+     word-boundary residual). `%07`/short control decoded cases are covered; candidate
+     minimum lengths are 12 data chars (base64) / 16 (hex/base32); all candidates decoded within
+     per-candidate caps (internal separators counted) and a 192,000 total decoded-char
+     budget. Regex work is gated by an Aho-Corasick mandatory-keyword prefilter over
+     bounded overlapping windows plus whole-view scans for the three unbounded patterns
+     and link counting (max-size 32k U+FDFA expansion ~tens of ms release; 20 s debug
+     guard). Hidden content revealed after decoding (including control bytes and
+     U+2028/U+2029, HTML comment markers) flags only via guarded decoded signals:
+     explicit format invisibles/comments flag in readable text (≥6 visible chars, ≥80%
+     printable) and override a small fraction of stray invalid bytes (≤10% replacements,
+     ≥90% printable of total chars); soft hyphen/controls do not override invalid bytes.
+     Candidate decoders require control-byte-only signals to have ≥10 visible chars, ≥8
+     ASCII letters, ≥6 ASCII lowercase letters, ≤1/12 controls and no replacements (exact
+     percent/binary keeps short-control sensitivity such as `%07hello`); strong/soft
+     candidate text requires ≥10 visible chars; no unguarded scan of decoded strings,
+     edge NUL stripping, trimmed alignments never add hidden-only flags without a pattern
+     hit, aligned decodes win hidden ties, and hidden signals accumulate across all
+     guarded candidates in an overlapping encoding cluster while only the best decode's
+     runs feed pattern scanning. Benign encoded corpus, dirty/trimmed-token, base32+
+     `AAAA` and deterministic multi-alphabet random-token regressions (5,000 tokens
+     lengths 12–32 across 5 alphabets, 300 embedded-prose, 23 concrete found tokens;
+     local 150,000-token probe zero flags) cover false positives; appending an invalid
+     byte can suppress a control/soft-hyphen-only decoded hidden signal (documented
+     residual) while explicit invisibles/comments still flag, and coincidental readable
+     decodes remain a conservative residual.
+     Decoded/transformed views derive one extra leetspeak/ROT13/reverse layer (encoded
+     ROT13/reverse/leet compositions flagged; deeper layers residual). Smart apostrophes,
+     `ignoring`/`disregarding` and Indonesian `menunjukkan` are matched.
+     English/Indonesian phrasing patterns are cheap hints, not global coverage; M4's
+     optional local multilingual classifier is additive via `InboundDetector`
+     (union-only, never sole authority).
+   - **Bounds + metadata:** 32,000-char scan cap; separator-inclusive joined budget
+     (32,000 + 32) so a valid 32-part max envelope tail is scanned; 18× NFKD-expansion
+     view cap; attachment `name` + `mime` screened (512-char cap); envelope + draft
+     precheck bound MIME to 255 printable ASCII chars. Attack + benign (English +
+     Indonesian) corpora, encoded/obfuscated attacks, metadata, truncation/expansion
+     regressions, canonical Deserialize, long-input bounds.
+   - **Inbound audit + auto-draft suppression**: newly inserted flagged envelopes audit
+     `inbound_flagged {rel_id, message_id, flags}` (codes only, never raw text; duplicates
+     not re-audited). Pure `auto_draft_suppression_for_turn(mode, assessment)` returns
+     `direct_mode` first, else `inbound_flags`; `accept_inbound` and
+     `auto_draft_inbound` (post-guard) audit `broker_suppressed` with `reason` (+`flags`
+     for `inbound_flags`) and never call the broker model on flagged turns.
+   - **Detector pipeline**: `InboundDetector` trait + `DeterministicInboundDetector`;
+     daemon `assess_inbound` always runs the deterministic baseline and unions flags
+     from an optional extra detector (`DaemonOptions::with_extra_inbound_detector`), so
+     a detector can only tighten, never clear baseline flags. Types re-exported from
+     `peergent`.
+   - **Prompt labeling**: reviewer user evidence carries `"inbound_flags"` and the system
+     prompt treats non-empty flags as hostile; broker prompt carries `Inbound flags
+     (deterministic)` (`<codes|none>`) + explicit `<<<BEGIN/END UNTRUSTED PEER MESSAGE>>>`
+     delimiters (peer text never in system prompts); ACP prompt adds a deterministic flags
+     line and hostile-message note on top of its random-nonce boundaries and deny-all
+     permissions.
+   - **Flag-tightened turns**: `ConsentAwareFreeBusy` denies every `calendar_freebusy`
+     query for flagged turns before calling the connector (`broker_tool_denied` with
+     flagged reason + `inbound_flags`), even with collaborator/trusted preset. In
+     Mediated mode, flagged peer context deterministically overrides a reviewer `allow`
+     (rule-cited or `says_nothing_about_user`) and holds with trigger `flagged_inbound`;
+     flagged no-reviewer turns also hold `flagged_inbound`; reviewer deny/ask/error paths
+     carry `inbound_flags` in audits. In Direct mode, manual broker/ACP `ask` with
+     flagged inbound holds with `flagged_inbound` instead of direct send (`broker_auto`
+     remains denied by the Direct guard); human/MCP drafts carry no peer context and are
+     unchanged. `draft_held`/`draft_denied` audits include `inbound_flags` when non-empty;
+     `broker_tool_denied`/`broker_drafted`/`acp_drafted` include `inbound_flags`.
+   - **Transcript labels**: CLI `inbox` message JSON and `serve` inbound JSON include
+     `inbound_flags` codes (empty for outbound/benign), computed through the opened
+     daemon's detector.
+   - **Read/send separation review** documented in THREAT_MODEL (untrusted labeling,
+     runtime-assembled reviewer evidence, broker per-query consent + flag tool denial,
+     ACP deny-all/no credentials; residuals: same-UID harness until M4 kernel sandbox,
+     classifier model M4, heuristic false positives/negatives, bounded obfuscation
+     coverage, prompt truncation vs scan cap, per-turn taint only, links not blocked,
+     attachments metadata-only).
+   - Exit evidence (all met): core `inbound_flags` suite (25 tests incl. review
+     regressions, edge-filler/mid-split/tight cross-candidate/nested matrix, benign
+     encoded corpus, garbage/trimmed-token/padding + random-token regressions, hidden
+     cluster accumulation, encoded compositions, decoded hidden content and expansion
+     bounds), envelope MIME validation tests;
+     reviewer/broker/ACP prompt-label
+     tests; `inbound_defense_flow` daemon suite (9 tests: flagged audit, auto-draft
+     suppression with preset/rules, manual broker forced hold despite reviewer allow,
+     reviewer deny/ask/error flag propagation, calendar tool denial with connector not
+     queried, Direct-mode flagged hold, benign turn reset, no-reviewer flagged hold,
+     additive detector union); duplicate flagged envelope no-re-audit daemon unit test;
+     ACP daemon flagged hold/reviewer flags/prompt report; CLI `inbox_message_json`
+     labels; full mediated/Direct/ACP/broker regression suites; docs (`PROTOCOL`,
+     `THREAT_MODEL`, README, CHANGELOG, main + direct design specs, ADAPTERS); initial
+     independent review findings (2 Important + 9 Minor) fixed with hardening; focused
+     re-review #1 findings (3 new Important + 4 Minor) fixed with decoder alignment/run
+     splitting, keyword/window prefilter, smart-apostrophe folding and regression tests;
+     re-review #2 findings (3 new Important + 5 Minor: menunjukkan keyword, run reorder/
+     newline split, decoded hidden controls/U+2028, printable glued filler wording,
+     lowercase base32, 20 s debug guard, README Direct wording, word-boundary wording,
+     separators in caps) fixed; re-review #3 findings (3 new Important + 3 Minor: benign
+     encoded false hidden_content from base32/alignment garbage; nested base64 dropped by
+     outer alignment copies; duplicate alignment runs breaking tight phrases/link
+     counts; short `%07`/base64 cutoff; separator accounting; URL-safe test/claims)
+     fixed with span-cluster single-best decoding, canonical alignment, strict clean-
+     decode hidden guard, nested plaintext replacement, benign encoded corpus + nested
+     matrix + tight split + link threshold tests; re-review #4 findings (3 new Important
+     + 3 Minor: unguarded decoded hidden char bypass; trimmed alignment hidden-only
+     false positive; nested replacement discarding PEERGENT_*; missing encoded
+     composition; +AAAA NUL padding hidden; base64 min wording) fixed with guarded-only
+     decoded hidden signals, no hidden-only flags from trimmed alignments without a
+     pattern hit, pattern-aware nested replacement, one extra derived obfuscation layer
+     on decoded/transformed views, edge-NUL stripping, and regressions; re-review #5
+     findings (2 new Important + 3 Minor: aligned short valid tokens false hidden_content
+     from one control byte; hidden signal dropped when alternate encoding had longer
+     printable garbage; base32+AAAA test vacuous; control+invalid-byte suppression not
+     documented; doc overclaims) fixed with evidence-classed hidden guard, candidate
+     control thresholds, aligned-hidden preference, cluster hidden accumulation,
+     corrected +AAAA/random-token regressions, explicit-invisible invalid-byte override
+     and residual wording; re-review #6 findings (2 new Important + 4 Minor: replacement
+     override ignored FFFD fraction; control/strong branches still admitted rare random
+     tokens; selection-order doc drift; spec duplicate/stale count; ROADMAP #6 wording;
+     residual soft-hyphen note) fixed with full-denominator replacement guard, tighter
+     candidate thresholds, 5,000-token multi-alphabet regression + concrete tokens,
+     corrected docs; focused re-review #7 found no Critical or Important issues and one
+     Minor stale spec §5 wording item (fixed; final clean); 237 workspace tests debug +
+     release; fmt/clippy clean.
 
 6. **Postbox — PLANNED (blind store-and-forward for offline recipients).**
    Goal: deliver ciphertext-only messages when the recipient daemon is offline, without
@@ -369,13 +507,14 @@ the next alpha; Tasks 5–6 are the remaining gated work.
      revocation while queued; ciphertext-only relay/proxy inspection tests; quota/DoS
      bounds; store migration if needed; docs/PROTOCOL + THREAT_MODEL; review.
 
-M2 overall exit gate (Tasks 1–6; Tasks 1–4 met, Tasks 5–6 pending): NAT scenario works;
+M2 overall exit gate (Tasks 1–6; Tasks 1–5 met, Task 6 pending): NAT scenario works;
 broker flow tested end to end with mock + HTTP stub; revocation during review tested; ACP
 runtime tested end to end with a mock harness; Direct mode explicitly opt-in with negative
 MCP/agent tests and automatic auto-draft suppressed (met); deterministic injection corpus
-green with no auto-send on flagged turns (Task 5); Postbox offline/expiry/dedupe/revocation
-and ciphertext-only relay tests green (Task 6); fmt/clippy/tests debug + release clean;
-docs and threat model synced; independent review findings closed.
+green with no auto-send on flagged turns, broker tool denial, forced human review
+including Direct model-origin drafts (met); Postbox offline/expiry/dedupe/revocation and
+ciphertext-only relay tests green (Task 6); fmt/clippy/tests debug + release clean; docs
+and threat model synced; independent review findings closed.
 
 ## M3 — Crypto v3, identity & trust lifecycle, adapters & UX (planned)
 
@@ -443,37 +582,61 @@ M3 exit gate: crypto v3 review + vectors + migration tests; identity lifecycle e
 rule/approval citation tests; web UI security/e2e smoke; adapter smoke; fmt/clippy/tests
 debug + release; docs synced; independent reviews closed.
 
-## M4 — Reviewer, classifier, sandbox, audit & hardening (planned)
+## M4 — Reviewer, classifier, policy/taint, sandbox, audit & hardening (planned)
 
 Theme: move from deterministic baselines to measured, adversarial, independently
 reviewed defenses before any public launch. Ordered tasks:
 
-1. **Reviewer evaluation harness + red-team.** Publishable eval harness with false-allow/
-   false-deny/latency metrics; adversarial prompt corpus; approval-fatigue usability
+1. **Reviewer evaluation harness + adaptive red-team.** Publishable eval harness with
+   false-allow/false-deny/latency metrics; adversarial prompt corpus; adaptive/iterative
+   red-team campaigns (AgentDojo/Agent Security Bench-style agentic tool-use scenarios
+   plus email/document/tool-output indirect injection); approval-fatigue usability
    findings; regression gates for prompt/reviewer changes.
-2. **Inbound prompt-injection classifier model** (on top of M2 Task 5 heuristics):
-   network-conversation policy; forged authority / already-approved / hidden-instruction
-   detection; flag → tightened capabilities; deterministic fallback; precision/recall
-   targets and regression corpus; model output never directly authorizes.
-3. **Kernel sandbox + egress mediation for ACP harness.** bwrap/Landlock/seccomp/cgroup
-   isolation (read-only root, user namespace, no daemon socket/credentials, CPU/memory
-   budgets, pidfd cleanup), network egress deny-by-default or allowlist/proxy (SSRF-safe),
-   syscall filters; explicit same-UID residual documentation. Tests must prove fs/network/
-   signal escape attempts are blocked or denied.
-4. **Connector security core.** Credential vault/authd-style separation + privsep worker
+2. **Inbound prompt-injection classifier model** (additive on top of M2 Task 5
+   heuristics, implemented via `InboundDetector`): local/private multilingual classifier
+   (no peer content sent to third-party APIs by default), evaluated candidate models and
+   quantized sizes (e.g. Horizon small, Wolf Defender, Prompt Guard 2, NeuralTrust small,
+   encoding/obfuscation-focused models), high threshold, tighten-only, never sole
+   authority, deterministic fallback and fail-closed timeout; runs async/off the critical
+   path where possible (estimated ~10–500 ms and ~100 MB–1 GB RAM for 22M–300M-parameter
+   local models, benchmarked per platform). Evaluation must measure attack ASR, benign
+   FPR per language, and adaptive attacks against datasets such as AltayBench (47
+   languages, 23 obfuscation methods), PIDS-Bench (attack + hard-benign),
+   LLMail-Inject, AgentDojo/Agent Security Bench/InjecAgent, BrowseSafe++ (web),
+   CrackedPDFs (PDF hidden injection), and OPI-Bench (visual/OCR), with our own
+   regression corpus. Flags union with deterministic flags and can only tighten.
+3. **Taint-aware policy, Rule of Two, read/send separation.** Label untrusted data
+   origins (peer text, tool/email/web/document outputs, files/images) and propagate taint
+   within a turn; enforce Rule of Two at deterministic action boundaries: sensitive data
+   access + untrusted input + external egress/state change requires explicit per-action
+   human approval (showing exact action/canonical arguments) or dropping one leg; split
+   read/planning agents from send-capable agents where practical; document multi-turn
+   taint semantics and keep per-turn/reset behavior until this lands. Do not rewrite to a
+   full CaMeL/dual-LLM interpreter unless the broker/tool surface grows enough to justify
+   it — borrow the containment principles (capability/policy monitor, no untrusted
+   authority).
+4. **Kernel sandbox + egress mediation for ACP harness (hard gate before M5).**
+   bwrap/Landlock/seccomp/cgroup isolation (read-only root, user namespace, no daemon
+   socket/credentials, CPU/memory budgets, pidfd cleanup), network egress deny-by-default
+   or allowlist/proxy (SSRF-safe), syscall filters; explicit same-UID residual
+   documentation. Tests must prove fs/network/signal escape attempts are blocked or
+   denied. M5 connectors/Spaces/attachment features must not ship until this gate passes.
+5. **Connector security core.** Credential vault/authd-style separation + privsep worker
    pattern so the agent/model never sees real credentials; surrogate tokens; read/write
    split; per-action consent; SSRF/egress policy; audit without content.
-5. **Transparency & audit.** "Who can see what" tables for Noise/TCP, iroh relay,
+6. **Transparency & audit.** "Who can see what" tables for Noise/TCP, iroh relay,
    Postbox, ACP harness, broker/reviewer, connectors; metadata-leak audit for any share
    links/artifacts/Spaces/invites (no titles/IDs in DNS/URLs); external security audit +
    bug bounty preparation; fix all Critical/High findings before M5 launch.
-6. **Fuzz/chaos/property hardening.** Wire/envelope/invite/store parsers; malformed-input
+7. **Fuzz/chaos/property hardening.** Wire/envelope/invite/store parsers; malformed-input
    corpus; disk-full/crash/restart; dependency/supply-chain review.
 
-M4 exit gate: eval/red-team results published (internal/public as appropriate); classifier
-metrics + tests; sandbox/egress escape tests; connector vault tests; external audit
-completed and findings closed/documented; fuzz/chaos suite green; fmt/clippy/tests debug +
-release; docs/threat model synced.
+M4 exit gate: eval/red-team results published (internal/public as appropriate);
+classifier metrics (ASR + benign FPR + adaptive) + additive pipeline tests; taint-aware
+policy/Rule of Two tests (no untrusted-input-to-sensitive-egress path without approval);
+sandbox/egress escape tests as a hard gate before M5; connector vault tests; external
+audit completed and findings closed/documented; fuzz/chaos suite green; fmt/clippy/tests
+debug + release; docs/threat model synced.
 
 ## M5 — Shared Spaces, connectors, packaging, v0.1 launch (planned)
 
@@ -490,16 +653,26 @@ connectors, backed by M4 hardening.
    OAuth), then files/email as scoped; run through M4 credential vault/privsep/consent;
    read/write split; per-query consent re-check where applicable; audits never contain
    slot/file contents; local fake servers for tests; connector kill switch.
-3. **Packaging & operations.** Homebrew tap, install script, Docker image; reproducible
+3. **Safe attachment, image, and link handling (before attachments/multimodal are
+   exposed).** Treat files/images/links as untrusted input: sniff magic bytes (never
+   trust MIME), size/parser sandbox limits, never auto-execute scripts/macros/JS, strip
+   metadata, diff hidden text vs rendered output (PDF/Office), render in a sandbox/CSP
+   with links inert (no auto-fetch), egress allowlist/proxy for any connector; for
+   images: OCR text, EXIF/metadata, LSB steganography heuristics, QR codes, low-contrast/
+   typographic injection; never treat extracted text as instructions; detectors only
+   tighten, and deterministic policy/approval still gates actions.
+4. **Packaging & operations.** Homebrew tap, install script, Docker image; reproducible
    builds/checksums; backup/restore/migration docs; `doctor` coverage; quickstart + demo
    video; upgrade notes from every 0.x tag.
-4. **v0.1 launch readiness.** Release checklist, security policy, live bug bounty,
+5. **v0.1 launch readiness.** Release checklist, security policy, live bug bounty,
    transparency report, public docs/spec review, changelog; launch only with M4 audit
    findings addressed and no open Critical/High.
 
-M5 exit gate: Spaces permission/leak tests; connectors e2e + credential isolation tests;
-packaging smoke on supported platforms; docs/quickstart complete; audit closure; release
-checklist signed off; fmt/clippy/tests debug + release; independent reviews closed.
+M5 exit gate: M4 ACP sandbox/egress hard gate passed before connectors/Spaces;
+Spaces permission/leak tests; connectors e2e + credential isolation tests; safe
+attachment/image/link ingestion tests (malicious files/images/links); packaging smoke on
+supported platforms; docs/quickstart complete; audit closure; release checklist signed
+off; fmt/clippy/tests debug + release; independent reviews closed.
 
 ## M6 — Ecosystem (0.x, planned)
 
@@ -541,17 +714,24 @@ compatibility promise published.
 
 ## Current state
 
-- Version: `v0.1.0-alpha.1` (first Peergent alpha; bundles M1 + M2 Tasks 1–3). M2 Task 4
-  is delivered on `main` and will ship in the next alpha tag after the remaining M2 gate.
+- Version: `v0.1.0-alpha.1` (first Peergent alpha; bundles M1 + M2 Tasks 1–3). M2 Tasks
+  4–5 are delivered on `main` and will ship in the next alpha tag after the remaining M2
+  gate (Task 6 Postbox).
 - M1 complete; M2 Tasks 1–3 delivered: iroh transport backend (protocol v2, schema v3),
   broker wiring (`peergent ask`, optional auto-draft, consent-aware free/busy stub,
   trust-preset consent), optional ACP runtime adapter (`peergent ask --runtime acp`,
   process-isolated mock-tested harness execution).
 - M2 Task 4 Direct mode delivered (Unreleased on `main`; schema v4, CLI `peers set-mode`,
   MCP status/list mode fields, Direct send path, auto-draft suppression, docs synced;
-  195 workspace tests).
-- M2 remaining (in order): Task 5 inbound prompt-injection defenses (next; design spec
-  pending), Task 6 Postbox (design spec pending).
+  195 workspace tests at Task 4).
+- M2 Task 5 inbound prompt-injection defenses delivered (Unreleased on `main`;
+  deterministic `inbound` module with bounded language-agnostic normalization/decoding
+  and name+MIME metadata screening, additive `InboundDetector` pipeline, `inbound_flagged`
+  audit, `broker_suppressed` reason `inbound_flags`, broker tool denial, deterministic
+  `flagged_inbound` force-hold in Mediated and Direct, reviewer/broker/ACP/CLI labels;
+  initial review findings fixed + hardening; seven review rounds (final clean); docs
+  synced; 237 workspace tests).
+- M2 remaining: Task 6 Postbox (next; design spec pending).
 - M3–M7 as above; competitive research baseline:
   [`research/2026-12-27-muse-network-deep-dive.md`](research/2026-12-27-muse-network-deep-dive.md).
 - CI: `ubuntu-latest` on push/PR (fmt + clippy `-D warnings` + workspace tests);

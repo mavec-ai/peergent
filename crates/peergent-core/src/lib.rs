@@ -10,6 +10,7 @@ pub mod endpoint;
 pub mod envelope;
 pub mod error;
 pub mod filter;
+pub mod inbound;
 pub mod loopguard;
 pub mod relationship;
 pub mod rule;
@@ -21,9 +22,16 @@ pub use endpoint::{
     EndpointDescriptor, MAX_ENDPOINTS, is_wildcard_addr, resolve_advertised_addr,
     validate_endpoint_set, validate_reachable_addr,
 };
-pub use envelope::{MessageEnvelope, MessageKind, Part};
+pub use envelope::{
+    MAX_FILE_MIME_CHARS, MAX_FILE_NAME_CHARS, MAX_FILE_PARTS, MAX_PARTS, MAX_TOTAL_TEXT_CHARS,
+    MessageEnvelope, MessageKind, Part,
+};
 pub use error::CoreError;
 pub use filter::{Precheck, PrecheckConfig, precheck_parts};
+pub use inbound::{
+    DeterministicInboundDetector, InboundAssessment, InboundDetector, InboundFlag,
+    MAX_INBOUND_LINKS, MAX_INBOUND_SCAN_CHARS, assess_inbound_parts, assess_inbound_text,
+};
 pub use loopguard::check_rate;
 pub use relationship::{Relationship, RelationshipMode, RelationshipState, TrustPreset};
 pub use rule::{Rule, RuleConstraints, RuleEffect};

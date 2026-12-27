@@ -26,7 +26,10 @@ pub use pairing::PairingHost;
 pub use peergent_acp::{
     AcpAgentSpec, AcpConfigError, AcpError, AcpRuntime, DEFAULT_ACP_TIMEOUT, MAX_ACP_TIMEOUT_SECS,
 };
-pub use peergent_core::{EndpointDescriptor, RelationshipMode};
+pub use peergent_core::{
+    DeterministicInboundDetector, EndpointDescriptor, InboundAssessment, InboundDetector,
+    InboundFlag, RelationshipMode,
+};
 pub use peergent_store::{
     AuditEntry, MessageDirection, StoredIdentity, StoredMessage, StoredRelationship,
 };

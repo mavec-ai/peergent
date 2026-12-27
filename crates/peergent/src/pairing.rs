@@ -1056,6 +1056,7 @@ mod tests {
                 transport: TransportOptions::with_iroh(cfg.clone()),
                 broker: None,
                 acp: None,
+                extra_inbound_detector: None,
             },
         )
         .unwrap();
@@ -1068,6 +1069,7 @@ mod tests {
                 transport: TransportOptions::with_iroh(cfg.clone()),
                 broker: None,
                 acp: None,
+                extra_inbound_detector: None,
             },
         )
         .unwrap();

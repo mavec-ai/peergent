@@ -29,6 +29,7 @@ async fn main() -> std::process::ExitCode {
             task: "probe task",
             peer_message: "probe peer",
             context: None,
+            inbound_flags: &[],
         })
         .await;
     match report.outcome {

@@ -120,6 +120,10 @@ pub fn precheck_parts(parts: &[Part], cfg: &PrecheckConfig) -> Precheck {
                 }
                 if mime.trim().is_empty() {
                     violations.push(format!("file '{name}' has an empty mime type"));
+                } else if mime.chars().count() > crate::envelope::MAX_FILE_MIME_CHARS
+                    || !mime.chars().all(|ch| ch == ' ' || ch.is_ascii_graphic())
+                {
+                    violations.push(format!("file '{name}' has an invalid mime type"));
                 }
                 if *size > cfg.max_file_bytes {
                     violations.push(format!(

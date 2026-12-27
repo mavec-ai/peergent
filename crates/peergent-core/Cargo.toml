@@ -9,7 +9,10 @@ authors.workspace = true
 description = "Core domain types, rules, and deterministic safety validation for Peergent"
 
 [dependencies]
+aho-corasick.workspace = true
+base64.workspace = true
 regex.workspace = true
+unicode-normalization.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
