@@ -1,0 +1,885 @@
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+
+use serde_json::json;
+use tensord_core::{
+    Approval, ApprovalStatus, Capability, Draft, DraftContext, MessageEnvelope, MessageKind, Part,
+    PrecheckConfig, Relationship, RelationshipState, Rule, RuleConstraints, RuleEffect,
+    TrustPreset, VerdictDecision, draft_hash, precheck_parts, validate_verdict,
+};
+use tensord_crypto::{Identity, PublicIdentity, b64url_encode, encrypt_keystore, verify_signature};
+use tensord_llm::{ChatModel, ReviewInput, Reviewer};
+use tensord_store::{
+    AuditEntry, MessageDirection, Store, StoredIdentity, StoredMessage, StoredRelationship,
+};
+use tensord_transport::{SecureListener, connect};
+
+use crate::{
+    error::DaemonError,
+    util::{ensure_private_dir, now_ms, write_private_file},
+    wire::{IO_TIMEOUT, WireMessage, best_effort_send, decode_b64_32, recv_wire, send_wire},
+};
+
+pub(crate) const KEYSTORE_FILE: &str = "identity.json";
+pub(crate) const STORE_FILE: &str = "tensord.sqlite";
+
+/// Result of submitting a draft to the mediated outbound pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubmitOutcome {
+    /// The peer acknowledged the message.
+    Sent { message_id: String },
+    /// The draft is pinned in the approval inbox awaiting a human.
+    Held { approval_id: String, reason: String },
+    /// The draft was blocked (precheck or reviewer deny) and nothing was sent.
+    Denied { reason: String },
+}
+
+/// Result of resolving a held approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolveOutcome {
+    /// The exact stored draft was acknowledged by the peer.
+    Sent { message_id: String },
+    /// The human declined the draft.
+    Denied,
+}
+
+/// A verified inbound message accepted by [`Daemon::accept_inbound`].
+#[derive(Debug, Clone)]
+pub struct InboundMessage {
+    pub relationship_id: String,
+    pub envelope: MessageEnvelope,
+    pub duplicate: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AckResult {
+    duplicate: bool,
+}
+
+pub(crate) struct DaemonInner {
+    pub(crate) data_dir: PathBuf,
+    pub(crate) identity: Identity,
+    pub(crate) identity_row: StoredIdentity,
+    pub(crate) store: Mutex<Store>,
+    pub(crate) reviewer: Option<Arc<dyn ChatModel>>,
+}
+
+/// The tensord daemon. Cheap to clone; all clones share the same state.
+#[derive(Clone)]
+pub struct Daemon {
+    pub(crate) inner: Arc<DaemonInner>,
+}
+
+impl Daemon {
+    /// Initialize a new identity and empty store in `data_dir`.
+    pub fn init(
+        data_dir: &Path,
+        display_name: &str,
+        passphrase: &str,
+    ) -> Result<Self, DaemonError> {
+        Self::init_with_reviewer(data_dir, display_name, passphrase, None)
+    }
+
+    /// Initialize with an optional reviewer model (used by tests and the CLI
+    /// when reviewer environment configuration is present).
+    pub fn init_with_reviewer(
+        data_dir: &Path,
+        display_name: &str,
+        passphrase: &str,
+        reviewer: Option<Arc<dyn ChatModel>>,
+    ) -> Result<Self, DaemonError> {
+        if display_name.trim().is_empty() {
+            return Err(DaemonError::InvalidRequest(
+                "display name must not be empty".to_string(),
+            ));
+        }
+        ensure_private_dir(data_dir)?;
+        let keystore_path = data_dir.join(KEYSTORE_FILE);
+        if keystore_path.exists() {
+            return Err(DaemonError::AlreadyInitialized(
+                keystore_path.display().to_string(),
+            ));
+        }
+        let identity = Identity::generate();
+        let created_at_ms = now_ms();
+        let row = StoredIdentity {
+            agent_id: identity.agent_id().to_string(),
+            display_name: display_name.trim().to_string(),
+            ed25519_pub: b64url_encode(identity.ed25519_public()),
+            x25519_pub: b64url_encode(identity.x25519_public()),
+            created_at_ms,
+        };
+        let mut store = Store::open(&data_dir.join(STORE_FILE))?;
+        store.set_identity(&row)?;
+        store.append_audit(
+            &row.agent_id,
+            "identity_created",
+            &json!({"agent_id": row.agent_id, "display_name": row.display_name}).to_string(),
+            created_at_ms,
+        )?;
+        let keystore = encrypt_keystore(&identity, passphrase)?;
+        write_private_file(&keystore_path, keystore.as_bytes())?;
+        Ok(Self {
+            inner: Arc::new(DaemonInner {
+                data_dir: data_dir.to_path_buf(),
+                identity,
+                identity_row: row,
+                store: Mutex::new(store),
+                reviewer,
+            }),
+        })
+    }
+
+    /// Open an existing daemon with no reviewer (strict mode).
+    pub fn open(data_dir: &Path, passphrase: &str) -> Result<Self, DaemonError> {
+        Self::open_with_reviewer(data_dir, passphrase, None)
+    }
+
+    /// Open an existing daemon, optionally with a reviewer model.
+    pub fn open_with_reviewer(
+        data_dir: &Path,
+        passphrase: &str,
+        reviewer: Option<Arc<dyn ChatModel>>,
+    ) -> Result<Self, DaemonError> {
+        let keystore_path = data_dir.join(KEYSTORE_FILE);
+        let keystore = std::fs::read_to_string(&keystore_path)
+            .map_err(|_| DaemonError::NotInitialized(keystore_path.display().to_string()))?;
+        let identity = tensord_crypto::decrypt_keystore(&keystore, passphrase)?;
+        let store = Store::open(&data_dir.join(STORE_FILE))?;
+        let row = store
+            .get_identity()?
+            .ok_or_else(|| DaemonError::NotInitialized("store has no identity row".to_string()))?;
+        if row.agent_id != identity.agent_id()
+            || row.ed25519_pub != b64url_encode(identity.ed25519_public())
+            || row.x25519_pub != b64url_encode(identity.x25519_public())
+        {
+            return Err(DaemonError::IdentityMismatch);
+        }
+        Ok(Self {
+            inner: Arc::new(DaemonInner {
+                data_dir: data_dir.to_path_buf(),
+                identity,
+                identity_row: row,
+                store: Mutex::new(store),
+                reviewer,
+            }),
+        })
+    }
+
+    /// Data directory used by this daemon.
+    pub fn data_dir(&self) -> &Path {
+        &self.inner.data_dir
+    }
+
+    /// Local `td_...` agent id.
+    pub fn agent_id(&self) -> &str {
+        &self.inner.identity_row.agent_id
+    }
+
+    /// Local display name.
+    pub fn display_name(&self) -> &str {
+        &self.inner.identity_row.display_name
+    }
+
+    /// Local public identity.
+    pub fn public_identity(&self) -> PublicIdentity {
+        PublicIdentity::from_identity(&self.inner.identity, self.display_name(), None)
+    }
+
+    /// Bind a Noise listener configured with this daemon's static key.
+    pub async fn secure_listener(&self, addr: &str) -> Result<SecureListener, DaemonError> {
+        let secret = *self.inner.identity.x25519_secret_bytes();
+        Ok(SecureListener::bind(addr, &secret).await?)
+    }
+
+    pub(crate) fn lock_store(&self) -> Result<MutexGuard<'_, Store>, DaemonError> {
+        self.inner
+            .store
+            .lock()
+            .map_err(|_| DaemonError::LockPoisoned)
+    }
+
+    pub(crate) fn audit(
+        &self,
+        event: &str,
+        detail: serde_json::Value,
+        at_ms: u64,
+    ) -> Result<(), DaemonError> {
+        let mut store = self.lock_store()?;
+        store.append_audit(self.agent_id(), event, &detail.to_string(), at_ms)?;
+        Ok(())
+    }
+
+    /// Fetch a relationship by peer agent id.
+    pub fn peer(&self, peer_agent_id: &str) -> Result<StoredRelationship, DaemonError> {
+        let store = self.lock_store()?;
+        store
+            .get_relationship_by_agent(peer_agent_id)?
+            .ok_or_else(|| DaemonError::RelationshipNotFound(peer_agent_id.to_string()))
+    }
+
+    /// List all relationships.
+    pub fn list_peers(&self) -> Result<Vec<StoredRelationship>, DaemonError> {
+        Ok(self.lock_store()?.list_relationships()?)
+    }
+
+    /// List rules for a peer relationship.
+    pub fn list_rules(&self, peer_agent_id: &str) -> Result<Vec<Rule>, DaemonError> {
+        let peer = self.peer(peer_agent_id)?;
+        Ok(self.lock_store()?.list_rules(&peer.relationship.id)?)
+    }
+
+    /// Create and persist an allow/deny/ask rule for a peer relationship.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_rule(
+        &self,
+        peer_agent_id: &str,
+        effect: RuleEffect,
+        capabilities: Vec<Capability>,
+        data_classes: Vec<String>,
+        text: &str,
+        source_quote_hash: Option<String>,
+        expires_at_ms: Option<u64>,
+        now: u64,
+    ) -> Result<Rule, DaemonError> {
+        let peer = self.peer(peer_agent_id)?;
+        let rule = Rule {
+            id: format!("rule_{}", uuid::Uuid::new_v4().simple()),
+            relationship_id: peer.relationship.id.clone(),
+            effect,
+            capabilities,
+            data_classes,
+            constraints: RuleConstraints::default(),
+            text: text.to_string(),
+            source_quote_hash,
+            created_at_ms: now,
+            expires_at_ms,
+        };
+        {
+            let mut store = self.lock_store()?;
+            store.upsert_rule(&rule)?;
+        }
+        self.audit(
+            "rule_set",
+            json!({
+                "rule_id": rule.id,
+                "rel_id": rule.relationship_id,
+                "effect": rule.effect,
+                "capabilities": rule.capabilities,
+                "data_classes": rule.data_classes,
+            }),
+            now,
+        )?;
+        Ok(rule)
+    }
+
+    /// Delete a rule by id.
+    pub fn delete_rule(&self, rule_id: &str) -> Result<bool, DaemonError> {
+        let deleted = self.lock_store()?.delete_rule(rule_id)?;
+        if deleted {
+            self.audit("rule_deleted", json!({"rule_id": rule_id}), now_ms())?;
+        }
+        Ok(deleted)
+    }
+
+    /// List pending approvals.
+    pub fn pending_approvals(&self) -> Result<Vec<Approval>, DaemonError> {
+        Ok(self
+            .lock_store()?
+            .list_approvals(Some(ApprovalStatus::Pending))?)
+    }
+
+    /// List stored messages with a peer, chronological.
+    pub fn messages(&self, peer_agent_id: &str) -> Result<Vec<StoredMessage>, DaemonError> {
+        let peer = self.peer(peer_agent_id)?;
+        Ok(self.lock_store()?.list_messages(&peer.relationship.id)?)
+    }
+
+    /// List all audit entries.
+    pub fn audit_events(&self) -> Result<Vec<AuditEntry>, DaemonError> {
+        Ok(self.lock_store()?.list_audit()?)
+    }
+
+    /// Verify the local audit hash chain and return the entry count.
+    pub fn audit_verify(&self) -> Result<u64, DaemonError> {
+        Ok(self.lock_store()?.verify_audit_chain()?)
+    }
+
+    /// Revoke a relationship immediately.
+    pub fn revoke(&self, peer_agent_id: &str, now: u64) -> Result<StoredRelationship, DaemonError> {
+        let mut peer = self.peer(peer_agent_id)?;
+        peer.relationship
+            .transition(RelationshipState::Revoked, now)
+            .map_err(DaemonError::Core)?;
+        {
+            let mut store = self.lock_store()?;
+            store.upsert_relationship(&peer)?;
+        }
+        self.audit(
+            "relationship_revoked",
+            json!({"rel_id": peer.relationship.id, "peer_agent_id": peer_agent_id}),
+            now,
+        )?;
+        Ok(peer)
+    }
+
+    fn hold_approval(
+        &self,
+        peer: &StoredRelationship,
+        draft: &Draft,
+        trigger: &str,
+        reason: String,
+        now: u64,
+    ) -> Result<SubmitOutcome, DaemonError> {
+        let approval = Approval {
+            id: format!("appr_{}", uuid::Uuid::new_v4().simple()),
+            relationship_id: peer.relationship.id.clone(),
+            peer_agent_id: peer.relationship.peer_agent_id.clone(),
+            draft_hash: draft_hash(&peer.relationship.id, draft),
+            draft: draft.clone(),
+            trigger: trigger.to_string(),
+            status: ApprovalStatus::Pending,
+            reason: Some(reason.clone()),
+            created_at_ms: now,
+            resolved_at_ms: None,
+        };
+        {
+            let mut store = self.lock_store()?;
+            store.create_approval(&approval)?;
+        }
+        self.audit(
+            "draft_held",
+            json!({
+                "approval_id": approval.id,
+                "rel_id": approval.relationship_id,
+                "trigger": trigger,
+                "reason": reason,
+            }),
+            now,
+        )?;
+        Ok(SubmitOutcome::Held {
+            approval_id: approval.id,
+            reason,
+        })
+    }
+
+    fn build_signed_envelope(
+        &self,
+        peer: &StoredRelationship,
+        parts: &[Part],
+        now: u64,
+    ) -> Result<MessageEnvelope, DaemonError> {
+        let rel = &peer.relationship;
+        let mut envelope = MessageEnvelope::new(
+            rel.id.clone(),
+            rel.generation,
+            rel.id.clone(),
+            self.agent_id().to_string(),
+            rel.peer_agent_id.clone(),
+            now,
+            MessageKind::Message,
+            parts.to_vec(),
+        );
+        envelope.sig = self.inner.identity.sign(&envelope.signing_bytes()?);
+        Ok(envelope)
+    }
+
+    async fn deliver_envelope(
+        &self,
+        peer: &StoredRelationship,
+        envelope: &MessageEnvelope,
+    ) -> Result<AckResult, DaemonError> {
+        let addr = peer
+            .peer_listen_addr
+            .clone()
+            .ok_or(DaemonError::MissingPeerAddress)?;
+        let expected = decode_b64_32(&peer.peer_x25519_pub, "peer x25519 key")?;
+        let secret = *self.inner.identity.x25519_secret_bytes();
+        let mut conn = connect(addr.as_str(), &secret, &expected, IO_TIMEOUT).await?;
+        send_wire(
+            &mut conn,
+            &WireMessage::Envelope {
+                envelope: envelope.clone(),
+            },
+        )
+        .await?;
+        let reply = recv_wire(&mut conn).await?;
+        match reply {
+            WireMessage::Ack {
+                message_id,
+                duplicate,
+            } if message_id == envelope.id => Ok(AckResult { duplicate }),
+            WireMessage::Error { message } => Err(DaemonError::Protocol(format!(
+                "peer rejected envelope: {message}"
+            ))),
+            other => Err(DaemonError::Protocol(format!(
+                "unexpected reply to envelope: {}",
+                wire_kind(&other)
+            ))),
+        }
+    }
+
+    /// Submit a draft to the mediated outbound pipeline.
+    ///
+    /// - Deterministic precheck runs first and blocks secrets/oversized content.
+    /// - If no reviewer is configured, the daemon fails closed to Strict mode and
+    ///   holds every non-blocked draft for a human.
+    /// - With a reviewer, `allow` requires a valid cited allow-rule; `deny`
+    ///   blocks; `ask`, reviewer errors, and any downgraded allow are held.
+    /// - Capability is fixed to `chat.send` and data classes are derived by the
+    ///   daemon from the draft content (callers cannot relabel them).
+    pub async fn submit_draft(
+        &self,
+        peer_agent_id: &str,
+        parts: Vec<Part>,
+        user_request: &str,
+        now: u64,
+    ) -> Result<SubmitOutcome, DaemonError> {
+        let mut peer = self.peer(peer_agent_id)?;
+        if peer.relationship.state != RelationshipState::Active {
+            return Err(DaemonError::RelationshipNotActive);
+        }
+
+        let precheck = precheck_parts(&parts, &PrecheckConfig::default());
+        if !precheck.is_ok() {
+            let reason = precheck.violations.join("; ");
+            self.audit(
+                "draft_blocked",
+                json!({
+                    "rel_id": peer.relationship.id,
+                    "reasons": precheck.violations,
+                }),
+                now,
+            )?;
+            return Ok(SubmitOutcome::Denied { reason });
+        }
+
+        let data_classes = derive_data_classes(&parts);
+        let draft = Draft::new(parts, Capability::ChatSend, data_classes);
+        let rules_snapshot = self.lock_store()?.list_rules(&peer.relationship.id)?;
+
+        let Some(reviewer_model) = self.inner.reviewer.clone() else {
+            return self.hold_approval(
+                &peer,
+                &draft,
+                "no_reviewer",
+                "No reviewer configured; strict mode requires human approval.".to_string(),
+                now,
+            );
+        };
+
+        let reviewer = Reviewer::new(reviewer_model);
+        let draft_for_review = draft.clone();
+        let request_for_review = user_request.to_string();
+        let review = tokio::task::spawn_blocking(move || {
+            reviewer.review(&ReviewInput {
+                peer_message: "",
+                draft: &draft_for_review,
+                rules: &rules_snapshot,
+                user_request: &request_for_review,
+            })
+        })
+        .await;
+        let verdict = match review {
+            Ok(Ok(verdict)) => verdict,
+            Ok(Err(err)) => {
+                return self.hold_approval(
+                    &peer,
+                    &draft,
+                    "reviewer_error",
+                    format!("Reviewer failed; held for safety: {err}"),
+                    now,
+                );
+            }
+            Err(join_err) => {
+                return self.hold_approval(
+                    &peer,
+                    &draft,
+                    "reviewer_error",
+                    format!("Reviewer task failed; held for safety: {join_err}"),
+                    now,
+                );
+            }
+        };
+
+        // Re-read the relationship and rules after the (blocking) review so a
+        // revocation or rule change during review is respected.
+        peer = self.peer(peer_agent_id)?;
+        if peer.relationship.state != RelationshipState::Active {
+            return Err(DaemonError::RelationshipNotActive);
+        }
+        let fresh_rules = self.lock_store()?.list_rules(&peer.relationship.id)?;
+        let ctx = DraftContext {
+            rules: &fresh_rules,
+            capability: Capability::ChatSend,
+            data_classes: &draft.data_classes,
+            parts: &draft.parts,
+            now_ms: now,
+        };
+        let validated = validate_verdict(verdict, &ctx);
+        match validated.decision {
+            VerdictDecision::Allow => {
+                let envelope = self.build_signed_envelope(&peer, &draft.parts, now)?;
+                let ack = match self.deliver_envelope(&peer, &envelope).await {
+                    Ok(ack) => ack,
+                    Err(err) => {
+                        let _ = self.audit(
+                            "draft_delivery_failed",
+                            json!({"rel_id": peer.relationship.id, "error": err.to_string()}),
+                            now,
+                        );
+                        return Err(err);
+                    }
+                };
+                {
+                    let mut store = self.lock_store()?;
+                    store.insert_message(
+                        &peer.relationship.id,
+                        MessageDirection::Outbound,
+                        &envelope,
+                        now,
+                    )?;
+                }
+                self.audit(
+                    "draft_sent",
+                    json!({
+                        "rel_id": peer.relationship.id,
+                        "message_id": envelope.id,
+                        "trigger": "reviewer_allow",
+                        "cited_rule_ids": validated.cited_rule_ids,
+                        "duplicate_ack": ack.duplicate,
+                    }),
+                    now,
+                )?;
+                Ok(SubmitOutcome::Sent {
+                    message_id: envelope.id,
+                })
+            }
+            VerdictDecision::Deny => {
+                self.audit(
+                    "draft_denied",
+                    json!({"rel_id": peer.relationship.id, "reason": validated.reason}),
+                    now,
+                )?;
+                Ok(SubmitOutcome::Denied {
+                    reason: validated.reason,
+                })
+            }
+            VerdictDecision::Ask => {
+                let trigger = if validated.downgraded_from_allow {
+                    "reviewer_downgraded"
+                } else if !fresh_rules.is_empty() && validated.reason.contains("redactions") {
+                    "reviewer_redactions"
+                } else {
+                    "reviewer_ask"
+                };
+                self.hold_approval(&peer, &draft, trigger, validated.reason, now)
+            }
+        }
+    }
+
+    /// Resolve a held approval. Approving re-verifies the draft hash and
+    /// relationship state, delivers the exact stored draft, and only marks the
+    /// approval approved after the peer acknowledges.
+    pub async fn resolve_approval(
+        &self,
+        approval_id: &str,
+        approve: bool,
+        reason: Option<&str>,
+        now: u64,
+    ) -> Result<ResolveOutcome, DaemonError> {
+        let approval = {
+            let store = self.lock_store()?;
+            let approval = store
+                .get_approval(approval_id)?
+                .ok_or_else(|| DaemonError::ApprovalNotFound(approval_id.to_string()))?;
+            if approval.status != ApprovalStatus::Pending {
+                return Err(DaemonError::ApprovalAlreadyResolved(
+                    approval_id.to_string(),
+                ));
+            }
+            approval
+                .verify_integrity()
+                .map_err(|e| DaemonError::DraftIntegrity(e.to_string()))?;
+            approval
+        };
+        let peer = {
+            let store = self.lock_store()?;
+            store
+                .get_relationship(&approval.relationship_id)?
+                .ok_or_else(|| {
+                    DaemonError::RelationshipNotFound(approval.relationship_id.clone())
+                })?
+        };
+
+        if !approve {
+            let changed = self.lock_store()?.resolve_approval(
+                approval_id,
+                ApprovalStatus::Denied,
+                reason,
+                now,
+            )?;
+            if !changed {
+                return Err(DaemonError::ApprovalAlreadyResolved(
+                    approval_id.to_string(),
+                ));
+            }
+            self.audit(
+                "approval_denied",
+                json!({
+                    "approval_id": approval.id,
+                    "rel_id": approval.relationship_id,
+                    "reason": reason,
+                }),
+                now,
+            )?;
+            return Ok(ResolveOutcome::Denied);
+        }
+
+        if peer.relationship.state != RelationshipState::Active {
+            return Err(DaemonError::RelationshipNotActive);
+        }
+        approval
+            .verify_integrity()
+            .map_err(|e| DaemonError::DraftIntegrity(e.to_string()))?;
+        let envelope = self.build_signed_envelope(&peer, &approval.draft.parts, now)?;
+        // Delivery failure leaves the approval pending and retryable.
+        let ack = self.deliver_envelope(&peer, &envelope).await?;
+        let changed = {
+            let mut store = self.lock_store()?;
+            store.insert_message(
+                &peer.relationship.id,
+                MessageDirection::Outbound,
+                &envelope,
+                now,
+            )?;
+            store.resolve_approval(approval_id, ApprovalStatus::Approved, reason, now)?
+        };
+        if !changed {
+            return Err(DaemonError::ApprovalAlreadyResolved(
+                approval_id.to_string(),
+            ));
+        }
+        self.audit(
+            "approval_approved",
+            json!({
+                "approval_id": approval.id,
+                "rel_id": approval.relationship_id,
+                "draft_hash": approval.draft_hash,
+            }),
+            now,
+        )?;
+        self.audit(
+            "draft_sent",
+            json!({
+                "rel_id": peer.relationship.id,
+                "message_id": envelope.id,
+                "trigger": "approval",
+                "approval_id": approval.id,
+                "duplicate_ack": ack.duplicate,
+            }),
+            now,
+        )?;
+        Ok(ResolveOutcome::Sent {
+            message_id: envelope.id,
+        })
+    }
+
+    /// Accept exactly one inbound envelope connection on `listener`.
+    ///
+    /// Verifies pinned channel key, relationship state, generation, recipient,
+    /// sender, envelope structure, expiry, and Ed25519 signature before storing;
+    /// duplicates are acknowledged but not stored twice.
+    pub async fn accept_inbound(
+        &self,
+        listener: &SecureListener,
+        max_wait: Duration,
+    ) -> Result<InboundMessage, DaemonError> {
+        let mut conn = listener.accept_timeout(max_wait).await?;
+        let message = recv_wire(&mut conn).await?;
+        match message {
+            WireMessage::Envelope { envelope } => {
+                let now = now_ms();
+                let stored = {
+                    let store = self.lock_store()?;
+                    store.get_relationship(&envelope.rel)?
+                };
+                let Some(stored) = stored else {
+                    let err = DaemonError::RelationshipNotFound(envelope.rel.clone());
+                    best_effort_send(
+                        &mut conn,
+                        WireMessage::Error {
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                    return Err(err);
+                };
+                if let Err(err) = verify_inbound_envelope(
+                    self.agent_id(),
+                    &stored,
+                    &conn.remote_static(),
+                    &envelope,
+                    now,
+                ) {
+                    best_effort_send(
+                        &mut conn,
+                        WireMessage::Error {
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                    let _ = self.audit(
+                        "inbound_rejected",
+                        json!({"rel_id": envelope.rel, "reason": err.to_string()}),
+                        now,
+                    );
+                    return Err(err);
+                }
+                let inserted = self.lock_store()?.insert_message(
+                    &stored.relationship.id,
+                    MessageDirection::Inbound,
+                    &envelope,
+                    now,
+                )?;
+                self.audit(
+                    if inserted {
+                        "message_received"
+                    } else {
+                        "message_duplicate"
+                    },
+                    json!({
+                        "rel_id": stored.relationship.id,
+                        "message_id": envelope.id,
+                        "from": envelope.from,
+                    }),
+                    now,
+                )?;
+                send_wire(
+                    &mut conn,
+                    &WireMessage::Ack {
+                        message_id: envelope.id.clone(),
+                        duplicate: !inserted,
+                    },
+                )
+                .await?;
+                Ok(InboundMessage {
+                    relationship_id: stored.relationship.id,
+                    envelope,
+                    duplicate: !inserted,
+                })
+            }
+            other => {
+                let message = format!(
+                    "unexpected wire message on inbound listener: {}",
+                    wire_kind(&other)
+                );
+                best_effort_send(
+                    &mut conn,
+                    WireMessage::Error {
+                        message: message.clone(),
+                    },
+                )
+                .await;
+                Err(DaemonError::Protocol(message))
+            }
+        }
+    }
+}
+
+/// Derive the data classes of a draft deterministically from its content.
+/// Callers cannot supply arbitrary labels to dodge rule coverage.
+pub fn derive_data_classes(parts: &[Part]) -> Vec<String> {
+    let mut classes = vec!["message".to_string()];
+    if parts.iter().any(|part| matches!(part, Part::File { .. })) {
+        classes.push("file".to_string());
+    }
+    if parts
+        .iter()
+        .filter_map(Part::text)
+        .any(tensord_core::filter::contains_link)
+    {
+        classes.push("link".to_string());
+    }
+    classes.sort();
+    classes.dedup();
+    classes
+}
+
+/// Pure verification of an inbound envelope against the pinned relationship.
+pub fn verify_inbound_envelope(
+    local_agent_id: &str,
+    stored: &StoredRelationship,
+    remote_static: &[u8; 32],
+    envelope: &MessageEnvelope,
+    now_ms: u64,
+) -> Result<(), DaemonError> {
+    if envelope.rel != stored.relationship.id {
+        return Err(DaemonError::Protocol(
+            "envelope relationship does not match a local relationship".to_string(),
+        ));
+    }
+    if envelope.to != local_agent_id {
+        return Err(DaemonError::Protocol(
+            "envelope recipient is not the local agent".to_string(),
+        ));
+    }
+    if envelope.from != stored.relationship.peer_agent_id {
+        return Err(DaemonError::Protocol(
+            "envelope sender is not the pinned peer".to_string(),
+        ));
+    }
+    if stored.relationship.state != RelationshipState::Active {
+        return Err(DaemonError::RelationshipNotActive);
+    }
+    if envelope.generation != stored.relationship.generation {
+        return Err(DaemonError::Protocol(
+            "stale relationship generation".to_string(),
+        ));
+    }
+    let peer_x25519 = decode_b64_32(&stored.peer_x25519_pub, "peer x25519 key")?;
+    if &peer_x25519 != remote_static {
+        return Err(DaemonError::Protocol(
+            "channel static key does not match the pinned peer key".to_string(),
+        ));
+    }
+    envelope.validate_basic(now_ms)?;
+    let peer_ed25519 = decode_b64_32(&stored.peer_ed25519_pub, "peer ed25519 key")?;
+    verify_signature(&peer_ed25519, &envelope.signing_bytes()?, &envelope.sig)
+        .map_err(|_| DaemonError::Protocol("invalid envelope signature".to_string()))?;
+    Ok(())
+}
+
+fn wire_kind(message: &WireMessage) -> &'static str {
+    match message {
+        WireMessage::InviteOpen { .. } => "invite_open",
+        WireMessage::InviteAccepted { .. } => "invite_accepted",
+        WireMessage::PairingConfirm { .. } => "pairing_confirm",
+        WireMessage::PairingReject { .. } => "pairing_reject",
+        WireMessage::Envelope { .. } => "envelope",
+        WireMessage::Ack { .. } => "ack",
+        WireMessage::Error { .. } => "error",
+    }
+}
+
+// Re-exported helpers used by pairing.rs.
+pub(crate) fn new_relationship_for_pairing(
+    rel_id: &str,
+    peer_identity: &PublicIdentity,
+    now: u64,
+) -> Result<Relationship, DaemonError> {
+    let mut rel = Relationship::new(
+        rel_id,
+        peer_identity.agent_id.clone(),
+        peer_identity.display_name.clone(),
+        TrustPreset::Restricted,
+        now,
+    );
+    rel.transition(RelationshipState::Accepted, now)?;
+    rel.transition(RelationshipState::Connecting, now)?;
+    rel.transition(RelationshipState::Active, now)?;
+    Ok(rel)
+}

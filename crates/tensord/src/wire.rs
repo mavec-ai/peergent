@@ -1,0 +1,99 @@
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tensord_core::MessageEnvelope;
+use tensord_crypto::PublicIdentity;
+use tensord_transport::SecureConnection;
+
+use crate::error::DaemonError;
+
+/// Timeout for a single wire read/write on an established pairing or message connection.
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(15);
+/// Timeout for the pairing handshake exchange.
+pub(crate) const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Messages exchanged over a Noise connection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireMessage {
+    InviteOpen {
+        secret_b64: String,
+        identity: PublicIdentity,
+        listen_addr: String,
+        transcript_sig: String,
+    },
+    InviteAccepted {
+        rel_id: String,
+    },
+    PairingConfirm {
+        rel_id: String,
+        handshake_hash_b64: String,
+        signature: String,
+    },
+    PairingReject {
+        reason: String,
+    },
+    Envelope {
+        envelope: MessageEnvelope,
+    },
+    Ack {
+        message_id: String,
+        duplicate: bool,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// The pairing transcript signed by both identities, bound to the Noise
+/// handshake hash and the one-time invite secret hash.
+pub(crate) fn pair_open_signing_bytes(handshake_hash: &[u8; 32], secret_hash_hex: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(96);
+    out.extend_from_slice(b"tensord/pair/open/v1\0");
+    out.extend_from_slice(hex::encode(handshake_hash).as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(secret_hash_hex.as_bytes());
+    out
+}
+
+/// The confirmation transcript signed by both identities once a human accepts
+/// the SAS. Bound to the Noise handshake hash and the relationship id.
+pub(crate) fn pair_confirm_signing_bytes(handshake_hash: &[u8; 32], rel_id: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(96);
+    out.extend_from_slice(b"tensord/pair/confirm/v1\0");
+    out.extend_from_slice(hex::encode(handshake_hash).as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(rel_id.as_bytes());
+    out
+}
+
+pub(crate) async fn send_wire(
+    conn: &mut SecureConnection,
+    message: &WireMessage,
+) -> Result<(), DaemonError> {
+    tokio::time::timeout(IO_TIMEOUT, conn.send_json(message))
+        .await
+        .map_err(|_| DaemonError::Timeout)?
+        .map_err(DaemonError::Transport)
+}
+
+pub(crate) async fn recv_wire(conn: &mut SecureConnection) -> Result<WireMessage, DaemonError> {
+    let message: WireMessage = tokio::time::timeout(IO_TIMEOUT, conn.recv_json())
+        .await
+        .map_err(|_| DaemonError::Timeout)?
+        .map_err(DaemonError::Transport)?;
+    Ok(message)
+}
+
+/// Best-effort send of a rejection/error frame before closing a connection.
+pub(crate) async fn best_effort_send(conn: &mut SecureConnection, message: WireMessage) {
+    let _ = tokio::time::timeout(IO_TIMEOUT, conn.send_json(&message)).await;
+}
+
+pub(crate) fn decode_b64_32(value: &str, what: &str) -> Result<[u8; 32], DaemonError> {
+    let bytes = tensord_crypto::b64url_decode(value)
+        .map_err(|e| DaemonError::Protocol(format!("invalid {what}: {e}")))?;
+    bytes
+        .try_into()
+        .map_err(|_| DaemonError::Protocol(format!("{what} must be 32 bytes")))
+}
