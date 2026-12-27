@@ -19,7 +19,9 @@ use peergent::{
     DaemonError, DaemonOptions, EndpointDescriptor, IrohConfig, MAX_ACP_TIMEOUT_SECS,
     MessageDirection, PairingHost, ResolveOutcome, SubmitOutcome, TransportOptions, util::now_ms,
 };
-use peergent_core::{Capability, Part, RuleEffect, TrustPreset};
+use peergent_core::{
+    Capability, Part, RelationshipMode, RelationshipState, RuleEffect, TrustPreset,
+};
 use peergent_llm::{ChatModel, OpenAiCompatClient};
 use peergent_mcp::McpServer;
 use tokio::io::BufReader;
@@ -78,7 +80,7 @@ enum Commands {
         #[arg(long)]
         advertise: Option<String>,
     },
-    /// Inspect paired peers
+    /// Inspect paired peers and change per-peer trust preset or outbound mode (human only)
     Peers {
         #[command(subcommand)]
         command: PeersCommands,
@@ -182,6 +184,13 @@ enum PeersCommands {
         peer: String,
         #[arg(long)]
         preset: String,
+    },
+    /// Change the outbound mode for a peer (human only; Direct is lower security)
+    SetMode {
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        mode: String,
     },
 }
 
@@ -453,10 +462,23 @@ fn peer_json(peer: &peergent::StoredRelationship) -> serde_json::Value {
         "relationship_id": peer.relationship.id,
         "state": peer.relationship.state.as_str(),
         "preset": peer.relationship.preset.as_str(),
+        "mode": peer.relationship.mode.as_str(),
+        "lower_security_tier": peer.relationship.mode == RelationshipMode::Direct,
         "endpoints": peer.peer_endpoints,
         // Legacy M1 display field: first TCP endpoint, if any.
         "listen_addr": peer.primary_tcp_addr(),
     })
+}
+
+fn mode_change_prompt(peer: &str, mode: RelationshipMode) -> String {
+    match mode {
+        RelationshipMode::Direct => format!(
+            "Enable DIRECT mode (lower security tier) for peer {peer}: outbound drafts bypass reviewer and human approval; precheck, signing, audit, and revocation still apply; automatic background replies stay disabled"
+        ),
+        RelationshipMode::Mediated => format!(
+            "Set peer {peer} to MEDIATED mode: outbound drafts require reviewer and/or human approval"
+        ),
+    }
 }
 
 fn describe_endpoint(endpoint: &EndpointDescriptor) -> String {
@@ -490,6 +512,16 @@ fn status_json(daemon: &Daemon) -> CliResult<serde_json::Value> {
         "review_mode": if daemon.has_reviewer() { "reviewer" } else { "strict" },
         "broker_mode": daemon.broker_mode(),
         "acp_mode": daemon.acp_agent().unwrap_or("off"),
+        "direct_peers": peers
+            .iter()
+            .filter(|peer| {
+                peer.relationship.mode == RelationshipMode::Direct
+                    && !matches!(
+                        peer.relationship.state,
+                        RelationshipState::Revoked | RelationshipState::Expired
+                    )
+            })
+            .count(),
         "peers": peers.iter().map(peer_json).collect::<Vec<_>>(),
         "pending_approvals": pending.len(),
         "audit_entries": audit_entries,
@@ -859,6 +891,16 @@ async fn run(cli: Cli) -> CliResult<()> {
                 let updated = daemon.set_preset(&peer, parsed, now_ms())?;
                 println!("{}", serde_json::to_string_pretty(&peer_json(&updated))?);
             }
+            PeersCommands::SetMode { peer, mode } => {
+                let parsed = RelationshipMode::from_str(&mode).map_err(|_| {
+                    CliError(format!("invalid mode '{mode}' (use mediated or direct)"))
+                })?;
+                require_tty("peers set-mode")?;
+                confirm_human(&mode_change_prompt(&peer, parsed))?;
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let updated = daemon.set_mode(&peer, parsed, now_ms())?;
+                println!("{}", serde_json::to_string_pretty(&peer_json(&updated))?);
+            }
         },
         Commands::Rules { command } => match command {
             RulesCommands::List { peer } => {
@@ -1177,6 +1219,18 @@ mod tests {
             no_reply,
             serde_json::json!({"status":"no_reply","runtime":"acp","agent":"opencode","tool_calls":3,"permissions_denied":2})
         );
+    }
+
+    #[test]
+    fn mode_change_prompt_warns_for_direct_and_labels_mediated() {
+        let direct = mode_change_prompt("prg_x", RelationshipMode::Direct);
+        assert!(direct.contains("DIRECT mode (lower security tier)"));
+        assert!(direct.contains("bypass reviewer and human approval"));
+        assert!(direct.contains("automatic background replies stay disabled"));
+        assert!(direct.contains("precheck, signing, audit, and revocation still apply"));
+        let mediated = mode_change_prompt("prg_x", RelationshipMode::Mediated);
+        assert!(mediated.contains("MEDIATED mode"));
+        assert!(mediated.contains("reviewer and/or human approval"));
     }
 
     #[test]

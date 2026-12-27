@@ -4,13 +4,18 @@
 use std::sync::Arc;
 
 use peergent_core::{
-    ApprovalStatus, Capability, MessageEnvelope, Part, RelationshipState, check_rate,
+    ApprovalStatus, Capability, MessageEnvelope, Part, RelationshipMode, RelationshipState,
+    check_rate,
 };
 use peergent_llm::{BrokerAgent, BrokerInput, ChatModel, FreeBusyProvider, FreeBusySlot, LlmError};
 use peergent_store::{AuditEntry, MessageDirection, StoredMessage, StoredRelationship};
 use serde_json::json;
 
-use crate::{daemon::Daemon, error::DaemonError, util::now_ms};
+use crate::{
+    daemon::{Daemon, DraftOrigin},
+    error::DaemonError,
+    util::now_ms,
+};
 
 /// Maximum characters of peer-provided text passed to the broker model.
 pub const MAX_BROKER_PEER_MESSAGE_CHARS: usize = 16_000;
@@ -151,7 +156,7 @@ impl BrokerDraftOutcome {
 /// Result of one broker run (`ask` or auto-draft).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrokerDraft {
-    /// Mediated pipeline outcome (or `NoReply`).
+    /// Pipeline outcome (Mediated review/hold or Direct delivery) or `NoReply`.
     pub outcome: BrokerDraftOutcome,
     /// Number of model steps used (0 for `NoReply`).
     pub steps: usize,
@@ -446,9 +451,11 @@ impl Daemon {
     /// Ask the broker for a draft to `peer_agent_id`.
     ///
     /// The relationship's latest stored inbound message is used as untrusted
-    /// peer context. The broker proposal goes through the normal mediated
-    /// pipeline (precheck → reviewer → hold/send/deny) and is never sent
-    /// directly.
+    /// peer context. In Mediated relationships the proposal goes through the
+    /// normal pipeline (precheck → reviewer → hold/send/deny); in Direct
+    /// relationships an explicit human-initiated `ask` is prechecked and sent
+    /// directly with origin `broker_ask` audited (automatic `broker_auto`
+    /// drafts are never sent in Direct mode).
     pub async fn ask(&self, peer_agent_id: &str, task: &str) -> Result<BrokerDraft, DaemonError> {
         if !self.broker_configured() {
             return Err(DaemonError::Broker(
@@ -533,6 +540,25 @@ impl Daemon {
         // current time. Future timestamps are clamped in the helper so clock
         // steps cannot hide attempts.
         let now = now_ms();
+        // Re-check the mode after acquiring the in-flight guard: a human may have
+        // switched to Direct after accept_inbound spawned this task. Automatic broker
+        // replies are never allowed in Direct mode.
+        if let Ok(current) = self.peer(&peer_id)
+            && current.relationship.id == rel_id
+            && current.relationship.mode == RelationshipMode::Direct
+        {
+            let _ = self.audit(
+                "broker_suppressed",
+                json!({
+                    "rel_id": rel_id,
+                    "peer_agent_id": peer_id,
+                    "source": "auto",
+                    "reason": "direct_mode",
+                }),
+                now,
+            );
+            return;
+        }
         let suppression = (|| -> Result<Option<&'static str>, DaemonError> {
             let store = self.lock_store()?;
             // A `Sending` approval is claimed for delivery to the peer; while
@@ -726,9 +752,9 @@ impl Daemon {
         let steps = output.steps;
         let now_after = now_ms().max(now);
         let origin = if source == "auto" {
-            "broker_auto"
+            DraftOrigin::BrokerAuto
         } else {
-            "broker_ask"
+            DraftOrigin::BrokerAsk
         };
         // Pass the untrusted peer message and draft origin to the reviewer,
         // and pin the relationship id so a revoke + re-pair during the

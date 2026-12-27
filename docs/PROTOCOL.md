@@ -1,6 +1,7 @@
 # Peergent Protocol v2 (M1 + M2 iroh transport + broker wiring + ACP runtime)
 
-Status: implemented by Peergent `v0.1.0-alpha.1` (M1 + M2 Tasks 1–3).
+Status: implemented by Peergent `v0.1.0-alpha.1` plus Unreleased M2 Task 4 Direct mode
+(M1 + M2 Tasks 1–4).
 This document describes the wire behavior implemented in the workspace; the binding design
 rationale lives in
 [docs/superpowers/specs/2026-12-27-peergent-design.md](superpowers/specs/2026-12-27-peergent-design.md),
@@ -8,7 +9,9 @@ rationale lives in
 [docs/superpowers/specs/2026-12-27-peergent-m2-broker-design.md](superpowers/specs/2026-12-27-peergent-m2-broker-design.md)
 and
 [docs/superpowers/specs/2026-12-27-peergent-m2-acp-design.md](superpowers/specs/2026-12-27-peergent-m2-acp-design.md).
-M2 Tasks 2–3 add no wire-format, schema, or MCP-tool changes.
+M2 Tasks 2–3 add no wire-format, schema, or MCP-tool changes. M2 Task 4 (Direct mode)
+adds local store schema v4 and status/list output fields but no wire-format change and no
+new MCP tools.
 
 ## 1. Identity
 
@@ -201,7 +204,8 @@ Roles: **host** (inviter, listener) and **invitee** (dialer).
 10. Invitee accepts `pairing_complete` with the matching `rel_id`, persists the
     relationship, appends `pairing_completed`, and calls `close()`. The host's iroh linger
     ends when it observes that close. Stored peer endpoints are `peer_endpoints` (a JSON
-    array of `EndpointDescriptor`; schema v3). Persisting a new pairing first revokes any
+    array of `EndpointDescriptor`) and `mode` (`mediated` default; schema v4). Persisting
+    a new pairing always creates the fresh relationship in `mediated` mode and first revokes any
     previous non-revoked relationship with the same `peer_agent_id` (audited as
     `relationship_superseded`), so each peer has at most one live link;
     `peergent revoke --peer` revokes every live relationship with that peer.
@@ -268,9 +272,10 @@ supersedes any stale invitation and remains the recovery path.
 4. **Reviewer call** (blocking task): the reviewer receives the user request, the draft
    (capability, data classes, parts), the relationship's rules, the untrusted peer
    message that prompted the draft (empty for human/MCP drafts), and a `draft_origin`
-   label (`human`, `broker_ask`, or `broker_auto`; non-human origins tell the reviewer a
-   model proposed the draft from untrusted input). The prompt marks peer/draft content as
-   untrusted and requires exactly:
+   label (`human`, `broker_ask`, `broker_auto`, or `acp_ask`; non-human origins tell the
+   reviewer a model/harness proposed the draft from untrusted input; Direct-mode drafts
+   skip the reviewer). The prompt marks peer/draft content as untrusted and requires
+   exactly:
 
    ```json
    {"decision":"allow|deny|ask","cited_rule_ids":["rule_..."],
@@ -297,6 +302,50 @@ supersedes any stale invitation and remains the recovery path.
    hold with `reviewer_error` only after re-reading the relationship (a revoked or
    replaced link during a failing reviewer call yields `RelationshipNotActive` and no
    pending approval).
+
+### Direct mode (M2 Task 4)
+
+- Each relationship has a local outbound `mode`: `mediated` (default) or `direct`.
+  Mode is **not** part of the wire protocol; the peer never sees this side's mode and
+  independently chooses its own outbound policy. Mode changes only through the
+  human TTY-gated `peergent peers set-mode --peer <peer> --mode mediated|direct`
+  (`Daemon::set_mode`); MCP/agents have no tool to change it. Changing mode bumps the
+  relationship `revision`/`updated_at_ms` in one immediate transaction and audits
+  `relationship_mode_changed` (`peer_agent_id`, `rel_id`, `old_mode`, `new_mode`);
+  same-mode calls are no-ops; revoked/expired relationships fail with
+  `RelationshipNotActive`; unknown peers fail with `RelationshipNotFound`. Re-pairing
+  creates a fresh `mediated` relationship. CLI/MCP peer output includes `mode` and
+  `lower_security_tier`; status/doctor and MCP `peergent_status` include `direct_peers`
+  (count of live non-revoked/non-expired relationships with mode `direct`).
+- Direct mode is a clearly labelled **lower-security tier**: it bypasses only the
+  reviewer/rule lookup and the approval inbox for outbound drafts. The deterministic
+  precheck still runs first and blocks secrets/size/parts violations with `draft_blocked`
+  (audit now includes `mode`). Drafts require the relationship to still be `active` with
+  matching pinned relationship id and the `chat.send` capability (`space_only` links fail
+  closed with `InvalidRequest`); `send_direct_draft` re-reads the relationship (active,
+  same relationship id, still direct, `chat.send`) immediately before signing/delivery
+  and fails closed otherwise. The daemon signs the envelope with Ed25519, delivers it
+  over the pinned authenticated transport, stores the outbound message, and audits
+  `draft_sent` with `trigger: "direct"`, `mode: "direct"`, `origin`, and `duplicate_ack`.
+  Delivery failures audit `draft_delivery_failed` with `origin` and `mode: "direct"` and
+  store nothing. No reviewer, rule lookup, or approval is created.
+- **Automatic broker drafts are never sent in Direct mode.** `accept_inbound` suppresses
+  auto-draft for Direct relationships and audits `broker_suppressed`
+  (`source: "auto"`, `reason: "direct_mode"`); `auto_draft_inbound` re-checks the mode
+  after acquiring its in-flight guard and suppresses identically if the mode flipped
+  after accept; and `submit_draft_with_context` independently denies any `origin ==
+  "broker_auto"` draft for a Direct relationship (audit `draft_blocked` with
+  `mode: "direct"`, `origin: "broker_auto"`, reason `automatic broker drafts are not
+  sent in direct mode`) in case mode flips while the broker model call is in flight.
+- Manual, human-initiated `peergent ask` (broker) and `peergent ask --runtime acp` in
+  Direct mode are submitted with their usual origins (`broker_ask` / `acp_ask`), run
+  through precheck, and send directly with the same `draft_sent` direct audit; existing
+  `broker_drafted` / `acp_drafted` audits record the outcome.
+- Pending approvals created while mediated are untouched by mode changes: they stay
+  inert in the inbox until a human explicitly resolves/denies them (no automatic send).
+  Switching back to `mediated` makes subsequent drafts reviewer/hold-governed again;
+  direct sends never created pending approvals. Revocation or re-pairing fails closed
+  immediately.
 
 ### Broker wiring, `ask`, and auto-draft (M2 Task 2)
 
@@ -327,6 +376,10 @@ supersedes any stale invitation and remains the recovery path.
   relationship) instead of reusing old context on a new link. Broker failures never fail
   or delay the inbound ack. It is skipped (audited as `broker_suppressed` with
   `{source: "auto", reason}`) when:
+  - `direct_mode` — the relationship's outbound mode is `direct` (checked in
+    `accept_inbound` before spawning broker work, re-checked at `auto_draft_inbound`
+    start, and hard-blocked for `broker_auto` in the submit guard; audit
+    `broker_suppressed` `{source: "auto", reason: "direct_mode"}`);
   - `pending_approval` — an approval for the relationship is `pending` or claimed as
     `sending` (delivery in progress);
   - `in_flight` — an automatic run for the relationship is already in progress;
@@ -372,8 +425,10 @@ supersedes any stale invitation and remains the recovery path.
   process group (Unix; PID-reuse-safe TERM → KILL only while unreaped). The draft then
   goes through the same `submit_draft` pipeline with origin `acp_ask`, the latest
   inbound message and rules JSON (id, effect, capabilities, data_classes, text,
-  constraints, expires_at_ms), and the pinned relationship id; `acp_permission_denied`,
-  `acp_drafted`, `acp_no_reply`, `acp_failed` are audited. ACP is never used by auto-draft. CLI
+  constraints, expires_at_ms), and the pinned relationship id; in Mediated relationships
+  it is reviewer/hold-governed, while in Direct relationships it is prechecked and sent
+  directly (see Direct mode above); `acp_permission_denied`, `acp_drafted`,
+  `acp_no_reply`, `acp_failed` are audited. ACP is never used by auto-draft. CLI
   `status`/`doctor` and MCP `peergent_status` report `acp_mode` (`off` or the agent label);
   the MCP tool set is unchanged. Kernel-level sandboxing (bwrap/Landlock/seccomp/cgroup)
   remains M4; see `docs/THREAT_MODEL.md` for the explicit same-UID residual.
@@ -386,7 +441,7 @@ supersedes any stale invitation and remains the recovery path.
   SQLite transaction (cannot overwrite a concurrent revoke), is a no-op when unchanged,
   rejects revoked/expired links with `RelationshipNotActive`, and audits
   `relationship_preset_changed` (`peer_agent_id`, `rel_id`, `old_preset`, `new_preset`).
-  No schema migration is needed.
+  Preset changes do not alter the relationship's outbound mode (independent axes).
 - **CLI model configuration**: `PEERGENT_BROKER_BASE_URL`, `PEERGENT_BROKER_MODEL`,
   `PEERGENT_BROKER_API_KEY` configure the broker client (same HTTPS/loopback validation
   and timeouts as the reviewer). If `PEERGENT_BROKER_BASE_URL` is unset, the broker reuses
@@ -402,7 +457,8 @@ supersedes any stale invitation and remains the recovery path.
 - `Approval`: `{ id, relationship_id, peer_agent_id, draft_hash, draft, trigger, status:
   pending|sending|approved|denied, reason, created_at_ms, resolved_at_ms }`. The store
   additionally keeps transient `claimed_at_ms` and `claim_id` columns for `sending`
-  approvals (schema v3; v1/v2 databases migrate in place in one transaction).
+  approvals (schema v4; v1/v2/v3 databases migrate in place in one transaction and
+  default `relationships.mode` to `mediated`).
 - Resolution (human CLI only). Status flow: `pending → sending → approved|denied`,
   where `sending` is a transient claim:
   - missing → `ApprovalNotFound`; non-pending → `ApprovalAlreadyResolved`;
@@ -467,7 +523,8 @@ mismatch. Events: `identity_created`, `invite_created`, `pairing_completed`,
 `approval_denied`, `message_received`, `message_duplicate`, `inbound_rejected`,
 `relationship_revoked`, `relationship_superseded`, `approval_delivery_failed`,
 `approval_claim_lost`, `approvals_recovered`, `pairing_complete_failed`,
-`relationship_preset_changed`, `broker_tool_used`, `broker_tool_denied`,
+`relationship_preset_changed`, `relationship_mode_changed` (`peer_agent_id`, `rel_id`,
+`old_mode`, `new_mode`), `broker_tool_used`, `broker_tool_denied`,
 `broker_drafted` (includes `approval_id` or `message_id` when applicable),
 `broker_no_reply`, `broker_failed`, `broker_suppressed`, `acp_permission_denied`,
 `acp_drafted` (includes `approval_id` or `message_id` when applicable and
@@ -479,10 +536,12 @@ M2 Task 1 delivers the iroh QUIC backend (hole punching, blind relay, optional n
 discovery) and multi-endpoint invite payloads while retaining Noise/TCP for LAN/local
 tests and `--no-iroh`. The relay only forwards encrypted QUIC/TLS packets and sees
 metadata (addresses, timing, sizes) only; payloads are additionally Ed25519-signed
-envelopes. Invite payloads are protocol v2 (v1 invites are rejected); SQLite schema v3
-stores `peer_endpoints_json` (v1/v2 stores migrate in place, backfilling legacy
-`listen_addr` as a `tcp` descriptor). M2 Task 2 wires the broker into the daemon
-(`ask`, optional auto-draft, consent-aware free/busy stub, trust-preset consent) without
-changing the wire format, schema, or MCP tool set. M2 Task 3 adds the optional ACP
-runtime for explicit `peergent ask --runtime acp` (no wire/schema/MCP-tool changes).
-Remaining M2 tasks: Direct mode, inbound heuristics, Postbox.
+envelopes. Invite payloads are protocol v2 (v1 invites are rejected); SQLite schema v4
+stores `peer_endpoints_json` and per-relationship `mode` (v1/v2/v3 stores migrate in
+place, backfilling legacy `listen_addr` as a `tcp` descriptor and defaulting mode to
+`mediated`). M2 Task 2 wires the broker into the daemon (`ask`, optional auto-draft,
+consent-aware free/busy stub, trust-preset consent) without changing the wire format,
+schema, or MCP tool set. M2 Task 3 adds the optional ACP runtime for explicit
+`peergent ask --runtime acp` (no wire/schema/MCP-tool changes). M2 Task 4 adds
+per-relationship Direct mode (local schema v4; status fields; no wire-format change and
+no new MCP tools). Remaining M2 tasks: inbound prompt-injection heuristics, Postbox.

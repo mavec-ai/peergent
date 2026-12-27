@@ -7,7 +7,7 @@
 //! human-facing CLI/UI.
 
 use peergent::{Daemon, SubmitOutcome};
-use peergent_core::Part;
+use peergent_core::{Part, RelationshipMode, RelationshipState};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -62,7 +62,7 @@ impl McpServer {
                         "protocolVersion": protocol,
                         "capabilities": {"tools": {}},
                         "serverInfo": {"name": "peergent", "version": env!("CARGO_PKG_VERSION")},
-                        "instructions": "peergent lets you coordinate with paired people's agents. Outbound drafts may be held for human approval. You cannot approve drafts, change rules, or read raw peer messages; the human does that with the peergent CLI."
+                        "instructions": "peergent lets you coordinate with paired people's agents. Outbound drafts may be held for human approval, except for peers whose human owner explicitly enabled Direct mode (a lower-security tier: prechecked drafts send directly). You cannot approve drafts, change modes, change rules, or read raw peer messages; the human does that with the peergent CLI."
                     }),
                 ))
             }
@@ -115,6 +115,16 @@ impl McpServer {
             "review_mode": if self.daemon.has_reviewer() { "reviewer" } else { "strict" },
             "broker_mode": self.daemon.broker_mode(),
             "acp_mode": self.daemon.acp_agent().unwrap_or("off"),
+            "direct_peers": peers
+                .iter()
+                .filter(|peer| {
+                    peer.relationship.mode == RelationshipMode::Direct
+                        && !matches!(
+                            peer.relationship.state,
+                            RelationshipState::Revoked | RelationshipState::Expired
+                        )
+                })
+                .count(),
             "protocol_version": 2,
         }))
     }
@@ -130,6 +140,8 @@ impl McpServer {
                     "relationship_id": peer.relationship.id,
                     "state": peer.relationship.state.as_str(),
                     "preset": peer.relationship.preset.as_str(),
+                    "mode": peer.relationship.mode.as_str(),
+                    "lower_security_tier": peer.relationship.mode == RelationshipMode::Direct,
                     "endpoints": peer.peer_endpoints,
                     // Legacy M1 display field: first TCP endpoint, if any.
                     "listen_addr": peer.primary_tcp_addr(),
@@ -290,7 +302,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "peergent_send_draft",
-            "description": "Submit a text draft for a peer. The daemon prechecks, reviews, and either sends it, holds it for human approval, or denies it. You cannot approve drafts yourself.",
+            "description": "Submit a text draft for a peer. The daemon prechecks it; for Mediated peers it is reviewed and either sent, held for human approval, or denied, while for Direct-mode peers (explicit human opt-in, lower-security tier) it is sent directly after precheck. You cannot approve drafts or change modes yourself.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

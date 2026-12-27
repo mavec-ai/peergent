@@ -1,5 +1,7 @@
-//! Daemon-side ACP runtime wiring: explicit `ask_acp` drafts through the mediated
-//! pipeline, with audit events for permission denials, drafts, no-replies and failures.
+//! Daemon-side ACP runtime wiring: explicit `ask_acp` drafts through precheck and
+//! the Mediated reviewer/hold pipeline (or direct delivery for Direct-mode
+//! relationships), with audit events for permission denials, drafts, no-replies and
+//! failures.
 
 use peergent_acp::{AcpDraftRequest, AcpDraftText, AcpRunReport, AcpRuntime};
 use peergent_core::{Part, RelationshipState, Rule};
@@ -7,7 +9,7 @@ use serde_json::json;
 
 use crate::{
     broker::{BrokerDraftOutcome, MAX_BROKER_TASK_CHARS},
-    daemon::Daemon,
+    daemon::{Daemon, DraftOrigin},
     error::DaemonError,
     util::now_ms,
 };
@@ -15,7 +17,8 @@ use crate::{
 /// Result of one explicit `ask` through the ACP runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpAsk {
-    /// Mediated pipeline outcome (or `NoReply`).
+    /// Pipeline outcome (or `NoReply`): Mediated relationships review/hold; Direct
+    /// relationships send directly after precheck with origin `acp_ask` audited.
     pub outcome: BrokerDraftOutcome,
     /// Agent label (`opencode`, `claude`, `codex`, `gemini`, or `custom`).
     pub agent: String,
@@ -36,9 +39,10 @@ impl Daemon {
     /// The relationship's latest stored inbound message is used as untrusted peer
     /// context and the relationship's rules are passed as trusted local context. The
     /// harness runs in an isolated workspace without `PEERGENT_*` env vars and with all
-    /// permission requests denied; its text-only reply is submitted to the normal
-    /// mediated pipeline (precheck → reviewer → hold/approve → deliver) with origin
-    /// `acp_ask`, pinned to the relationship id resolved before the run.
+    /// permission requests denied; its text-only reply is submitted to precheck and
+    /// then either the Mediated reviewer → hold/approve → deliver pipeline or direct
+    /// delivery for a Direct-mode relationship, with origin `acp_ask` and pinned to the
+    /// relationship id resolved before the run.
     pub async fn ask_acp(&self, peer_agent_id: &str, task: &str) -> Result<AcpAsk, DaemonError> {
         let Some(runtime) = self.inner.acp.clone() else {
             return Err(DaemonError::Acp(
@@ -180,7 +184,7 @@ impl Daemon {
                         vec![Part::Text { text }],
                         task,
                         peer_message,
-                        "acp_ask",
+                        DraftOrigin::AcpAsk,
                         Some(rel_id),
                         now_after,
                     )

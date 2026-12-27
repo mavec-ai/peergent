@@ -11,6 +11,8 @@ pub enum CoreError {
     InvalidEnvelope(String),
     #[error("invalid relationship state: {0}")]
     InvalidState(String),
+    #[error("invalid relationship mode: {0}")]
+    InvalidMode(String),
     #[error("verdict error: {0}")]
     Verdict(String),
     #[error("rewrite rejected: {0}")]

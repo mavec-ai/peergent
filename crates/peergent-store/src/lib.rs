@@ -14,14 +14,14 @@ use std::{
 
 use peergent_core::{
     Approval, ApprovalStatus, CoreError, EndpointDescriptor, MessageEnvelope, Relationship,
-    RelationshipState, Rule, TrustPreset, validate_endpoint_set,
+    RelationshipMode, RelationshipState, Rule, TrustPreset, validate_endpoint_set,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Errors produced by peergent-store.
@@ -85,6 +85,22 @@ pub enum PresetUpdateOutcome {
     Changed {
         relationship: StoredRelationship,
         previous: TrustPreset,
+    },
+}
+
+/// Outcome of a transactional relationship-mode update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModeUpdateOutcome {
+    /// No relationship exists for this peer agent id.
+    NotFound,
+    /// The relationship is revoked or expired and cannot change mode.
+    Inactive(StoredRelationship),
+    /// The relationship already has the requested mode.
+    Unchanged(StoredRelationship),
+    /// The mode changed; includes the previous mode.
+    Changed {
+        relationship: StoredRelationship,
+        previous: RelationshipMode,
     },
 }
 
@@ -172,6 +188,7 @@ CREATE TABLE relationships (
     peer_x25519_pub TEXT NOT NULL,
     peer_endpoints_json TEXT NOT NULL DEFAULT '[]',
     preset TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'mediated',
     state TEXT NOT NULL,
     space_only INTEGER NOT NULL,
     generation INTEGER NOT NULL,
@@ -344,11 +361,18 @@ impl Store {
                          WHERE state NOT IN ('revoked', 'expired');",
                 )?;
                 Self::migrate_v2_to_v3(&tx)?;
+                Self::migrate_v3_to_v4(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
             2 => {
                 Self::migrate_v2_to_v3(&tx)?;
+                Self::migrate_v3_to_v4(&tx)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.commit()?;
+            }
+            3 => {
+                Self::migrate_v3_to_v4(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -400,6 +424,14 @@ impl Store {
                 params![json, id],
             )?;
         }
+        Ok(())
+    }
+
+    /// v3 -> v4: add per-relationship outbound mode (existing rows default to mediated).
+    fn migrate_v3_to_v4(tx: &Connection) -> Result<(), StoreError> {
+        tx.execute_batch(
+            "ALTER TABLE relationships ADD COLUMN mode TEXT NOT NULL DEFAULT 'mediated';",
+        )?;
         Ok(())
     }
 
@@ -474,9 +506,9 @@ impl Store {
         conn.execute(
             "INSERT INTO relationships (
                 id, peer_agent_id, peer_display_name, peer_ed25519_pub, peer_x25519_pub,
-                peer_endpoints_json, preset, state, space_only, generation, revision,
+                peer_endpoints_json, preset, mode, state, space_only, generation, revision,
                 started_at_ms, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET
                 peer_agent_id = excluded.peer_agent_id,
                 peer_display_name = excluded.peer_display_name,
@@ -484,6 +516,7 @@ impl Store {
                 peer_x25519_pub = excluded.peer_x25519_pub,
                 peer_endpoints_json = excluded.peer_endpoints_json,
                 preset = excluded.preset,
+                mode = excluded.mode,
                 state = excluded.state,
                 space_only = excluded.space_only,
                 generation = excluded.generation,
@@ -499,6 +532,7 @@ impl Store {
                 stored.peer_x25519_pub,
                 serde_json::to_string(&stored.peer_endpoints)?,
                 rel.preset.as_str(),
+                rel.mode.as_str(),
                 rel.state.as_str(),
                 i64::from(rel.space_only),
                 u64_to_i64(rel.generation)?,
@@ -605,6 +639,50 @@ impl Store {
         })
     }
 
+    /// Change the outbound mode of the newest relationship with `peer_agent_id` in one
+    /// immediate transaction.
+    ///
+    /// Revoked/expired relationships are rejected as [`ModeUpdateOutcome::Inactive`];
+    /// only the mode, revision and updated timestamp are modified, so a concurrent
+    /// revoke cannot be overwritten by a stale read. Preset, rules and approvals are
+    /// untouched.
+    pub fn set_relationship_mode(
+        &mut self,
+        peer_agent_id: &str,
+        mode: RelationshipMode,
+        now_ms: u64,
+    ) -> Result<ModeUpdateOutcome, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = Self::relationships_for_peer_conn(&tx, peer_agent_id)?;
+        let Some(mut stored) = existing.into_iter().next() else {
+            tx.commit()?;
+            return Ok(ModeUpdateOutcome::NotFound);
+        };
+        if matches!(
+            stored.relationship.state,
+            RelationshipState::Revoked | RelationshipState::Expired
+        ) {
+            tx.commit()?;
+            return Ok(ModeUpdateOutcome::Inactive(stored));
+        }
+        if stored.relationship.mode == mode {
+            tx.commit()?;
+            return Ok(ModeUpdateOutcome::Unchanged(stored));
+        }
+        let previous = stored.relationship.mode;
+        stored.relationship.mode = mode;
+        stored.relationship.revision = stored.relationship.revision.saturating_add(1);
+        stored.relationship.updated_at_ms = now_ms;
+        Self::upsert_relationship_conn(&tx, &stored)?;
+        tx.commit()?;
+        Ok(ModeUpdateOutcome::Changed {
+            relationship: stored,
+            previous,
+        })
+    }
+
     /// Revoke every live relationship with `peer_agent_id` in one transaction.
     ///
     /// Returns the newest relationship for that peer (whether or not it was
@@ -648,17 +726,18 @@ impl Store {
             peer_x25519_pub: row.get(4)?,
             peer_endpoints_json: row.get(5)?,
             preset: row.get(6)?,
-            state: row.get(7)?,
-            space_only: row.get::<_, i64>(8)?,
-            generation: row.get::<_, i64>(9)?,
-            revision: row.get::<_, i64>(10)?,
-            started_at_ms: row.get::<_, i64>(11)?,
-            created_at_ms: row.get::<_, i64>(12)?,
-            updated_at_ms: row.get::<_, i64>(13)?,
+            mode: row.get(7)?,
+            state: row.get(8)?,
+            space_only: row.get::<_, i64>(9)?,
+            generation: row.get::<_, i64>(10)?,
+            revision: row.get::<_, i64>(11)?,
+            started_at_ms: row.get::<_, i64>(12)?,
+            created_at_ms: row.get::<_, i64>(13)?,
+            updated_at_ms: row.get::<_, i64>(14)?,
         })
     }
 
-    const RELATIONSHIP_COLUMNS: &'static str = "id, peer_agent_id, peer_display_name, peer_ed25519_pub, peer_x25519_pub, peer_endpoints_json, preset, state, space_only, generation, revision, started_at_ms, created_at_ms, updated_at_ms";
+    const RELATIONSHIP_COLUMNS: &'static str = "id, peer_agent_id, peer_display_name, peer_ed25519_pub, peer_x25519_pub, peer_endpoints_json, preset, mode, state, space_only, generation, revision, started_at_ms, created_at_ms, updated_at_ms";
 
     /// Get a relationship by its id.
     pub fn get_relationship(&self, id: &str) -> Result<Option<StoredRelationship>, StoreError> {
@@ -1422,6 +1501,7 @@ struct RelationshipRow {
     peer_x25519_pub: String,
     peer_endpoints_json: String,
     preset: String,
+    mode: String,
     state: String,
     space_only: i64,
     generation: i64,
@@ -1434,6 +1514,7 @@ struct RelationshipRow {
 impl RelationshipRow {
     fn into_stored(self) -> Result<StoredRelationship, StoreError> {
         let preset = TrustPreset::from_str(&self.preset)?;
+        let mode = RelationshipMode::from_str(&self.mode)?;
         let state = RelationshipState::from_str(&self.state)?;
         let peer_endpoints: Vec<EndpointDescriptor> =
             serde_json::from_str(&self.peer_endpoints_json).map_err(|e| {
@@ -1450,6 +1531,7 @@ impl RelationshipRow {
                 peer_agent_id: self.peer_agent_id,
                 peer_display_name: self.peer_display_name,
                 preset,
+                mode,
                 state,
                 space_only: self.space_only != 0,
                 generation: i64_to_u64(self.generation)?,

@@ -72,10 +72,10 @@ personal agents collaborate on behalf of people who trust each other — for wor
 | Primary scope | **1:1 relationships** |
 | First harnesses | OpenCode, Claude Code, Codex CLI, Gemini CLI, generic MCP (via MCP server + setup snippets) |
 | Conversation runtime | Built-in broker agent wired into the daemon (M2 Task 2: manual `peergent ask` + opt-in auto-draft, consent-aware free/busy stub) plus optional process-isolated **ACP runtime adapter** (M2 Task 3: `peergent ask --runtime acp` for external OpenCode/Claude/Codex/Gemini harnesses, deny-all permissions); kernel sandbox planned M4 |
-| Modes | Direct (teammate; planned) and **Mediated** (implemented for outbound drafts, including broker and ACP draft proposals) |
+| Modes | **Mediated** (default: reviewer + hold/approval for outbound drafts, including broker and ACP draft proposals) and **Direct** (M2 Task 4: explicit human opt-in per relationship, lower security tier; bypasses reviewer/rule lookup and hold/approval only; deterministic precheck, signing, E2EE, audit, revocation/pinning and `chat.send` capability remain; automatic broker auto-draft is suppressed; MCP/agents cannot change mode) |
 | Security default | Mediated = **Strict when no reviewer configured (always hold)**; Balanced via configured reviewer |
 | Transport (M1) | Noise_XX (`Noise_XX_25519_ChaChaPoly_BLAKE2s`) over TCP; direct dial with pinned static keys; no relay/NAT traversal yet |
-| Transport (M2) | **Delivered (Task 1):** iroh QUIC transport backend (hole punching + blind relay + discovery) while keeping Noise/TCP for LAN/local/tests; multi-endpoint invites (protocol v2, schema v3) |
+| Transport (M2) | **Delivered (Task 1):** iroh QUIC transport backend (hole punching + blind relay + discovery) while keeping Noise/TCP for LAN/local/tests; multi-endpoint invites (protocol v2, schema v3; schema v4 adds per-relationship `mode` in Task 4) |
 | Crypto (M1) | Ed25519 + X25519 + ChaCha20-Poly1305/AES-GCM (Noise) + Argon2id keystore |
 | Crypto (M3 planned) | Hybrid PQ protocol v3 (ML-KEM-768 + X25519 key exchange; ML-DSA-65 + Ed25519 signatures), domain/version bump, test vectors, review |
 | Stack | Rust workspace; CLI (`peergent`), MCP stdio server; TypeScript integrations live in `integrations/` as MCP configs |
@@ -121,8 +121,9 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
   prg_ + base32(sha256(ed25519_pub || x25519_pub))[..26]`), encrypted keystore (Argon2id
   19 MiB t=2 p=1 + XChaCha20-Poly1305, header bound as AAD, parameter caps), signed
   single-use invites (`prg1.<payload>.<secret>`), SAS derivation (6 digits + 2 words).
-- **peergent-store** — SQLite (WAL, foreign keys, 5 s busy timeout; schema v3 since M2 Task 1
-  adds `peer_endpoints_json` with transactional v1/v2 migration): identity,
+- **peergent-store** — SQLite (WAL, foreign keys, 5 s busy timeout; schema v4 adds
+  `relationships.mode` in M2 Task 4 after schema v3 added `peer_endpoints_json` in M2
+  Task 1; transactional v1/v2/v3 migrations): identity,
   relationships with pinned peer keys and a partial unique index enforcing at most one
   live link per peer, invites (atomic conditional consume), messages (dedupe by id),
   rules, approvals (single-resolution transaction; `claimed_at_ms` lease timestamp and
@@ -164,7 +165,11 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
 3. Capability is fixed to `chat.send` and data classes are derived by the daemon
    (`message`, plus `file` if a file part exists, plus `link` if any URL is present);
    callers cannot relabel a draft.
-4. With no reviewer configured, every draft that passes precheck is held (fail closed).
+4. With no reviewer configured, every Mediated draft that passes precheck is held (fail
+   closed). Direct mode (M2 Task 4, explicit human opt-in per relationship) bypasses only
+   reviewer/rule lookup and hold/approval: precheck, signing, audit, revocation checks
+   and the `chat.send` capability still apply; automatic `broker_auto` drafts are never
+   sent in Direct mode.
 5. Reviewer output never directly sends: citations are validated deterministically after
    re-sampling the clock and re-reading the relationship (the re-sampled clock is also
    used for reviewer-error holds); `allow` requires a cited, unexpired `allow` rule
@@ -333,12 +338,16 @@ Rules are per relationship. No message-count or task-scoped constraints in M1.
   requires at least one cited
   rule that exists, has effect allow, and covers capability + data classes; non-empty
   `redactions` or no valid citation downgrades to ask.
-- Pipeline: precheck → (no reviewer → hold with trigger `no_reviewer`) → reviewer call in
-  `spawn_blocking` (model error/malformed verdict → hold `reviewer_error`) → re-sample
-  clock (`now_ms()`) → re-read relationship (still active) and fresh rules → validate
-  verdict → allow: deliver and store outbound message (peer ack required; delivery failure
-  returns error and audits `draft_delivery_failed`); deny: audit + `Denied`;
-  ask/downgraded: hold approval.
+- Pipeline (Mediated): precheck → (no reviewer → hold with trigger `no_reviewer`) →
+  reviewer call in `spawn_blocking` (model error/malformed verdict → hold
+  `reviewer_error`) → re-sample clock (`now_ms()`) → re-read relationship (still active)
+  and fresh rules → validate verdict → allow: deliver and store outbound message (peer
+  ack required; delivery failure returns error and audits `draft_delivery_failed`);
+  deny: audit + `Denied`; ask/downgraded: hold approval. Direct mode bypasses the
+  reviewer/rule lookup and approval step only: after precheck, if the relationship is
+  active/direct with `chat.send` (re-read before signing), sign and deliver directly,
+  audit `draft_sent` (`trigger: "direct"`, `mode: "direct"`, `origin`), and store the
+  outbound message; see `2026-12-27-peergent-m2-direct-design.md`.
 - `Approval { id, relationship_id, peer_agent_id, draft_hash, draft, trigger, status:
   pending|sending|approved|denied, reason, created_at_ms, resolved_at_ms }`; transient
   `claimed_at_ms`/`claim_id` live in the store. Integrity check recomputes the hash.
@@ -458,9 +467,12 @@ competitive bar, and versioning policy; competitive research lives in
   runtime adapter — delivered** (see `2026-12-27-peergent-m2-acp-design.md`):
   process-isolated external harness execution for explicit `ask --runtime acp` via
   `peergent-acp`/`peergent-acp-mock`, deny-all permissions, nonce-framed untrusted peer
-  context, audits; (4) **Direct mode — next**: explicit human opt-in per relationship,
-  clearly labelled lower-security tier, preserves precheck/signing/audit/revocation/
-  pinning, MCP/agents cannot change mode; (5) **inbound prompt-injection defenses**:
+  context, audits; (4) **Direct mode — delivered on main (Unreleased; see
+  `2026-12-27-peergent-m2-direct-design.md`)**: explicit human opt-in per relationship,
+  clearly labelled lower-security tier, schema v4 `relationships.mode`, CLI
+  `peers set-mode` + MCP status/list exposure, bypasses only reviewer/hold while
+  preserving precheck/signing/audit/revocation/pinning/`chat.send`, suppresses automatic
+  `broker_auto`, resets to mediated on re-pair; (5) **inbound prompt-injection defenses**:
   untrusted labeling, deterministic flags (forged authority/already-approved/hidden
   instructions/exfil patterns), flag-tightened turns, read/send separation review;
   (6) **Postbox**: blind ciphertext-only store-and-forward for offline recipients with
@@ -493,4 +505,5 @@ competitive bar, and versioning policy; competitive research lives in
   pre-release when documented and tested.
 
 Current repository state: **Peergent `v0.1.0-alpha.1`** (first alpha; bundles Milestone 1
-with M2 Tasks 1–3; M2 Tasks 4–6 are the next gated tasks). Not the full v0.1 release.
+with M2 Tasks 1–3; M2 Task 4 Direct mode is delivered on `main` Unreleased; M2 Tasks 5–6
+are the next gated tasks). Not the full v0.1 release.

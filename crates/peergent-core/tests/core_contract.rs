@@ -2,9 +2,9 @@ use std::str::FromStr;
 
 use peergent_core::{
     Approval, ApprovalStatus, Capability, CoreError, Draft, DraftContext, MessageEnvelope,
-    MessageKind, Part, PrecheckConfig, Relationship, RelationshipState, ReviewerVerdict, Rule,
-    RuleConstraints, RuleEffect, TrustPreset, VerdictDecision, check_rate, draft_hash,
-    precheck_parts, validate_verdict,
+    MessageKind, Part, PrecheckConfig, Relationship, RelationshipMode, RelationshipState,
+    ReviewerVerdict, Rule, RuleConstraints, RuleEffect, TrustPreset, VerdictDecision, check_rate,
+    draft_hash, precheck_parts, validate_verdict,
 };
 
 fn text(body: &str) -> Part {
@@ -686,4 +686,32 @@ fn address_helpers_handle_wildcards_and_reachable_forms() {
         resolve_advertised_addr(&loopback, None).unwrap(),
         "127.0.0.1:7777"
     );
+}
+
+#[test]
+fn relationship_mode_defaults_to_mediated_and_parses() {
+    let rel = Relationship::new("rel-1", "prg_peer", "Sam", TrustPreset::Restricted, 100);
+    assert_eq!(rel.mode, RelationshipMode::Mediated);
+    assert_eq!(RelationshipMode::default(), RelationshipMode::Mediated);
+    assert_eq!(RelationshipMode::Mediated.as_str(), "mediated");
+    assert_eq!(RelationshipMode::Direct.as_str(), "direct");
+    assert_eq!(RelationshipMode::Direct.to_string(), "direct");
+    assert_eq!(
+        RelationshipMode::from_str("mediated").unwrap(),
+        RelationshipMode::Mediated
+    );
+    assert_eq!(
+        RelationshipMode::from_str("direct").unwrap(),
+        RelationshipMode::Direct
+    );
+    assert!(matches!(
+        RelationshipMode::from_str("auto"),
+        Err(CoreError::InvalidMode(_))
+    ));
+    let json = serde_json::to_string(&RelationshipMode::Direct).unwrap();
+    assert_eq!(json, "\"direct\"");
+    let roundtrip: RelationshipMode = serde_json::from_str(&json).unwrap();
+    assert_eq!(roundtrip, RelationshipMode::Direct);
+    let rel_json = serde_json::to_value(&rel).unwrap();
+    assert_eq!(rel_json["mode"], "mediated");
 }

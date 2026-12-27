@@ -1,4 +1,5 @@
-use peergent::{Daemon, PairingHost};
+use peergent::{Daemon, MessageDirection, PairingHost};
+use peergent_core::RelationshipMode;
 use peergent_mcp::McpServer;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -86,6 +87,11 @@ async fn initialize_list_and_protocol_errors() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
+    assert_eq!(
+        names.len(),
+        6,
+        "MCP tool set must stay at six tools: {names:?}"
+    );
     for expected in [
         "peergent_status",
         "peergent_list_peers",
@@ -103,6 +109,7 @@ async fn initialize_list_and_protocol_errors() {
         "peergent_approve",
         "peergent_set_rule",
         "peergent_delete_rule",
+        "peergent_set_mode",
         "peergent_inbox",
     ] {
         assert!(
@@ -146,6 +153,7 @@ async fn send_draft_is_held_and_cannot_be_resolved_via_mcp() {
     assert_eq!(status_body["review_mode"], "strict");
     assert_eq!(status_body["broker_mode"], "off");
     assert_eq!(status_body["acp_mode"], "off");
+    assert_eq!(status_body["direct_peers"], 0);
     assert_eq!(status_body["protocol_version"], 2);
 
     let peers = call(
@@ -156,6 +164,8 @@ async fn send_draft_is_held_and_cannot_be_resolved_via_mcp() {
     let peers_body: Value = serde_json::from_str(&tool_text(&peers)).unwrap();
     let peer_items = peers_body["peers"].as_array().unwrap();
     assert_eq!(peer_items.len(), 1);
+    assert_eq!(peer_items[0]["mode"], "mediated");
+    assert_eq!(peer_items[0]["lower_security_tier"], false);
     assert_eq!(peer_items[0]["endpoints"][0]["transport"], "tcp");
     assert!(
         peer_items[0]["listen_addr"]
@@ -242,4 +252,109 @@ async fn stdio_loop_emits_only_jsonrpc_lines() {
     let third: Value = serde_json::from_str(lines[2]).unwrap();
     assert_eq!(third["id"], 2);
     assert!(third["result"]["tools"].is_array());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_mode_is_exposed_and_mcp_send_draft_delivers_directly() {
+    let (_da, a) = init("Alice");
+    let (_db, b) = init("Bob");
+    let host = PairingHost::start(
+        &a,
+        "127.0.0.1:0",
+        "Alice",
+        60_000,
+        peergent::util::now_ms(),
+        false,
+    )
+    .await
+    .unwrap();
+    let code = host.invite_code().to_string();
+    let b_listener = b.secure_listener("127.0.0.1:0").await.unwrap();
+    let b_addr = b_listener.tcp_local_addr().unwrap().to_string();
+    let (h, j) = tokio::join!(
+        host.wait_for_peer(|_| true),
+        b.join_invite(&code, &b_addr, |_| true)
+    );
+    h.unwrap();
+    j.unwrap();
+    let server = McpServer::new(a.clone());
+
+    let status = call(
+        &server,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"peergent_status","arguments":{}}}),
+    )
+    .await;
+    let status_body: Value = serde_json::from_str(&tool_text(&status)).unwrap();
+    assert_eq!(status_body["direct_peers"], 0);
+
+    a.set_mode(
+        b.agent_id(),
+        RelationshipMode::Direct,
+        peergent::util::now_ms(),
+    )
+    .unwrap();
+
+    let status = call(
+        &server,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"peergent_status","arguments":{}}}),
+    )
+    .await;
+    let status_body: Value = serde_json::from_str(&tool_text(&status)).unwrap();
+    assert_eq!(status_body["direct_peers"], 1);
+
+    let peers = call(
+        &server,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"peergent_list_peers","arguments":{}}}),
+    )
+    .await;
+    let peers_body: Value = serde_json::from_str(&tool_text(&peers)).unwrap();
+    let peer = &peers_body["peers"][0];
+    assert_eq!(peer["mode"], "direct");
+    assert_eq!(peer["lower_security_tier"], true);
+
+    // MCP cannot change modes: no such tool exists.
+    let set_mode = call(
+        &server,
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"peergent_set_mode","arguments":{"peer": b.agent_id(), "mode": "mediated"}}}),
+    )
+    .await;
+    assert_eq!(set_mode["error"]["code"], -32602);
+
+    // A draft submitted via MCP to a Direct peer is delivered directly (no hold).
+    let accept = tokio::spawn({
+        let b = b.clone();
+        async move {
+            b.accept_inbound(&b_listener, std::time::Duration::from_secs(3))
+                .await
+        }
+    });
+    let sent = call(
+        &server,
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"peergent_send_draft","arguments":{"peer": b.agent_id(), "text": "hello direct", "request": "say hi"}}}),
+    )
+    .await;
+    assert_eq!(sent["result"]["isError"], false);
+    let outcome: Value = serde_json::from_str(&tool_text(&sent)).unwrap();
+    assert_eq!(outcome["status"], "sent");
+    let message_id = outcome["message_id"].as_str().unwrap().to_string();
+    let inbound = accept.await.unwrap().unwrap();
+    assert_eq!(inbound.envelope.id, message_id);
+    assert!(a.pending_approvals().unwrap().is_empty());
+    let b_messages = b.messages(a.agent_id()).unwrap();
+    assert_eq!(b_messages.len(), 1);
+    assert_eq!(b_messages[0].direction, MessageDirection::Inbound);
+    let a_outbound = a.messages(b.agent_id()).unwrap();
+    assert_eq!(a_outbound.len(), 1);
+    assert_eq!(a_outbound[0].direction, MessageDirection::Outbound);
+
+    // Revoked Direct rows no longer count as live direct peers.
+    a.revoke(b.agent_id(), peergent::util::now_ms()).unwrap();
+    let status = call(
+        &server,
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"peergent_status","arguments":{}}}),
+    )
+    .await;
+    let status_body: Value = serde_json::from_str(&tool_text(&status)).unwrap();
+    assert_eq!(status_body["direct_peers"], 0);
+    drop(host);
 }

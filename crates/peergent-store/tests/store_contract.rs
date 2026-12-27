@@ -1,11 +1,13 @@
 use std::sync::{Arc, Barrier};
 
 use peergent_core::{
-    Approval, ApprovalStatus, Capability, Draft, EndpointDescriptor, MessageEnvelope, MessageKind,
-    Part, Relationship, RelationshipState, Rule, RuleConstraints, RuleEffect, TrustPreset,
-    draft_hash,
+    Approval, ApprovalStatus, Capability, CoreError, Draft, EndpointDescriptor, MessageEnvelope,
+    MessageKind, Part, Relationship, RelationshipMode, RelationshipState, Rule, RuleConstraints,
+    RuleEffect, TrustPreset, draft_hash,
 };
-use peergent_store::{MessageDirection, Store, StoredIdentity, StoredRelationship};
+use peergent_store::{
+    MessageDirection, ModeUpdateOutcome, Store, StoreError, StoredIdentity, StoredRelationship,
+};
 
 fn text(body: &str) -> Part {
     Part::Text {
@@ -595,6 +597,8 @@ fn v1_database_migrates_atomically_and_recovers_legacy_rows() {
         .unwrap();
     assert_eq!(old.relationship.state, RelationshipState::Revoked);
     assert_eq!(new.relationship.state, RelationshipState::Active);
+    assert_eq!(new.relationship.mode, RelationshipMode::Mediated);
+    assert_eq!(old.relationship.mode, RelationshipMode::Mediated);
     // Legacy listen_addr was backfilled as a TCP endpoint descriptor.
     assert_eq!(
         new.peer_endpoints,
@@ -694,7 +698,7 @@ fn relationship_supersede_and_revoke_are_transactional() {
 }
 
 #[test]
-fn v2_database_migrates_to_v3_with_endpoint_backfill() {
+fn v2_database_migrates_to_v4_with_endpoint_backfill_and_mediated_default() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("peergent-v2.sqlite");
     {
@@ -775,6 +779,7 @@ fn v2_database_migrates_to_v3_with_endpoint_backfill() {
     let store = Store::open(&path).unwrap();
     let rels = store.list_relationships().unwrap();
     let bob = rels.iter().find(|r| r.relationship.id == "rel-v2").unwrap();
+    assert_eq!(bob.relationship.mode, RelationshipMode::Mediated);
     assert_eq!(
         bob.peer_endpoints,
         vec![EndpointDescriptor::tcp("192.0.2.7:7777")]
@@ -801,4 +806,235 @@ fn v2_database_migrates_to_v3_with_endpoint_backfill() {
     // Idempotent: reopening the migrated store must not fail.
     let reopened = Store::open(&path).unwrap();
     assert_eq!(reopened.list_relationships().unwrap().len(), 5);
+}
+
+#[test]
+fn relationship_mode_roundtrips_and_updates_transactionally() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut sr = stored_relationship("rel-1", "prg_bob");
+    assert_eq!(sr.relationship.mode, RelationshipMode::Mediated);
+    store.upsert_relationship(&sr).unwrap();
+
+    let changed = store
+        .set_relationship_mode("prg_bob", RelationshipMode::Direct, 500)
+        .unwrap();
+    match changed {
+        ModeUpdateOutcome::Changed {
+            relationship,
+            previous,
+        } => {
+            assert_eq!(previous, RelationshipMode::Mediated);
+            assert_eq!(relationship.relationship.mode, RelationshipMode::Direct);
+            assert_eq!(relationship.relationship.revision, 2);
+            assert_eq!(relationship.relationship.updated_at_ms, 500);
+            assert_eq!(relationship.relationship.preset, TrustPreset::Collaborator);
+        }
+        other => panic!("expected Changed, got {other:?}"),
+    }
+    assert_eq!(
+        store
+            .get_relationship("rel-1")
+            .unwrap()
+            .unwrap()
+            .relationship
+            .mode,
+        RelationshipMode::Direct
+    );
+
+    // Idempotent: same mode does not bump revision or updated_at.
+    let unchanged = store
+        .set_relationship_mode("prg_bob", RelationshipMode::Direct, 600)
+        .unwrap();
+    match unchanged {
+        ModeUpdateOutcome::Unchanged(rel) => {
+            assert_eq!(rel.relationship.revision, 2);
+            assert_eq!(rel.relationship.updated_at_ms, 500);
+        }
+        other => panic!("expected Unchanged, got {other:?}"),
+    }
+
+    // Unknown peer.
+    assert!(matches!(
+        store
+            .set_relationship_mode("prg_nobody", RelationshipMode::Direct, 700)
+            .unwrap(),
+        ModeUpdateOutcome::NotFound
+    ));
+
+    // Upserting the row preserves explicit mode.
+    sr.relationship.mode = RelationshipMode::Direct;
+    store.upsert_relationship(&sr).unwrap();
+    assert_eq!(
+        store
+            .get_relationship("rel-1")
+            .unwrap()
+            .unwrap()
+            .relationship
+            .mode,
+        RelationshipMode::Direct
+    );
+
+    // Revoked relationships reject mode changes.
+    store.revoke_relationships_for_peer("prg_bob", 800).unwrap();
+    match store
+        .set_relationship_mode("prg_bob", RelationshipMode::Mediated, 900)
+        .unwrap()
+    {
+        ModeUpdateOutcome::Inactive(rel) => {
+            assert_eq!(rel.relationship.state, RelationshipState::Revoked);
+            assert_eq!(rel.relationship.mode, RelationshipMode::Direct);
+        }
+        other => panic!("expected Inactive, got {other:?}"),
+    }
+
+    // Expired relationships reject mode changes too.
+    let mut expired_sr = stored_relationship("rel-exp", "prg_dave");
+    expired_sr
+        .relationship
+        .transition(RelationshipState::Expired, 100)
+        .unwrap();
+    store.upsert_relationship(&expired_sr).unwrap();
+    match store
+        .set_relationship_mode("prg_dave", RelationshipMode::Direct, 1_000)
+        .unwrap()
+    {
+        ModeUpdateOutcome::Inactive(rel) => {
+            assert_eq!(rel.relationship.state, RelationshipState::Expired);
+            assert_eq!(rel.relationship.mode, RelationshipMode::Mediated);
+        }
+        other => panic!("expected Inactive, got {other:?}"),
+    }
+}
+
+#[test]
+fn corrupt_relationship_mode_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("peergent-corrupt-mode.sqlite");
+    {
+        let mut store = Store::open(&path).unwrap();
+        store
+            .upsert_relationship(&stored_relationship("rel-1", "prg_bob"))
+            .unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE relationships SET mode = 'bogus' WHERE id = 'rel-1'",
+            [],
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    let err = store.get_relationship("rel-1").unwrap_err();
+    assert!(
+        matches!(err, StoreError::Core(CoreError::InvalidMode(_))),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn v3_database_migrates_to_v4_with_mediated_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("peergent-v3.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE identity (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                agent_id TEXT NOT NULL, display_name TEXT NOT NULL,
+                ed25519_pub TEXT NOT NULL, x25519_pub TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE relationships (
+                id TEXT PRIMARY KEY, peer_agent_id TEXT NOT NULL,
+                peer_display_name TEXT NOT NULL, peer_ed25519_pub TEXT NOT NULL,
+                peer_x25519_pub TEXT NOT NULL,
+                peer_endpoints_json TEXT NOT NULL DEFAULT '[]',
+                preset TEXT NOT NULL, state TEXT NOT NULL, space_only INTEGER NOT NULL,
+                generation INTEGER NOT NULL, revision INTEGER NOT NULL,
+                started_at_ms INTEGER NOT NULL, created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+             );
+             CREATE INDEX idx_relationships_peer ON relationships(peer_agent_id);
+             CREATE UNIQUE INDEX idx_relationships_one_live_peer
+                ON relationships(peer_agent_id)
+                WHERE state NOT IN ('revoked', 'expired');
+             CREATE TABLE invites (
+                id TEXT PRIMARY KEY, secret_hash TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL,
+                consumed_at_ms INTEGER
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                direction TEXT NOT NULL, envelope_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE rules (
+                id TEXT PRIMARY KEY,
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                rule_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE approvals (
+                id TEXT PRIMARY KEY,
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                status TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+                resolved_at_ms INTEGER, claimed_at_ms INTEGER, claim_id TEXT,
+                payload_json TEXT NOT NULL
+             );
+             CREATE TABLE audit_log (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL,
+                actor TEXT NOT NULL, event TEXT NOT NULL, detail_json TEXT NOT NULL,
+                prev_hash TEXT NOT NULL, hash TEXT NOT NULL
+             );
+             INSERT INTO relationships VALUES
+                ('rel-active', 'prg_bob', 'Bob', 'ed', 'x',
+                 '[{\"transport\":\"tcp\",\"addr\":\"192.0.2.7:7777\"}]',
+                 'collaborator', 'active', 0, 1, 3, 100, 100, 100);
+             INSERT INTO relationships VALUES
+                ('rel-revoked', 'prg_carol', 'Carol', 'ed2', 'x2', '[]',
+                 'restricted', 'revoked', 0, 1, 2, 100, 100, 100);
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+    }
+
+    let mut store = Store::open(&path).unwrap();
+    let rels = store.list_relationships().unwrap();
+    let active = rels
+        .iter()
+        .find(|r| r.relationship.id == "rel-active")
+        .unwrap();
+    assert_eq!(active.relationship.mode, RelationshipMode::Mediated);
+    assert_eq!(active.relationship.state, RelationshipState::Active);
+    assert_eq!(active.relationship.revision, 3);
+    assert_eq!(
+        active.peer_endpoints,
+        vec![EndpointDescriptor::tcp("192.0.2.7:7777")]
+    );
+    let revoked = rels
+        .iter()
+        .find(|r| r.relationship.id == "rel-revoked")
+        .unwrap();
+    assert_eq!(revoked.relationship.mode, RelationshipMode::Mediated);
+    assert_eq!(revoked.relationship.state, RelationshipState::Revoked);
+
+    // Changing an active migrated row to direct works and survives reopen.
+    assert!(matches!(
+        store
+            .set_relationship_mode("prg_bob", RelationshipMode::Direct, 200)
+            .unwrap(),
+        ModeUpdateOutcome::Changed { .. }
+    ));
+    drop(store);
+    let reopened = Store::open(&path).unwrap();
+    assert_eq!(
+        reopened
+            .get_relationship("rel-active")
+            .unwrap()
+            .unwrap()
+            .relationship
+            .mode,
+        RelationshipMode::Direct
+    );
 }

@@ -25,7 +25,7 @@ pub use envelope::{MessageEnvelope, MessageKind, Part};
 pub use error::CoreError;
 pub use filter::{Precheck, PrecheckConfig, precheck_parts};
 pub use loopguard::check_rate;
-pub use relationship::{Relationship, RelationshipState, TrustPreset};
+pub use relationship::{Relationship, RelationshipMode, RelationshipState, TrustPreset};
 pub use rule::{Rule, RuleConstraints, RuleEffect};
 pub use verdict::{
     DraftContext, ReviewerVerdict, ValidatedVerdict, VerdictDecision, validate_verdict,

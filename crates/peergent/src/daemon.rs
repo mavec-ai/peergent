@@ -8,15 +8,17 @@ use std::{
 use peergent_acp::AcpRuntime;
 use peergent_core::{
     Approval, ApprovalStatus, Capability, Draft, DraftContext, EndpointDescriptor, MessageEnvelope,
-    MessageKind, Part, PrecheckConfig, Relationship, RelationshipState, Rule, RuleConstraints,
-    RuleEffect, TrustPreset, VerdictDecision, draft_hash, precheck_parts, validate_verdict,
+    MessageKind, Part, PrecheckConfig, Relationship, RelationshipMode, RelationshipState, Rule,
+    RuleConstraints, RuleEffect, TrustPreset, VerdictDecision, draft_hash, precheck_parts,
+    validate_verdict,
 };
 use peergent_crypto::{
     Identity, PublicIdentity, b64url_encode, encrypt_keystore, verify_signature,
 };
 use peergent_llm::{ChatModel, ReviewInput, Reviewer};
 use peergent_store::{
-    AuditEntry, MessageDirection, Store, StoredIdentity, StoredMessage, StoredRelationship,
+    AuditEntry, MessageDirection, ModeUpdateOutcome, Store, StoredIdentity, StoredMessage,
+    StoredRelationship,
 };
 use peergent_transport::{
     AuthenticatedPeer, Connection, IrohConfig, IrohTransport, TransportError, TransportListener,
@@ -40,14 +42,15 @@ pub const APPROVAL_CLAIM_LEASE_MS: u64 = 120_000;
 pub(crate) const KEYSTORE_FILE: &str = "identity.json";
 pub(crate) const STORE_FILE: &str = "peergent.sqlite";
 
-/// Result of submitting a draft to the mediated outbound pipeline.
+/// Result of submitting a draft (Mediated reviewer/hold pipeline or Direct delivery).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubmitOutcome {
     /// The peer acknowledged the message.
     Sent { message_id: String },
     /// The draft is pinned in the approval inbox awaiting a human.
     Held { approval_id: String, reason: String },
-    /// The draft was blocked (precheck or reviewer deny) and nothing was sent.
+    /// The draft was blocked (precheck, reviewer deny, or a Direct-mode `broker_auto`
+    /// guard) and nothing was sent.
     Denied { reason: String },
 }
 
@@ -58,6 +61,27 @@ pub enum ResolveOutcome {
     Sent { message_id: String },
     /// The human declined the draft.
     Denied,
+}
+
+/// Origin of a submitted draft, used for audit attribution and the Direct-mode
+/// guarantee that automatic broker drafts can never bypass review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DraftOrigin {
+    Human,
+    BrokerAsk,
+    BrokerAuto,
+    AcpAsk,
+}
+
+impl DraftOrigin {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            DraftOrigin::Human => "human",
+            DraftOrigin::BrokerAsk => "broker_ask",
+            DraftOrigin::BrokerAuto => "broker_auto",
+            DraftOrigin::AcpAsk => "acp_ask",
+        }
+    }
 }
 
 /// A verified inbound message accepted by [`Daemon::accept_inbound`].
@@ -601,6 +625,48 @@ impl Daemon {
         }
     }
 
+    /// Change the outbound mode for a peer relationship (human consent).
+    ///
+    /// `Mediated` (default) sends drafts through precheck → reviewer → hold/approval.
+    /// `Direct` is an explicit lower-security opt-in that bypasses reviewer and human
+    /// hold/approval while keeping precheck, signing, audit, revocation/pinning and
+    /// one-live-link invariants. Only non-revoked, non-expired relationships can change
+    /// mode; a change bumps the relationship revision and is audited as
+    /// `relationship_mode_changed`. Re-applying the current mode is a no-op.
+    pub fn set_mode(
+        &self,
+        peer_agent_id: &str,
+        mode: RelationshipMode,
+        now: u64,
+    ) -> Result<StoredRelationship, DaemonError> {
+        let outcome = self
+            .lock_store()?
+            .set_relationship_mode(peer_agent_id, mode, now)?;
+        match outcome {
+            ModeUpdateOutcome::NotFound => {
+                Err(DaemonError::RelationshipNotFound(peer_agent_id.to_string()))
+            }
+            ModeUpdateOutcome::Inactive(_) => Err(DaemonError::RelationshipNotActive),
+            ModeUpdateOutcome::Unchanged(relationship) => Ok(relationship),
+            ModeUpdateOutcome::Changed {
+                relationship,
+                previous,
+            } => {
+                self.audit(
+                    "relationship_mode_changed",
+                    json!({
+                        "peer_agent_id": peer_agent_id,
+                        "rel_id": relationship.relationship.id,
+                        "old_mode": previous.as_str(),
+                        "new_mode": mode.as_str(),
+                    }),
+                    now,
+                )?;
+                Ok(relationship)
+            }
+        }
+    }
+
     /// Revoke every live relationship with a peer immediately.
     ///
     /// Returns the newest relationship for that peer. Idempotent if everything
@@ -830,15 +896,85 @@ impl Daemon {
         }
     }
 
-    /// Submit a draft to the mediated outbound pipeline.
+    /// Deliver a prechecked draft under an explicit Direct-mode relationship.
     ///
-    /// - Deterministic precheck runs first and blocks secrets/oversized content.
-    /// - If no reviewer is configured, the daemon fails closed to Strict mode and
-    ///   holds every non-blocked draft for a human.
-    /// - With a reviewer, `allow` requires a valid cited allow-rule; `deny`
-    ///   blocks; `ask`, reviewer errors, and any downgraded allow are held.
+    /// Bypasses reviewer/rule lookup and the approval inbox, but keeps envelope
+    /// signing, authenticated transport delivery, outbound message storage, and audit.
+    async fn send_direct_draft(
+        &self,
+        peer: &StoredRelationship,
+        parts: &[Part],
+        origin: DraftOrigin,
+        now: u64,
+    ) -> Result<SubmitOutcome, DaemonError> {
+        // Re-read immediately before signing/delivery: fail closed if the link was
+        // revoked/replaced or the human switched the relationship out of Direct mode
+        // after the caller's snapshot.
+        let current = self.peer(&peer.relationship.peer_agent_id)?;
+        if current.relationship.state != RelationshipState::Active
+            || current.relationship.id != peer.relationship.id
+            || current.relationship.mode != RelationshipMode::Direct
+            || !current.relationship.has_capability(Capability::ChatSend)
+        {
+            return Err(DaemonError::RelationshipNotActive);
+        }
+        let envelope = self.build_signed_envelope(&current, parts, now)?;
+        let ack = match self.deliver_envelope(peer, &envelope).await {
+            Ok(ack) => ack,
+            Err(err) => {
+                let _ = self.audit(
+                    "draft_delivery_failed",
+                    json!({
+                        "rel_id": current.relationship.id,
+                        "origin": origin.as_str(),
+                        "mode": "direct",
+                        "error": err.to_string(),
+                    }),
+                    now,
+                );
+                return Err(err);
+            }
+        };
+        {
+            let mut store = self.lock_store()?;
+            store.insert_message(
+                &current.relationship.id,
+                MessageDirection::Outbound,
+                &envelope,
+                now,
+            )?;
+        }
+        self.audit(
+            "draft_sent",
+            json!({
+                "rel_id": current.relationship.id,
+                "message_id": envelope.id,
+                "trigger": "direct",
+                "mode": "direct",
+                "origin": origin.as_str(),
+                "duplicate_ack": ack.duplicate,
+            }),
+            now,
+        )?;
+        Ok(SubmitOutcome::Sent {
+            message_id: envelope.id,
+        })
+    }
+
+    /// Submit a draft to the outbound pipeline.
+    ///
+    /// - Deterministic precheck always runs first and blocks secrets/oversized content.
+    /// - **Mediated** (default): if no reviewer is configured, the daemon fails closed to
+    ///   Strict mode and holds every non-blocked draft for a human. With a reviewer,
+    ///   `allow` requires a valid cited allow-rule; `deny` blocks; `ask`, reviewer
+    ///   errors, and any downgraded allow are held.
+    /// - **Direct** (explicit human opt-in per relationship, lower security tier):
+    ///   reviewer/hold is bypassed and a prechecked draft is signed and delivered
+    ///   directly. Automatic `broker_auto` drafts are never sent in Direct mode (denied
+    ///   and audited); manual broker/ACP `ask` drafts send directly with their origin
+    ///   audited.
     /// - Capability is fixed to `chat.send` and data classes are derived by the
-    ///   daemon from the draft content (callers cannot relabel them).
+    ///   daemon from the draft content (callers cannot relabel them) for mediated review.
     pub async fn submit_draft(
         &self,
         peer_agent_id: &str,
@@ -846,17 +982,26 @@ impl Daemon {
         user_request: &str,
         now: u64,
     ) -> Result<SubmitOutcome, DaemonError> {
-        self.submit_draft_with_context(peer_agent_id, parts, user_request, "", "human", None, now)
-            .await
+        self.submit_draft_with_context(
+            peer_agent_id,
+            parts,
+            user_request,
+            "",
+            DraftOrigin::Human,
+            None,
+            now,
+        )
+        .await
     }
 
     /// Internal draft submission with reviewer context.
     ///
     /// `peer_message` is untrusted peer content shown to the reviewer (empty
-    /// for human/MCP drafts), `origin` labels who proposed the draft
-    /// (`human`, `broker_ask`, `broker_auto`), and `expected_relationship_id`
-    /// pins the relationship when a caller performed a blocking broker step so
-    /// a revoke + re-pair cannot submit an old-context draft under a new link.
+    /// for human/MCP drafts); `origin` is a typed [`DraftOrigin`] used for audit
+    /// attribution and the Direct-mode `BrokerAuto` block; and
+    /// `expected_relationship_id` pins the relationship when a caller performed a
+    /// blocking broker step so a revoke + re-pair cannot submit an old-context
+    /// draft under a new link.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn submit_draft_with_context(
         &self,
@@ -864,7 +1009,7 @@ impl Daemon {
         parts: Vec<Part>,
         user_request: &str,
         peer_message: &str,
-        origin: &str,
+        origin: DraftOrigin,
         expected_relationship_id: Option<&str>,
         now: u64,
     ) -> Result<SubmitOutcome, DaemonError> {
@@ -883,10 +1028,39 @@ impl Daemon {
                 json!({
                     "rel_id": peer.relationship.id,
                     "reasons": precheck.violations,
+                    "mode": peer.relationship.mode.as_str(),
                 }),
                 now,
             )?;
             return Ok(SubmitOutcome::Denied { reason });
+        }
+
+        if peer.relationship.mode == RelationshipMode::Direct {
+            // Defense in depth: automatic background broker drafts may never bypass
+            // human review, even if mode flips while the broker model call is in
+            // flight. The auto-draft trigger and task start also suppress Direct mode.
+            if origin == DraftOrigin::BrokerAuto {
+                let reason = "automatic broker drafts are not sent in direct mode".to_string();
+                self.audit(
+                    "draft_blocked",
+                    json!({
+                        "rel_id": peer.relationship.id,
+                        "reasons": [reason.clone()],
+                        "mode": "direct",
+                        "origin": origin.as_str(),
+                    }),
+                    now,
+                )?;
+                return Ok(SubmitOutcome::Denied { reason });
+            }
+            // Direct mode bypasses the reviewer, which normally enforces rule coverage;
+            // fail closed if the relationship does not grant chat.send (e.g. space_only).
+            if !peer.relationship.has_capability(Capability::ChatSend) {
+                return Err(DaemonError::InvalidRequest(
+                    "relationship does not allow chat.send".to_string(),
+                ));
+            }
+            return self.send_direct_draft(&peer, &parts, origin, now).await;
         }
 
         let data_classes = derive_data_classes(&parts);
@@ -907,7 +1081,7 @@ impl Daemon {
         let draft_for_review = draft.clone();
         let request_for_review = user_request.to_string();
         let peer_message_for_review = peer_message.to_string();
-        let origin_for_review = origin.to_string();
+        let origin_for_review = origin.as_str().to_string();
         let review = tokio::task::spawn_blocking(move || {
             reviewer.review(&ReviewInput {
                 peer_message: &peer_message_for_review,
@@ -1328,17 +1502,31 @@ impl Daemon {
                 // dropping lingers briefly so the ack is not discarded.
                 drop(conn);
                 if inserted && self.auto_draft_enabled() {
-                    // Run broker/model work in a detached task so one slow
-                    // model never blocks accepting other inbound deliveries;
-                    // suppression/audit logic lives in auto_draft_inbound.
-                    let daemon = self.clone();
-                    let stored_for_broker = stored.clone();
-                    let envelope_for_broker = inbound.envelope.clone();
-                    tokio::spawn(async move {
-                        daemon
-                            .auto_draft_inbound(&stored_for_broker, &envelope_for_broker)
-                            .await;
-                    });
+                    if stored.relationship.mode == RelationshipMode::Direct {
+                        // Automatic broker replies are never allowed in Direct mode.
+                        let _ = self.audit(
+                            "broker_suppressed",
+                            json!({
+                                "rel_id": stored.relationship.id,
+                                "peer_agent_id": stored.relationship.peer_agent_id,
+                                "source": "auto",
+                                "reason": "direct_mode",
+                            }),
+                            now,
+                        );
+                    } else {
+                        // Run broker/model work in a detached task so one slow
+                        // model never blocks accepting other inbound deliveries;
+                        // suppression/audit logic lives in auto_draft_inbound.
+                        let daemon = self.clone();
+                        let stored_for_broker = stored.clone();
+                        let envelope_for_broker = inbound.envelope.clone();
+                        tokio::spawn(async move {
+                            daemon
+                                .auto_draft_inbound(&stored_for_broker, &envelope_for_broker)
+                                .await;
+                        });
+                    }
                 }
                 Ok(inbound)
             }

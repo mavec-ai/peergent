@@ -11,7 +11,7 @@ use peergent::{
     ResolveOutcome, SubmitOutcome, TransportListener, TransportOptions,
 };
 use peergent_acp::{AcpAgentSpec, AcpRuntime};
-use peergent_core::{Capability, Part, RuleEffect, TrustPreset};
+use peergent_core::{Capability, Part, RelationshipMode, RuleEffect, TrustPreset};
 use peergent_llm::{ChatModel, ChatRequest, LlmError};
 use tempfile::TempDir;
 
@@ -689,4 +689,66 @@ async fn auto_draft_with_broker_and_acp_configured_never_spawns_acp() {
     );
     assert!(audit_details(&bob, "acp_drafted").is_empty());
     assert!(audit_details(&bob, "acp_failed").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ask_acp_sends_directly_in_direct_mode() {
+    let (_dir_b, bob) = init_with_acp("Bob", acp_runtime("ok", &[], Duration::from_secs(15)));
+    let (_dir_a, alice) = init_plain("Alice");
+    let (host, b_listener) = pair(&alice, &bob).await;
+    alice
+        .set_mode(bob.agent_id(), RelationshipMode::Direct, now())
+        .unwrap();
+    bob.set_mode(alice.agent_id(), RelationshipMode::Direct, now())
+        .unwrap();
+
+    // Give Bob a latest inbound peer message for ACP prompt context.
+    let accept = tokio::spawn({
+        let bob = bob.clone();
+        async move {
+            bob.accept_inbound(&b_listener, Duration::from_secs(10))
+                .await
+        }
+    });
+    let sent = alice
+        .submit_draft(
+            bob.agent_id(),
+            vec![text("Can you confirm dinner?")],
+            "test",
+            now(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(sent, SubmitOutcome::Sent { .. }));
+    accept.await.unwrap().unwrap();
+
+    let accept_a = tokio::spawn({
+        let alice = alice.clone();
+        async move {
+            alice
+                .accept_inbound(host.listener(), Duration::from_secs(10))
+                .await
+        }
+    });
+    let ask = ask_acp(&bob, alice.agent_id(), "Reply to the peer")
+        .await
+        .unwrap();
+    assert!(
+        matches!(ask.outcome, BrokerDraftOutcome::Sent { .. }),
+        "expected direct ACP send, got {:?}",
+        ask.outcome
+    );
+    assert_eq!(ask.agent, "custom");
+    assert_eq!(ask.tool_calls, 1);
+    let inbound = accept_a.await.unwrap().unwrap();
+    assert_eq!(inbound.envelope.parts, vec![text("Hello from mock")]);
+    assert!(bob.pending_approvals().unwrap().is_empty());
+
+    let direct = audit_details(&bob, "draft_sent");
+    let last = direct.last().unwrap();
+    assert_eq!(last["trigger"], "direct");
+    assert_eq!(last["origin"], "acp_ask");
+    assert_eq!(last["mode"], "direct");
+    let drafted = audit_details(&bob, "acp_drafted");
+    assert_eq!(drafted.last().unwrap()["outcome"], "sent");
 }

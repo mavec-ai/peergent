@@ -4,6 +4,84 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project follows semantic
 versioning once 1.0 is reached.
 
+## [Unreleased] — M2 Task 4: Direct mode
+
+### Added
+
+- **Per-relationship Direct mode (explicit human opt-in, lower security tier).**
+  `RelationshipMode::{Mediated, Direct}` in `peergent-core` (default `mediated`), stored
+  in SQLite schema v4 (`relationships.mode`); v1/v2/v3 databases migrate transactionally
+  and default existing rows to `mediated`. Re-pairing always creates a fresh `mediated`
+  relationship.
+- `Daemon::set_mode(peer, mode, now)` and human TTY-gated CLI
+  `peergent peers set-mode --peer <peer> --mode mediated|direct` (parse-before-gate,
+  explicit warning for Direct, audit `relationship_mode_changed` with
+  `peer_agent_id`/`rel_id`/`old_mode`/`new_mode`; same-mode no-op; revoked/expired link
+  rejected; unknown peer `RelationshipNotFound`; MCP/agents have no mode-change tool).
+- Status and peer exposure: CLI `status`/`doctor` add `direct_peers`; CLI `peers list`/
+  `status`/`doctor` and MCP `peergent_list_peers` add `mode` and
+  `lower_security_tier`; MCP `peergent_status` adds `direct_peers`. No new MCP tools;
+  tool schemas unchanged.
+- **Direct outbound path** in the single daemon submission path
+  (`submit_draft_with_context`): deterministic precheck always runs first; for Direct
+  relationships a prechecked draft is signed, delivered over the pinned authenticated
+  transport, stored as outbound, and audited as `draft_sent` (`trigger: "direct"`,
+  `mode: "direct"`, `origin`, `duplicate_ack`) without reviewer/rule lookup or approval.
+  Requires an active relationship with matching pinned relationship id and the
+  `chat.send` capability (`space_only` fails closed). Delivery failures audit
+  `draft_delivery_failed` with `origin` and `mode: "direct"` and store nothing.
+- **Automatic auto-draft suppression in Direct**: `accept_inbound` skips spawning broker
+  work for Direct relationships and audits `broker_suppressed`
+  (`source: "auto"`, `reason: "direct_mode"`); `auto_draft_inbound` re-checks mode after
+  acquiring its guard and suppresses identically; `submit_draft_with_context`
+  independently blocks `origin == "broker_auto"` for Direct relationships (audit
+  `draft_blocked` with `mode: "direct"`, `origin: "broker_auto"`) to close the race where
+  mode flips while the broker model call is in flight.
+- Manual human-initiated `peergent ask` (broker) and `peergent ask --runtime acp` in
+  Direct mode send directly after precheck with their usual audits (`broker_drafted`/
+  `acp_drafted` plus `draft_sent` direct, origins `broker_ask`/`acp_ask`).
+- Pending approvals from mediated use stay inert across mode switches and remain
+  explicitly resolvable/deniable by a human (no automatic send); switching back to
+  mediated returns subsequent drafts to reviewer/hold.
+
+### Changed
+
+- `draft_blocked` audits now include `mode` (`mediated`/`direct`); direct delivery
+  failures include `origin` and `mode`.
+- CLI `peergent peers` help and `status`/`peers list` JSON include mode fields; MCP
+  `initialize` instructions and `peergent_send_draft` description explain the Direct
+  lower tier (agent cannot approve drafts or change modes).
+- Docs synced: `PROTOCOL` (Direct mode, schema v4, audit events), `THREAT_MODEL` (Direct
+  lower-tier controls/residuals), `README` (features, MCP/CLI tables, tests), `ROADMAP`
+  (Task 4 delivered), main design spec, `ADAPTERS`.
+
+### Security notes
+
+- Direct mode bypasses only reviewer/rule lookup and human hold/approval; precheck,
+  Ed25519 signing, E2EE, envelope limits, active/revocation/pinning checks, one-live-link
+  and audit remain. The CLI warns before enabling, status labels
+  `lower_security_tier: true`, and mode is local (never transmitted; peer mode is
+  independent).
+- Automatic `broker_auto` drafts can never send in Direct mode (three layers: accept
+  trigger, task-start re-check, submit guard). Revocation/re-pair fails closed and resets
+  mode to mediated.
+- Residual: Direct relationships accept prompt-injection-driven outbound content without
+  reviewer/hold; no per-conversation read/send separation or inbound classifier yet
+  (Task 5/M4); no UI beyond CLI warnings yet (M3).
+
+### Tests
+
+- 195 workspace tests (debug + release): core mode model; store schema v4 migrations and
+  transactional mode updates (expired/corrupt cases); `direct_flow` daemon suite (mode
+  audit/idempotence/revoked/unknown, direct strict-mode send without reviewer, delivery
+  failure audit/no-store, precheck secret blocking, space-only fail-closed, revoke/
+  re-pair reset, inert pending approvals, auto-draft suppression,
+  mode-flip-during-inflight-broker race, manual broker ask direct, preset/rules
+  boundaries); CLI `peers set-mode` validation/TTY gate/warning prompt + `status`/
+  `peers list`/`doctor` mode fields and live `direct_peers`; MCP mode fields/forbidden
+  set-mode/six-tool cap/MCP direct send; ACP direct ask. Existing mediated, migration,
+  transport, broker, ACP and CLI/MCP tests stay green.
+
 ## [0.1.0-alpha.1] — 2026-12-27
 
 First alpha release of **Peergent** (Peer + Agent). It bundles the Milestone 1 safety

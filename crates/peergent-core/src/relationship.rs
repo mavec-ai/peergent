@@ -78,6 +78,48 @@ impl FromStr for TrustPreset {
     }
 }
 
+/// Outbound delivery policy for a relationship.
+///
+/// `Mediated` (the default) requires deterministic precheck, optional reviewer and human
+/// hold/approval. `Direct` is an explicit human opt-in lower-security tier that bypasses
+/// only reviewer and hold/approval while keeping precheck, signing, audit, revocation
+/// checks and all transport invariants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelationshipMode {
+    #[default]
+    Mediated,
+    Direct,
+}
+
+impl RelationshipMode {
+    /// Wire/CLI name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RelationshipMode::Mediated => "mediated",
+            RelationshipMode::Direct => "direct",
+        }
+    }
+}
+
+impl fmt::Display for RelationshipMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RelationshipMode {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "mediated" => Ok(RelationshipMode::Mediated),
+            "direct" => Ok(RelationshipMode::Direct),
+            other => Err(CoreError::InvalidMode(other.to_string())),
+        }
+    }
+}
+
 /// Lifecycle of a 1:1 relationship.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -149,6 +191,7 @@ pub struct Relationship {
     pub peer_agent_id: String,
     pub peer_display_name: String,
     pub preset: TrustPreset,
+    pub mode: RelationshipMode,
     pub state: RelationshipState,
     pub space_only: bool,
     pub generation: u64,
@@ -172,6 +215,7 @@ impl Relationship {
             peer_agent_id: peer_agent_id.into(),
             peer_display_name: peer_display_name.into(),
             preset,
+            mode: RelationshipMode::Mediated,
             state: RelationshipState::Pending,
             space_only: false,
             generation: 1,

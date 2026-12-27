@@ -4,6 +4,7 @@ use std::{
     process::{Command, Stdio},
 };
 
+use peergent::{Daemon, PairingHost, RelationshipMode};
 use serde_json::Value;
 
 const PASS: &str = "cli-test-passphrase";
@@ -90,6 +91,7 @@ fn init_status_audit_doctor_setup_and_errors() {
     assert_eq!(status_json["broker_mode"], "off");
     assert_eq!(status_json["acp_mode"], "off");
     assert_eq!(status_json["peers"].as_array().unwrap().len(), 0);
+    assert_eq!(status_json["direct_peers"], 0);
     assert_eq!(status_json["pending_approvals"], 0);
     assert_eq!(status_json["audit_entries"], 1);
 
@@ -108,6 +110,7 @@ fn init_status_audit_doctor_setup_and_errors() {
     let doctor_json = stdout_json(&doctor);
     assert_eq!(doctor_json["audit_ok"], true);
     assert_eq!(doctor_json["keystore"], true);
+    assert_eq!(doctor_json["direct_peers"], 0);
 
     let peers = run(path, PASS, &["peers", "list"]);
     assert!(peers.status.success());
@@ -222,6 +225,7 @@ fn sensitive_commands_require_terminal_and_zero_durations_are_rejected() {
             "--preset",
             "collaborator",
         ],
+        vec!["peers", "set-mode", "--peer", "prg_x", "--mode", "direct"],
         vec![
             "rules",
             "set",
@@ -429,6 +433,22 @@ fn broker_env_configuration_and_ask_errors() {
 }
 
 #[test]
+fn peers_set_mode_validates_mode_before_tty_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run(
+        dir.path(),
+        PASS,
+        &["peers", "set-mode", "--peer", "prg_x", "--mode", "boss"],
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("invalid mode 'boss' (use mediated or direct)"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
 fn peers_set_preset_validates_preset_before_tty_gate() {
     let dir = tempfile::tempdir().unwrap();
     let output = run(
@@ -619,4 +639,73 @@ fn acp_env_configuration_and_ask_runtime_errors() {
     );
     assert!(!broker_unconfigured.status.success());
     assert!(String::from_utf8_lossy(&broker_unconfigured.stderr).contains("broker error"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_peers_and_doctor_expose_relationship_mode() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let a = Daemon::init(dir_a.path(), "Alice", PASS).unwrap();
+    let b = Daemon::init(dir_b.path(), "Bob", PASS).unwrap();
+    let host = PairingHost::start(
+        &a,
+        "127.0.0.1:0",
+        "Alice",
+        60_000,
+        peergent::util::now_ms(),
+        false,
+    )
+    .await
+    .unwrap();
+    let code = host.invite_code().to_string();
+    let b_listener = b.secure_listener("127.0.0.1:0").await.unwrap();
+    let b_addr = b_listener.tcp_local_addr().unwrap().to_string();
+    let (h, j) = tokio::join!(
+        host.wait_for_peer(|_| true),
+        b.join_invite(&code, &b_addr, |_| true)
+    );
+    h.unwrap();
+    j.unwrap();
+
+    // Default pairing: mediated, not a lower tier.
+    let status = run(dir_a.path(), PASS, &["status"]);
+    assert!(status.status.success());
+    let status_json = stdout_json(&status);
+    assert_eq!(status_json["direct_peers"], 0);
+    assert_eq!(status_json["peers"][0]["mode"], "mediated");
+    assert_eq!(status_json["peers"][0]["lower_security_tier"], false);
+
+    a.set_mode(
+        b.agent_id(),
+        RelationshipMode::Direct,
+        peergent::util::now_ms(),
+    )
+    .unwrap();
+
+    let status = run(dir_a.path(), PASS, &["status"]);
+    let status_json = stdout_json(&status);
+    assert_eq!(status_json["direct_peers"], 1);
+    assert_eq!(status_json["peers"][0]["mode"], "direct");
+    assert_eq!(status_json["peers"][0]["lower_security_tier"], true);
+
+    let peers = run(dir_a.path(), PASS, &["peers", "list"]);
+    assert!(peers.status.success());
+    let peers_json = stdout_json(&peers);
+    assert_eq!(peers_json[0]["mode"], "direct");
+    assert_eq!(peers_json[0]["lower_security_tier"], true);
+
+    let doctor = run(dir_a.path(), PASS, &["doctor"]);
+    assert!(doctor.status.success());
+    let doctor_json = stdout_json(&doctor);
+    assert_eq!(doctor_json["direct_peers"], 1);
+    assert_eq!(doctor_json["peers"][0]["mode"], "direct");
+
+    // Revoked direct rows are history, not live direct peers.
+    a.revoke(b.agent_id(), peergent::util::now_ms()).unwrap();
+    let status = run(dir_a.path(), PASS, &["status"]);
+    let status_json = stdout_json(&status);
+    assert_eq!(status_json["direct_peers"], 0);
+    assert_eq!(status_json["peers"][0]["state"], "revoked");
+    drop(b_listener);
+    drop(host);
 }

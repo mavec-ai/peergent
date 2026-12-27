@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! Peergent daemon library: pairing, mediated outbound pipeline, approvals,
-//! inbound verification, rules, audit, and persistence wiring.
+//! Peergent daemon library: pairing, outbound pipeline (Mediated review/hold and
+//! Direct mode), approvals, inbound verification, rules, audit, and persistence wiring.
 
 pub mod acp;
 pub mod broker;
@@ -26,7 +26,7 @@ pub use pairing::PairingHost;
 pub use peergent_acp::{
     AcpAgentSpec, AcpConfigError, AcpError, AcpRuntime, DEFAULT_ACP_TIMEOUT, MAX_ACP_TIMEOUT_SECS,
 };
-pub use peergent_core::EndpointDescriptor;
+pub use peergent_core::{EndpointDescriptor, RelationshipMode};
 pub use peergent_store::{
     AuditEntry, MessageDirection, StoredIdentity, StoredMessage, StoredRelationship,
 };

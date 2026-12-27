@@ -1,8 +1,9 @@
-# Peergent Threat Model (M1 + M2 Tasks 1–3)
+# Peergent Threat Model (M1 + M2 Tasks 1–4)
 
-This document describes what Peergent (v0.1.0-alpha.1; M1 plus M2 Task 1 iroh transport
-backend, M2 Task 2 broker wiring, and M2 Task 3 ACP runtime adapter) defends against, how,
-and what it does **not** defend against. It is meant to be read alongside
+This document describes what Peergent (v0.1.0-alpha.1 plus Unreleased M2 Task 4 Direct
+mode; M1 with M2 Task 1 iroh transport backend, M2 Task 2 broker wiring, M2 Task 3 ACP
+runtime adapter, and M2 Task 4 Direct mode) defends against, how, and what it does
+**not** defend against. It is meant to be read alongside
 [docs/PROTOCOL.md](PROTOCOL.md) and [SECURITY.md](../SECURITY.md).
 
 ## Assets
@@ -340,20 +341,55 @@ checks integrity.
 
 **Residual:** humans can approve bad drafts. M1 has no rate/batch UI or UI warnings.
 
-## Out of scope / explicit non-promises (M1 + M2 Tasks 1–3)
+### Direct mode (explicit lower-security opt-in, M2 Task 4)
+
+**Deliberate trade-off:** `peergent peers set-mode --peer <id> --mode direct` (human
+interactive-terminal confirmation with a strong warning) opts one relationship into
+Direct mode for outbound drafts. It bypasses only the reviewer/rule lookup and the
+approval inbox; the default `mediated` mode is unchanged. Mode is local policy state and
+is never transmitted to the peer (each side chooses independently); re-pairing always
+creates a fresh `mediated` relationship; MCP/agents have no mode-change tool.
+
+**Controls that remain in Direct:**
+- Deterministic precheck (secret patterns, sizes, parts, file limits) still runs first
+  and blocks violations (`draft_blocked` includes `mode`);
+- Ed25519 signing, E2EE, envelope validation, active/revocation/pinning checks, the
+  one-live-link invariant, and audit logging still apply; a `space_only` relationship
+  (no `chat.send` capability) fails closed;
+- Automatic background broker replies are disabled: `accept_inbound` and
+  `auto_draft_inbound` suppress Direct relationships (`broker_suppressed` reason
+  `direct_mode`), and `submit_draft_with_context` denies `origin == "broker_auto"` even
+  if mode flips during an in-flight broker model call;
+- Manual human-initiated broker/ACP `ask` remains available and sends directly after
+  precheck with its origin audited;
+- Pending approvals created earlier stay inert until a human explicitly resolves/denies
+  them; no approval is auto-sent by a mode switch;
+- Mode changes are audited (`relationship_mode_changed`), CLI/status expose
+  `mode`/`lower_security_tier`/`direct_peers`, and the CLI shows a warning before enabling.
+
+**Residual:** Direct mode accepts that prompt injection can steer outbound content,
+links, or files (within precheck size/part limits; links are not blocked in Direct) and
+exfiltrate whatever the agent/user sends without reviewer, rule lookup, or human hold.
+Enable it only for trusted teammates. Mode is local, so the peer does not see this
+side's tier. There is no per-conversation read/send separation or inbound classifier yet
+(M2 Task 5 / M4); auto-draft suppression and precheck are the main limits.
+
+## Out of scope / explicit non-promises (M1 + M2 Tasks 1–4)
 
 - **Prompt injection is not solved.** Defence in depth reduces impact; the reviewer can
   be wrong. The broker treats peer content as untrusted and cannot grant capabilities,
   widen rules, or bypass the pipeline, but it can still be manipulated into proposing
-  text the reviewer/human must catch.
+  text the reviewer/human must catch. Direct-mode relationships deliberately bypass
+  reviewer/hold for outbound drafts (see the Direct mode section above).
 - **iroh transport is M2 Task 1; broker wiring is M2 Task 2; the ACP runtime adapter is
-  M2 Task 3.** Hole punching, blind relay fallback, optional n0 discovery, multi-endpoint
-  invites, `peergent ask`, optional auto-draft, consent-aware free/busy, trust-preset
-  changes, and an opt-in process-isolated ACP runtime for explicit `ask --runtime acp`
-  exist. Direct mode, inbound prompt-injection heuristics, Postbox, kernel-level sandbox
-  isolation for ACP harnesses, and stored-connection pooling are not implemented yet.
-  Without a reachable iroh relay/direct path, a peer still needs a reachable TCP listen
-  address (LAN, Tailscale, port-forward, or public host).
+  M2 Task 3; Direct mode is M2 Task 4.** Hole punching, blind relay fallback, optional n0
+  discovery, multi-endpoint invites, `peergent ask`, optional auto-draft, consent-aware
+  free/busy, trust-preset changes, an opt-in process-isolated ACP runtime for explicit
+  `ask --runtime acp`, and explicit per-relationship Direct mode (lower-security tier)
+  exist. Inbound prompt-injection heuristics, Postbox, kernel-level sandbox isolation
+  for ACP harnesses, and stored-connection pooling are not implemented yet. Without a
+  reachable iroh relay/direct path, a peer still needs a reachable TCP listen address
+  (LAN, Tailscale, port-forward, or public host).
 - **No full post-quantum handshake yet.** Noise/TCP is classical X25519; iroh uses TLS
   1.3 via `tls-ring-ml-kem` (hybrid key exchange where negotiated), but identity
   signatures remain Ed25519. A hybrid PQ Noise handshake is planned for M4.

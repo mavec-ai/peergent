@@ -75,7 +75,7 @@ Peergent's principles:
 | Milestone | Theme | Status | Gate |
 |---|---|---|---|
 | **M1** | Core + safety foundation | **Delivered** (`v0.1.0-alpha.1`) | Met |
-| **M2** | Reachability + mediated runtime | In progress: Tasks 1–3 delivered in `v0.1.0-alpha.1`; Tasks 4–6 next | Tasks 1–6 + evidence |
+| **M2** | Reachability + mediated runtime | In progress: Tasks 1–3 in `v0.1.0-alpha.1`; Task 4 delivered on `main` (Unreleased); Tasks 5–6 next | Tasks 1–6 + evidence |
 | **M3** | Crypto v3 (hybrid PQ), identity & trust lifecycle, adapters & UX | Planned | Specs + crypto identity/UX exit evidence |
 | **M4** | Reviewer/classifier, sandbox, connector security, audit & hardening | Planned | Eval + sandbox/egress tests + audit findings closed |
 | **M5** | Shared Spaces, real connectors, packaging, v0.1 launch | Planned | Security tests + audit + release checklist |
@@ -159,7 +159,8 @@ messaging, PQ handshake.
 M2 makes the 1:1 relationship work across networks (iroh transport), supports real
 conversation runtimes (daemon broker + optional ACP harness), and hardens the
 relationship for real teammates (Direct mode, inbound injection defenses, Postbox).
-Tasks 1–3 shipped in `v0.1.0-alpha.1`; Tasks 4–6 are the remaining gated work.
+Tasks 1–3 shipped in `v0.1.0-alpha.1`; Task 4 (Direct mode) is delivered on `main` for
+the next alpha; Tasks 5–6 are the remaining gated work.
 
 ### Ordered tasks
 
@@ -264,33 +265,63 @@ Tasks 1–3 shipped in `v0.1.0-alpha.1`; Tasks 4–6 are the remaining gated wor
    and pure ask-JSON mapping for all outcomes. 175 workspace tests; fmt/clippy/
    `-D warnings` clean.
 
-4. **Direct mode — NEXT (design spec pending; then implement).**
+4. **Direct mode — DELIVERED on `main` (Unreleased; design
+   `docs/superpowers/specs/2026-12-27-peergent-m2-direct-design.md`).**
    Goal: let two teammates exchange 1:1 messages without mediated reviewer/hold when the
    human explicitly opts in, as a clearly labelled lower-security tier, without
    weakening default Mediated mode or the core invariants.
 
-   Requirements to bind in the design spec (every point needs tests):
-   - Per-relationship mode: `mediated` (default) or `direct` (explicit opt-in). Stored
-     transactionally with schema migration; exposed in `status`, `doctor`, and MCP
-     `peergent_status`; the user-facing CLI/UI labels it visibly as Direct (lower
-     security).
-   - Only a human interactive confirmation (TTY-gated CLI / authenticated local UI) can
-     switch mode; agents/MCP cannot set or change it. Mode changes are audited; a peer's
-     local mode is never auto-enabled or silently inferred.
-   - What stays in Direct: deterministic precheck (secrets/links/size/part limits),
-     Ed25519 signing, E2EE, hash-pinned drafts, audit log, revocation/one-live-link/
-     generation pinning, rate/size caps, and fail-closed behavior on revoke or re-pair.
-     Only reviewer + human hold/approval is intentionally bypassed; no background
-     automatic sends by default (any exception requires explicit, reviewed design).
-   - Switching direct → mediated never auto-sends previously bypassed drafts; pending
-     approvals/outbox from Direct stay inert or are cleared/audited deterministically.
-   - Threat-model delta explicitly documents the lower tier (prompt injection via peer
-     content can exfiltrate whatever the human/agent sends), CLI/UI warning copy, and
-     audit events (`direct_send`, `direct_blocked`, `direct_mode_changed`, etc.).
-   - Exit evidence: store migration tests; TTY gate; MCP negative tests (cannot flip
-     mode or send direct bypass); direct send/precheck-block/revoke/switch-mode tests;
-     full mediated regression suite; docs (`PROTOCOL`, `THREAT_MODEL`, README,
-     CHANGELOG); independent review findings fixed; fmt/clippy/tests debug + release.
+   Implemented (every point covered by tests):
+   - Per-relationship local `mode`: `mediated` (default) or `direct` (explicit opt-in),
+     stored transactionally in schema v4 (`relationships.mode`; v1/v2/v3 migrate with
+     default `mediated`), never transmitted to the peer, and reset to `mediated` by
+     re-pairing. Exposed as `mode`/`lower_security_tier` in CLI peer JSON and MCP
+     `peergent_list_peers`, and as `direct_peers` (live non-revoked/non-expired direct
+     relationships) in CLI `status`/`doctor` and MCP `peergent_status`.
+   - Only a human interactive confirmation (TTY-gated `peergent peers set-mode` with a
+     clear lower-tier warning) can switch mode; agents/MCP have no mode-change tool.
+     Mode changes bump revision/updated_at and are audited as
+     `relationship_mode_changed` (`peer_agent_id`, `rel_id`, `old_mode`, `new_mode`);
+     same-mode calls are no-ops; revoked/expired links fail with
+     `RelationshipNotActive`; unknown peers fail with `RelationshipNotFound`.
+   - What stays in Direct: deterministic precheck (credential patterns, sizes, parts,
+     file limits) — **links are not blocked in Direct** (link data class is a
+     reviewer/rule input in Mediated); Ed25519 signing, E2EE, audit log
+     (`draft_sent` with `trigger: "direct"`, `mode: "direct"`, `origin`,
+     `duplicate_ack`; `draft_delivery_failed` with `origin`/`mode: "direct"` and no
+     stored message), active/revocation/one-live-link/generation pinning, matching pinned
+     relationship id, and the `chat.send` capability (`space_only` fails closed with
+     `InvalidRequest`). The send path re-reads the relationship (active, same id, still
+     Direct, `chat.send`) immediately before signing/delivery. Only reviewer/rule lookup
+     and human hold/approval are bypassed; Direct creates no draft hash/approval and has
+     no outbound rate cap (the 5/10-min budget is auto-draft suppression only).
+   - Automatic broker drafts are never sent in Direct: `accept_inbound` and
+     `auto_draft_inbound` audit `broker_suppressed` (`source: "auto"`,
+     `reason: "direct_mode"`), and `submit_draft_with_context` independently denies
+     `origin == DraftOrigin::BrokerAuto` with `draft_blocked` (`mode: "direct"`,
+     `origin: "broker_auto"`) for the mode-flip-during-inflight-broker race. Explicit
+     human-initiated broker/ACP `ask` sends directly after precheck with origin
+     `broker_ask`/`acp_ask` audited (typed `DraftOrigin` enum).
+   - Pending approvals created before a switch stay untouched and inert until a human
+     explicitly resolves/denies them (never auto-sent); switching back to mediated makes
+     subsequent drafts reviewer/hold-governed again; revoke fails closed; re-pair resets
+     to mediated.
+   - Threat-model delta documents the lower tier (prompt injection can steer outbound
+     content/links within what the agent can send; CLI warning; local-only mode; exact
+     audit events `relationship_mode_changed`, `draft_sent` trigger direct,
+     `draft_blocked` mode/origin, `draft_delivery_failed` origin/mode,
+     `broker_suppressed` reason direct_mode).
+   - Exit evidence (all met): core mode model; SQLite schema v4 with v1/v2/v3→v4
+     migrations (expired-row and corrupt-mode cases); CLI `peers set-mode` validation/
+     TTY gate/warning-prompt unit test + `status`/`peers list`/`doctor` mode fields and
+     live `direct_peers`; MCP status/list exposure, six-tool cap, forbidden set-mode and
+     direct `send_draft` end-to-end; Direct send without reviewer end-to-end, delivery
+     failure audit/no-store, precheck secret block, space-only fail-closed, revoke/
+     re-pair reset, inert pending approvals across switch, auto-draft suppression,
+     mode-flip race blocking `broker_auto`, manual broker + ACP direct asks with origin
+     audits; full mediated regression suite; docs (`PROTOCOL`, `THREAT_MODEL`, README,
+     CHANGELOG, main design spec); independent review findings fixed + focused re-review;
+     195 workspace tests debug + release; fmt/clippy clean.
 
 5. **Inbound prompt-injection defenses — PLANNED (deterministic layer; model classifier
    in M4).**
@@ -338,12 +369,13 @@ Tasks 1–3 shipped in `v0.1.0-alpha.1`; Tasks 4–6 are the remaining gated wor
      revocation while queued; ciphertext-only relay/proxy inspection tests; quota/DoS
      bounds; store migration if needed; docs/PROTOCOL + THREAT_MODEL; review.
 
-M2 overall exit gate (Tasks 1–6; Tasks 1–3 met): NAT scenario works; broker flow tested
-end to end with mock + HTTP stub; revocation during review tested; ACP runtime tested
-end to end with a mock harness; Direct mode explicitly opt-in with negative MCP/agent
-tests; deterministic injection corpus green with no auto-send on flagged turns; Postbox
-offline/expiry/dedupe/revocation and ciphertext-only relay tests green; fmt/clippy/tests
-debug + release clean; docs and threat model synced; independent review findings closed.
+M2 overall exit gate (Tasks 1–6; Tasks 1–4 met, Tasks 5–6 pending): NAT scenario works;
+broker flow tested end to end with mock + HTTP stub; revocation during review tested; ACP
+runtime tested end to end with a mock harness; Direct mode explicitly opt-in with negative
+MCP/agent tests and automatic auto-draft suppressed (met); deterministic injection corpus
+green with no auto-send on flagged turns (Task 5); Postbox offline/expiry/dedupe/revocation
+and ciphertext-only relay tests green (Task 6); fmt/clippy/tests debug + release clean;
+docs and threat model synced; independent review findings closed.
 
 ## M3 — Crypto v3, identity & trust lifecycle, adapters & UX (planned)
 
@@ -509,14 +541,17 @@ compatibility promise published.
 
 ## Current state
 
-- Version: `v0.1.0-alpha.1` (first Peergent alpha; bundles M1 + M2 Tasks 1–3).
+- Version: `v0.1.0-alpha.1` (first Peergent alpha; bundles M1 + M2 Tasks 1–3). M2 Task 4
+  is delivered on `main` and will ship in the next alpha tag after the remaining M2 gate.
 - M1 complete; M2 Tasks 1–3 delivered: iroh transport backend (protocol v2, schema v3),
   broker wiring (`peergent ask`, optional auto-draft, consent-aware free/busy stub,
   trust-preset consent), optional ACP runtime adapter (`peergent ask --runtime acp`,
   process-isolated mock-tested harness execution).
-- M2 remaining (in order): Task 4 Direct mode (next), Task 5 inbound prompt-injection
-  defenses, Task 6 Postbox. Design specs for each must be written and reviewed before
-  implementation.
+- M2 Task 4 Direct mode delivered (Unreleased on `main`; schema v4, CLI `peers set-mode`,
+  MCP status/list mode fields, Direct send path, auto-draft suppression, docs synced;
+  195 workspace tests).
+- M2 remaining (in order): Task 5 inbound prompt-injection defenses (next; design spec
+  pending), Task 6 Postbox (design spec pending).
 - M3–M7 as above; competitive research baseline:
   [`research/2026-12-27-muse-network-deep-dive.md`](research/2026-12-27-muse-network-deep-dive.md).
 - CI: `ubuntu-latest` on push/PR (fmt + clippy `-D warnings` + workspace tests);
