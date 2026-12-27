@@ -441,9 +441,16 @@ transport backend (NAT traversal/hole punching, blind relay fallback, multi-endp
 invites, protocol v2, store schema v3, `--no-iroh` TCP fallback), broker wiring
 (`peergent ask`, optional auto-draft, consent-aware calendar free/busy stub, trust-preset
 consent), and the optional ACP runtime adapter (`peergent ask --runtime acp` with
-process-isolated external harnesses). Remaining M2 tasks — Direct mode (next, required
-exit criterion), inbound prompt-injection heuristics, and Postbox — are gated in
-sequence. See [docs/ROADMAP.md](docs/ROADMAP.md) for exit criteria per milestone.
+process-isolated external harnesses). The roadmap then continues in gated order:
+**M2 Tasks 4–6** (Direct mode next, inbound prompt-injection defenses, Postbox) →
+**M3** (hybrid PQ crypto v3, identity/multi-device recovery, rule/approval UX, local web
+UI, adapters) → **M4** (reviewer eval, classifier, ACP sandbox + egress mediation,
+connector vault, audit) → **M5** (Shared Spaces, real connectors, packaging, v0.1
+launch) → **M6** (ecosystem) → **M7** stabilization gate before v1.0. Breaking changes
+are fine during 0.x; v1.0 waits for a measured stabilization gate. See
+[docs/ROADMAP.md](docs/ROADMAP.md) for the detailed scope, exit criteria, competitive
+bar against Muse Network, and versioning policy; research notes are in
+[docs/research/2026-12-27-muse-network-deep-dive.md](docs/research/2026-12-27-muse-network-deep-dive.md).
 
 ## Security
 

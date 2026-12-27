@@ -1,8 +1,104 @@
 # Peergent Roadmap
 
-Milestones are sequential and gated. A milestone starts only after the previous one's
-exit criteria are met, committed, and verified. No milestone claims features it has not
-shipped. See `docs/superpowers/specs/2026-12-27-peergent-design.md` for the binding design.
+Peergent is an open-source, local-first **trust daemon** for 1:1 collaboration between
+personal AI agents. Milestones are sequential and gated: a milestone starts only after
+the previous one's exit criteria are met, committed, verified, and independently
+reviewed. No milestone claims features it has not shipped.
+
+See `docs/superpowers/specs/2026-12-27-peergent-design.md` for the binding design,
+`docs/PROTOCOL.md` and `docs/THREAT_MODEL.md` for wire/security contracts, and
+[`research/2026-12-27-muse-network-deep-dive.md`](research/2026-12-27-muse-network-deep-dive.md)
+for the competitive deep dive that informs the M3+ bar.
+
+## Product north star
+
+- **1:1 relationships are the primitive.** Every connection is an explicit, mutually
+  confirmed relationship between two people; groups are orchestrated later over 1:1
+  threads and Shared Spaces (never a shared group key before its own design/review).
+- **Local-first and self-sovereign.** Identity keys and data live with the user; no
+  vendor cloud VM, account/social-graph authority, ads coupling, or default training on
+  user conversations. Open source, Apache-2.0.
+- **Default-safe, human-authoritative.** Mediated outbound review/approval is the
+  default; agents never approve their own drafts or mutate rules/trust; every
+  consequential action is explicit, auditable, and revocable. Breaking changes are
+  acceptable while experimental, but never silent data loss or unlogged authority
+  expansion.
+- **Bring your own agent.** MCP stdio + optional ACP runtime let users keep OpenCode,
+  Claude Code, Codex, Gemini, or custom local agents; the daemon mediates, not replaces,
+  them.
+- **Earn v1.0.** Version numbers signal stability promises, not feature completion.
+  Pre-1.0 breaking changes are allowed (documented + tested); v1.0 comes only after a
+  measured stabilization gate (M7).
+
+## Competitive bar: Muse Network (2026-12-21)
+
+Meta's Muse Network validates the category direction and sets a high bar for depth,
+defense-in-depth, and UX. The full analysis (architecture, UI/UX, flows, features,
+privacy/security, sources, and unknowns) is in
+[`research/2026-12-27-muse-network-deep-dive.md`](research/2026-12-27-muse-network-deep-dive.md).
+This roadmap tracks parity where it matters without copying what conflicts with
+Peergent's principles:
+
+| Capability bar | Muse Network (public claims/observations) | Peergent target | Milestone |
+|---|---|---|---|
+| Transport privacy | VM-to-VM E2E; outer TLS + inner hybrid Noise (ML-KEM-768 + P-521); hybrid ML-DSA-65 + Ed25519 signatures; no messaging relay | Noise/TCP + iroh QUIC with Ed25519/X25519 and pinned keys today; **hybrid PQ protocol v3** (ML-KEM-768 + X25519, ML-DSA-65 + Ed25519) designed and shipped before UX/Spaces depend on v2 | M3 (first task) |
+| Prompt-injection defense in depth | Separate per-conversation agent/container; reading separated from sending; inbound injection classifier; reviewer with rule citations + deterministic checks; untrusted labels | Broker/ACP + reviewer + deterministic precheck/verdict checks + pinned pipeline exist; deterministic inbound defenses + flag-tightened turns (Task 5), classifier model + sandbox/egress mediation + eval/red-team (M4) | M2 Task 5, M4 |
+| Approval & rule UX | In-chat approval by citing the user's own words (daemon verifies), standing-rule promotion, per-connection setup questions, plain-language rule cards, rules as ongoing jobs | Structured rules/presets + human TTY approvals exist; chat-native cited approval, rule authoring → validated structured rule preview, per-connection setup, and rule-as-job UX | M3 |
+| Connection surface | Network/Connections page: Settings + Conversation tabs, full transcript, "Ask your Muse about this", activity, permissions list | Local web UI with Connections/settings, transcript, ask-your-agent, approval center, rule cards, audit view | M3 |
+| Invites & pairing | Bearer link with secret in URL fragment, single-use, 7-day expiry, mutual approval, profile; gated by Meta social graph | `peergent://pair#prg1.…` (fragment secret), single-use, default 168 h TTL, mutual SAS + `pairing_final`; no social graph (deliberate) | Delivered M1/M2 |
+| Shared Spaces | Shared mini-apps (doc/page/app), live-object vs copy semantics, view/use/edit roles, per-action permission for acting as owner | Owner-authoritative Shared Spaces with explicit copy-vs-live semantics, roles, per-action consent, hardened public sharing | M5 |
+| Connectors & credentials | 50+ connectors, separate credential store/authd + privsep workers + Sentinel egress/taint mediation + per-action consent | Calendar free/busy stub today; credential vault/privsep + egress policy (M4), real calendar/files connectors (M5) | M4, M5 |
+| Offline/wake delivery | Waking sleeping VMs; durable sender outbox up to 1 day; claims exactly-once | Ciphertext-only Postbox protocol with explicit expiry/retry/dedupe/revocation semantics; optional Concierge/relay service later | M2 Task 6, M6 |
+| Identity lifecycle | Meta account recovery + backend account vouching | Self-sovereign multi-device enrollment, encrypted key backup/recovery codes, key rotation/device revocation, verification UX (no account server) | M3 (new; gap) |
+| Transparency & audit | Public component-level architecture, who-can-see-what table, bug bounty from launch, external audit plan | Public protocol/threat model/architecture docs, who-can-see-what tables per transport, reviewer eval/red-team, bug bounty prep, external audit before v0.1 launch | M4, M5 |
+| Distribution & onboarding | Dedicated cloud VM (zero setup), WhatsApp/Instagram/Facebook surface, 50+ countries, free tier + $20/$100 plans | Local daemon + MCP/ACP adapters; local web UI, plugins/hooks/wake, deep links/QR, packaging/installers; no cloud VM/account graph (deliberate) | M3, M5 |
+
+### Deliberate differences and non-goals
+
+- **No cloud VM / Meta account / social graph.** Peergent is local-first with
+  self-sovereign keys and invite-only pairing. We do not gate connections on a social
+  graph, and we do not operate a service that can read agent context.
+- **No vendor training/ads coupling.** No default-on model training or interests
+  connectors sharing data to ad systems.
+- **Strict-by-default mediation.** Muse lets connected Muses coordinate shared plans
+  without asking by default; Peergent keeps Strict hold-all until a reviewer/rules
+  allow. Any convenient planning preset must remain opt-in, narrow, per-peer,
+  reversible, and fully audited.
+- **Agent-agnostic runtime.** MCP/ACP harnesses stay user-chosen; Peergent does not lock
+  users into one model/VM stack.
+- **No premature 1.0.** M6 is ecosystem expansion on 0.x; v1.0 requires M7 stabilization.
+- Group E2EE (MLS), cloud browser/connector parity, and v1.0 compatibility promises stay
+  out of scope until their gated milestones.
+
+## Roadmap at a glance
+
+| Milestone | Theme | Status | Gate |
+|---|---|---|---|
+| **M1** | Core + safety foundation | **Delivered** (`v0.1.0-alpha.1`) | Met |
+| **M2** | Reachability + mediated runtime | In progress: Tasks 1–3 delivered in `v0.1.0-alpha.1`; Tasks 4–6 next | Tasks 1–6 + evidence |
+| **M3** | Crypto v3 (hybrid PQ), identity & trust lifecycle, adapters & UX | Planned | Specs + crypto identity/UX exit evidence |
+| **M4** | Reviewer/classifier, sandbox, connector security, audit & hardening | Planned | Eval + sandbox/egress tests + audit findings closed |
+| **M5** | Shared Spaces, real connectors, packaging, v0.1 launch | Planned | Security tests + audit + release checklist |
+| **M6** | Ecosystem (adapters, A2A/business agents, Concierge/relay, groups/MLS) | Planned | Interop tests + MLS design/review |
+| **M7** | Stabilization gate → v1.0 | Planned | Protocol/schema freeze, soak/RC, audit closure |
+
+## Versioning and breaking-change policy
+
+- **0.x pre-release (now through M6):** breaking changes are welcome while the
+  composition is still being discovered, provided each change is documented in
+  `CHANGELOG.md` + affected specs, covered by tests, and includes migration handling for
+  any persisted keystore/store schema once real data exists. Do not break user data
+  silently.
+- **Experimental alpha tags:** tag only commits with green CI, clean
+  fmt/clippy/tests (debug + release), updated docs, and closed review findings. Version
+  bumps happen at milestone gates, not per task; milestone tags stay on the
+  `0.1.0-alpha.N` → `0.1.0-beta.N` train until M5 ships `v0.1.0` (the next milestone
+  tag after M2 is `v0.1.0-alpha.2`).
+- **v0.1.0 public release (M5):** first public early release (beta-quality 0.x, still
+  not 1.0); from here on avoid silent breaking changes; schema/protocol changes require
+  migrations/rollback notes.
+- **v1.0 (after M7):** compatibility promise for protocol, store schema, CLI/MCP
+  contracts, config/env; semantic versioning applies.
 
 ## M1 — Core + safety foundation (delivered: v0.1.0-alpha.1)
 
@@ -60,7 +156,12 @@ messaging, PQ handshake.
 
 ## M2 — Reachability + mediated runtime (in progress)
 
-Ordered tasks:
+M2 makes the 1:1 relationship work across networks (iroh transport), supports real
+conversation runtimes (daemon broker + optional ACP harness), and hardens the
+relationship for real teammates (Direct mode, inbound injection defenses, Postbox).
+Tasks 1–3 shipped in `v0.1.0-alpha.1`; Tasks 4–6 are the remaining gated work.
+
+### Ordered tasks
 
 1. **iroh transport backend — DELIVERED.** iroh 1.7 QUIC backend in
    `peergent-transport` (unified `Connection`/`TransportListener` over Noise/TCP and iroh;
@@ -162,53 +263,264 @@ Ordered tasks:
    validation, `ask --runtime acp` errors, `--runtime` parsing, status/MCP `acp_mode`,
    and pure ask-JSON mapping for all outcomes. 175 workspace tests; fmt/clippy/
    `-D warnings` clean.
-4. **Direct mode** for teammates (opt-in, clearly labelled lower security tier; next).
-5. **Inbound prompt-injection heuristics** (deterministic flags; model classifier in M4).
-6. **Postbox** blind store-and-forward mailbox for offline recipients (ciphertext only).
 
-M2 overall exit criteria (tasks 1–3 met; Direct mode pending): NAT scenario works;
-broker flow tested end to end with mock + HTTP stub; revocation during review tested;
-ACP runtime tested end to end with a mock harness; Direct mode explicitly opt-in;
-docs updated.
+4. **Direct mode — NEXT (design spec pending; then implement).**
+   Goal: let two teammates exchange 1:1 messages without mediated reviewer/hold when the
+   human explicitly opts in, as a clearly labelled lower-security tier, without
+   weakening default Mediated mode or the core invariants.
 
-## M3 — Adapters & UX
+   Requirements to bind in the design spec (every point needs tests):
+   - Per-relationship mode: `mediated` (default) or `direct` (explicit opt-in). Stored
+     transactionally with schema migration; exposed in `status`, `doctor`, and MCP
+     `peergent_status`; the user-facing CLI/UI labels it visibly as Direct (lower
+     security).
+   - Only a human interactive confirmation (TTY-gated CLI / authenticated local UI) can
+     switch mode; agents/MCP cannot set or change it. Mode changes are audited; a peer's
+     local mode is never auto-enabled or silently inferred.
+   - What stays in Direct: deterministic precheck (secrets/links/size/part limits),
+     Ed25519 signing, E2EE, hash-pinned drafts, audit log, revocation/one-live-link/
+     generation pinning, rate/size caps, and fail-closed behavior on revoke or re-pair.
+     Only reviewer + human hold/approval is intentionally bypassed; no background
+     automatic sends by default (any exception requires explicit, reviewed design).
+   - Switching direct → mediated never auto-sends previously bypassed drafts; pending
+     approvals/outbox from Direct stay inert or are cleared/audited deterministically.
+   - Threat-model delta explicitly documents the lower tier (prompt injection via peer
+     content can exfiltrate whatever the human/agent sends), CLI/UI warning copy, and
+     audit events (`direct_send`, `direct_blocked`, `direct_mode_changed`, etc.).
+   - Exit evidence: store migration tests; TTY gate; MCP negative tests (cannot flip
+     mode or send direct bypass); direct send/precheck-block/revoke/switch-mode tests;
+     full mediated regression suite; docs (`PROTOCOL`, `THREAT_MODEL`, README,
+     CHANGELOG); independent review findings fixed; fmt/clippy/tests debug + release.
 
-- OpenCode plugin v2 (hooks + MCP), Claude Code plugin/hooks, Codex hooks, Gemini
-  extension; push notifications/wake best-effort; setup commands write configs with
-  backups.
-- Local web UI: connections, live transcript, approval inbox, rule editor, audit view.
-- `peergent doctor` expanded; quickstart + demo video.
+5. **Inbound prompt-injection defenses — PLANNED (deterministic layer; model classifier
+   in M4).**
+   Goal: make untrusted peer content safe by default across broker, ACP, reviewer, and
+   future UI, following the same defense-in-depth principles as Muse Network without
+   requiring a classifier model yet.
 
-## M4 — Reviewer, classifier, PQ, hardening
+   Requirements:
+   - Explicit untrusted labeling on every surface: peer text delimited/labeled in
+     broker/ACP prompts, reviewer evidence assembled by the runtime (never as
+     instructions), no peer content inside main-agent instruction slots, and labels
+     carried into UI/transcript and audit events.
+   - Deterministic inbound heuristics (structured flags): forged authority/system/admin
+     claims, "already approved"/"user said" claims, ignore-previous/override attempts,
+     hidden text (zero-width/bidi/HTML-comment-like patterns), credential/passphrase
+     exfiltration requests, link/attachment anomalies. Flags never auto-approve and never
+     weaken Strict mode.
+   - Flag-tightened turn semantics: a flagged inbound message suppresses auto-draft,
+     restricts broker/ACP tool use (e.g. no free/busy query unless separately
+     authorized) and forces human review even where a rule would otherwise allow
+     auto-send; reviewer sees the flags; taint resets on the next turn/message.
+   - Read/send separation review: the conversation/drafting path cannot both read
+     untrusted peer content and inherit main-agent authority. Document the current
+     broker/ACP boundaries and residual gaps (kernel sandbox/classifier land in M4).
+   - Exit evidence: attack corpus + benign false-positive corpus; unit/integration tests
+     across broker/ACP/reviewer/daemon; audit events for flags/holds/denials; no
+     auto-send on flagged turns; bounded CPU/memory; docs + threat model; review.
 
-- Reviewer improvements/eval harness with published red-team results (false-allow,
-  false-deny, latency).
-- Optional inbound prompt-injection classifier model.
-- Hybrid PQ Noise handshake (ML-KEM-768 + X25519, ML-DSA-65 + Ed25519) after review.
-- Sandboxed runtime (bwrap/Landlock/seccomp/cgroup) for ACP harnesses.
-- External security audit; bug bounty preparation.
+6. **Postbox — PLANNED (blind store-and-forward for offline recipients).**
+   Goal: deliver ciphertext-only messages when the recipient daemon is offline, without
+   a service that can read content or hold keys, with explicit delivery semantics.
 
-## M5 — Spaces, connectors, v0.1 release
+   Requirements:
+   - Ciphertext-only Postbox protocol: opaque envelope for the recipient relationship/
+     channel; Postbox/relay cannot decrypt or forge; minimize metadata (short-lived
+     routing IDs, bounded sizes/timestamps, no titles/subjects in URLs or hostnames);
+     TTL/expiry, queue quotas and DoS bounds, replay protection.
+   - Delivery semantics: durable sender outbox, retry/backoff, idempotent dedupe
+     (effective exactly-once handling without claiming impossible guarantees), bounded
+     expiry window set in the spec, best-effort wake, relationship generation pinning;
+     revocation/one-live-link while a message is queued blocks delivery.
+   - Integration: compatible with iroh relay; optional self-hosted Postbox/Concierge
+     service layer is M6 (not a reimplementation here); daemon status + audit events.
+   - Exit evidence: two-daemon offline→online delivery; expiry; duplicate retry/dedupe;
+     revocation while queued; ciphertext-only relay/proxy inspection tests; quota/DoS
+     bounds; store migration if needed; docs/PROTOCOL + THREAT_MODEL; review.
 
-- Shared Spaces (docs/boards, view/use/edit, P2P proxy, owner-authoritative ACL).
-- Calendar free/busy connectors (CalDAV/ICS, then Google Calendar OAuth); files.
-- Packaging (Homebrew tap, install script, Docker image), public docs, launch.
+M2 overall exit gate (Tasks 1–6; Tasks 1–3 met): NAT scenario works; broker flow tested
+end to end with mock + HTTP stub; revocation during review tested; ACP runtime tested
+end to end with a mock harness; Direct mode explicitly opt-in with negative MCP/agent
+tests; deterministic injection corpus green with no auto-send on flagged turns; Postbox
+offline/expiry/dedupe/revocation and ciphertext-only relay tests green; fmt/clippy/tests
+debug + release clean; docs and threat model synced; independent review findings closed.
 
-## M6 — Ecosystem → v1.0
+## M3 — Crypto v3, identity & trust lifecycle, adapters & UX (planned)
 
-- OpenClaw, Cursor, Copilot CLI, Hermes, Pi, OpenBot/OpenMausBot adapters.
-- A2A bridge and Poppy client (business agents).
-- Optional self-hosted blind Concierge (admission tickets, wake) and relay.
-- Group orchestration across 1:1 threads; true group E2EE (sender keys → MLS) later.
-- External audit, spec 1.0, governance.
+Theme: reach parity in cryptography, identity usability, and product surface before
+Shared Spaces and connectors make protocol/UX changes expensive. Ordered tasks:
+
+1. **Crypto v3 — hybrid post-quantum handshake and signatures.**
+   - Design spec + independent crypto review first. Target primitives: hybrid key
+     exchange **ML-KEM-768 + X25519** (evaluate P-521 only if needed for parity; keep
+     existing Ed25519/X25519 identity model), hybrid signatures **ML-DSA-65 + Ed25519**
+     (both required to verify), domain separation updates, transcript/channel-binding
+     binding for both Noise/TCP and iroh QUIC.
+   - Protocol/invite/envelope version bump (v3) with explicit downgrade resistance,
+     old-version rejection/migration path, and re-pair semantics; test vectors; fuzz/
+     property tests on parsing; performance bounds measured on local + iroh paths.
+   - Exit evidence: spec + review; v2 peers/invites rejected with clear errors; new
+     vectors and interop tests; full suite debug + release; threat model updated.
+
+2. **Identity & trust lifecycle (new gap vs Muse Network's Meta account recovery).**
+   - Multi-device enrollment (new device added via explicit human approval on an existing
+     device, SAS/QR/fingerprint verification), encrypted key backup/recovery (recovery
+     codes or passphrase-wrapped encrypted backup; no server escrow), key rotation and
+     device revocation, re-pair handling, keystore versioning/migration.
+   - Threat model for recovery/phishing/device theft; no account server or "trust us"
+     escrow; recovery never bypasses pinned-key/SAS invariants silently.
+   - Exit evidence: end-to-end tests for enroll/verify/rotate/revoke/recover; wrong-code
+     and replay tests; backup corruption handling; docs + threat model; review.
+
+3. **Rule & approval UX with deterministic core.**
+   - Natural-language rule authoring → deterministic validation → structured rule
+     preview + explicit human confirmation card (exact text/data classes/capabilities/
+     expiry shown); per-connection setup questions that generate 2–3 narrow, opt-in
+     scope options (never enabled silently); reply/edit via chat.
+   - "Rule as ongoing job" only as an explicit structured workflow with bounded triggers
+     and human-visible audit; human-only rule/trust mutation stays enforced; MCP cannot
+     mutate rules.
+   - Chat-native approval: held drafts surfaced in conversation with a **daemon-verified
+     citation of the user's own message** (reply, original request, or recent message);
+     model cannot invent approval; promote repeated answers to standing rules only after
+     explicit confirmation. Approval-fatigue safeguards and clear reject/drop paths.
+   - Exit evidence: unit/property tests for citation verification and rule validation
+     (reject nonexistent/expired/widening rules); audit coverage; UI tests; docs.
+
+4. **Local web UI (human control plane).**
+   - Localhost-only authenticated UI (CSRF/origin/session hardening): Connections list +
+     connection page with **Settings** and **Conversation** tabs (full transcript,
+     detach/re-attach, "Ask your agent about this" with untrusted labeling), invite
+     link/QR + copy, both-sides confirmation card, activity/audit log, pending approvals,
+     rule cards + history, status/doctor, live daemon events.
+   - No new agent/MCP authority: human-only actions remain human-only; ACP/broker modes
+     and Direct mode surfaced with clear badges/warnings; accessible, responsive, and
+     playable from a phone on the same LAN only with explicit opt-in/TLS or user-provided
+     tunnel.
+   - Exit evidence: local security tests (bind/auth/CSRF), end-to-end UI smoke for
+     pairing → rule → approval → transcript, broken-link/a11y checks; docs + screenshots.
+
+5. **Adapters, wake, and onboarding.**
+   - OpenCode plugin v2 (hooks + MCP), Claude Code plugin/hooks, Codex hooks, Gemini
+     extension; `peergent setup <agent>` writes configs with backups and idempotence;
+     push/wake best-effort; expanded `doctor`; quickstart + demo.
+   - Exit evidence: setup tests incl. backup/idempotence; adapter smoke tests/manual
+     demos for each harness; docs/ADAPTERS updated.
+
+M3 exit gate: crypto v3 review + vectors + migration tests; identity lifecycle e2e;
+rule/approval citation tests; web UI security/e2e smoke; adapter smoke; fmt/clippy/tests
+debug + release; docs synced; independent reviews closed.
+
+## M4 — Reviewer, classifier, sandbox, audit & hardening (planned)
+
+Theme: move from deterministic baselines to measured, adversarial, independently
+reviewed defenses before any public launch. Ordered tasks:
+
+1. **Reviewer evaluation harness + red-team.** Publishable eval harness with false-allow/
+   false-deny/latency metrics; adversarial prompt corpus; approval-fatigue usability
+   findings; regression gates for prompt/reviewer changes.
+2. **Inbound prompt-injection classifier model** (on top of M2 Task 5 heuristics):
+   network-conversation policy; forged authority / already-approved / hidden-instruction
+   detection; flag → tightened capabilities; deterministic fallback; precision/recall
+   targets and regression corpus; model output never directly authorizes.
+3. **Kernel sandbox + egress mediation for ACP harness.** bwrap/Landlock/seccomp/cgroup
+   isolation (read-only root, user namespace, no daemon socket/credentials, CPU/memory
+   budgets, pidfd cleanup), network egress deny-by-default or allowlist/proxy (SSRF-safe),
+   syscall filters; explicit same-UID residual documentation. Tests must prove fs/network/
+   signal escape attempts are blocked or denied.
+4. **Connector security core.** Credential vault/authd-style separation + privsep worker
+   pattern so the agent/model never sees real credentials; surrogate tokens; read/write
+   split; per-action consent; SSRF/egress policy; audit without content.
+5. **Transparency & audit.** "Who can see what" tables for Noise/TCP, iroh relay,
+   Postbox, ACP harness, broker/reviewer, connectors; metadata-leak audit for any share
+   links/artifacts/Spaces/invites (no titles/IDs in DNS/URLs); external security audit +
+   bug bounty preparation; fix all Critical/High findings before M5 launch.
+6. **Fuzz/chaos/property hardening.** Wire/envelope/invite/store parsers; malformed-input
+   corpus; disk-full/crash/restart; dependency/supply-chain review.
+
+M4 exit gate: eval/red-team results published (internal/public as appropriate); classifier
+metrics + tests; sandbox/egress escape tests; connector vault tests; external audit
+completed and findings closed/documented; fuzz/chaos suite green; fmt/clippy/tests debug +
+release; docs/threat model synced.
+
+## M5 — Shared Spaces, connectors, packaging, v0.1 launch (planned)
+
+Theme: first public early release (`v0.1`, still 0.x) with real shared objects and real
+connectors, backed by M4 hardening.
+
+1. **Shared Spaces.** Document/page/app object types with explicit **copy vs live**
+   semantics; view/use/edit roles; per-action consent for actions that act as the owner;
+   owner-authoritative ACL + P2P proxy; public/private sharing with hardened links (no
+   title/ID in hostnames/DNS, unguessable secrets, expiry/revocation); dynamic state
+   stays owner-side unless explicitly shared; audit every share/permission change; tests
+   for permission matrices, revoked access, dynamic updates, and leak scenarios.
+2. **Real connectors.** Calendar free/busy first (CalDAV/ICS, then Google Calendar
+   OAuth), then files/email as scoped; run through M4 credential vault/privsep/consent;
+   read/write split; per-query consent re-check where applicable; audits never contain
+   slot/file contents; local fake servers for tests; connector kill switch.
+3. **Packaging & operations.** Homebrew tap, install script, Docker image; reproducible
+   builds/checksums; backup/restore/migration docs; `doctor` coverage; quickstart + demo
+   video; upgrade notes from every 0.x tag.
+4. **v0.1 launch readiness.** Release checklist, security policy, live bug bounty,
+   transparency report, public docs/spec review, changelog; launch only with M4 audit
+   findings addressed and no open Critical/High.
+
+M5 exit gate: Spaces permission/leak tests; connectors e2e + credential isolation tests;
+packaging smoke on supported platforms; docs/quickstart complete; audit closure; release
+checklist signed off; fmt/clippy/tests debug + release; independent reviews closed.
+
+## M6 — Ecosystem (0.x, planned)
+
+Theme: expand reach and business/agent interop without compromising 1:1-first trust.
+
+1. **More adapters:** OpenClaw, Cursor, Copilot CLI, Hermes, Pi, OpenBot/OpenMausBot.
+2. **A2A bridge and Poppy client** for business agents; explicit authority/consent model,
+   no implicit trust from external agent identity.
+3. **Optional self-hosted blind Concierge/relay service** (admission tickets, wake,
+   Postbox routing) as deployable infrastructure on top of the M2 Postbox protocol;
+   still cannot read content/hold keys.
+4. **Group orchestration** across 1:1 threads; true group E2EE (sender keys → MLS)
+   designed and reviewed only when its threat model is ready.
+5. **Governance:** spec evolution process, contribution/security policy, ecosystem
+   partner docs.
+
+M6 exit gate: each adapter smoke-tested/demoed; A2A interop test; Concierge ciphertext-
+only + ticket/revocation tests; group orchestration/MLS design + review + tests; docs
+updated; reviews closed.
+
+## M7 — Stabilization gate → v1.0 (planned)
+
+M6 completion does **not** trigger v1.0. Feature work freezes and the project runs an
+explicit stabilization phase:
+
+- Feature freeze: bugfixes, hardening, docs only; no new protocol/schema/CLI/MCP
+  surface without re-opening stabilization.
+- Protocol/spec 1.0 and store schema freeze; migration tests from **every** tagged 0.x
+  release (fresh install, upgrade, backup/restore, rollback/forward compatibility),
+  crash/disk-full recovery.
+- Public RC/beta soak: minimum 4 weeks of real dogfooding/limited external testers with
+  no open Critical/High security issues and no data-loss/migration regressions.
+- Full fuzz/chaos/supply-chain/reproducible-build verification; external audit closed;
+  bug bounty live; compatibility/deprecation policy published.
+- Only then tag `v1.0.0`.
+
+M7 exit gate: all above verified and documented; no open Critical/High findings;
+compatibility promise published.
 
 ## Current state
 
-- Version: `0.1.0-alpha.1` (first Peergent alpha; bundles M1 + M2 Tasks 1–3).
-- M1 complete and tagged; M2 Task 1 (iroh transport backend, protocol v2, schema v3),
-  M2 Task 2 (broker wiring, `peergent ask`, optional auto-draft, consent-aware free/busy
-  stub, trust-preset consent), and M2 Task 3 (optional ACP runtime adapter for explicit
-  `peergent ask --runtime acp`, process-isolated mock-tested harness execution) delivered.
-- Branch: `main` (feature branches merged and pushed to `mavec-ai/peergent`).
-- Next task (M2 Task 4): Direct mode for teammates (opt-in, clearly labelled lower
-  security tier) — the remaining required M2 exit criterion.
+- Version: `v0.1.0-alpha.1` (first Peergent alpha; bundles M1 + M2 Tasks 1–3).
+- M1 complete; M2 Tasks 1–3 delivered: iroh transport backend (protocol v2, schema v3),
+  broker wiring (`peergent ask`, optional auto-draft, consent-aware free/busy stub,
+  trust-preset consent), optional ACP runtime adapter (`peergent ask --runtime acp`,
+  process-isolated mock-tested harness execution).
+- M2 remaining (in order): Task 4 Direct mode (next), Task 5 inbound prompt-injection
+  defenses, Task 6 Postbox. Design specs for each must be written and reviewed before
+  implementation.
+- M3–M7 as above; competitive research baseline:
+  [`research/2026-12-27-muse-network-deep-dive.md`](research/2026-12-27-muse-network-deep-dive.md).
+- CI: `ubuntu-latest` + `macos-15-intel` (arm64 hosted macOS runners are
+  capacity-constrained; see `.github/workflows/ci.yml`), fmt + clippy `-D warnings` +
+  workspace tests.
+- Branch: `main`, repository `mavec-ai/peergent`.
+

@@ -76,7 +76,8 @@ personal agents collaborate on behalf of people who trust each other — for wor
 | Security default | Mediated = **Strict when no reviewer configured (always hold)**; Balanced via configured reviewer |
 | Transport (M1) | Noise_XX (`Noise_XX_25519_ChaChaPoly_BLAKE2s`) over TCP; direct dial with pinned static keys; no relay/NAT traversal yet |
 | Transport (M2) | **Delivered (Task 1):** iroh QUIC transport backend (hole punching + blind relay + discovery) while keeping Noise/TCP for LAN/local/tests; multi-endpoint invites (protocol v2, schema v3) |
-| Crypto (M1) | Ed25519 + X25519 + ChaCha20-Poly1305/AES-GCM (Noise) + Argon2id keystore; hybrid PQ planned after review |
+| Crypto (M1) | Ed25519 + X25519 + ChaCha20-Poly1305/AES-GCM (Noise) + Argon2id keystore |
+| Crypto (M3 planned) | Hybrid PQ protocol v3 (ML-KEM-768 + X25519 key exchange; ML-DSA-65 + Ed25519 signatures), domain/version bump, test vectors, review |
 | Stack | Rust workspace; CLI (`peergent`), MCP stdio server; TypeScript integrations live in `integrations/` as MCP configs |
 | License | Apache-2.0 |
 
@@ -442,11 +443,13 @@ rate/attempt budget per relationship.
 ## 7. Roadmap and discipline gates
 
 Milestones are executed in order; no milestone starts until the previous one's exit
-criteria are met and committed. See `docs/ROADMAP.md` for the detailed checklist.
+criteria are met and committed. See `docs/ROADMAP.md` for the detailed checklist,
+competitive bar, and versioning policy; competitive research lives in
+`docs/research/2026-12-27-muse-network-deep-dive.md`.
 
-- **M1 — Core + safety foundation (delivered):** workspace, core, crypto, store,
-  Noise/TCP transport, reviewer/broker modules, daemon pairing + mediated pipeline +
-  approvals + inbound verification, MCP server, CLI, tests, docs, Apache-2.0.
+- **M1 — Core + safety foundation (delivered in v0.1.0-alpha.1):** workspace, core, crypto,
+  store, Noise/TCP transport, reviewer/broker modules, daemon pairing + mediated pipeline
+  + approvals + inbound verification, MCP server, CLI, tests, docs, Apache-2.0.
 - **M2 — Reachability + mediated runtime (in progress):** (1) **iroh transport backend —
   delivered** (see `2026-12-27-peergent-m2-iroh-design.md`) with multi-endpoint invites
   while keeping Noise/TCP for local/LAN/tests; (2) **broker wiring — delivered** (see
@@ -455,18 +458,39 @@ criteria are met and committed. See `docs/ROADMAP.md` for the detailed checklist
   runtime adapter — delivered** (see `2026-12-27-peergent-m2-acp-design.md`):
   process-isolated external harness execution for explicit `ask --runtime acp` via
   `peergent-acp`/`peergent-acp-mock`, deny-all permissions, nonce-framed untrusted peer
-  context, audits; (4) `Direct` mode for teammates (next); (5) inbound prompt-injection
-  heuristics; (6) Postbox.
-- **M3 — Adapters & UX:** OpenCode plugin, Claude Code plugin/hooks, Codex hooks, Gemini
-  extension; local web UI (connections, transcript, approvals, rules); push/wake.
-- **M4 — Reviewer/classifier/PQ/hardening:** reviewer improvements, classifier model,
-  hybrid PQ Noise handshake, sandboxed runtime (bwrap/Landlock/seccomp), external review,
-  public red-team eval report.
-- **M5 — Spaces + connectors + v0.1 release:** shared docs/boards (view/use/edit, P2P),
-  calendar connector (CalDAV/ICS then Google), packaging, launch.
-- **M6 — Ecosystem → v1.0:** OpenClaw/Cursor/Copilot/Hermes/Pi adapters, A2A bridge,
-  Poppy client, Postbox/Concierge (blind offline store-and-forward + tickets), group
-  orchestration, true group E2EE (MLS), external security audit, spec 1.0.
+  context, audits; (4) **Direct mode — next**: explicit human opt-in per relationship,
+  clearly labelled lower-security tier, preserves precheck/signing/audit/revocation/
+  pinning, MCP/agents cannot change mode; (5) **inbound prompt-injection defenses**:
+  untrusted labeling, deterministic flags (forged authority/already-approved/hidden
+  instructions/exfil patterns), flag-tightened turns, read/send separation review;
+  (6) **Postbox**: blind ciphertext-only store-and-forward for offline recipients with
+  explicit expiry/retry/dedupe/revocation semantics.
+- **M3 — Crypto v3, identity & trust lifecycle, adapters & UX:** hybrid PQ protocol v3
+  (ML-KEM-768 + X25519; ML-DSA-65 + Ed25519) designed/reviewed first; multi-device
+  enrollment, encrypted backup/recovery codes, key rotation/device revocation;
+  natural-language rule authoring → validated structured rule preview + confirmation;
+  chat-native approvals with daemon-verified citation of user messages; local web UI
+  (Connections/Settings/Conversation transcript, Ask-your-agent, approval center, audit);
+  OpenCode/Claude Code/Codex/Gemini plugins/hooks/wake, setup backups, doctor/demo.
+- **M4 — Reviewer/classifier/sandbox/audit/hardening:** reviewer eval harness +
+  published red-team/calibration results; inbound injection classifier model on top of
+  deterministic heuristics; kernel sandbox + network egress mediation for ACP harnesses;
+  connector credential vault/privsep + egress/consent core; who-can-see-what tables and
+  metadata-leak audit; external security audit + bug bounty prep; fuzz/chaos/supply-chain.
+- **M5 — Shared Spaces + connectors + packaging + v0.1 launch:** copy-vs-live Spaces
+  (doc/page/app, view/use/edit roles, per-action consent, owner-authoritative ACL,
+  hardened public sharing); real calendar free/busy (CalDAV/ICS then Google) and
+  files/email connectors via vault/consent; Homebrew/install/Docker packaging; v0.1
+  release readiness after audit findings addressed.
+- **M6 — Ecosystem (0.x):** OpenClaw/Cursor/Copilot/Hermes/Pi adapters; A2A bridge and
+  Poppy client; optional self-hosted blind Concierge/relay service on the Postbox
+  protocol; group orchestration across 1:1 threads and MLS group E2EE design/review;
+  governance.
+- **M7 — Stabilization gate → v1.0:** feature freeze, protocol/spec/schema freeze,
+  migrations from every tagged 0.x release, ≥4 weeks RC soak/dogfooding with no open
+  Critical/High or data-loss/migration regressions, closed audit/bug bounty/compatibility
+  policy; only then tag v1.0.0. Breaking changes remain acceptable during 0.x
+  pre-release when documented and tested.
 
 Current repository state: **Peergent `v0.1.0-alpha.1`** (first alpha; bundles Milestone 1
-with M2 Tasks 1–3). Not the full v0.1 release.
+with M2 Tasks 1–3; M2 Tasks 4–6 are the next gated tasks). Not the full v0.1 release.
