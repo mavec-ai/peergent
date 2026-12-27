@@ -10,17 +10,9 @@ permissions:
 
 jobs:
   test:
-    name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-          # GitHub's arm64 hosted macOS runners (macos-latest / macos-15 arm64) have
-          # severe capacity shortages: jobs queue ~15 min and are cancelled before
-          # any step runs. Use the Intel macOS pool while that capacity is constrained.
-          - os: macos-15-intel
+    name: test (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

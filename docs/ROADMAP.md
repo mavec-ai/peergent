@@ -519,8 +519,9 @@ compatibility promise published.
   implementation.
 - M3–M7 as above; competitive research baseline:
   [`research/2026-12-27-muse-network-deep-dive.md`](research/2026-12-27-muse-network-deep-dive.md).
-- CI: `ubuntu-latest` + `macos-15-intel` (arm64 hosted macOS runners are
-  capacity-constrained; see `.github/workflows/ci.yml`), fmt + clippy `-D warnings` +
-  workspace tests.
+- CI: `ubuntu-latest` on push/PR (fmt + clippy `-D warnings` + workspace tests);
+  macOS is verified locally on every change and periodically/on demand via
+  `.github/workflows/macos.yml` on `macos-15-intel` (arm64 hosted macOS runners are
+  capacity-constrained).
 - Branch: `main`, repository `mavec-ai/peergent`.
 
