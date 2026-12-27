@@ -1,0 +1,11 @@
+{
+  // Merge this entry into opencode.jsonc (project) or ~/.config/opencode/opencode.jsonc.
+  // Restart OpenCode after adding it.
+  "mcp": {
+    "tensord": {
+      "type": "local",
+      "command": ["tensord", "mcp"],
+      "enabled": true
+    }
+  }
+}

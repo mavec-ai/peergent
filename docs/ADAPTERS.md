@@ -1,0 +1,51 @@
+# tensord Adapters (M1)
+
+In Milestone 1 the universal adapter is **MCP over stdio** (`tensord mcp`). Any agent
+that can launch an MCP server can use tensord's agent-safe tools today. `tensord setup
+<agent>` prints the right snippet; copy-ready files live in [`../integrations/`](../integrations/).
+
+## Supported in M1 (MCP surface)
+
+| Agent | Config | Notes |
+|---|---|---|
+| **OpenCode** | `integrations/opencode/opencode.jsonc` | Add the `mcp.tensord` entry to `opencode.jsonc` (project or `~/.config/opencode/opencode.jsonc`) and restart OpenCode. Native plugin/hooks/wake are M3. |
+| **Claude Code** | `integrations/claude-code/.mcp.json` | Put `.mcp.json` at the project root, or run `claude mcp add tensord -- tensord mcp`. Native plugin/hooks are M3. |
+| **Codex CLI** | `integrations/codex/config.toml` | Append the `[mcp_servers.tensord]` block to `~/.codex/config.toml` and restart Codex. Hooks are M3. |
+| **Gemini CLI** | `integrations/gemini/settings.json` | Merge `mcpServers.tensord` into `~/.gemini/settings.json` and restart Gemini CLI. Extensions/hooks are M3. |
+| **Any MCP client** | `integrations/mcp/README.md` | Generic stdio JSON config. |
+
+The MCP server process uses the same `TENSORD_DATA_DIR` / `--data-dir` and
+`TENSORD_PASSPHRASE` environment as the CLI. When launched by a host agent, make sure those
+variables are present in the agent's environment (or pass `--data-dir` through a wrapper
+script). The MCP server is the **host agent** surface; the human still uses the `tensord`
+CLI to approve drafts, manage rules, and read conversations.
+
+## Tools exposed to host agents
+
+- `tensord_status`
+- `tensord_list_peers`
+- `tensord_list_rules`
+- `tensord_send_draft`
+- `tensord_pending`
+- `tensord_audit_verify`
+
+Intentionally **not** exposed over MCP: approval resolution, rule creation/deletion, raw
+inbox reading, revocation, setup, doctor. This prevents a prompt-injected host agent from
+approving its own held drafts or widening its own sharing rules.
+
+## Adapter roadmap
+
+- **M2:** broker wiring (`tensord ask`), ACP runtime adapter (OpenCode/Claude Code/Codex/
+  Gemini as isolated conversation runtimes), Direct mode.
+- **M3:** native OpenCode plugin v2 (hooks + MCP), Claude Code plugin/hooks, Codex hooks,
+  Gemini extension; push/wake notifications; local web UI.
+- **M6:** OpenClaw, Cursor CLI, Copilot CLI, Hermes, Pi, OpenBot/OpenMausBot adapters.
+
+## Security rules for every adapter
+
+1. In Mediated mode raw peer messages never enter the host agent's context; adapters deliver
+   only structured holds/summaries or explicit user-requested transcripts (human UI/CLI).
+2. Adapters must not receive keystore passphrases or raw private keys.
+3. Adapters cannot bypass the daemon's precheck/reviewer/approval pipeline; they call the
+   MCP/CLI surface.
+4. Adapter contributions must pass the workspace checks and document required env vars.
