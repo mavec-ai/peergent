@@ -1260,6 +1260,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensord-mcp"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensord",
+ "tensord-core",
+ "tokio",
+]
+
+[[package]]
 name = "tensord-store"
 version = "0.1.0-alpha.1"
 dependencies = [

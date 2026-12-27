@@ -7,6 +7,7 @@ members = [
     "crates/tensord-transport",
     "crates/tensord-llm",
     "crates/tensord",
+    "crates/tensord-mcp",
 ]
 
 [workspace.package]

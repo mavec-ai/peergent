@@ -184,6 +184,11 @@ impl Daemon {
         &self.inner.identity_row.display_name
     }
 
+    /// Whether a reviewer model is configured (false means strict hold-all mode).
+    pub fn has_reviewer(&self) -> bool {
+        self.inner.reviewer.is_some()
+    }
+
     /// Local public identity.
     pub fn public_identity(&self) -> PublicIdentity {
         PublicIdentity::from_identity(&self.inner.identity, self.display_name(), None)
