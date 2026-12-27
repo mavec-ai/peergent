@@ -23,6 +23,5 @@ pub use loopguard::check_rate;
 pub use relationship::{Relationship, RelationshipState, TrustPreset};
 pub use rule::{Rule, RuleConstraints, RuleEffect};
 pub use verdict::{
-    DraftContext, ReviewerVerdict, ValidatedVerdict, VerdictDecision, validate_rewrite,
-    validate_verdict,
+    DraftContext, ReviewerVerdict, ValidatedVerdict, VerdictDecision, validate_verdict,
 };

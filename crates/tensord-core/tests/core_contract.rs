@@ -4,7 +4,7 @@ use tensord_core::{
     Approval, ApprovalStatus, Capability, CoreError, Draft, DraftContext, MessageEnvelope,
     MessageKind, Part, PrecheckConfig, Relationship, RelationshipState, ReviewerVerdict, Rule,
     RuleConstraints, RuleEffect, TrustPreset, VerdictDecision, check_rate, draft_hash,
-    precheck_parts, validate_rewrite, validate_verdict,
+    precheck_parts, validate_verdict,
 };
 
 fn text(body: &str) -> Part {
@@ -161,7 +161,6 @@ fn rule_coverage_is_strict() {
         constraints: RuleConstraints {
             time_window_start_ms: Some(1_000),
             time_window_end_ms: Some(2_000),
-            ..RuleConstraints::default()
         },
         ..rule.clone()
     };
@@ -350,18 +349,51 @@ fn reviewer_verdict_parse_is_strict() {
 }
 
 #[test]
-fn rewrite_cannot_add_links_or_files() {
-    let base = vec![text("Are you free Thursday?")];
-    assert!(validate_rewrite(&base, &[text("Are you free on Thursday?")]).is_ok());
+fn envelope_signing_bytes_are_pinned() {
+    let mut env = MessageEnvelope::new(
+        "rel-1",
+        1,
+        "conv-1",
+        "td_alice",
+        "td_bob",
+        1_700_000_000_000,
+        MessageKind::Message,
+        vec![text("hello")],
+    );
+    env.id = "m1".to_string();
+    let bytes = env.signing_bytes().unwrap();
+    let expected = r#"{"v":1,"id":"m1","rel":"rel-1","generation":1,"conv":"conv-1","from":"td_alice","to":"td_bob","ts_ms":1700000000000,"kind":"message","parts":[{"type":"text","text":"hello"}],"in_reply_to":null,"expires_at_ms":null,"sig":""}"#;
+    assert_eq!(String::from_utf8(bytes).unwrap(), expected);
 
-    let with_link = vec![text("See https://example.com/x")];
-    assert!(validate_rewrite(&base, &with_link).is_err());
-    assert!(validate_rewrite(&with_link, &[text("See https://example.com/y")]).is_ok());
-    assert!(validate_rewrite(&[text("http://a.test"), text("http://b.test")], &with_link).is_ok());
+    let mut value: serde_json::Value = serde_json::from_str(expected).unwrap();
+    value["unknown_field"] = serde_json::Value::Bool(true);
+    assert!(serde_json::from_str::<MessageEnvelope>(&value.to_string()).is_err());
+}
 
-    let with_file = vec![file("a.txt", &sha_of('a'), 12)];
-    assert!(validate_rewrite(&base, &with_file).is_err());
-    assert!(validate_rewrite(&with_file, &[file("a.txt", &sha_of('a'), 12)]).is_ok());
+#[test]
+fn verdict_allow_with_redactions_is_downgraded() {
+    let availability = vec!["availability".to_string()];
+    let parts = vec![text("Which evenings work?")];
+    let rules = vec![allow_rule("rule-1")];
+    let ctx = DraftContext {
+        rules: &rules,
+        capability: Capability::ChatSend,
+        data_classes: &availability,
+        parts: &parts,
+        now_ms: 2_000,
+    };
+    let out = validate_verdict(
+        ReviewerVerdict {
+            decision: VerdictDecision::Allow,
+            cited_rule_ids: vec!["rule-1".to_string()],
+            says_nothing_about_user: false,
+            reason: "redact a detail".to_string(),
+            redactions: vec!["phone number".to_string()],
+        },
+        &ctx,
+    );
+    assert_eq!(out.decision, VerdictDecision::Ask);
+    assert!(out.downgraded_from_allow);
 }
 
 #[test]

@@ -1,6 +1,3 @@
-use std::sync::OnceLock;
-
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -101,7 +98,7 @@ pub fn validate_verdict(verdict: ReviewerVerdict, ctx: &DraftContext<'_>) -> Val
         VerdictDecision::Allow => {
             let plain_text = ctx.parts.iter().all(Part::is_text);
 
-            if verdict.says_nothing_about_user && plain_text {
+            if verdict.says_nothing_about_user && plain_text && verdict.redactions.is_empty() {
                 return ValidatedVerdict {
                     decision: VerdictDecision::Allow,
                     cited_rule_ids: Vec::new(),
@@ -126,18 +123,25 @@ pub fn validate_verdict(verdict: ReviewerVerdict, ctx: &DraftContext<'_>) -> Val
                 }
             }
 
-            if valid_ids.is_empty() {
-                let note = if verdict.says_nothing_about_user && !plain_text {
-                    " (says-nothing verdict rejected: draft is not plain text)"
-                } else {
-                    ""
-                };
+            let has_redactions = !verdict.redactions.is_empty();
+            if valid_ids.is_empty() || has_redactions {
+                let mut notes = Vec::new();
+                if valid_ids.is_empty() {
+                    notes.push("no valid allow-rule citation");
+                }
+                if has_redactions {
+                    notes.push("reviewer proposed redactions; v0.1 never auto-sends edited drafts");
+                }
+                if verdict.says_nothing_about_user && !plain_text {
+                    notes.push("says-nothing verdict rejected: draft is not plain text");
+                }
                 ValidatedVerdict {
                     decision: VerdictDecision::Ask,
                     cited_rule_ids: Vec::new(),
                     reason: format!(
-                        "{} [downgraded to ask: no valid allow-rule citation]{}",
-                        verdict.reason, note
+                        "{} [downgraded to ask: {}]",
+                        verdict.reason,
+                        notes.join("; ")
                     ),
                     downgraded_from_allow: true,
                     accepted_says_nothing: false,
@@ -153,53 +157,4 @@ pub fn validate_verdict(verdict: ReviewerVerdict, ctx: &DraftContext<'_>) -> Val
             }
         }
     }
-}
-
-fn link_regex() -> &'static Regex {
-    static LINK: OnceLock<Regex> = OnceLock::new();
-    LINK.get_or_init(|| Regex::new(r"(?i)https?://[^\s]+").expect("link regex is valid"))
-}
-
-fn count_links(parts: &[Part]) -> usize {
-    parts
-        .iter()
-        .filter_map(Part::text)
-        .map(|text| link_regex().find_iter(text).count())
-        .sum()
-}
-
-/// Ensure a reviewer-rewritten draft does not add capabilities the user did
-/// not see in the original draft: no new links, no new files, and every file
-/// in `revised` must be byte-identical to one already present in `original`.
-pub fn validate_rewrite(original: &[Part], revised: &[Part]) -> Result<(), CoreError> {
-    if count_links(revised) > count_links(original) {
-        return Err(CoreError::Rewrite("revised draft adds a link".to_string()));
-    }
-
-    let original_files: Vec<&str> = original
-        .iter()
-        .filter_map(|part| match part {
-            Part::File { sha256, .. } => Some(sha256.as_str()),
-            Part::Text { .. } => None,
-        })
-        .collect();
-    let revised_files: Vec<&str> = revised
-        .iter()
-        .filter_map(|part| match part {
-            Part::File { sha256, .. } => Some(sha256.as_str()),
-            Part::Text { .. } => None,
-        })
-        .collect();
-
-    if revised_files.len() > original_files.len() {
-        return Err(CoreError::Rewrite("revised draft adds a file".to_string()));
-    }
-    for file in &revised_files {
-        if !original_files.contains(file) {
-            return Err(CoreError::Rewrite(
-                "revised draft adds or replaces a file".to_string(),
-            ));
-        }
-    }
-    Ok(())
 }

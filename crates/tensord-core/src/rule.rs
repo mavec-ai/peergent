@@ -20,12 +20,6 @@ pub struct RuleConstraints {
     /// Exclusive upper bound (ms since Unix epoch).
     #[serde(default)]
     pub time_window_end_ms: Option<u64>,
-    /// Optional task identifier this rule is scoped to.
-    #[serde(default)]
-    pub task_id: Option<String>,
-    /// Advisory outbound message budget for this rule.
-    #[serde(default)]
-    pub max_msgs_per_day: Option<u32>,
 }
 
 /// A per-relationship sharing rule.
