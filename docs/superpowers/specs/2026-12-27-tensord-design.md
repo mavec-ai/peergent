@@ -96,7 +96,7 @@ Together*). `tensord` positions as a **collaboration network** for work and life
 Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
         │  MCP stdio (agent-safe tools)          Human CLI (`tensord`)
         ▼                                                ▼
- ┌──────────────────────────── tensordd (crate `tensord`) ───────────────────────────┐
+ ┌─────────────────────────── tensord daemon (crate `tensord`) ──────────────────────┐
  │ Daemon: identity · keystore · SQLite store · policy/verdict validation · approvals │
  │         inbound envelope verification · audit hash chain · pairing state machine   │
  └───────────────┬───────────────────────────────────────────┬────────────────────────┘
