@@ -3,6 +3,8 @@ resolver = "3"
 members = [
     "crates/tensord-core",
     "crates/tensord-crypto",
+    "crates/tensord-store",
+    "crates/tensord-transport",
 ]
 
 [workspace.package]

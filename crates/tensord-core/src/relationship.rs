@@ -125,6 +125,23 @@ impl fmt::Display for RelationshipState {
     }
 }
 
+impl FromStr for RelationshipState {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "pending" => Ok(RelationshipState::Pending),
+            "accepted" => Ok(RelationshipState::Accepted),
+            "connecting" => Ok(RelationshipState::Connecting),
+            "active" => Ok(RelationshipState::Active),
+            "paused" => Ok(RelationshipState::Paused),
+            "revoked" => Ok(RelationshipState::Revoked),
+            "expired" => Ok(RelationshipState::Expired),
+            other => Err(CoreError::InvalidState(other.to_string())),
+        }
+    }
+}
+
 /// A persisted 1:1 relationship between the local agent and one peer agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Relationship {

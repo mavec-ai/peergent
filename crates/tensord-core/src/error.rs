@@ -9,6 +9,8 @@ pub enum CoreError {
     InvalidTransition { from: String, to: String },
     #[error("invalid envelope: {0}")]
     InvalidEnvelope(String),
+    #[error("invalid relationship state: {0}")]
+    InvalidState(String),
     #[error("verdict error: {0}")]
     Verdict(String),
     #[error("rewrite rejected: {0}")]
