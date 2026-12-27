@@ -1,0 +1,29 @@
+use thiserror::Error;
+
+/// Errors produced by tensord-llm. Any error during review or brokering must
+/// cause the daemon to hold the draft for human approval (fail closed).
+#[derive(Debug, Error)]
+pub enum LlmError {
+    #[error("invalid endpoint: {0}")]
+    InvalidEndpoint(String),
+    #[error("http error {status}: {body}")]
+    Http { status: u16, body: String },
+    #[error("transport error: {0}")]
+    Transport(String),
+    #[error("request timed out")]
+    Timeout,
+    #[error("unexpected response: {0}")]
+    UnexpectedResponse(String),
+    #[error("invalid JSON from model: {0}")]
+    InvalidJson(String),
+    #[error("invalid reviewer verdict: {0}")]
+    InvalidVerdict(String),
+    #[error("invalid broker action: {0}")]
+    InvalidAction(String),
+    #[error("model returned no draft")]
+    NoDraft,
+    #[error("broker step limit reached ({0})")]
+    StepLimit(usize),
+    #[error("model error: {0}")]
+    Model(String),
+}

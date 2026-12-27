@@ -1,0 +1,200 @@
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::error::LlmError;
+
+/// A single chat completion request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatRequest {
+    pub system: String,
+    pub user: String,
+    pub max_tokens: u32,
+}
+
+/// Synchronous model interface. Implementations must be safe to share across
+/// threads; the daemon calls them from blocking contexts only.
+pub trait ChatModel: Send + Sync {
+    fn complete(&self, request: &ChatRequest) -> Result<String, LlmError>;
+}
+
+/// Timeouts applied to every OpenAI-compatible HTTP call.
+#[derive(Debug, Clone, Copy)]
+pub struct ChatTimeouts {
+    pub connect: Duration,
+    pub read: Duration,
+    pub write: Duration,
+    pub overall: Duration,
+}
+
+impl Default for ChatTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(5),
+            read: Duration::from_secs(30),
+            write: Duration::from_secs(10),
+            overall: Duration::from_secs(45),
+        }
+    }
+}
+
+/// Blocking client for any OpenAI-compatible `/chat/completions` endpoint
+/// (OpenAI, OpenRouter, Ollama `/v1`, vLLM, llama.cpp server, …).
+pub struct OpenAiCompatClient {
+    base_url: String,
+    api_key: Option<String>,
+    model: String,
+    agent: ureq::Agent,
+}
+
+impl OpenAiCompatClient {
+    /// Create a client with default timeouts. `base_url` must be HTTPS unless
+    /// it targets a loopback host.
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+        model: impl Into<String>,
+    ) -> Result<Self, LlmError> {
+        Self::with_timeouts(base_url, api_key, model, ChatTimeouts::default())
+    }
+
+    /// Create a client with custom timeouts.
+    pub fn with_timeouts(
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+        model: impl Into<String>,
+        timeouts: ChatTimeouts,
+    ) -> Result<Self, LlmError> {
+        let base_url = base_url.into();
+        validate_base_url(&base_url)?;
+        let model = model.into();
+        if model.trim().is_empty() {
+            return Err(LlmError::InvalidEndpoint(
+                "model must not be empty".to_string(),
+            ));
+        }
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(timeouts.connect)
+            .timeout_read(timeouts.read)
+            .timeout_write(timeouts.write)
+            .timeout(timeouts.overall)
+            .build();
+        Ok(Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            api_key,
+            model,
+            agent,
+        })
+    }
+
+    /// The configured model name.
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+}
+
+impl ChatModel for OpenAiCompatClient {
+    fn complete(&self, request: &ChatRequest) -> Result<String, LlmError> {
+        let url = format!("{}/chat/completions", self.base_url);
+        let body = json!({
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": request.system},
+                {"role": "user", "content": request.user}
+            ],
+            "temperature": 0,
+            "max_tokens": request.max_tokens,
+            "stream": false
+        });
+        let mut builder = self
+            .agent
+            .post(&url)
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json");
+        if let Some(api_key) = &self.api_key {
+            builder = builder.set("Authorization", &format!("Bearer {api_key}"));
+        }
+        let response = match builder.send_json(body) {
+            Ok(response) => response,
+            Err(ureq::Error::Status(status, response)) => {
+                let body = response.into_string().unwrap_or_default();
+                return Err(LlmError::Http {
+                    status,
+                    body: truncate(&body, 512),
+                });
+            }
+            Err(ureq::Error::Transport(transport)) => {
+                let message = transport.to_string();
+                let lower = message.to_ascii_lowercase();
+                if lower.contains("timed out") || lower.contains("timeout") {
+                    return Err(LlmError::Timeout);
+                }
+                return Err(LlmError::Transport(message));
+            }
+        };
+        let value: Value = response
+            .into_json()
+            .map_err(|e| LlmError::InvalidJson(e.to_string()))?;
+        let content = value
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|choices| choices.first())
+            .and_then(|choice| choice.get("message"))
+            .and_then(|message| message.get("content"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                LlmError::UnexpectedResponse(
+                    "response is missing choices[0].message.content".to_string(),
+                )
+            })?;
+        Ok(content.to_string())
+    }
+}
+
+fn truncate(value: &str, max: usize) -> String {
+    if value.chars().count() <= max {
+        return value.to_string();
+    }
+    let truncated: String = value.chars().take(max).collect();
+    format!("{truncated}…")
+}
+
+fn validate_base_url(base_url: &str) -> Result<(), LlmError> {
+    let url = base_url.trim();
+    if url.is_empty() || url.chars().any(char::is_whitespace) {
+        return Err(LlmError::InvalidEndpoint(
+            "base URL must be non-empty and contain no whitespace".to_string(),
+        ));
+    }
+    let rest = if let Some(rest) = url.strip_prefix("https://") {
+        rest
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let host = if host_port.starts_with('[') {
+            host_port
+                .split(']')
+                .next()
+                .map(|h| format!("{h}]"))
+                .unwrap_or_default()
+        } else {
+            host_port.split(':').next().unwrap_or("").to_string()
+        };
+        let loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]");
+        if !loopback {
+            return Err(LlmError::InvalidEndpoint(
+                "plain http is only allowed for loopback hosts; use https".to_string(),
+            ));
+        }
+        rest
+    } else {
+        return Err(LlmError::InvalidEndpoint(
+            "URL must start with https:// (or http:// for loopback)".to_string(),
+        ));
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() {
+        return Err(LlmError::InvalidEndpoint("URL has no host".to_string()));
+    }
+    Ok(())
+}

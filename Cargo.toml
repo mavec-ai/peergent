@@ -5,6 +5,7 @@ members = [
     "crates/tensord-crypto",
     "crates/tensord-store",
     "crates/tensord-transport",
+    "crates/tensord-llm",
 ]
 
 [workspace.package]

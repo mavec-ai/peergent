@@ -1,0 +1,397 @@
+use std::{
+    collections::VecDeque,
+    io::{Read, Write},
+    net::TcpListener,
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
+
+use serde_json::Value;
+use tensord_core::{Capability, Draft, Part, Rule, RuleConstraints, RuleEffect, VerdictDecision};
+use tensord_llm::{
+    BrokerAgent, BrokerInput, ChatModel, ChatRequest, ChatTimeouts, FreeBusyProvider, FreeBusySlot,
+    LlmError, OpenAiCompatClient, ReviewInput, Reviewer,
+};
+
+struct MockModel {
+    responses: Mutex<VecDeque<Result<String, LlmError>>>,
+    requests: Mutex<Vec<ChatRequest>>,
+}
+
+impl MockModel {
+    fn new(responses: Vec<Result<String, LlmError>>) -> Self {
+        Self {
+            responses: Mutex::new(responses.into()),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn requests(&self) -> Vec<ChatRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl ChatModel for MockModel {
+    fn complete(&self, request: &ChatRequest) -> Result<String, LlmError> {
+        self.requests.lock().unwrap().push(request.clone());
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Err(LlmError::Model("no scripted response".to_string())))
+    }
+}
+
+struct StubFreeBusy {
+    slots: Vec<FreeBusySlot>,
+}
+
+impl FreeBusyProvider for StubFreeBusy {
+    fn query(&self, _start_ms: u64, _end_ms: u64) -> Result<Vec<FreeBusySlot>, LlmError> {
+        Ok(self.slots.clone())
+    }
+}
+
+fn sample_rules() -> Vec<Rule> {
+    vec![Rule {
+        id: "rule-1".to_string(),
+        relationship_id: "rel-1".to_string(),
+        effect: RuleEffect::Allow,
+        capabilities: vec![Capability::ChatSend],
+        data_classes: vec!["message".to_string()],
+        constraints: RuleConstraints::default(),
+        text: "May coordinate dinner availability.".to_string(),
+        source_quote_hash: Some("sha256:abc".to_string()),
+        created_at_ms: 100,
+        expires_at_ms: None,
+    }]
+}
+
+fn sample_draft() -> Draft {
+    Draft::new(
+        vec![Part::Text {
+            text: "Which evenings work next week?".to_string(),
+        }],
+        Capability::ChatSend,
+        vec!["message".to_string()],
+    )
+}
+
+#[test]
+fn reviewer_prompt_contains_rules_and_parses_verdict() {
+    let model = Arc::new(MockModel::new(vec![Ok(
+        r#"{"decision":"allow","cited_rule_ids":["rule-1"],"says_nothing_about_user":false,"reason":"covered by rule","redactions":[]}"#
+            .to_string(),
+    )]));
+    let reviewer = Reviewer::new(model.clone());
+    let rules = sample_rules();
+    let draft = sample_draft();
+    let verdict = reviewer
+        .review(&ReviewInput {
+            peer_message: "Are you free Thursday?",
+            draft: &draft,
+            rules: &rules,
+            user_request: "Coordinate dinner with Sam",
+        })
+        .unwrap();
+    assert_eq!(verdict.decision, VerdictDecision::Allow);
+    assert_eq!(verdict.cited_rule_ids, vec!["rule-1"]);
+
+    let requests = model.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].system.to_lowercase().contains("untrusted"));
+    assert!(requests[0].system.contains("cited_rule_ids"));
+    assert!(requests[0].user.contains("rule-1"));
+    assert!(requests[0].user.contains("Which evenings work next week?"));
+    assert!(requests[0].user.contains("Coordinate dinner with Sam"));
+}
+
+#[test]
+fn reviewer_rejects_malformed_verdict_and_propagates_model_errors() {
+    let model = Arc::new(MockModel::new(vec![
+        Ok("this is not json".to_string()),
+        Err(LlmError::Model("backend unavailable".to_string())),
+    ]));
+    let reviewer = Reviewer::new(model);
+    let rules = sample_rules();
+    let draft = sample_draft();
+    let input = ReviewInput {
+        peer_message: "hi",
+        draft: &draft,
+        rules: &rules,
+        user_request: "test",
+    };
+    assert!(matches!(
+        reviewer.review(&input),
+        Err(LlmError::InvalidVerdict(_))
+    ));
+    assert!(matches!(reviewer.review(&input), Err(LlmError::Model(_))));
+}
+
+#[test]
+fn reviewer_accepts_fenced_json_verdict() {
+    let model = Arc::new(MockModel::new(vec![Ok(
+        "```json\n{\"decision\":\"ask\",\"cited_rule_ids\":[],\"says_nothing_about_user\":false,\"reason\":\"needs user\",\"redactions\":[]}\n```"
+            .to_string(),
+    )]));
+    let reviewer = Reviewer::new(model);
+    let rules = sample_rules();
+    let draft = sample_draft();
+    let verdict = reviewer
+        .review(&ReviewInput {
+            peer_message: "hi",
+            draft: &draft,
+            rules: &rules,
+            user_request: "test",
+        })
+        .unwrap();
+    assert_eq!(verdict.decision, VerdictDecision::Ask);
+}
+
+#[test]
+fn broker_calls_tool_then_proposes_reply() {
+    let model = Arc::new(MockModel::new(vec![
+        Ok(r#"{"action":"tool","tool":"calendar_freebusy","arguments":{"start_ms":1000,"end_ms":2000}}"#.to_string()),
+        Ok(r#"{"action":"propose_reply","parts":[{"type":"text","text":"Thursday works for me."}]}"#.to_string()),
+    ]));
+    let freebusy = Arc::new(StubFreeBusy {
+        slots: vec![FreeBusySlot {
+            start_ms: 1000,
+            end_ms: 2000,
+            busy: false,
+        }],
+    });
+    let agent = BrokerAgent::new(model.clone(), freebusy);
+    let rules = sample_rules();
+    let out = agent
+        .run(&BrokerInput {
+            peer_message: "Which evenings work next week?",
+            rules: &rules,
+            task: "Coordinate dinner with Sam",
+            now_ms: 1_500,
+        })
+        .unwrap();
+    assert_eq!(
+        out.parts,
+        vec![Part::Text {
+            text: "Thursday works for me.".to_string()
+        }]
+    );
+    assert_eq!(out.steps, 2);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].user.contains("calendar_freebusy"));
+    assert!(requests[1].user.contains("\"busy\":false"));
+}
+
+#[test]
+fn broker_enforces_step_limit_and_rejects_bad_actions() {
+    let tool_call =
+        r#"{"action":"tool","tool":"calendar_freebusy","arguments":{"start_ms":1,"end_ms":2}}"#
+            .to_string();
+    let model = Arc::new(MockModel::new(vec![
+        Ok(tool_call.clone()),
+        Ok(tool_call.clone()),
+    ]));
+    let freebusy = Arc::new(StubFreeBusy { slots: vec![] });
+    let agent = BrokerAgent::with_max_steps(model, freebusy, 2);
+    let rules = sample_rules();
+    let input = BrokerInput {
+        peer_message: "hi",
+        rules: &rules,
+        task: "test",
+        now_ms: 1_000,
+    };
+    assert!(matches!(agent.run(&input), Err(LlmError::StepLimit(2))));
+
+    let bad = Arc::new(MockModel::new(vec![Ok("not json".to_string())]));
+    let freebusy = Arc::new(StubFreeBusy { slots: vec![] });
+    let agent = BrokerAgent::new(bad, freebusy);
+    assert!(matches!(agent.run(&input), Err(LlmError::InvalidAction(_))));
+
+    let no_reply = Arc::new(MockModel::new(vec![Ok(
+        r#"{"action":"no_reply"}"#.to_string()
+    )]));
+    let freebusy = Arc::new(StubFreeBusy { slots: vec![] });
+    let agent = BrokerAgent::new(no_reply, freebusy);
+    assert!(matches!(agent.run(&input), Err(LlmError::NoDraft)));
+}
+
+#[test]
+fn broker_returns_draft_even_with_no_tools() {
+    let model = Arc::new(MockModel::new(vec![Ok(
+        r#"{"action":"propose_reply","parts":[{"type":"text","text":"Sounds good."}]}"#.to_string(),
+    )]));
+    let freebusy = Arc::new(StubFreeBusy { slots: vec![] });
+    let agent = BrokerAgent::new(model, freebusy);
+    let out = agent
+        .run(&BrokerInput {
+            peer_message: "Dinner at 7?",
+            rules: &[],
+            task: "Reply",
+            now_ms: 1_000,
+        })
+        .unwrap();
+    assert_eq!(out.steps, 1);
+    assert_eq!(
+        out.parts,
+        vec![Part::Text {
+            text: "Sounds good.".to_string()
+        }]
+    );
+}
+
+fn spawn_http_stub(
+    status: &'static str,
+    body: &'static str,
+    delay_ms: u64,
+) -> (String, thread::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut data = Vec::new();
+        let mut buf = [0u8; 1024];
+        let header_end;
+        loop {
+            let n = stream.read(&mut buf).unwrap();
+            if n == 0 {
+                header_end = data.len();
+                break;
+            }
+            data.extend_from_slice(&buf[..n]);
+            if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+        let headers = String::from_utf8_lossy(&data[..header_end]).to_ascii_lowercase();
+        let content_length: usize = headers
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("content-length:")
+                    .map(|v| v.trim().parse().unwrap_or(0))
+            })
+            .unwrap_or(0);
+        while data.len() < header_end + content_length {
+            let n = stream.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&buf[..n]);
+        }
+        if delay_ms > 0 {
+            thread::sleep(Duration::from_millis(delay_ms));
+        }
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+        String::from_utf8_lossy(&data).to_string()
+    });
+    (format!("http://{addr}/v1"), handle)
+}
+
+#[test]
+fn openai_client_sends_request_and_parses_content() {
+    let (base_url, handle) = spawn_http_stub(
+        "200 OK",
+        r#"{"choices":[{"message":{"role":"assistant","content":"hello back"}}]}"#,
+        0,
+    );
+    let client =
+        OpenAiCompatClient::new(&base_url, Some("sk-test".to_string()), "test-model").unwrap();
+    let reply = client
+        .complete(&ChatRequest {
+            system: "system prompt".to_string(),
+            user: "user prompt".to_string(),
+            max_tokens: 256,
+        })
+        .unwrap();
+    assert_eq!(reply, "hello back");
+    let request = handle.join().unwrap();
+    let lower = request.to_ascii_lowercase();
+    assert!(lower.starts_with("post /v1/chat/completions http/1.1"));
+    assert!(lower.contains("authorization: bearer sk-test"));
+    let body_start = request.find("\r\n\r\n").unwrap() + 4;
+    let body: Value = serde_json::from_str(&request[body_start..]).unwrap();
+    assert_eq!(body["model"], "test-model");
+    assert_eq!(body["stream"], false);
+    assert_eq!(body["messages"][0]["role"], "system");
+    assert_eq!(body["messages"][0]["content"], "system prompt");
+    assert_eq!(body["messages"][1]["role"], "user");
+    assert_eq!(body["messages"][1]["content"], "user prompt");
+}
+
+#[test]
+fn openai_client_maps_http_errors_and_bad_json() {
+    let (base_url, _handle) =
+        spawn_http_stub("500 Internal Server Error", r#"{"error":"boom"}"#, 0);
+    let client = OpenAiCompatClient::new(&base_url, None, "m").unwrap();
+    let req = ChatRequest {
+        system: "s".to_string(),
+        user: "u".to_string(),
+        max_tokens: 16,
+    };
+    let err = client.complete(&req).unwrap_err();
+    assert!(matches!(err, LlmError::Http { status: 500, .. }));
+
+    let (base_url, _handle) = spawn_http_stub("200 OK", "not json", 0);
+    let client = OpenAiCompatClient::new(&base_url, None, "m").unwrap();
+    assert!(matches!(
+        client.complete(&req),
+        Err(LlmError::InvalidJson(_))
+    ));
+
+    let (base_url, _handle) = spawn_http_stub("200 OK", r#"{"choices":[]}"#, 0);
+    let client = OpenAiCompatClient::new(&base_url, None, "m").unwrap();
+    assert!(matches!(
+        client.complete(&req),
+        Err(LlmError::UnexpectedResponse(_))
+    ));
+}
+
+#[test]
+fn endpoint_must_be_https_unless_loopback() {
+    assert!(matches!(
+        OpenAiCompatClient::new("http://example.com/v1", None, "m"),
+        Err(LlmError::InvalidEndpoint(_))
+    ));
+    assert!(OpenAiCompatClient::new("https://example.com/v1", None, "m").is_ok());
+    assert!(OpenAiCompatClient::new("http://127.0.0.1:9/v1", None, "m").is_ok());
+    assert!(OpenAiCompatClient::new("http://localhost:9/v1", None, "m").is_ok());
+    assert!(OpenAiCompatClient::new("ftp://example.com/v1", None, "m").is_err());
+    assert!(OpenAiCompatClient::new("not a url", None, "m").is_err());
+}
+
+#[test]
+fn openai_client_times_out() {
+    let (base_url, _handle) = spawn_http_stub(
+        "200 OK",
+        r#"{"choices":[{"message":{"content":"late"}}]}"#,
+        700,
+    );
+    let client = OpenAiCompatClient::with_timeouts(
+        &base_url,
+        None,
+        "m",
+        ChatTimeouts {
+            connect: Duration::from_millis(200),
+            read: Duration::from_millis(150),
+            write: Duration::from_millis(200),
+            overall: Duration::from_millis(150),
+        },
+    )
+    .unwrap();
+    let err = client
+        .complete(&ChatRequest {
+            system: "s".to_string(),
+            user: "u".to_string(),
+            max_tokens: 8,
+        })
+        .unwrap_err();
+    assert!(matches!(err, LlmError::Timeout), "got {err:?}");
+}
