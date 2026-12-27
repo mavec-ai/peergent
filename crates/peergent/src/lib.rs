@@ -7,6 +7,7 @@ pub mod broker;
 pub mod daemon;
 pub mod error;
 pub mod pairing;
+pub mod postbox;
 pub mod util;
 pub mod wire;
 
@@ -30,11 +31,25 @@ pub use peergent_core::{
     DeterministicInboundDetector, EndpointDescriptor, InboundAssessment, InboundDetector,
     InboundFlag, RelationshipMode,
 };
+pub use peergent_postbox::{
+    DepositResult, POSTBOX_CLOCK_SKEW_MS, POSTBOX_MAX_ACK_DEPOSIT_IDS, POSTBOX_MAX_FETCH_RECORDS,
+    POSTBOX_MAX_FETCH_ROUTING_IDS, POSTBOX_MAX_PLAINTEXT_BYTES, POSTBOX_MAX_REQUEST_FRAME_BYTES,
+    POSTBOX_MAX_RESPONSE_FRAME_BYTES, POSTBOX_MAX_TTL_MS, POSTBOX_PROTOCOL_VERSION,
+    POSTBOX_ROUTING_EPOCH_MS, PostboxApi, PostboxClientConfig, PostboxEndpoint, PostboxError,
+    PostboxErrorCode, PostboxOpenError, PostboxPlaintext, PostboxQueue, PostboxRecord,
+    PostboxRequest, PostboxResponse, PostboxServer, PostboxServerConfig, TcpPostboxClient,
+    open_record, record_hash, routing_window, seal_envelope,
+};
 pub use peergent_store::{
-    AuditEntry, MessageDirection, StoredIdentity, StoredMessage, StoredRelationship,
+    AuditEntry, MessageDirection, PostboxOutboxCounts, StoredIdentity, StoredMessage,
+    StoredRelationship,
 };
 pub use peergent_transport::{
     AuthenticatedPeer, Connection, IrohConfig, IrohRelayMode, IrohTransport, TransportError,
     TransportKind, TransportListener,
+};
+pub use postbox::{
+    PostboxDrainReport, PostboxFetchReport, PostboxPollReport, is_postbox_queueable_delivery_error,
+    postbox_backoff_ms,
 };
 pub use util::{is_wildcard_addr, resolve_advertised_addr, validate_reachable_addr};

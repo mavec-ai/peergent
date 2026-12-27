@@ -6,7 +6,10 @@ use peergent_core::{
     RuleEffect, TrustPreset, draft_hash,
 };
 use peergent_store::{
-    MessageDirection, ModeUpdateOutcome, Store, StoreError, StoredIdentity, StoredRelationship,
+    MAX_POSTBOX_OUTBOX_PER_RELATIONSHIP, MAX_POSTBOX_OUTBOX_TOTAL, MessageDirection,
+    ModeUpdateOutcome, NewPostboxOutbox, PostboxCancelReason, PostboxCommitOutcome,
+    PostboxCommitRejection, PostboxOutboxCounts, PostboxOutboxState, Store, StoreError,
+    StoredIdentity, StoredRelationship,
 };
 
 fn text(body: &str) -> Part {
@@ -1036,5 +1039,1016 @@ fn v3_database_migrates_to_v4_with_mediated_default() {
             .relationship
             .mode,
         RelationshipMode::Direct
+    );
+}
+
+// ----- Postbox outbox (schema v5) -----
+
+fn active_relationship(id: &str, peer: &str) -> StoredRelationship {
+    let mut sr = stored_relationship(id, peer);
+    sr.relationship
+        .transition(RelationshipState::Accepted, 150)
+        .unwrap();
+    sr.relationship
+        .transition(RelationshipState::Connecting, 160)
+        .unwrap();
+    sr.relationship
+        .transition(RelationshipState::Active, 170)
+        .unwrap();
+    sr
+}
+
+fn save_relationship_state(
+    store: &mut Store,
+    id: &str,
+    update: impl FnOnce(&mut StoredRelationship),
+) {
+    let mut sr = store.get_relationship(id).unwrap().unwrap();
+    update(&mut sr);
+    store.upsert_relationship(&sr).unwrap();
+}
+
+fn outbox_item(id: &str, rel: &str, generation: u64, to: &str) -> NewPostboxOutbox {
+    let mut envelope = MessageEnvelope::new(
+        rel,
+        generation,
+        "conv-1",
+        "prg_alice",
+        to,
+        1_000,
+        MessageKind::Message,
+        vec![text("hello postbox")],
+    );
+    envelope.id = id.to_string();
+    NewPostboxOutbox {
+        message_id: id.to_string(),
+        relationship_id: rel.to_string(),
+        generation,
+        routing_id: format!("route-{id}"),
+        deposit_id: format!("deposit-{id}"),
+        expires_at_ms: 10_000,
+        record_json: format!("{{\"record\":\"{id}\"}}"),
+        envelope,
+        next_attempt_at_ms: 1_000,
+        created_at_ms: 1_000,
+    }
+}
+
+fn committed(outcome: PostboxCommitOutcome) -> (peergent_store::StoredPostboxOutbox, bool) {
+    match outcome {
+        PostboxCommitOutcome::Committed {
+            row,
+            message_inserted,
+        } => (row, message_inserted),
+        other => panic!("expected commit, got {other:?}"),
+    }
+}
+
+fn rejected(outcome: PostboxCommitOutcome) -> PostboxCommitRejection {
+    match outcome {
+        PostboxCommitOutcome::Rejected(reason) => reason,
+        other => panic!("expected rejection, got {other:?}"),
+    }
+}
+
+#[test]
+fn fresh_store_and_v4_database_migrate_to_schema_v5_with_outbox_table() {
+    // Fresh store uses schema v5 and creates the outbox table/indexes.
+    let dir = tempfile::tempdir().unwrap();
+    let fresh_path = dir.path().join("fresh.sqlite");
+    drop(Store::open(&fresh_path).unwrap());
+    {
+        let conn = rusqlite::Connection::open(&fresh_path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 5);
+        let table: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'postbox_outbox'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(table, 1);
+        let indexes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN
+                    ('idx_postbox_outbox_state_next', 'idx_postbox_outbox_rel')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexes, 2);
+    }
+
+    // v4 fixture (pre-outbox) migrates in place, preserving existing rows.
+    let path = dir.path().join("peergent-v4.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE identity (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                agent_id TEXT NOT NULL, display_name TEXT NOT NULL,
+                ed25519_pub TEXT NOT NULL, x25519_pub TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE relationships (
+                id TEXT PRIMARY KEY, peer_agent_id TEXT NOT NULL,
+                peer_display_name TEXT NOT NULL, peer_ed25519_pub TEXT NOT NULL,
+                peer_x25519_pub TEXT NOT NULL,
+                peer_endpoints_json TEXT NOT NULL DEFAULT '[]',
+                preset TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'mediated',
+                state TEXT NOT NULL, space_only INTEGER NOT NULL,
+                generation INTEGER NOT NULL, revision INTEGER NOT NULL,
+                started_at_ms INTEGER NOT NULL, created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+             );
+             CREATE INDEX idx_relationships_peer ON relationships(peer_agent_id);
+             CREATE UNIQUE INDEX idx_relationships_one_live_peer
+                ON relationships(peer_agent_id)
+                WHERE state NOT IN ('revoked', 'expired');
+             CREATE TABLE invites (
+                id TEXT PRIMARY KEY, secret_hash TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL,
+                consumed_at_ms INTEGER
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                direction TEXT NOT NULL, envelope_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE rules (
+                id TEXT PRIMARY KEY,
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                rule_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE approvals (
+                id TEXT PRIMARY KEY,
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                status TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+                resolved_at_ms INTEGER, claimed_at_ms INTEGER, claim_id TEXT,
+                payload_json TEXT NOT NULL
+             );
+             CREATE TABLE audit_log (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL,
+                actor TEXT NOT NULL, event TEXT NOT NULL, detail_json TEXT NOT NULL,
+                prev_hash TEXT NOT NULL, hash TEXT NOT NULL
+             );
+             INSERT INTO relationships VALUES
+                ('rel-v4', 'prg_bob', 'Bob', 'ed', 'x', '[]',
+                 'collaborator', 'direct', 'active', 0, 1, 3, 100, 100, 100);
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+    }
+    let mut store = Store::open(&path).unwrap();
+    let rel = store.get_relationship("rel-v4").unwrap().unwrap();
+    assert_eq!(rel.relationship.state, RelationshipState::Active);
+    assert_eq!(rel.relationship.mode, RelationshipMode::Direct);
+    assert_eq!(rel.relationship.generation, 1);
+    // The migrated table accepts atomic outbox commits immediately.
+    let item = outbox_item("m-v4", "rel-v4", 1, "prg_bob");
+    let (row, inserted) = committed(store.commit_queued_postbox(&item, 2_000).unwrap());
+    assert!(inserted);
+    assert_eq!(row.state, PostboxOutboxState::Pending);
+    drop(store);
+    let reopened = Store::open(&path).unwrap();
+    assert_eq!(reopened.postbox_outbox_counts().unwrap().pending, 1);
+    drop(reopened);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 5);
+}
+
+#[test]
+fn postbox_commit_is_atomic_idempotent_and_checks_relationship_context() {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .upsert_relationship(&active_relationship("rel-1", "prg_bob"))
+        .unwrap();
+    let item = outbox_item("m1", "rel-1", 1, "prg_bob");
+    let (row, inserted) = committed(store.commit_queued_postbox(&item, 2_000).unwrap());
+    assert!(inserted);
+    assert_eq!(row.message_id, "m1");
+    assert_eq!(row.relationship_id, "rel-1");
+    assert_eq!(row.generation, 1);
+    assert_eq!(row.routing_id, "route-m1");
+    assert_eq!(row.deposit_id, "deposit-m1");
+    assert_eq!(row.expires_at_ms, 10_000);
+    assert_eq!(row.record_json, "{\"record\":\"m1\"}");
+    assert_eq!(row.state, PostboxOutboxState::Pending);
+    assert_eq!(row.attempts, 0);
+    assert_eq!(row.next_attempt_at_ms, 1_000);
+    assert_eq!(row.last_error, None);
+    assert_eq!(row.created_at_ms, 1_000);
+    assert_eq!(row.updated_at_ms, 2_000);
+    let stored_message = store.get_message("m1").unwrap().unwrap();
+    assert_eq!(stored_message.relationship_id, "rel-1");
+    assert_eq!(stored_message.direction, MessageDirection::Outbound);
+    assert_eq!(stored_message.envelope, item.envelope);
+    assert_eq!(
+        store.postbox_outbox_counts().unwrap(),
+        PostboxOutboxCounts {
+            pending: 1,
+            deposited: 0,
+            withdraw_pending: 0
+        }
+    );
+
+    // Idempotent retry: existing row returned, no duplicate message/quota charge.
+    let (again, inserted) = committed(store.commit_queued_postbox(&item, 2_500).unwrap());
+    assert!(!inserted);
+    assert_eq!(again, row);
+    assert_eq!(store.postbox_outbox_counts().unwrap().pending, 1);
+    assert_eq!(store.list_messages("rel-1").unwrap().len(), 1);
+
+    // Reusing the message id under another relationship conflicts.
+    store
+        .upsert_relationship(&active_relationship("rel-2", "prg_carol"))
+        .unwrap();
+    let conflicting_rel = outbox_item("m1", "rel-2", 1, "prg_carol");
+    assert_eq!(
+        rejected(
+            store
+                .commit_queued_postbox(&conflicting_rel, 2_000)
+                .unwrap()
+        ),
+        PostboxCommitRejection::MessageConflict
+    );
+
+    // Envelope context mismatch (rel, generation, recipient, message id).
+    let mut bad = outbox_item("m-bad-rel", "rel-1", 1, "prg_bob");
+    bad.envelope.rel = "rel-other".to_string();
+    assert_eq!(
+        rejected(store.commit_queued_postbox(&bad, 2_000).unwrap()),
+        PostboxCommitRejection::RelationshipMismatch
+    );
+    let mut bad = outbox_item("m-bad-to", "rel-1", 1, "prg_bob");
+    bad.envelope.to = "prg_carol".to_string();
+    assert_eq!(
+        rejected(store.commit_queued_postbox(&bad, 2_000).unwrap()),
+        PostboxCommitRejection::RelationshipMismatch
+    );
+    let mut bad = outbox_item("m-bad-id", "rel-1", 1, "prg_bob");
+    bad.envelope.id = "other-id".to_string();
+    assert_eq!(
+        rejected(store.commit_queued_postbox(&bad, 2_000).unwrap()),
+        PostboxCommitRejection::RelationshipMismatch
+    );
+    let mut bad = outbox_item("m-bad-gen", "rel-1", 2, "prg_bob");
+    bad.envelope.generation = 2;
+    assert_eq!(
+        rejected(store.commit_queued_postbox(&bad, 2_000).unwrap()),
+        PostboxCommitRejection::GenerationMismatch
+    );
+
+    // Inactive/missing relationships and missing capability reject before writes.
+    let missing = outbox_item("m-missing", "rel-none", 1, "prg_bob");
+    assert_eq!(
+        rejected(store.commit_queued_postbox(&missing, 2_000).unwrap()),
+        PostboxCommitRejection::RelationshipInactive
+    );
+    store
+        .upsert_relationship(&stored_relationship("rel-pending", "prg_dave"))
+        .unwrap();
+    let pending = outbox_item("m-pending", "rel-pending", 1, "prg_dave");
+    assert_eq!(
+        rejected(store.commit_queued_postbox(&pending, 2_000).unwrap()),
+        PostboxCommitRejection::RelationshipInactive
+    );
+    store
+        .upsert_relationship(&stored_relationship("rel-expired", "prg_erin"))
+        .unwrap();
+    save_relationship_state(&mut store, "rel-expired", |sr| {
+        sr.relationship
+            .transition(RelationshipState::Expired, 200)
+            .unwrap();
+    });
+    let expired = outbox_item("m-expired", "rel-expired", 1, "prg_erin");
+    assert_eq!(
+        rejected(store.commit_queued_postbox(&expired, 2_000).unwrap()),
+        PostboxCommitRejection::RelationshipInactive
+    );
+    store
+        .upsert_relationship(&active_relationship("rel-paused", "prg_frank"))
+        .unwrap();
+    save_relationship_state(&mut store, "rel-paused", |sr| {
+        sr.relationship
+            .transition(RelationshipState::Paused, 300)
+            .unwrap();
+    });
+    let paused = outbox_item("m-paused", "rel-paused", 1, "prg_frank");
+    assert_eq!(
+        rejected(store.commit_queued_postbox(&paused, 2_000).unwrap()),
+        PostboxCommitRejection::RelationshipInactive
+    );
+    let mut space = active_relationship("rel-space", "prg_grace");
+    space.relationship.space_only = true;
+    store.upsert_relationship(&space).unwrap();
+    let space_item = outbox_item("m-space", "rel-space", 1, "prg_grace");
+    assert_eq!(
+        rejected(store.commit_queued_postbox(&space_item, 2_000).unwrap()),
+        PostboxCommitRejection::CapabilityMissing
+    );
+    assert_eq!(store.postbox_outbox_counts().unwrap().pending, 1);
+    assert!(store.get_message("m-bad-rel").unwrap().is_none());
+    assert!(store.get_message("m-pending").unwrap().is_none());
+    assert!(store.get_message("m-space").unwrap().is_none());
+
+    // Duplicate (routing_id, deposit_id) under another message id conflicts.
+    let mut dup_deposit = outbox_item("m-dup", "rel-1", 1, "prg_bob");
+    dup_deposit.routing_id = item.routing_id.clone();
+    dup_deposit.deposit_id = item.deposit_id.clone();
+    assert_eq!(
+        rejected(store.commit_queued_postbox(&dup_deposit, 2_000).unwrap()),
+        PostboxCommitRejection::MessageConflict
+    );
+
+    // A pre-existing identical outbound message row is reused (not duplicated);
+    // a differing row with the same id conflicts.
+    let mut different = outbox_item("m-pre", "rel-1", 1, "prg_bob").envelope;
+    different.parts = vec![text("different body")];
+    store
+        .insert_message("rel-1", MessageDirection::Outbound, &different, 1_000)
+        .unwrap();
+    let pre = outbox_item("m-pre", "rel-1", 1, "prg_bob");
+    assert_eq!(
+        rejected(store.commit_queued_postbox(&pre, 2_000).unwrap()),
+        PostboxCommitRejection::MessageConflict
+    );
+    // Overwrite with the identical envelope content: message_inserted=false.
+    store
+        .insert_message(
+            "rel-1",
+            MessageDirection::Outbound,
+            &outbox_item("m-same", "rel-1", 1, "prg_bob").envelope,
+            1_000,
+        )
+        .unwrap();
+    let same = outbox_item("m-same", "rel-1", 1, "prg_bob");
+    let (_, inserted) = committed(store.commit_queued_postbox(&same, 2_000).unwrap());
+    assert!(!inserted);
+    assert_eq!(
+        store.get_postbox_outbox("m-same").unwrap().unwrap().state,
+        PostboxOutboxState::Pending
+    );
+}
+
+#[test]
+fn postbox_approval_commit_is_atomic_and_rollback_reopens_pending() {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .upsert_relationship(&active_relationship("rel-1", "prg_bob"))
+        .unwrap();
+    store
+        .create_approval(&sample_approval("appr-1", "rel-1", "prg_bob"))
+        .unwrap();
+    let claim = store.claim_approval("appr-1", 5_000).unwrap().unwrap();
+    let claim_id = claim.claim_id().to_string();
+    let item = outbox_item("appr-msg-1", "rel-1", 1, "prg_bob");
+
+    // Wrong claim fences are rejected without touching approval/messages/outbox.
+    assert_eq!(
+        rejected(
+            store
+                .commit_queued_postbox_approval(&item, "appr-1", "wrong-claim", 3_000)
+                .unwrap()
+        ),
+        PostboxCommitRejection::ApprovalClaimLost
+    );
+    assert_eq!(
+        store.get_approval("appr-1").unwrap().unwrap().status,
+        ApprovalStatus::Sending
+    );
+    assert!(store.get_postbox_outbox("appr-msg-1").unwrap().is_none());
+    assert!(store.get_message("appr-msg-1").unwrap().is_none());
+
+    // Correct claim commits message + outbox and finishes approval atomically.
+    let (row, inserted) = committed(
+        store
+            .commit_queued_postbox_approval(&item, "appr-1", &claim_id, 3_000)
+            .unwrap(),
+    );
+    assert!(inserted);
+    assert_eq!(row.state, PostboxOutboxState::Pending);
+    let approval = store.get_approval("appr-1").unwrap().unwrap();
+    assert_eq!(approval.status, ApprovalStatus::Approved);
+    assert_eq!(approval.resolved_at_ms, Some(3_000));
+    assert!(!store.approval_claim_matches("appr-1", &claim_id).unwrap());
+    assert_eq!(store.list_messages("rel-1").unwrap().len(), 1);
+
+    // Idempotent retry after the atomic commit finds the existing row/message.
+    let (again, inserted) = committed(
+        store
+            .commit_queued_postbox_approval(&item, "appr-1", &claim_id, 3_500)
+            .unwrap(),
+    );
+    assert!(!inserted);
+    assert_eq!(again, row);
+    assert_eq!(store.postbox_outbox_counts().unwrap().pending, 1);
+    assert_eq!(store.list_messages("rel-1").unwrap().len(), 1);
+    drop(claim);
+
+    // Pending/denied/missing approvals are not sending.
+    assert_eq!(
+        rejected(
+            store
+                .commit_queued_postbox_approval(
+                    &outbox_item("appr-msg-2", "rel-1", 1, "prg_bob"),
+                    "appr-1",
+                    &claim_id,
+                    3_000
+                )
+                .unwrap()
+        ),
+        PostboxCommitRejection::ApprovalNotSending
+    );
+    assert_eq!(
+        rejected(
+            store
+                .commit_queued_postbox_approval(&item, "missing-approval", "claim", 3_000)
+                .unwrap()
+        ),
+        PostboxCommitRejection::ApprovalNotSending
+    );
+    store
+        .create_approval(&sample_approval("appr-denied", "rel-1", "prg_bob"))
+        .unwrap();
+    let denied_claim = store.claim_approval("appr-denied", 5_000).unwrap().unwrap();
+    assert!(
+        store
+            .finish_approval(
+                "appr-denied",
+                denied_claim.claim_id(),
+                ApprovalStatus::Denied,
+                Some("no"),
+                4_000
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        rejected(
+            store
+                .commit_queued_postbox_approval(
+                    &outbox_item("appr-msg-denied", "rel-1", 1, "prg_bob"),
+                    "appr-denied",
+                    denied_claim.claim_id(),
+                    4_000
+                )
+                .unwrap()
+        ),
+        PostboxCommitRejection::ApprovalNotSending
+    );
+
+    // Rollback reopens the approval and removes outbox + message, after which a
+    // fresh claim can commit again.
+    assert!(
+        store
+            .rollback_queued_postbox_approval("appr-1", "appr-msg-1", true)
+            .unwrap()
+    );
+    let reopened = store.get_approval("appr-1").unwrap().unwrap();
+    assert_eq!(reopened.status, ApprovalStatus::Pending);
+    assert_eq!(reopened.resolved_at_ms, None);
+    assert!(store.get_postbox_outbox("appr-msg-1").unwrap().is_none());
+    assert!(store.get_message("appr-msg-1").unwrap().is_none());
+    assert!(!store.approval_claim_matches("appr-1", &claim_id).unwrap());
+    // Second rollback is a no-op.
+    assert!(
+        !store
+            .rollback_queued_postbox_approval("appr-1", "appr-msg-1", true)
+            .unwrap()
+    );
+    let new_claim = store.claim_approval("appr-1", 6_000).unwrap().unwrap();
+    let (row, inserted) = committed(
+        store
+            .commit_queued_postbox_approval(&item, "appr-1", new_claim.claim_id(), 4_000)
+            .unwrap(),
+    );
+    assert!(inserted);
+    assert_eq!(row.state, PostboxOutboxState::Pending);
+
+    // Rollback with delete_message=false preserves even the message row.
+    let keep_item = outbox_item("appr-keep-msg", "rel-1", 1, "prg_bob");
+    store
+        .create_approval(&sample_approval("appr-keep", "rel-1", "prg_bob"))
+        .unwrap();
+    let keep_claim = store.claim_approval("appr-keep", 5_000).unwrap().unwrap();
+    committed(
+        store
+            .commit_queued_postbox_approval(&keep_item, "appr-keep", keep_claim.claim_id(), 3_000)
+            .unwrap(),
+    );
+    assert!(
+        store
+            .rollback_queued_postbox_approval("appr-keep", "appr-keep-msg", false)
+            .unwrap()
+    );
+    assert_eq!(
+        store.get_approval("appr-keep").unwrap().unwrap().status,
+        ApprovalStatus::Pending
+    );
+    assert!(store.get_postbox_outbox("appr-keep-msg").unwrap().is_none());
+    assert!(store.get_message("appr-keep-msg").unwrap().is_some());
+
+    // Rollback must not touch a row a concurrent drain already deposited.
+    assert!(
+        store
+            .mark_postbox_deposited("appr-msg-1", "deposit-appr-msg-1", 4_000)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .rollback_queued_postbox_approval("appr-1", "appr-msg-1", true)
+            .unwrap()
+    );
+    assert_eq!(
+        store.get_approval("appr-1").unwrap().unwrap().status,
+        ApprovalStatus::Approved
+    );
+    assert_eq!(
+        store
+            .get_postbox_outbox("appr-msg-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        PostboxOutboxState::Deposited
+    );
+    assert!(store.get_message("appr-msg-1").unwrap().is_some());
+}
+
+#[test]
+fn postbox_rollback_only_removes_still_pending_rows() {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .upsert_relationship(&active_relationship("rel-1", "prg_bob"))
+        .unwrap();
+    let item = outbox_item("m-rollback", "rel-1", 1, "prg_bob");
+    committed(store.commit_queued_postbox(&item, 2_000).unwrap());
+    assert!(store.rollback_queued_postbox("m-rollback", true).unwrap());
+    assert!(store.get_postbox_outbox("m-rollback").unwrap().is_none());
+    assert!(store.get_message("m-rollback").unwrap().is_none());
+    assert!(!store.rollback_queued_postbox("m-rollback", true).unwrap());
+
+    // delete_message=false leaves the message row as history.
+    let item = outbox_item("m-keep-msg", "rel-1", 1, "prg_bob");
+    committed(store.commit_queued_postbox(&item, 2_000).unwrap());
+    assert!(store.rollback_queued_postbox("m-keep-msg", false).unwrap());
+    assert!(store.get_postbox_outbox("m-keep-msg").unwrap().is_none());
+    assert!(store.get_message("m-keep-msg").unwrap().is_some());
+
+    // A pre-existing identical outbound message row (message_inserted=false)
+    // is preserved when rollback does not delete messages.
+    let item = outbox_item("m-preexist", "rel-1", 1, "prg_bob");
+    store
+        .insert_message("rel-1", MessageDirection::Outbound, &item.envelope, 900)
+        .unwrap();
+    let (_, inserted) = committed(store.commit_queued_postbox(&item, 2_000).unwrap());
+    assert!(!inserted);
+    assert!(store.rollback_queued_postbox("m-preexist", false).unwrap());
+    assert!(store.get_postbox_outbox("m-preexist").unwrap().is_none());
+    assert!(store.get_message("m-preexist").unwrap().is_some());
+
+    // Deposited rows are never rolled back (no orphaned relay record).
+    let item = outbox_item("m-deposited", "rel-1", 1, "prg_bob");
+    committed(store.commit_queued_postbox(&item, 2_000).unwrap());
+    assert!(
+        store
+            .mark_postbox_deposited("m-deposited", "deposit-m-deposited", 3_000)
+            .unwrap()
+    );
+    assert!(!store.rollback_queued_postbox("m-deposited", true).unwrap());
+    assert!(store.get_postbox_outbox("m-deposited").unwrap().is_some());
+    assert!(store.get_message("m-deposited").unwrap().is_some());
+}
+
+#[test]
+fn postbox_commit_quota_purges_expired_first_and_enforces_limits() {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .upsert_relationship(&active_relationship("rel-1", "prg_bob"))
+        .unwrap();
+
+    // 32 per relationship across all states; expired rows purge first.
+    for i in 0..MAX_POSTBOX_OUTBOX_PER_RELATIONSHIP {
+        let mut item = outbox_item(&format!("q-{i}"), "rel-1", 1, "prg_bob");
+        if i == 0 {
+            item.expires_at_ms = 1_500;
+        }
+        committed(store.commit_queued_postbox(&item, 1_000).unwrap());
+    }
+    // Mark one deposited: it still occupies quota.
+    assert!(
+        store
+            .mark_postbox_deposited("q-1", "deposit-q-1", 1_100)
+            .unwrap()
+    );
+    let extra = outbox_item("q-extra", "rel-1", 1, "prg_bob");
+    assert_eq!(
+        rejected(store.commit_queued_postbox(&extra, 1_000).unwrap()),
+        PostboxCommitRejection::QuotaExceeded
+    );
+    // At 1_500 the expired row is purged before quota is checked.
+    committed(store.commit_queued_postbox(&extra, 1_500).unwrap());
+    assert_eq!(
+        store.postbox_outbox_counts().unwrap(),
+        PostboxOutboxCounts {
+            pending: 31,
+            deposited: 1,
+            withdraw_pending: 0
+        }
+    );
+    assert!(store.get_postbox_outbox("q-0").unwrap().is_none());
+
+    // 256 total across relationships; deposited/withdraw rows count.
+    let mut store = Store::open_in_memory().unwrap();
+    let mut index = 0usize;
+    for rel_index in 0..(MAX_POSTBOX_OUTBOX_TOTAL / MAX_POSTBOX_OUTBOX_PER_RELATIONSHIP) {
+        let rel = format!("rel-total-{rel_index}");
+        let peer = format!("prg_peer_{rel_index}");
+        store
+            .upsert_relationship(&active_relationship(&rel, &peer))
+            .unwrap();
+        for _ in 0..MAX_POSTBOX_OUTBOX_PER_RELATIONSHIP {
+            let id = format!("t-{index}");
+            let mut item = outbox_item(&id, &rel, 1, &peer);
+            if index == 0 {
+                item.expires_at_ms = 1_500;
+            }
+            committed(store.commit_queued_postbox(&item, 1_000).unwrap());
+            index += 1;
+        }
+    }
+    assert_eq!(index, MAX_POSTBOX_OUTBOX_TOTAL);
+    let ninth_rel = "rel-total-8";
+    store
+        .upsert_relationship(&active_relationship(ninth_rel, "prg_peer_8"))
+        .unwrap();
+    let extra = outbox_item("t-extra", ninth_rel, 1, "prg_peer_8");
+    assert_eq!(
+        rejected(store.commit_queued_postbox(&extra, 1_000).unwrap()),
+        PostboxCommitRejection::QuotaExceeded
+    );
+    assert_eq!(
+        store.postbox_outbox_counts().unwrap().pending,
+        MAX_POSTBOX_OUTBOX_TOTAL
+    );
+    // Purging the single expired row makes room for the 257th.
+    committed(store.commit_queued_postbox(&extra, 1_500).unwrap());
+    assert_eq!(
+        store.postbox_outbox_counts().unwrap().pending,
+        MAX_POSTBOX_OUTBOX_TOTAL
+    );
+}
+
+#[test]
+fn postbox_outbox_cas_transitions_due_queries_and_paused_suspension() {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .upsert_relationship(&active_relationship("rel-1", "prg_bob"))
+        .unwrap();
+    for (id, next, expires, created) in [
+        ("a", 1_000, 10_000, 100),
+        ("b", 2_000, 10_000, 200),
+        ("c", 1_000, 1_000, 300),
+        ("d", 1_000, 10_000, 400),
+    ] {
+        let mut item = outbox_item(id, "rel-1", 1, "prg_bob");
+        item.next_attempt_at_ms = next;
+        item.expires_at_ms = expires;
+        item.created_at_ms = created;
+        committed(store.commit_queued_postbox(&item, 1_000).unwrap());
+    }
+
+    // Failure records attempts/backoff/error only while pending.
+    assert!(
+        !store
+            .mark_postbox_deposit_failed("a", "wrong-deposit", 1_000, 1, 2_000, "io")
+            .unwrap()
+    );
+    assert!(
+        store
+            .mark_postbox_deposit_failed("d", "deposit-d", 1_000, 1, 5_000, "timeout")
+            .unwrap()
+    );
+    let d = store.get_postbox_outbox("d").unwrap().unwrap();
+    assert_eq!(d.attempts, 1);
+    assert_eq!(d.next_attempt_at_ms, 5_000);
+    assert_eq!(d.last_error.as_deref(), Some("timeout"));
+    assert_eq!(d.updated_at_ms, 1_000);
+    assert!(!store.mark_postbox_deposited("d", "wrong", 1_000).unwrap());
+    assert!(
+        store
+            .mark_postbox_deposited("a", "deposit-a", 1_200)
+            .unwrap()
+    );
+    let a = store.get_postbox_outbox("a").unwrap().unwrap();
+    assert_eq!(a.state, PostboxOutboxState::Deposited);
+    assert_eq!(a.record_json, "");
+    assert!(
+        !store
+            .mark_postbox_deposit_failed("a", "deposit-a", 1_300, 2, 2_000, "x")
+            .unwrap()
+    );
+    assert!(
+        !store
+            .mark_postbox_deposited("a", "deposit-a", 1_300)
+            .unwrap()
+    );
+
+    // Due pending rows: expired row c excluded, non-due rows excluded, deposited excluded.
+    assert!(store.list_due_postbox_outbox(1_000, 10).unwrap().is_empty());
+    let due = store.list_due_postbox_outbox(2_000, 10).unwrap();
+    assert_eq!(
+        due.iter()
+            .map(|r| r.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["b"]
+    );
+    let due = store.list_due_postbox_outbox(5_000, 10).unwrap();
+    assert_eq!(
+        due.iter()
+            .map(|r| r.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["b", "d"]
+    );
+    let limited = store.list_due_postbox_outbox(5_000, 1).unwrap();
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].message_id, "b");
+
+    // Withdraw CAS resets record, attempts, and schedules immediately.
+    assert!(store.mark_postbox_withdraw_pending("a", 3_000).unwrap());
+    let a = store.get_postbox_outbox("a").unwrap().unwrap();
+    assert_eq!(a.state, PostboxOutboxState::WithdrawPending);
+    assert_eq!(a.record_json, "");
+    assert_eq!(a.attempts, 0);
+    assert_eq!(a.next_attempt_at_ms, 3_000);
+    assert!(!store.mark_postbox_withdraw_pending("a", 3_100).unwrap());
+    assert!(
+        !store
+            .mark_postbox_deposit_failed("a", "deposit-a", 3_100, 1, 4_000, "x")
+            .unwrap()
+    );
+    assert!(
+        store
+            .mark_postbox_withdraw_failed("a", "deposit-a", 3_100, 2, 7_000, "closed")
+            .unwrap()
+    );
+    let a = store.get_postbox_outbox("a").unwrap().unwrap();
+    assert_eq!(a.attempts, 2);
+    assert_eq!(a.next_attempt_at_ms, 7_000);
+    assert_eq!(a.last_error.as_deref(), Some("closed"));
+    assert!(
+        store
+            .list_withdraw_postbox_outbox(3_100, 10)
+            .unwrap()
+            .is_empty()
+    );
+    let withdrawing = store.list_withdraw_postbox_outbox(7_000, 10).unwrap();
+    assert_eq!(
+        withdrawing
+            .iter()
+            .map(|r| r.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a"]
+    );
+    assert!(
+        !store
+            .delete_postbox_outbox("a", PostboxOutboxState::Pending)
+            .unwrap()
+    );
+    assert!(
+        store
+            .delete_postbox_outbox("a", PostboxOutboxState::WithdrawPending)
+            .unwrap()
+    );
+    assert!(store.get_postbox_outbox("a").unwrap().is_none());
+
+    // Pending -> withdraw_pending also works (cancelled before deposit).
+    assert!(store.mark_postbox_withdraw_pending("b", 3_000).unwrap());
+    assert_eq!(
+        store.get_postbox_outbox("b").unwrap().unwrap().state,
+        PostboxOutboxState::WithdrawPending
+    );
+
+    // Paused relationships suspend rows: excluded from due/withdraw, reconcile
+    // leaves them alone, and they resume when the relationship becomes active.
+    store
+        .upsert_relationship(&active_relationship("rel-paused", "prg_carol"))
+        .unwrap();
+    let mut item = outbox_item("p", "rel-paused", 1, "prg_carol");
+    item.next_attempt_at_ms = 1_000;
+    item.expires_at_ms = 10_000;
+    committed(store.commit_queued_postbox(&item, 1_000).unwrap());
+    save_relationship_state(&mut store, "rel-paused", |sr| {
+        sr.relationship
+            .transition(RelationshipState::Paused, 2_000)
+            .unwrap();
+    });
+    let due = store.list_due_postbox_outbox(5_000, 10).unwrap();
+    assert_eq!(
+        due.iter()
+            .map(|r| r.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["d"],
+        "paused row must be excluded while other due rows remain"
+    );
+    assert!(store.reconcile_postbox_outbox(5_000).unwrap().is_empty());
+    assert_eq!(
+        store.get_postbox_outbox("p").unwrap().unwrap().state,
+        PostboxOutboxState::Pending
+    );
+    save_relationship_state(&mut store, "rel-paused", |sr| {
+        sr.relationship
+            .transition(RelationshipState::Active, 6_000)
+            .unwrap();
+    });
+    let due = store.list_due_postbox_outbox(6_000, 10).unwrap();
+    assert_eq!(
+        due.iter()
+            .map(|r| r.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["p", "d"]
+    );
+}
+
+#[test]
+fn postbox_expire_and_reconcile_cover_all_cancel_reasons() {
+    let mut store = Store::open_in_memory().unwrap();
+
+    // Expire deletes rows in every state and returns refs; messages remain.
+    store
+        .upsert_relationship(&active_relationship("rel-expire", "prg_bob"))
+        .unwrap();
+    for id in ["e-pending", "e-deposited", "e-withdraw"] {
+        let mut item = outbox_item(id, "rel-expire", 1, "prg_bob");
+        item.expires_at_ms = 5_000;
+        committed(store.commit_queued_postbox(&item, 1_000).unwrap());
+    }
+    assert!(
+        store
+            .mark_postbox_deposited("e-deposited", "deposit-e-deposited", 1_100)
+            .unwrap()
+    );
+    assert!(
+        store
+            .mark_postbox_withdraw_pending("e-withdraw", 1_200)
+            .unwrap()
+    );
+    assert!(store.expire_postbox_outbox(4_999).unwrap().is_empty());
+    let expired = store.expire_postbox_outbox(5_000).unwrap();
+    assert_eq!(
+        expired
+            .iter()
+            .map(|r| r.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["e-deposited", "e-pending", "e-withdraw"]
+    );
+    assert!(expired.iter().all(|r| r.relationship_id == "rel-expire"));
+    assert_eq!(
+        store.postbox_outbox_counts().unwrap(),
+        PostboxOutboxCounts::default()
+    );
+    assert!(store.get_message("e-pending").unwrap().is_some());
+    assert!(store.reconcile_postbox_outbox(5_000).unwrap().is_empty());
+
+    // Revoked relationship: pending and deposited rows both become withdraw_pending once.
+    store
+        .upsert_relationship(&active_relationship("rel-revoked", "prg_carol"))
+        .unwrap();
+    committed(
+        store
+            .commit_queued_postbox(
+                &outbox_item("r-pending", "rel-revoked", 1, "prg_carol"),
+                1_000,
+            )
+            .unwrap(),
+    );
+    committed(
+        store
+            .commit_queued_postbox(
+                &outbox_item("r-deposited", "rel-revoked", 1, "prg_carol"),
+                1_000,
+            )
+            .unwrap(),
+    );
+    assert!(
+        store
+            .mark_postbox_deposited("r-deposited", "deposit-r-deposited", 1_100)
+            .unwrap()
+    );
+    save_relationship_state(&mut store, "rel-revoked", |sr| {
+        sr.relationship
+            .transition(RelationshipState::Revoked, 2_000)
+            .unwrap();
+    });
+    let cancels = store.reconcile_postbox_outbox(3_000).unwrap();
+    assert_eq!(cancels.len(), 2);
+    for cancel in &cancels {
+        assert_eq!(cancel.reason, PostboxCancelReason::RelationshipInactive);
+        assert_eq!(cancel.reason.as_str(), "relationship_inactive");
+        let row = store
+            .get_postbox_outbox(&cancel.message_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, PostboxOutboxState::WithdrawPending);
+        assert_eq!(row.record_json, "");
+        assert_eq!(row.attempts, 0);
+        assert_eq!(row.next_attempt_at_ms, 3_000);
+    }
+    assert_eq!(
+        cancels
+            .iter()
+            .map(|c| c.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["r-deposited", "r-pending"]
+    );
+    // Reconciliation is not repeated for rows already withdraw_pending.
+    assert!(store.reconcile_postbox_outbox(3_100).unwrap().is_empty());
+    let withdraw = store.list_withdraw_postbox_outbox(3_000, 10).unwrap();
+    assert_eq!(withdraw.len(), 2);
+
+    // Generation mismatch (same live relationship id, bumped generation).
+    store
+        .upsert_relationship(&active_relationship("rel-gen", "prg_dave"))
+        .unwrap();
+    committed(
+        store
+            .commit_queued_postbox(&outbox_item("g-row", "rel-gen", 1, "prg_dave"), 1_000)
+            .unwrap(),
+    );
+    save_relationship_state(&mut store, "rel-gen", |sr| {
+        sr.relationship.generation = 2;
+    });
+    let cancels = store.reconcile_postbox_outbox(3_000).unwrap();
+    assert_eq!(cancels.len(), 1);
+    assert_eq!(cancels[0].message_id, "g-row");
+    assert_eq!(cancels[0].reason, PostboxCancelReason::GenerationMismatch);
+    assert_eq!(cancels[0].reason.as_str(), "generation_mismatch");
+
+    // Capability missing (space-only active relationship lacks chat.send).
+    store
+        .upsert_relationship(&active_relationship("rel-cap", "prg_erin"))
+        .unwrap();
+    committed(
+        store
+            .commit_queued_postbox(&outbox_item("c-row", "rel-cap", 1, "prg_erin"), 1_000)
+            .unwrap(),
+    );
+    save_relationship_state(&mut store, "rel-cap", |sr| {
+        sr.relationship.space_only = true;
+    });
+    let cancels = store.reconcile_postbox_outbox(3_000).unwrap();
+    assert_eq!(cancels.len(), 1);
+    assert_eq!(cancels[0].message_id, "c-row");
+    assert_eq!(cancels[0].reason, PostboxCancelReason::CapabilityMissing);
+    assert_eq!(cancels[0].reason.as_str(), "capability_missing");
+    assert!(store.list_due_postbox_outbox(3_000, 10).unwrap().is_empty());
+
+    // Paused relationships also suspend withdraw-pending rows.
+    store
+        .upsert_relationship(&active_relationship("rel-pause-w", "prg_frank"))
+        .unwrap();
+    committed(
+        store
+            .commit_queued_postbox(&outbox_item("pw-row", "rel-pause-w", 1, "prg_frank"), 1_000)
+            .unwrap(),
+    );
+    assert!(
+        store
+            .mark_postbox_withdraw_pending("pw-row", 1_100)
+            .unwrap()
+    );
+    assert_eq!(
+        store.list_withdraw_postbox_outbox(2_000, 10).unwrap().len(),
+        1
+    );
+    save_relationship_state(&mut store, "rel-pause-w", |sr| {
+        sr.relationship
+            .transition(RelationshipState::Paused, 2_000)
+            .unwrap();
+    });
+    assert!(
+        store
+            .list_withdraw_postbox_outbox(2_000, 10)
+            .unwrap()
+            .is_empty()
+    );
+    save_relationship_state(&mut store, "rel-pause-w", |sr| {
+        sr.relationship
+            .transition(RelationshipState::Active, 2_100)
+            .unwrap();
+    });
+    let withdraw = store.list_withdraw_postbox_outbox(2_100, 10).unwrap();
+    assert_eq!(
+        withdraw
+            .iter()
+            .map(|r| r.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["pw-row"]
     );
 }

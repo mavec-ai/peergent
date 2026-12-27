@@ -135,6 +135,13 @@ pub enum BrokerDraftOutcome {
     NoReply,
     /// The draft passed the pipeline and was acknowledged by the peer.
     Sent { message_id: String },
+    /// Direct delivery was unreachable and the draft is durably queued in the
+    /// local Postbox outbox (and possibly accepted by the relay); the recipient
+    /// has not necessarily received it yet.
+    Queued {
+        message_id: String,
+        expires_at_ms: u64,
+    },
     /// The draft is pinned for human approval.
     Held { approval_id: String, reason: String },
     /// The draft was blocked by precheck/reviewer and nothing was sent.
@@ -147,6 +154,7 @@ impl BrokerDraftOutcome {
         match self {
             Self::NoReply => "no_reply",
             Self::Sent { .. } => "sent",
+            Self::Queued { .. } => "queued",
             Self::Held { .. } => "held",
             Self::Denied { .. } => "denied",
         }
@@ -166,6 +174,13 @@ impl From<crate::daemon::SubmitOutcome> for BrokerDraftOutcome {
     fn from(outcome: crate::daemon::SubmitOutcome) -> Self {
         match outcome {
             crate::daemon::SubmitOutcome::Sent { message_id } => Self::Sent { message_id },
+            crate::daemon::SubmitOutcome::Queued {
+                message_id,
+                expires_at_ms,
+            } => Self::Queued {
+                message_id,
+                expires_at_ms,
+            },
             crate::daemon::SubmitOutcome::Held {
                 approval_id,
                 reason,
@@ -236,9 +251,9 @@ pub(crate) fn auto_draft_suppression_for_turn(
 /// Suppresses automatic broker runs when:
 /// - an approval for the relationship is already pending or being resolved
 ///   (`Pending` or `Sending`),
-/// - the most recent outbound message was an automatic broker reply sent via
-///   `broker_drafted` (source `auto`, outcome `sent`) — prevents two-sided
-///   auto-reply ping-pong chains,
+/// - the most recent outbound message was an automatic broker reply sent or
+///   durably queued via `broker_drafted` (source `auto`, outcome `sent` or
+///   `queued`) — prevents two-sided auto-reply ping-pong chains,
 /// - outbound volume hit the rate guard within the sliding window, or
 /// - auto-draft *attempts for this relationship* (including no_reply,
 ///   denied, and failed runs, read from the audit log) hit the attempt budget
@@ -268,7 +283,10 @@ pub(crate) fn auto_draft_suppressed_reason(
             };
             detail.get("rel_id").and_then(serde_json::Value::as_str) == Some(rel_id)
                 && detail.get("source").and_then(serde_json::Value::as_str) == Some("auto")
-                && detail.get("outcome").and_then(serde_json::Value::as_str) == Some("sent")
+                && matches!(
+                    detail.get("outcome").and_then(serde_json::Value::as_str),
+                    Some("sent") | Some("queued")
+                )
                 && detail.get("message_id").and_then(serde_json::Value::as_str) == Some(last_id)
         });
         if auto_sent {
@@ -841,8 +859,13 @@ impl Daemon {
         if let BrokerDraftOutcome::Held { approval_id, .. } = &outcome {
             detail["approval_id"] = json!(approval_id);
         }
-        if let BrokerDraftOutcome::Sent { message_id } = &outcome {
+        if let BrokerDraftOutcome::Sent { message_id }
+        | BrokerDraftOutcome::Queued { message_id, .. } = &outcome
+        {
             detail["message_id"] = json!(message_id);
+        }
+        if let BrokerDraftOutcome::Queued { expires_at_ms, .. } = &outcome {
+            detail["expires_at_ms"] = json!(expires_at_ms);
         }
         // If this audit append fails after the pipeline already sent or held
         // the draft, the error propagates (and the wrapper's broker_failed
@@ -877,6 +900,86 @@ mod tests {
         );
         assert_eq!(
             auto_draft_suppression_for_turn(RelationshipMode::Mediated, &benign),
+            None
+        );
+    }
+
+    #[test]
+    fn queued_broker_draft_is_a_chain_starter_and_maps_from_submit_outcome() {
+        let mapped = BrokerDraftOutcome::from(crate::daemon::SubmitOutcome::Queued {
+            message_id: "m-q".to_string(),
+            expires_at_ms: 99,
+        });
+        assert_eq!(
+            mapped,
+            BrokerDraftOutcome::Queued {
+                message_id: "m-q".to_string(),
+                expires_at_ms: 99
+            }
+        );
+        assert_eq!(mapped.status(), "queued");
+
+        let outbound = stored_message(MessageDirection::Outbound, 1_000);
+        let msg_id = outbound.envelope.id.clone();
+        let queued_audit = audit_entry(
+            "broker_drafted",
+            json!({
+                "rel_id": "rel-1",
+                "source": "auto",
+                "outcome": "queued",
+                "message_id": msg_id,
+            }),
+            1_000,
+        );
+        assert_eq!(
+            auto_draft_suppressed_reason(
+                std::slice::from_ref(&outbound),
+                &[queued_audit],
+                false,
+                "rel-1",
+                10_000
+            ),
+            Some("auto_reply_chain")
+        );
+        let sent_audit = audit_entry(
+            "broker_drafted",
+            json!({
+                "rel_id": "rel-1",
+                "source": "auto",
+                "outcome": "sent",
+                "message_id": msg_id,
+            }),
+            1_000,
+        );
+        assert_eq!(
+            auto_draft_suppressed_reason(
+                std::slice::from_ref(&outbound),
+                &[sent_audit],
+                false,
+                "rel-1",
+                10_000
+            ),
+            Some("auto_reply_chain")
+        );
+        // A queued audit for a different message id does not suppress.
+        let other_audit = audit_entry(
+            "broker_drafted",
+            json!({
+                "rel_id": "rel-1",
+                "source": "auto",
+                "outcome": "queued",
+                "message_id": "other-message",
+            }),
+            1_000,
+        );
+        assert_eq!(
+            auto_draft_suppressed_reason(
+                std::slice::from_ref(&outbound),
+                &[other_audit],
+                false,
+                "rel-1",
+                10_000
+            ),
             None
         );
     }

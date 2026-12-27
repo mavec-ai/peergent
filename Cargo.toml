@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/peergent-core",
     "crates/peergent-crypto",
+    "crates/peergent-postbox",
     "crates/peergent-store",
     "crates/peergent-transport",
     "crates/peergent-llm",
@@ -24,6 +25,7 @@ authors = ["Mavec AI and Peergent contributors"]
 [workspace.dependencies]
 peergent-core = { path = "crates/peergent-core" }
 peergent-crypto = { path = "crates/peergent-crypto" }
+peergent-postbox = { path = "crates/peergent-postbox" }
 peergent-store = { path = "crates/peergent-store" }
 peergent-transport = { path = "crates/peergent-transport" }
 peergent-llm = { path = "crates/peergent-llm" }

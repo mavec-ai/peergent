@@ -227,8 +227,13 @@ impl Daemon {
                 if let BrokerDraftOutcome::Held { approval_id, .. } = &outcome {
                     detail["approval_id"] = json!(approval_id);
                 }
-                if let BrokerDraftOutcome::Sent { message_id } = &outcome {
+                if let BrokerDraftOutcome::Sent { message_id }
+                | BrokerDraftOutcome::Queued { message_id, .. } = &outcome
+                {
                     detail["message_id"] = json!(message_id);
+                }
+                if let BrokerDraftOutcome::Queued { expires_at_ms, .. } = &outcome {
+                    detail["expires_at_ms"] = json!(expires_at_ms);
                 }
                 // If this audit append fails after the pipeline already sent or held
                 // the draft, the error propagates; the pipeline outcome is committed.

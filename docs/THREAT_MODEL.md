@@ -1,10 +1,11 @@
-# Peergent Threat Model (M1 + M2 Tasks 1–5)
+# Peergent Threat Model (M1 + M2 Tasks 1–6)
 
-This document describes what Peergent (v0.1.0-alpha.1 plus Unreleased M2 Tasks 4–5:
-Direct mode and deterministic inbound prompt-injection defenses; M1 with M2 Task 1 iroh
-transport backend, M2 Task 2 broker wiring, M2 Task 3 ACP runtime adapter, M2 Task 4
-Direct mode, and M2 Task 5 inbound prompt-injection defenses) defends against, how, and
-what it does **not** defend against. It is meant to be read alongside
+This document describes what Peergent (v0.1.0-alpha.1 plus Unreleased M2 Tasks 4–6:
+Direct mode, deterministic inbound prompt-injection defenses, and Postbox offline
+store-and-forward; M1 with M2 Task 1 iroh transport backend, M2 Task 2 broker wiring,
+M2 Task 3 ACP runtime adapter, M2 Task 4 Direct mode, M2 Task 5 inbound prompt-injection
+defenses, and M2 Task 6 Postbox) defends against, how, and what it does **not** defend
+against. It is meant to be read alongside
 [docs/PROTOCOL.md](PROTOCOL.md) and [SECURITY.md](../SECURITY.md).
 
 ## Assets
@@ -517,7 +518,114 @@ hard gate before M5 connectors/Spaces; M5 adds safe attachment/image ingestion
 (magic-byte sniff, metadata strip, hidden-text/OCR diff, sandboxed rendering/CSP,
 OCR/EXIF/LSB/QR checks) before attachments/multimodal are exposed.
 
-## Out of scope / explicit non-promises (M1 + M2 Tasks 1–5)
+### Postbox blind store-and-forward relay (M2 Task 6)
+
+**Can attempt:** read or correlate queued messages at the relay/network path, tamper with
+or forge records, replay/redeliver records, delete or withhold records, exhaust relay or
+sender-outbox quotas, exploit clock skew or routing-window boundaries, use a revoked or
+stale-generation link, or race revocation against an in-flight deposit.
+
+**Who can see what:**
+
+| Data | Relay / plain-TCP observer | Notes |
+| --- | --- | --- |
+| Plaintext, keys, agent IDs, relationship IDs, message parts/title | No | Only sealed ciphertext crosses the wire; relay parses no crypto. |
+| Routing ID (16 bytes, base64url) | Yes | Derived from static X25519 DH + rel id + generation + 24 h epoch; rotates daily; one Fetch batch per relationship reveals the window grouping and repeated polls reveal overlapping epochs of the same relationship. |
+| Deposit ID (random 16 bytes) | Yes | Idempotency key; not derived from content/identity. |
+| Ciphertext length, expiry, record count | Yes | Reveals approximate envelope size and TTL; no title/subject metadata exists. |
+| Client IP, timing, connection pattern, polling cadence | Yes on the network path/relay | Plain TCP in the reference relay; no TLS/QUIC until M6 Concierge. |
+| Local outbox/DB contents | Local filesystem only | Sealed `record_json` while pending (cleared after deposit/withdraw); local message rows/audit are stored like existing message history; audit details never contain plaintext/ciphertext/keys/routing/deposit IDs. |
+
+**Mitigations:**
+- **Confidentiality/integrity of record payload:** per-message ephemeral X25519 →
+  XChaCha20Poly1305 with 24-byte random nonce; message key = SHA-256 domain-separated over
+  ephemeral DH + sender/recipient agent IDs + rel id + generation + ephemeral pub +
+  recipient pinned static pub. AAD = domain || v || raw routing ID || raw deposit ID ||
+  expiry || ephemeral pub. Low-order/non-contributory X25519 keys are rejected. Tampering
+  with any field (ciphertext, nonce, ephemeral pub, routing/deposit ID, expiry, version)
+  fails decryption.
+- **Sender authenticity is separate from AEAD:** anyone with the recipient's public key
+  and public relationship context can construct an AEAD-valid ciphertext. Authorship is
+  proven only by the inner `MessageEnvelope` Ed25519 signature verified against the pinned
+  `peer_ed25519_pub`, together with relationship/conversation/recipient/sender/active/
+  generation/expiry checks (`verify_inbound_postbox_envelope`, shared with direct
+  verification minus the transport channel check). A forged AEAD-valid record with an
+  unsigned/wrong-signature envelope decrypts, is rejected as `invalid_signature`, audited
+  (`postbox_rejected` + `inbound_rejected`), acked, and never stored or auto-drafted.
+- **Replay/duplicate handling:** message-id insert dedupe + `message_duplicate` audit;
+  relay idempotent deposit `(routing_id, deposit_id)` with canonical record hash and
+  bounded tombstones (positive for acked records, negative for ack-before-deposit;
+  earliest-expiring evicted under cap pressure); terminal local rejections are acked to
+  free the mailbox; a lost ack causes redelivery that is re-verified/deduped/re-acked
+  without storing twice, re-auditing `inbound_flagged`, or spawning a second auto-draft.
+  TTL + keyset expiry bound replay; relay expiry purge removes stale records/tombstones.
+- **Expiry/clock bounds:** sender expiry = `min(envelope.expires_at_ms, now + 72 h)` with
+  `expires > now`; 72 h max TTL, 5 min clock skew; relay rejects expired or too-far-future
+  deposits; opener requires `record.expires > now`, consistent plaintext/record expiry,
+  `expires <= envelope.ts_ms + 72 h + 2*skew`, and envelope expiry ≥ sealed expiry; routing
+  window saturates at epoch 0, is ≤6 IDs, and sweeps minute-by-minute in tests. Clocks
+  skewed beyond ±5 min can cause premature expiry or missed routing windows (residual).
+- **Revocation/one-live-link/generation pinning:** recipient fetch lists only locally
+  `Active` relationships and re-reads the relationship by id after decryption before
+  verifying; revoked/expired/superseded/mismatched-generation/mismatched-sender/recipient
+  records are rejected/acked and never stored. Sender drain reconciles outbox rows against
+  the current relationship: `Paused` suspends rows (not deposit/withdraw/cancel; TTL
+  expiry still deletes), while revoked/expired/missing, generation mismatch, or missing
+  `chat.send` move pending/deposited rows to `withdraw_pending` and best-effort ack +
+  tombstone them on the next drain/poll. Local revocation is the hard block; queued records
+  already at a remote relay are withdrawn on the next drain/poll when the sender can reach
+  the relay, otherwise they remain until relay TTL expiry (no remote revocation push).
+- **Queue/drain concurrency and atomicity:** queue commit (message + outbox, plus approval
+  finish for approvals) is one immediate SQLite transaction with active/generation/
+  capability/envelope checks and idempotent `message_id` reuse; rollback only deletes a
+  still-pending row (so a concurrent drain cannot orphan a relay record); all state changes
+  are CAS; outbox drains and immediate deposits are serialized by an in-process mutex and
+  a 0600 OS lock file; a revoke during an in-flight deposit is reconciled/withdrawn on the
+  next drain. Approval resolution queued path never finishes twice; permanent/expired
+  immediate rejection reopens the approval `pending` with the claim cleared.
+- **Quotas / DoS bounds:** relay defaults — 16 records/512 KiB per mailbox (decoded
+  ciphertext weight), 1024 records/16 MiB total, 1024 routing-ID mailboxes, 4096
+  tombstones, 64 concurrent connections (excess dropped); Fetch ≤8 routing IDs / ≤8
+  records; Ack ≤64 deposit IDs; request frame ≤128 KiB, response frame ≤1 MiB (length
+  prefix rejected before allocation); per-connection 10 s IO timeout; client total 10 s
+  deadline covering DNS/connect/write/read; invalid/oversize frames get typed errors and
+  the server continues. Sender outbox quota 32 rows/relationship, 256 total (all states),
+  expired rows purged before quota; retry backoff `min(5s * 2^(attempts-1), 1h)` saturating;
+  drain/fetch fail fast after the first transport error; background poll is a separate task
+  so inbound accept/ack is never blocked; auto-draft spawn is independent of ack success.
+- **Cross-process drain lock:** `{data_dir}/postbox-drain.lock` is best-effort advisory
+  (0600); if another process holds it, drain reports `drain_skipped` and delivery still
+  commits durably while skipping the immediate network deposit (row stays pending).
+- **M6 Concierge boundary:** the in-memory plain-TCP reference relay is for local/private
+  testing only. M6 extends the same wire protocol with a durable, TLS/QUIC,
+  admission-controlled Concierge service; production deployment readiness is not claimed
+  here.
+
+**Residuals:**
+- The relay can link a relationship's epochs over time (routing window batches, repeated
+  polls, stable IP/timing) even though agent/relationship IDs are absent; plain TCP exposes
+  routing/deposit IDs, sizes, expiry, and timing to the network path.
+- No forward secrecy against compromise of the recipient's static X25519 key for records
+  still queued (≤72 h TTL): the sealed key uses recipient static pub. Sender static key
+  compromise does not reveal record plaintext (ephemeral sender key) but can derive routing
+  IDs and link metadata. Hybrid PQ/ratchet is M3.
+- No cryptographic delivery receipt; `Queued` means durable local outbox/relay acceptance,
+  not recipient receipt. A malicious relay can drop, withhold, or replay records until
+  expiry (availability), and can link/deny service; recipient dedupe/expiry checks bound
+  replay effect. "Effective exactly-once" = idempotent deposit/ack + local message-id dedupe
+  + terminal rejection ack, not network exactly-once.
+- The relay API is unauthenticated in the reference server: any client reaching the port
+  can fetch/ack/delete known 128-bit routing/deposit IDs visible on plain TCP, and
+  anonymous clients can exhaust global quotas/mailboxes (availability). Admission
+  tickets/TLS/QUIC are M6.
+- Tombstone idempotency is best-effort under the tombstone cap (evicted tombstones allow a
+  still-unexpired identical redeposit); `routing_mismatch` records are not acked and can
+  consume fetch slots/relay quota (availability only; still rejected locally).
+- Clocks beyond ±5 min skew can cause expiry/window misses; polling requires relay
+  reachability and there is no push/mobile wake (best-effort poll only). Multi-device key
+  recovery/sync is M3.
+
+## Out of scope / explicit non-promises (M1 + M2 Tasks 1–6)
 
 - **Prompt injection is not solved.** Defence in depth reduces impact; the reviewer can
   be wrong. The broker treats peer content as untrusted and cannot grant capabilities,
@@ -527,16 +635,18 @@ OCR/EXIF/LSB/QR checks) before attachments/multimodal are exposed.
   for outbound drafts (see the Direct mode section above); flagged inbound turns still
   force human approval for model-originated drafts.
 - **iroh transport is M2 Task 1; broker wiring is M2 Task 2; the ACP runtime adapter is
-  M2 Task 3; Direct mode is M2 Task 4; deterministic inbound prompt-injection defenses
-  are M2 Task 5.** Hole punching, blind relay fallback, optional n0 discovery,
-  multi-endpoint invites, `peergent ask`, optional auto-draft, consent-aware free/busy,
-  trust-preset changes, an opt-in process-isolated ACP runtime for explicit
-  `ask --runtime acp`, explicit per-relationship Direct mode (lower-security tier), and
-  deterministic inbound screening/force-hold/tool-denial exist. Postbox, the ML
-  prompt-injection classifier (M4), kernel-level sandbox isolation for ACP harnesses, and
-  stored-connection pooling are not implemented yet. Without a reachable iroh
-  relay/direct path, a peer still needs a reachable TCP listen address (LAN, Tailscale,
-  port-forward, or public host).
+  M2 Task 3; Direct mode is M2 Task 4; deterministic inbound prompt-injection defenses are
+  M2 Task 5; Postbox offline store-and-forward is M2 Task 6.** Hole punching, blind relay
+  fallback, optional n0 discovery, multi-endpoint invites, `peergent ask`, optional
+  auto-draft, consent-aware free/busy, trust-preset changes, an opt-in process-isolated
+  ACP runtime for explicit `ask --runtime acp`, explicit per-relationship Direct mode
+  (lower-security tier), deterministic inbound screening/force-hold/tool-denial, and
+  Postbox queueing/drain/polling with an in-memory blind reference relay exist. The
+  deployable durable/TLS/QUIC Postbox Concierge service is M6; the ML prompt-injection
+  classifier (M4), kernel-level sandbox isolation for ACP harnesses, and stored-connection
+  pooling are not implemented yet. Without a reachable iroh relay/direct path or a
+  configured Postbox relay, a peer still needs a reachable TCP listen address (LAN,
+  Tailscale, port-forward, or public host).
 - **No full post-quantum handshake yet.** Noise/TCP is classical X25519; iroh uses TLS
   1.3 via `tls-ring-ml-kem` (hybrid key exchange where negotiated), but identity
   signatures remain Ed25519. A hybrid PQ Noise handshake is planned for M4.
@@ -555,9 +665,11 @@ OCR/EXIF/LSB/QR checks) before attachments/multimodal are exposed.
 - **No group messaging, Spaces, connectors to real calendars/email, payments, A2A, Poppy,
   web UI, native harness plugins/hooks, or telemetry.** Network data leaves the machine
   only via reviewer/broker HTTP calls, explicit peer transports (TCP/iroh), the iroh
-  relays/discovery chosen by the configured mode, and — only when a human runs
-  `peergent ask --runtime acp` — whatever network destinations the configured ACP harness
-  contacts under its own configuration.
-- **Metadata** (who connects to whom, when, sizes, relay/endpoint ids) is visible to
-  observers and relay operators and is not hidden.
+  relays/discovery chosen by the configured mode, the configured Postbox relay
+  (`PEERGENT_POSTBOX_URL`, plain TCP in the reference relay) when Postbox is enabled, and —
+  only when a human runs `peergent ask --runtime acp` — whatever network destinations the
+  configured ACP harness contacts under its own configuration.
+- **Metadata** (who connects to whom, when, sizes, relay/endpoint ids, Postbox routing/
+  deposit IDs, expiry, polling cadence and epoch linkability) is visible to observers,
+  relay operators, and — for Postbox over plain TCP — the network path, and is not hidden.
 - **No secure enclave / confidential VM**; local OS compromise is outside the model.

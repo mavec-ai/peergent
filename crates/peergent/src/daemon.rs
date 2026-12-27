@@ -7,16 +7,17 @@ use std::{
 
 use peergent_acp::AcpRuntime;
 use peergent_core::{
-    Approval, ApprovalStatus, Capability, DeterministicInboundDetector, Draft, DraftContext,
-    EndpointDescriptor, InboundAssessment, InboundDetector, InboundFlag, MessageEnvelope,
-    MessageKind, Part, PrecheckConfig, Relationship, RelationshipMode, RelationshipState, Rule,
-    RuleConstraints, RuleEffect, TrustPreset, VerdictDecision, draft_hash, precheck_parts,
-    validate_verdict,
+    Approval, ApprovalStatus, Capability, CoreError, DeterministicInboundDetector, Draft,
+    DraftContext, EndpointDescriptor, InboundAssessment, InboundDetector, InboundFlag,
+    MessageEnvelope, MessageKind, Part, PrecheckConfig, Relationship, RelationshipMode,
+    RelationshipState, Rule, RuleConstraints, RuleEffect, TrustPreset, VerdictDecision, draft_hash,
+    precheck_parts, validate_verdict,
 };
 use peergent_crypto::{
     Identity, PublicIdentity, b64url_encode, encrypt_keystore, verify_signature,
 };
 use peergent_llm::{ChatModel, ReviewInput, Reviewer};
+use peergent_postbox::PostboxApi;
 use peergent_store::{
     AuditEntry, MessageDirection, ModeUpdateOutcome, Store, StoredIdentity, StoredMessage,
     StoredRelationship,
@@ -48,6 +49,13 @@ pub(crate) const STORE_FILE: &str = "peergent.sqlite";
 pub enum SubmitOutcome {
     /// The peer acknowledged the message.
     Sent { message_id: String },
+    /// Direct delivery was unreachable and the sealed envelope is durably queued
+    /// in the local Postbox outbox (and possibly already accepted by the relay).
+    /// `Queued` does not mean the recipient has received it.
+    Queued {
+        message_id: String,
+        expires_at_ms: u64,
+    },
     /// The draft is pinned in the approval inbox awaiting a human.
     Held { approval_id: String, reason: String },
     /// The draft was blocked (precheck, reviewer deny, or a Direct-mode `broker_auto`
@@ -60,6 +68,12 @@ pub enum SubmitOutcome {
 pub enum ResolveOutcome {
     /// The exact stored draft was acknowledged by the peer.
     Sent { message_id: String },
+    /// Direct delivery was unreachable; the approval was finished atomically
+    /// with a durably queued Postbox outbox row.
+    Queued {
+        message_id: String,
+        expires_at_ms: u64,
+    },
     /// The human declined the draft.
     Denied,
 }
@@ -133,6 +147,10 @@ pub struct DaemonOptions {
     /// deterministic detector. Detector flags are unioned (tightening only); the
     /// deterministic baseline always runs and cannot be cleared.
     pub extra_inbound_detector: Option<Arc<dyn InboundDetector>>,
+    /// Optional Postbox relay client. When present, direct delivery failures in
+    /// the unreachable class fall back to the durable Postbox outbox, and the
+    /// daemon can poll/fetch offline messages.
+    pub postbox: Option<Arc<dyn PostboxApi>>,
 }
 
 impl DaemonOptions {
@@ -171,11 +189,28 @@ impl DaemonOptions {
         self.extra_inbound_detector = Some(detector);
         self
     }
+
+    /// Enable Postbox offline queueing/fetching with the given relay client.
+    pub fn with_postbox(mut self, postbox: Arc<dyn PostboxApi>) -> Self {
+        self.postbox = Some(postbox);
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
-struct AckResult {
-    duplicate: bool,
+pub(crate) struct AckResult {
+    pub(crate) duplicate: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DeliveryOutcome {
+    Direct {
+        duplicate: bool,
+    },
+    Queued {
+        message_id: String,
+        expires_at_ms: u64,
+    },
 }
 
 pub(crate) struct DaemonInner {
@@ -191,6 +226,9 @@ pub(crate) struct DaemonInner {
     pub(crate) auto_draft_inflight: Mutex<HashSet<String>>,
     pub(crate) acp: Option<AcpRuntime>,
     pub(crate) extra_inbound_detector: Option<Arc<dyn InboundDetector>>,
+    pub(crate) postbox: Option<Arc<dyn PostboxApi>>,
+    /// In-process serialization for outbox drain and immediate-deposit commits.
+    pub(crate) postbox_drain_lock: tokio::sync::Mutex<()>,
 }
 
 /// The peergent daemon. Cheap to clone; all clones share the same state.
@@ -227,6 +265,7 @@ impl Daemon {
                 broker: None,
                 acp: None,
                 extra_inbound_detector: None,
+                postbox: None,
             },
         )
     }
@@ -282,6 +321,8 @@ impl Daemon {
                 auto_draft_inflight: Mutex::new(HashSet::new()),
                 acp: options.acp,
                 extra_inbound_detector: options.extra_inbound_detector,
+                postbox: options.postbox,
+                postbox_drain_lock: tokio::sync::Mutex::new(()),
             }),
         })
     }
@@ -306,6 +347,7 @@ impl Daemon {
                 broker: None,
                 acp: None,
                 extra_inbound_detector: None,
+                postbox: None,
             },
         )
     }
@@ -352,6 +394,8 @@ impl Daemon {
                 auto_draft_inflight: Mutex::new(HashSet::new()),
                 acp: options.acp,
                 extra_inbound_detector: options.extra_inbound_detector,
+                postbox: options.postbox,
+                postbox_drain_lock: tokio::sync::Mutex::new(()),
             }),
         })
     }
@@ -833,10 +877,7 @@ impl Daemon {
                         // shares the caller's dial budget.
                         let result = match tokio::time::timeout(max_wait, async {
                             let Some(iroh) = daemon.iroh_transport().await? else {
-                                return Err(DaemonError::InvalidRequest(
-                                    "peer endpoint requires iroh, but iroh transport is disabled in this daemon"
-                                        .to_string(),
-                                ));
+                                return Err(DaemonError::TransportDisabled);
                             };
                             let conn = iroh.connect(&endpoint, &expected, max_wait).await?;
                             Ok(Connection::Iroh(conn))
@@ -868,22 +909,29 @@ impl Daemon {
         if errors.is_empty() {
             return Err(DaemonError::MissingPeerAddress);
         }
-        // Prefer a deterministic, specific error (identity/address mismatch)
-        // over generic timeouts/IO failures.
+        // Prefer definitive non-queueable errors (identity mismatch first, then
+        // any other non-queueable protocol/config error) over generic timeouts/IO
+        // so a reachable peer's rejection is never masked by an offline/disabled
+        // fallback endpoint. If every endpoint failed in the queueable class,
+        // return the first one.
         let preferred = errors
             .iter()
             .position(|(_, err)| {
                 matches!(
                     err,
-                    DaemonError::InvalidRequest(_)
-                        | DaemonError::Transport(TransportError::RemoteKeyMismatch)
+                    DaemonError::Transport(TransportError::RemoteKeyMismatch)
                 )
+            })
+            .or_else(|| {
+                errors
+                    .iter()
+                    .position(|(_, err)| !crate::postbox::is_postbox_queueable_delivery_error(err))
             })
             .unwrap_or(0);
         Err(errors.swap_remove(preferred).1)
     }
 
-    async fn deliver_envelope(
+    pub(crate) async fn deliver_envelope(
         &self,
         peer: &StoredRelationship,
         envelope: &MessageEnvelope,
@@ -954,8 +1002,57 @@ impl Daemon {
             return Err(DaemonError::RelationshipNotActive);
         }
         let envelope = self.build_signed_envelope(&current, parts, now)?;
-        let ack = match self.deliver_envelope(peer, &envelope).await {
-            Ok(ack) => ack,
+        match self
+            .deliver_with_postbox(&current, &envelope, now, None)
+            .await
+        {
+            Ok(DeliveryOutcome::Direct { duplicate }) => {
+                {
+                    let mut store = self.lock_store()?;
+                    store.insert_message(
+                        &current.relationship.id,
+                        MessageDirection::Outbound,
+                        &envelope,
+                        now,
+                    )?;
+                }
+                self.audit(
+                    "draft_sent",
+                    json!({
+                        "rel_id": current.relationship.id,
+                        "message_id": envelope.id,
+                        "trigger": "direct",
+                        "mode": "direct",
+                        "origin": origin.as_str(),
+                        "duplicate_ack": duplicate,
+                    }),
+                    now,
+                )?;
+                Ok(SubmitOutcome::Sent {
+                    message_id: envelope.id,
+                })
+            }
+            Ok(DeliveryOutcome::Queued {
+                message_id,
+                expires_at_ms,
+            }) => {
+                self.audit(
+                    "draft_queued",
+                    json!({
+                        "rel_id": current.relationship.id,
+                        "message_id": message_id,
+                        "trigger": "direct",
+                        "mode": "direct",
+                        "origin": origin.as_str(),
+                        "expires_at_ms": expires_at_ms,
+                    }),
+                    now,
+                )?;
+                Ok(SubmitOutcome::Queued {
+                    message_id,
+                    expires_at_ms,
+                })
+            }
             Err(err) => {
                 let _ = self.audit(
                     "draft_delivery_failed",
@@ -967,33 +1064,9 @@ impl Daemon {
                     }),
                     now,
                 );
-                return Err(err);
+                Err(err)
             }
-        };
-        {
-            let mut store = self.lock_store()?;
-            store.insert_message(
-                &current.relationship.id,
-                MessageDirection::Outbound,
-                &envelope,
-                now,
-            )?;
         }
-        self.audit(
-            "draft_sent",
-            json!({
-                "rel_id": current.relationship.id,
-                "message_id": envelope.id,
-                "trigger": "direct",
-                "mode": "direct",
-                "origin": origin.as_str(),
-                "duplicate_ack": ack.duplicate,
-            }),
-            now,
-        )?;
-        Ok(SubmitOutcome::Sent {
-            message_id: envelope.id,
-        })
     }
 
     /// Submit a draft to the outbound pipeline.
@@ -1239,40 +1312,61 @@ impl Daemon {
                     );
                 }
                 let envelope = self.build_signed_envelope(&peer, &draft.parts, now)?;
-                let ack = match self.deliver_envelope(&peer, &envelope).await {
-                    Ok(ack) => ack,
+                match self.deliver_with_postbox(&peer, &envelope, now, None).await {
+                    Ok(DeliveryOutcome::Direct { duplicate }) => {
+                        {
+                            let mut store = self.lock_store()?;
+                            store.insert_message(
+                                &peer.relationship.id,
+                                MessageDirection::Outbound,
+                                &envelope,
+                                now,
+                            )?;
+                        }
+                        self.audit(
+                            "draft_sent",
+                            json!({
+                                "rel_id": peer.relationship.id,
+                                "message_id": envelope.id,
+                                "trigger": "reviewer_allow",
+                                "cited_rule_ids": validated.cited_rule_ids,
+                                "duplicate_ack": duplicate,
+                            }),
+                            now,
+                        )?;
+                        Ok(SubmitOutcome::Sent {
+                            message_id: envelope.id,
+                        })
+                    }
+                    Ok(DeliveryOutcome::Queued {
+                        message_id,
+                        expires_at_ms,
+                    }) => {
+                        self.audit(
+                            "draft_queued",
+                            json!({
+                                "rel_id": peer.relationship.id,
+                                "message_id": message_id,
+                                "trigger": "reviewer_allow",
+                                "cited_rule_ids": validated.cited_rule_ids,
+                                "expires_at_ms": expires_at_ms,
+                            }),
+                            now,
+                        )?;
+                        Ok(SubmitOutcome::Queued {
+                            message_id,
+                            expires_at_ms,
+                        })
+                    }
                     Err(err) => {
                         let _ = self.audit(
                             "draft_delivery_failed",
                             json!({"rel_id": peer.relationship.id, "error": err.to_string()}),
                             now,
                         );
-                        return Err(err);
+                        Err(err)
                     }
-                };
-                {
-                    let mut store = self.lock_store()?;
-                    store.insert_message(
-                        &peer.relationship.id,
-                        MessageDirection::Outbound,
-                        &envelope,
-                        now,
-                    )?;
                 }
-                self.audit(
-                    "draft_sent",
-                    json!({
-                        "rel_id": peer.relationship.id,
-                        "message_id": envelope.id,
-                        "trigger": "reviewer_allow",
-                        "cited_rule_ids": validated.cited_rule_ids,
-                        "duplicate_ack": ack.duplicate,
-                    }),
-                    now,
-                )?;
-                Ok(SubmitOutcome::Sent {
-                    message_id: envelope.id,
-                })
             }
             VerdictDecision::Deny => {
                 let mut detail = json!({
@@ -1374,44 +1468,102 @@ impl Daemon {
             .ok_or_else(|| DaemonError::ApprovalAlreadyResolved(approval_id.to_string()))?;
         let claim_id = claim.claim_id().to_string();
 
-        let deliver_result: Result<(MessageEnvelope, AckResult, StoredRelationship), DaemonError> =
-            async {
-                approval
-                    .verify_integrity()
-                    .map_err(|e| DaemonError::DraftIntegrity(e.to_string()))?;
-                let peer = {
-                    let store = self.lock_store()?;
-                    store
-                        .get_relationship(&approval.relationship_id)?
-                        .ok_or_else(|| {
-                            DaemonError::RelationshipNotFound(approval.relationship_id.clone())
-                        })?
-                };
-                if peer.relationship.state != RelationshipState::Active {
-                    return Err(DaemonError::RelationshipNotActive);
-                }
-                let envelope = self.build_signed_envelope_with_id(
-                    &peer,
-                    &approval.draft.parts,
-                    now,
-                    approval_message_id(&approval.id),
-                )?;
-                // Fencing re-check immediately before touching the network: if
-                // this claim was lost (for example to a recovery, deny, or a
-                // newer claim), a denied draft must never be delivered.
-                if !self
-                    .lock_store()?
-                    .approval_claim_matches(approval_id, &claim_id)?
-                {
-                    return Err(DaemonError::ApprovalClaimLost(approval_id.to_string()));
-                }
-                let ack = self.deliver_envelope(&peer, &envelope).await?;
-                Ok((envelope, ack, peer))
-            }
-            .await;
+        enum ApprovalDelivery {
+            Direct {
+                envelope: Box<MessageEnvelope>,
+                duplicate: bool,
+            },
+            Queued {
+                message_id: String,
+                expires_at_ms: u64,
+            },
+        }
 
-        let (envelope, ack, peer) = match deliver_result {
-            Ok(value) => value,
+        let deliver_result: Result<ApprovalDelivery, DaemonError> = async {
+            approval
+                .verify_integrity()
+                .map_err(|e| DaemonError::DraftIntegrity(e.to_string()))?;
+            let peer = {
+                let store = self.lock_store()?;
+                store
+                    .get_relationship(&approval.relationship_id)?
+                    .ok_or_else(|| {
+                        DaemonError::RelationshipNotFound(approval.relationship_id.clone())
+                    })?
+            };
+            if peer.relationship.state != RelationshipState::Active {
+                return Err(DaemonError::RelationshipNotActive);
+            }
+            let envelope = self.build_signed_envelope_with_id(
+                &peer,
+                &approval.draft.parts,
+                now,
+                approval_message_id(&approval.id),
+            )?;
+            // Fencing re-check immediately before touching the network: if
+            // this claim was lost (for example to a recovery, deny, or a
+            // newer claim), a denied draft must never be delivered.
+            if !self
+                .lock_store()?
+                .approval_claim_matches(approval_id, &claim_id)?
+            {
+                return Err(DaemonError::ApprovalClaimLost(approval_id.to_string()));
+            }
+            match self
+                .deliver_with_postbox(&peer, &envelope, now, Some((approval_id, &claim_id)))
+                .await?
+            {
+                DeliveryOutcome::Direct { duplicate } => Ok(ApprovalDelivery::Direct {
+                    envelope: Box::new(envelope),
+                    duplicate,
+                }),
+                DeliveryOutcome::Queued {
+                    message_id,
+                    expires_at_ms,
+                } => Ok(ApprovalDelivery::Queued {
+                    message_id,
+                    expires_at_ms,
+                }),
+            }
+        }
+        .await;
+
+        let (envelope, duplicate) = match deliver_result {
+            Ok(ApprovalDelivery::Queued {
+                message_id,
+                expires_at_ms,
+            }) => {
+                // The atomic commit already finished the approval and inserted
+                // the outbound message + outbox row; no second finish/insert.
+                self.audit(
+                    "approval_approved",
+                    json!({
+                        "approval_id": approval.id,
+                        "rel_id": approval.relationship_id,
+                        "draft_hash": approval.draft_hash,
+                    }),
+                    now,
+                )?;
+                self.audit(
+                    "draft_queued",
+                    json!({
+                        "rel_id": approval.relationship_id,
+                        "message_id": message_id,
+                        "trigger": "approval",
+                        "approval_id": approval.id,
+                        "expires_at_ms": expires_at_ms,
+                    }),
+                    now,
+                )?;
+                return Ok(ResolveOutcome::Queued {
+                    message_id,
+                    expires_at_ms,
+                });
+            }
+            Ok(ApprovalDelivery::Direct {
+                envelope,
+                duplicate,
+            }) => (envelope, duplicate),
             Err(err) => {
                 if matches!(err, DaemonError::ApprovalClaimLost(_)) {
                     self.audit(
@@ -1422,17 +1574,34 @@ impl Daemon {
                     return Err(err);
                 }
                 // Delivery failed: release the claim so the approval stays pending.
+                // If a permanent/expired Postbox immediate rejection already
+                // rolled the approval back to `pending` (clearing the claim),
+                // release returns false for that benign state; only report a
+                // claim loss when the approval was actually taken by another
+                // resolver.
                 let released = self.lock_store().and_then(|mut store| {
                     store
                         .release_approval(approval_id, &claim_id)
                         .map_err(DaemonError::from)
                 });
                 if !matches!(released, Ok(true)) {
-                    let _ = self.audit(
-                        "approval_claim_lost",
-                        json!({"approval_id": approval.id, "op": "release"}),
-                        now,
-                    );
+                    let status = self
+                        .lock_store()
+                        .ok()
+                        .and_then(|store| store.get_approval(approval_id).ok().flatten())
+                        .map(|approval| approval.status);
+                    if !matches!(
+                        status,
+                        Some(ApprovalStatus::Pending)
+                            | Some(ApprovalStatus::Approved)
+                            | Some(ApprovalStatus::Denied)
+                    ) {
+                        let _ = self.audit(
+                            "approval_claim_lost",
+                            json!({"approval_id": approval.id, "op": "release"}),
+                            now,
+                        );
+                    }
                 }
                 self.audit(
                     "approval_delivery_failed",
@@ -1454,7 +1623,7 @@ impl Daemon {
             )?;
             if finished {
                 store.insert_message(
-                    &peer.relationship.id,
+                    &approval.relationship_id,
                     MessageDirection::Outbound,
                     &envelope,
                     now,
@@ -1482,17 +1651,99 @@ impl Daemon {
         self.audit(
             "draft_sent",
             json!({
-                "rel_id": peer.relationship.id,
+                "rel_id": approval.relationship_id,
                 "message_id": envelope.id,
                 "trigger": "approval",
                 "approval_id": approval.id,
-                "duplicate_ack": ack.duplicate,
+                "duplicate_ack": duplicate,
             }),
             now,
         )?;
         Ok(ResolveOutcome::Sent {
             message_id: envelope.id,
         })
+    }
+
+    /// Shared verified-inbound ingest used by direct accept and Postbox fetch:
+    /// assess inbound flags, insert with message-id dedupe, audit received or
+    /// duplicate plus flagged when newly inserted.
+    pub(crate) fn ingest_verified_inbound(
+        &self,
+        stored: &StoredRelationship,
+        envelope: &MessageEnvelope,
+        now: u64,
+    ) -> Result<(bool, InboundAssessment), DaemonError> {
+        let assessment = self.assess_inbound(&envelope.parts);
+        let inserted = self.lock_store()?.insert_message(
+            &stored.relationship.id,
+            MessageDirection::Inbound,
+            envelope,
+            now,
+        )?;
+        self.audit(
+            if inserted {
+                "message_received"
+            } else {
+                "message_duplicate"
+            },
+            json!({
+                "rel_id": stored.relationship.id,
+                "message_id": envelope.id,
+                "from": envelope.from,
+            }),
+            now,
+        )?;
+        if inserted && assessment.is_flagged() {
+            self.audit(
+                "inbound_flagged",
+                json!({
+                    "rel_id": stored.relationship.id,
+                    "message_id": envelope.id,
+                    "flags": assessment.codes(),
+                }),
+                now,
+            )?;
+        }
+        Ok((inserted, assessment))
+    }
+
+    /// Trigger an automatic broker draft after a newly inserted inbound
+    /// message. Depends only on `inserted && auto_draft_enabled()`, never on
+    /// ack success; suppression runs Direct first then inbound flags, and
+    /// actual model work happens in a detached task.
+    pub(crate) fn maybe_spawn_auto_draft(
+        &self,
+        stored: &StoredRelationship,
+        envelope: &MessageEnvelope,
+        assessment: &InboundAssessment,
+        inserted: bool,
+        now: u64,
+    ) {
+        if !(inserted && self.auto_draft_enabled()) {
+            return;
+        }
+        if let Some(reason) = auto_draft_suppression_for_turn(stored.relationship.mode, assessment)
+        {
+            let mut detail = json!({
+                "rel_id": stored.relationship.id,
+                "peer_agent_id": stored.relationship.peer_agent_id,
+                "source": "auto",
+                "reason": reason,
+            });
+            if reason == "inbound_flags" {
+                detail["flags"] = json!(assessment.codes());
+            }
+            let _ = self.audit("broker_suppressed", detail, now);
+        } else {
+            let daemon = self.clone();
+            let stored_for_broker = stored.clone();
+            let envelope_for_broker = envelope.clone();
+            tokio::spawn(async move {
+                daemon
+                    .auto_draft_inbound(&stored_for_broker, &envelope_for_broker)
+                    .await;
+            });
+        }
     }
 
     /// Accept exactly one inbound envelope connection on `listener`.
@@ -1552,37 +1803,8 @@ impl Daemon {
                     );
                     return Err(err);
                 }
-                let assessment = self.assess_inbound(&envelope.parts);
-                let inserted = self.lock_store()?.insert_message(
-                    &stored.relationship.id,
-                    MessageDirection::Inbound,
-                    &envelope,
-                    now,
-                )?;
-                self.audit(
-                    if inserted {
-                        "message_received"
-                    } else {
-                        "message_duplicate"
-                    },
-                    json!({
-                        "rel_id": stored.relationship.id,
-                        "message_id": envelope.id,
-                        "from": envelope.from,
-                    }),
-                    now,
-                )?;
-                if inserted && assessment.is_flagged() {
-                    self.audit(
-                        "inbound_flagged",
-                        json!({
-                            "rel_id": stored.relationship.id,
-                            "message_id": envelope.id,
-                            "flags": assessment.codes(),
-                        }),
-                        now,
-                    )?;
-                }
+                let (inserted, assessment) =
+                    self.ingest_verified_inbound(&stored, &envelope, now)?;
                 send_wire(
                     &mut conn,
                     &WireMessage::Ack {
@@ -1599,36 +1821,7 @@ impl Daemon {
                 // Release the connection before any broker/model work; on iroh
                 // dropping lingers briefly so the ack is not discarded.
                 drop(conn);
-                if inserted && self.auto_draft_enabled() {
-                    if let Some(reason) =
-                        auto_draft_suppression_for_turn(stored.relationship.mode, &assessment)
-                    {
-                        // Direct relationships never auto-send; flagged inbound turns
-                        // never trigger automatic broker work.
-                        let mut detail = json!({
-                            "rel_id": stored.relationship.id,
-                            "peer_agent_id": stored.relationship.peer_agent_id,
-                            "source": "auto",
-                            "reason": reason,
-                        });
-                        if reason == "inbound_flags" {
-                            detail["flags"] = json!(assessment.codes());
-                        }
-                        let _ = self.audit("broker_suppressed", detail, now);
-                    } else {
-                        // Run broker/model work in a detached task so one slow
-                        // model never blocks accepting other inbound deliveries;
-                        // suppression/audit logic lives in auto_draft_inbound.
-                        let daemon = self.clone();
-                        let stored_for_broker = stored.clone();
-                        let envelope_for_broker = inbound.envelope.clone();
-                        tokio::spawn(async move {
-                            daemon
-                                .auto_draft_inbound(&stored_for_broker, &envelope_for_broker)
-                                .await;
-                        });
-                    }
-                }
+                self.maybe_spawn_auto_draft(&stored, &inbound.envelope, &assessment, inserted, now);
                 Ok(inbound)
             }
             other => {
@@ -1679,6 +1872,132 @@ pub fn derive_data_classes(parts: &[Part]) -> Vec<String> {
     classes
 }
 
+/// Typed inbound verification failure shared by direct and Postbox paths.
+/// `code()` returns stable audit reason codes; direct verification maps these
+/// back to the existing `DaemonError` variants/messages.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum InboundVerifyError {
+    RelationshipInactive,
+    RelationshipMismatch(&'static str),
+    SenderMismatch,
+    RecipientMismatch,
+    GenerationMismatch,
+    ChannelMismatch,
+    InvalidEnvelope(CoreError),
+    PeerKey(String),
+    Expired,
+    InvalidSignature,
+}
+
+impl From<CoreError> for InboundVerifyError {
+    fn from(err: CoreError) -> Self {
+        Self::InvalidEnvelope(err)
+    }
+}
+
+impl InboundVerifyError {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::RelationshipInactive => "relationship_inactive",
+            Self::RelationshipMismatch(_) => "relationship_mismatch",
+            Self::SenderMismatch => "sender_mismatch",
+            Self::RecipientMismatch => "recipient_mismatch",
+            Self::GenerationMismatch => "generation_mismatch",
+            Self::ChannelMismatch => "channel_mismatch",
+            Self::InvalidEnvelope(_) | Self::PeerKey(_) => "invalid_envelope",
+            Self::Expired => "expired",
+            Self::InvalidSignature => "invalid_signature",
+        }
+    }
+
+    fn into_daemon_error(self) -> DaemonError {
+        match self {
+            Self::RelationshipInactive => DaemonError::RelationshipNotActive,
+            Self::RelationshipMismatch(message) => DaemonError::Protocol(message.to_string()),
+            Self::SenderMismatch => {
+                DaemonError::Protocol("envelope sender is not the pinned peer".to_string())
+            }
+            Self::RecipientMismatch => {
+                DaemonError::Protocol("envelope recipient is not the local agent".to_string())
+            }
+            Self::GenerationMismatch => {
+                DaemonError::Protocol("stale relationship generation".to_string())
+            }
+            Self::ChannelMismatch => DaemonError::Protocol(
+                "channel identity does not match the pinned peer key".to_string(),
+            ),
+            Self::InvalidEnvelope(err) => DaemonError::Core(err),
+            Self::PeerKey(message) => DaemonError::Protocol(message),
+            Self::Expired => DaemonError::Core(CoreError::InvalidEnvelope(
+                "envelope has expired".to_string(),
+            )),
+            Self::InvalidSignature => {
+                DaemonError::Protocol("invalid envelope signature".to_string())
+            }
+        }
+    }
+}
+
+fn peer_key_error(err: DaemonError) -> InboundVerifyError {
+    match err {
+        DaemonError::Protocol(message) => InboundVerifyError::PeerKey(message),
+        other => InboundVerifyError::PeerKey(other.to_string()),
+    }
+}
+
+fn verify_inbound_fields(
+    local_agent_id: &str,
+    stored: &StoredRelationship,
+    envelope: &MessageEnvelope,
+    now_ms: u64,
+    channel: Option<AuthenticatedPeer>,
+) -> Result<(), InboundVerifyError> {
+    if envelope.rel != stored.relationship.id {
+        return Err(InboundVerifyError::RelationshipMismatch(
+            "envelope relationship does not match a local relationship",
+        ));
+    }
+    if envelope.conv != stored.relationship.id {
+        return Err(InboundVerifyError::RelationshipMismatch(
+            "envelope conversation does not match the relationship",
+        ));
+    }
+    if envelope.to != local_agent_id {
+        return Err(InboundVerifyError::RecipientMismatch);
+    }
+    if envelope.from != stored.relationship.peer_agent_id {
+        return Err(InboundVerifyError::SenderMismatch);
+    }
+    if stored.relationship.state != RelationshipState::Active {
+        return Err(InboundVerifyError::RelationshipInactive);
+    }
+    if envelope.generation != stored.relationship.generation {
+        return Err(InboundVerifyError::GenerationMismatch);
+    }
+    let peer_x25519 =
+        decode_b64_32(&stored.peer_x25519_pub, "peer x25519 key").map_err(peer_key_error)?;
+    let peer_ed25519 =
+        decode_b64_32(&stored.peer_ed25519_pub, "peer ed25519 key").map_err(peer_key_error)?;
+    if let Some(channel) = channel {
+        let channel_ok = match channel {
+            AuthenticatedPeer::NoiseX25519(key) => key == peer_x25519,
+            AuthenticatedPeer::IrohEd25519(key) => key == peer_ed25519,
+        };
+        if !channel_ok {
+            return Err(InboundVerifyError::ChannelMismatch);
+        }
+    }
+    envelope.validate_basic(now_ms).map_err(|err| match err {
+        CoreError::InvalidEnvelope(message) if message == "envelope has expired" => {
+            InboundVerifyError::Expired
+        }
+        other => InboundVerifyError::InvalidEnvelope(other),
+    })?;
+    verify_signature(&peer_ed25519, &envelope.signing_bytes()?, &envelope.sig)
+        .map_err(|_| InboundVerifyError::InvalidSignature)?;
+    Ok(())
+}
+
 /// Pure verification of an inbound envelope against the pinned relationship.
 pub fn verify_inbound_envelope(
     local_agent_id: &str,
@@ -1687,49 +2006,23 @@ pub fn verify_inbound_envelope(
     envelope: &MessageEnvelope,
     now_ms: u64,
 ) -> Result<(), DaemonError> {
-    if envelope.rel != stored.relationship.id {
-        return Err(DaemonError::Protocol(
-            "envelope relationship does not match a local relationship".to_string(),
-        ));
-    }
-    if envelope.conv != stored.relationship.id {
-        return Err(DaemonError::Protocol(
-            "envelope conversation does not match the relationship".to_string(),
-        ));
-    }
-    if envelope.to != local_agent_id {
-        return Err(DaemonError::Protocol(
-            "envelope recipient is not the local agent".to_string(),
-        ));
-    }
-    if envelope.from != stored.relationship.peer_agent_id {
-        return Err(DaemonError::Protocol(
-            "envelope sender is not the pinned peer".to_string(),
-        ));
-    }
-    if stored.relationship.state != RelationshipState::Active {
-        return Err(DaemonError::RelationshipNotActive);
-    }
-    if envelope.generation != stored.relationship.generation {
-        return Err(DaemonError::Protocol(
-            "stale relationship generation".to_string(),
-        ));
-    }
-    let peer_x25519 = decode_b64_32(&stored.peer_x25519_pub, "peer x25519 key")?;
-    let peer_ed25519 = decode_b64_32(&stored.peer_ed25519_pub, "peer ed25519 key")?;
-    let channel_ok = match channel {
-        AuthenticatedPeer::NoiseX25519(key) => key == peer_x25519,
-        AuthenticatedPeer::IrohEd25519(key) => key == peer_ed25519,
-    };
-    if !channel_ok {
-        return Err(DaemonError::Protocol(
-            "channel identity does not match the pinned peer key".to_string(),
-        ));
-    }
-    envelope.validate_basic(now_ms)?;
-    verify_signature(&peer_ed25519, &envelope.signing_bytes()?, &envelope.sig)
-        .map_err(|_| DaemonError::Protocol("invalid envelope signature".to_string()))?;
-    Ok(())
+    verify_inbound_fields(local_agent_id, stored, envelope, now_ms, Some(channel))
+        .map_err(InboundVerifyError::into_daemon_error)
+}
+
+/// Postbox inbound verification: Postbox is not a channel-key-bound
+/// transport, so there is no transport-channel check. The sealed-record AEAD
+/// key context binds the peer's pinned static X25519 public key, agent IDs,
+/// relationship id, and generation, while authorship is enforced solely by
+/// the pinned-peer Ed25519 signature plus every relationship/generation/state/
+/// expiry check (identical to direct verification minus the channel binding).
+pub(crate) fn verify_inbound_postbox_envelope(
+    local_agent_id: &str,
+    stored: &StoredRelationship,
+    envelope: &MessageEnvelope,
+    now_ms: u64,
+) -> Result<(), InboundVerifyError> {
+    verify_inbound_fields(local_agent_id, stored, envelope, now_ms, None)
 }
 
 fn wire_kind(message: &WireMessage) -> &'static str {
@@ -1866,5 +2159,147 @@ mod tests {
         assert_eq!(count("message_received"), 1);
         assert_eq!(count("message_duplicate"), 1);
         assert_eq!(count("inbound_flagged"), 1);
+    }
+
+    #[test]
+    fn postbox_inbound_verification_maps_typed_codes_without_channel_check() {
+        use peergent_crypto::Identity;
+        use peergent_store::StoredRelationship;
+
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let mut rel = Relationship::new(
+            "rel-pb",
+            alice.agent_id(),
+            "Alice",
+            TrustPreset::Collaborator,
+            100,
+        );
+        rel.transition(RelationshipState::Accepted, 100).unwrap();
+        rel.transition(RelationshipState::Connecting, 100).unwrap();
+        rel.transition(RelationshipState::Active, 100).unwrap();
+        let stored = StoredRelationship {
+            relationship: rel,
+            peer_ed25519_pub: b64url_encode(alice.ed25519_public()),
+            peer_x25519_pub: b64url_encode(alice.x25519_public()),
+            peer_endpoints: Vec::new(),
+        };
+        let signed = |envelope: &mut MessageEnvelope| {
+            envelope.sig = alice.sign(&envelope.signing_bytes().unwrap());
+            envelope.clone()
+        };
+        let base = MessageEnvelope::new(
+            "rel-pb",
+            1,
+            "rel-pb",
+            alice.agent_id(),
+            bob.agent_id(),
+            1_000,
+            MessageKind::Message,
+            vec![Part::Text {
+                text: "hi".to_string(),
+            }],
+        );
+        let valid = signed(&mut base.clone());
+        assert_eq!(
+            verify_inbound_postbox_envelope(bob.agent_id(), &stored, &valid, 2_000),
+            Ok(())
+        );
+
+        let mut wrong_rel = base.clone();
+        wrong_rel.rel = "rel-other".to_string();
+        let err = verify_inbound_postbox_envelope(
+            bob.agent_id(),
+            &stored,
+            &signed(&mut wrong_rel),
+            2_000,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "relationship_mismatch");
+
+        let mut wrong_conv = base.clone();
+        wrong_conv.conv = "rel-other".to_string();
+        let err = verify_inbound_postbox_envelope(
+            bob.agent_id(),
+            &stored,
+            &signed(&mut wrong_conv),
+            2_000,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "relationship_mismatch");
+
+        let mut wrong_to = base.clone();
+        wrong_to.to = "prg_other".to_string();
+        let err =
+            verify_inbound_postbox_envelope(bob.agent_id(), &stored, &signed(&mut wrong_to), 2_000)
+                .unwrap_err();
+        assert_eq!(err.code(), "recipient_mismatch");
+
+        let mut wrong_from = base.clone();
+        wrong_from.from = bob.agent_id().to_string();
+        let err = verify_inbound_postbox_envelope(
+            bob.agent_id(),
+            &stored,
+            &signed(&mut wrong_from),
+            2_000,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "sender_mismatch");
+
+        let mut stale = base.clone();
+        stale.generation = 2;
+        let err =
+            verify_inbound_postbox_envelope(bob.agent_id(), &stored, &signed(&mut stale), 2_000)
+                .unwrap_err();
+        assert_eq!(err.code(), "generation_mismatch");
+
+        let mut tampered = valid.clone();
+        tampered.parts = vec![Part::Text {
+            text: "tampered".to_string(),
+        }];
+        let err =
+            verify_inbound_postbox_envelope(bob.agent_id(), &stored, &tampered, 2_000).unwrap_err();
+        assert_eq!(err.code(), "invalid_signature");
+
+        let mut expired = base.clone();
+        expired.expires_at_ms = Some(2_000);
+        let err =
+            verify_inbound_postbox_envelope(bob.agent_id(), &stored, &signed(&mut expired), 2_000)
+                .unwrap_err();
+        assert_eq!(err.code(), "expired");
+
+        let mut invalid = base.clone();
+        invalid.parts.clear();
+        let err =
+            verify_inbound_postbox_envelope(bob.agent_id(), &stored, &signed(&mut invalid), 2_000)
+                .unwrap_err();
+        assert_eq!(err.code(), "invalid_envelope");
+
+        let mut revoked = stored.clone();
+        revoked.relationship.state = RelationshipState::Revoked;
+        let err =
+            verify_inbound_postbox_envelope(bob.agent_id(), &revoked, &valid, 2_000).unwrap_err();
+        assert_eq!(err.code(), "relationship_inactive");
+
+        // Direct verification still enforces the transport channel identity.
+        let err = verify_inbound_fields(
+            bob.agent_id(),
+            &stored,
+            &valid,
+            2_000,
+            Some(AuthenticatedPeer::NoiseX25519(bob.x25519_public())),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "channel_mismatch");
+        assert!(matches!(
+            verify_inbound_envelope(
+                bob.agent_id(),
+                &stored,
+                AuthenticatedPeer::NoiseX25519(bob.x25519_public()),
+                &valid,
+                2_000,
+            ),
+            Err(DaemonError::Protocol(_))
+        ));
     }
 }

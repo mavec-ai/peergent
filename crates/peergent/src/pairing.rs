@@ -1057,6 +1057,7 @@ mod tests {
                 broker: None,
                 acp: None,
                 extra_inbound_detector: None,
+                postbox: None,
             },
         )
         .unwrap();
@@ -1070,6 +1071,7 @@ mod tests {
                 broker: None,
                 acp: None,
                 extra_inbound_detector: None,
+                postbox: None,
             },
         )
         .unwrap();

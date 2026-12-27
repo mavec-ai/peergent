@@ -13,15 +13,16 @@ use std::{
 };
 
 use peergent_core::{
-    Approval, ApprovalStatus, CoreError, EndpointDescriptor, MessageEnvelope, Relationship,
-    RelationshipMode, RelationshipState, Rule, TrustPreset, validate_endpoint_set,
+    Approval, ApprovalStatus, Capability, CoreError, EndpointDescriptor, MessageEnvelope,
+    Relationship, RelationshipMode, RelationshipState, Rule, TrustPreset, validate_endpoint_set,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
+use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Errors produced by peergent-store.
@@ -161,6 +162,141 @@ pub struct AuditEntry {
     pub hash: String,
 }
 
+/// Maximum durable Postbox outbox rows per relationship across all states.
+pub const MAX_POSTBOX_OUTBOX_PER_RELATIONSHIP: usize = 32;
+/// Maximum durable Postbox outbox rows globally across all states.
+pub const MAX_POSTBOX_OUTBOX_TOTAL: usize = 256;
+
+/// Lifecycle of a durable sender outbox row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostboxOutboxState {
+    Pending,
+    Deposited,
+    WithdrawPending,
+}
+
+impl PostboxOutboxState {
+    /// Wire/database name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Deposited => "deposited",
+            Self::WithdrawPending => "withdraw_pending",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "pending" => Ok(Self::Pending),
+            "deposited" => Ok(Self::Deposited),
+            "withdraw_pending" => Ok(Self::WithdrawPending),
+            other => Err(StoreError::Corrupt(format!(
+                "unknown postbox outbox state '{other}'"
+            ))),
+        }
+    }
+}
+
+/// One durable sender outbox row. `record_json` holds the sealed relay record
+/// while pending and is cleared once deposited/withdrawing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPostboxOutbox {
+    pub message_id: String,
+    pub relationship_id: String,
+    pub generation: u64,
+    pub routing_id: String,
+    pub deposit_id: String,
+    pub expires_at_ms: u64,
+    pub record_json: String,
+    pub state: PostboxOutboxState,
+    pub attempts: u32,
+    pub next_attempt_at_ms: u64,
+    pub last_error: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+/// Input for an atomic queued-postbox commit. Carries the signed envelope so
+/// the store can insert the local outbound message row in the same transaction
+/// as the outbox row (and finish a claimed approval when applicable).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewPostboxOutbox {
+    pub message_id: String,
+    pub relationship_id: String,
+    pub generation: u64,
+    pub routing_id: String,
+    pub deposit_id: String,
+    pub expires_at_ms: u64,
+    pub record_json: String,
+    pub envelope: MessageEnvelope,
+    pub next_attempt_at_ms: u64,
+    pub created_at_ms: u64,
+}
+
+/// Counts of durable outbox rows by state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct PostboxOutboxCounts {
+    pub pending: usize,
+    pub deposited: usize,
+    pub withdraw_pending: usize,
+}
+
+/// Reference to an expired/purged outbox row for audit emission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostboxOutboxRef {
+    pub message_id: String,
+    pub relationship_id: String,
+}
+
+/// Why a queued-postbox commit was refused before any durable write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostboxCommitRejection {
+    RelationshipInactive,
+    RelationshipMismatch,
+    GenerationMismatch,
+    CapabilityMissing,
+    MessageConflict,
+    QuotaExceeded,
+    ApprovalClaimLost,
+    ApprovalNotSending,
+}
+
+/// Result of an atomic queued-postbox commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostboxCommitOutcome {
+    Committed {
+        row: StoredPostboxOutbox,
+        message_inserted: bool,
+    },
+    Rejected(PostboxCommitRejection),
+}
+
+/// Reason an outbox row was moved to `withdraw_pending` by reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostboxCancelReason {
+    RelationshipInactive,
+    GenerationMismatch,
+    CapabilityMissing,
+}
+
+impl PostboxCancelReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RelationshipInactive => "relationship_inactive",
+            Self::GenerationMismatch => "generation_mismatch",
+            Self::CapabilityMissing => "capability_missing",
+        }
+    }
+}
+
+/// A reconciled outbox row that must now be withdrawn from the relay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostboxOutboxCancel {
+    pub message_id: String,
+    pub relationship_id: String,
+    pub reason: PostboxCancelReason,
+}
+
 fn approval_status_str(status: ApprovalStatus) -> &'static str {
     match status {
         ApprovalStatus::Pending => "pending",
@@ -249,6 +385,25 @@ CREATE TABLE audit_log (
     prev_hash TEXT NOT NULL,
     hash TEXT NOT NULL
 );
+
+CREATE TABLE postbox_outbox (
+    message_id TEXT PRIMARY KEY,
+    relationship_id TEXT NOT NULL REFERENCES relationships(id),
+    generation INTEGER NOT NULL,
+    routing_id TEXT NOT NULL,
+    deposit_id TEXT NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    record_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending','deposited','withdraw_pending')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at_ms INTEGER NOT NULL,
+    last_error TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    UNIQUE(routing_id, deposit_id)
+);
+CREATE INDEX idx_postbox_outbox_state_next ON postbox_outbox(state, next_attempt_at_ms);
+CREATE INDEX idx_postbox_outbox_rel ON postbox_outbox(relationship_id, state);
 "#;
 
 /// A claimed in-flight approval (`pending -> sending`).
@@ -362,17 +517,25 @@ impl Store {
                 )?;
                 Self::migrate_v2_to_v3(&tx)?;
                 Self::migrate_v3_to_v4(&tx)?;
+                Self::migrate_v4_to_v5(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
             2 => {
                 Self::migrate_v2_to_v3(&tx)?;
                 Self::migrate_v3_to_v4(&tx)?;
+                Self::migrate_v4_to_v5(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
             3 => {
                 Self::migrate_v3_to_v4(&tx)?;
+                Self::migrate_v4_to_v5(&tx)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.commit()?;
+            }
+            4 => {
+                Self::migrate_v4_to_v5(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -431,6 +594,31 @@ impl Store {
     fn migrate_v3_to_v4(tx: &Connection) -> Result<(), StoreError> {
         tx.execute_batch(
             "ALTER TABLE relationships ADD COLUMN mode TEXT NOT NULL DEFAULT 'mediated';",
+        )?;
+        Ok(())
+    }
+
+    /// v4 -> v5: add the durable sender Postbox outbox table and indexes.
+    fn migrate_v4_to_v5(tx: &Connection) -> Result<(), StoreError> {
+        tx.execute_batch(
+            "CREATE TABLE postbox_outbox (
+                message_id TEXT PRIMARY KEY,
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                generation INTEGER NOT NULL,
+                routing_id TEXT NOT NULL,
+                deposit_id TEXT NOT NULL,
+                expires_at_ms INTEGER NOT NULL,
+                record_json TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('pending','deposited','withdraw_pending')),
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at_ms INTEGER NOT NULL,
+                last_error TEXT,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                UNIQUE(routing_id, deposit_id)
+             );
+             CREATE INDEX idx_postbox_outbox_state_next ON postbox_outbox(state, next_attempt_at_ms);
+             CREATE INDEX idx_postbox_outbox_rel ON postbox_outbox(relationship_id, state);",
         )?;
         Ok(())
     }
@@ -1490,6 +1678,781 @@ impl Store {
             count += 1;
         }
         Ok(count)
+    }
+}
+
+struct RawPostboxOutboxRow {
+    message_id: String,
+    relationship_id: String,
+    generation: i64,
+    routing_id: String,
+    deposit_id: String,
+    expires_at_ms: i64,
+    record_json: String,
+    state: String,
+    attempts: i64,
+    next_attempt_at_ms: i64,
+    last_error: Option<String>,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+}
+
+impl RawPostboxOutboxRow {
+    fn into_stored(self) -> Result<StoredPostboxOutbox, StoreError> {
+        Ok(StoredPostboxOutbox {
+            message_id: self.message_id,
+            relationship_id: self.relationship_id,
+            generation: i64_to_u64(self.generation)?,
+            routing_id: self.routing_id,
+            deposit_id: self.deposit_id,
+            expires_at_ms: i64_to_u64(self.expires_at_ms)?,
+            record_json: self.record_json,
+            state: PostboxOutboxState::parse(&self.state)?,
+            attempts: u32::try_from(self.attempts).map_err(|_| {
+                StoreError::Corrupt(format!("invalid postbox attempts {}", self.attempts))
+            })?,
+            next_attempt_at_ms: i64_to_u64(self.next_attempt_at_ms)?,
+            last_error: self.last_error,
+            created_at_ms: i64_to_u64(self.created_at_ms)?,
+            updated_at_ms: i64_to_u64(self.updated_at_ms)?,
+        })
+    }
+}
+
+struct ApprovalCommitCtx {
+    approval_id: String,
+    claim_id: String,
+    approval: Approval,
+}
+
+impl Store {
+    const OUTBOX_COLUMNS: &'static str = "message_id, relationship_id, generation, routing_id, deposit_id, expires_at_ms, record_json, state, attempts, next_attempt_at_ms, last_error, created_at_ms, updated_at_ms";
+
+    fn get_relationship_conn(
+        conn: &Connection,
+        id: &str,
+    ) -> Result<Option<StoredRelationship>, StoreError> {
+        let sql = format!(
+            "SELECT {} FROM relationships WHERE id = ?1",
+            Self::RELATIONSHIP_COLUMNS
+        );
+        let row = conn
+            .query_row(&sql, params![id], Self::map_relationship_row)
+            .optional()?;
+        row.map(RelationshipRow::into_stored).transpose()
+    }
+
+    fn map_postbox_outbox_row(
+        row: &rusqlite::Row<'_>,
+    ) -> Result<RawPostboxOutboxRow, rusqlite::Error> {
+        Ok(RawPostboxOutboxRow {
+            message_id: row.get(0)?,
+            relationship_id: row.get(1)?,
+            generation: row.get(2)?,
+            routing_id: row.get(3)?,
+            deposit_id: row.get(4)?,
+            expires_at_ms: row.get(5)?,
+            record_json: row.get(6)?,
+            state: row.get(7)?,
+            attempts: row.get(8)?,
+            next_attempt_at_ms: row.get(9)?,
+            last_error: row.get(10)?,
+            created_at_ms: row.get(11)?,
+            updated_at_ms: row.get(12)?,
+        })
+    }
+
+    fn get_postbox_outbox_conn(
+        conn: &Connection,
+        message_id: &str,
+    ) -> Result<Option<StoredPostboxOutbox>, StoreError> {
+        let sql = format!(
+            "SELECT {} FROM postbox_outbox WHERE message_id = ?1",
+            Self::OUTBOX_COLUMNS
+        );
+        let row = conn
+            .query_row(&sql, params![message_id], Self::map_postbox_outbox_row)
+            .optional()?;
+        row.map(RawPostboxOutboxRow::into_stored).transpose()
+    }
+
+    fn query_postbox_outbox_rows(
+        conn: &Connection,
+        sql: &str,
+        now_i: i64,
+        limit_i: i64,
+    ) -> Result<Vec<StoredPostboxOutbox>, StoreError> {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params![now_i, limit_i], Self::map_postbox_outbox_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?.into_stored()?);
+        }
+        Ok(out)
+    }
+
+    fn approval_finish_approved_conn(
+        conn: &Connection,
+        ctx: &ApprovalCommitCtx,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let mut approval = ctx.approval.clone();
+        approval.status = ApprovalStatus::Approved;
+        approval.resolved_at_ms = Some(now_ms);
+        let payload_json = serde_json::to_string(&approval)?;
+        let changed = conn.execute(
+            "UPDATE approvals SET status = 'approved', resolved_at_ms = ?1,
+                claimed_at_ms = NULL, claim_id = NULL, payload_json = ?2
+             WHERE id = ?3 AND status = 'sending' AND claim_id = ?4",
+            params![
+                u64_to_i64(now_ms)?,
+                payload_json,
+                ctx.approval_id,
+                ctx.claim_id
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Corrupt(
+                "approval claim lost during postbox commit".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn commit_postbox_tx(
+        tx: &Connection,
+        item: &NewPostboxOutbox,
+        approval: Option<(&str, &str)>,
+        now_ms: u64,
+    ) -> Result<PostboxCommitOutcome, StoreError> {
+        use PostboxCommitOutcome::{Committed, Rejected};
+        use PostboxCommitRejection::{
+            ApprovalClaimLost, ApprovalNotSending, CapabilityMissing, GenerationMismatch,
+            MessageConflict, QuotaExceeded, RelationshipInactive, RelationshipMismatch,
+        };
+
+        let Some(rel) = Self::get_relationship_conn(tx, &item.relationship_id)? else {
+            return Ok(Rejected(RelationshipInactive));
+        };
+        if rel.relationship.state != RelationshipState::Active {
+            return Ok(Rejected(RelationshipInactive));
+        }
+        if rel.relationship.generation != item.generation {
+            return Ok(Rejected(GenerationMismatch));
+        }
+        if !rel.relationship.has_capability(Capability::ChatSend) {
+            return Ok(Rejected(CapabilityMissing));
+        }
+        if item.envelope.id != item.message_id
+            || item.envelope.rel != item.relationship_id
+            || item.envelope.generation != item.generation
+            || item.envelope.to != rel.relationship.peer_agent_id
+        {
+            return Ok(Rejected(RelationshipMismatch));
+        }
+
+        // Purge expired outbox rows before any existing-row/quota decision so an
+        // expired row never blocks or masquerades as a live queued message.
+        tx.execute(
+            "DELETE FROM postbox_outbox WHERE expires_at_ms <= ?1",
+            params![u64_to_i64(now_ms)?],
+        )?;
+
+        let mut approval_ctx: Option<ApprovalCommitCtx> = None;
+        if let Some((approval_id, claim_id)) = approval {
+            let row: Option<(String, Option<String>, String, String)> = tx
+                .query_row(
+                    "SELECT status, claim_id, relationship_id, payload_json
+                     FROM approvals WHERE id = ?1",
+                    params![approval_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            let Some((status, row_claim_id, approval_rel_id, payload_json)) = row else {
+                return Ok(Rejected(ApprovalNotSending));
+            };
+            if approval_rel_id != item.relationship_id {
+                return Ok(Rejected(RelationshipMismatch));
+            }
+            let approval_value = Self::parse_approval_json(&payload_json)?;
+            if approval_value.relationship_id != item.relationship_id
+                || approval_value.peer_agent_id != rel.relationship.peer_agent_id
+            {
+                return Ok(Rejected(RelationshipMismatch));
+            }
+            if status == "approved" {
+                // Idempotent retry after the atomic commit already finished the
+                // approval: only an identical existing outbox row is accepted.
+                let existing = Self::get_postbox_outbox_conn(tx, &item.message_id)?;
+                return match existing {
+                    Some(row)
+                        if row.relationship_id == item.relationship_id
+                            && row.generation == item.generation =>
+                    {
+                        Ok(Committed {
+                            row,
+                            message_inserted: false,
+                        })
+                    }
+                    Some(_) => Ok(Rejected(MessageConflict)),
+                    None => Ok(Rejected(ApprovalNotSending)),
+                };
+            }
+            if status != "sending" {
+                return Ok(Rejected(ApprovalNotSending));
+            }
+            if row_claim_id.as_deref() != Some(claim_id) {
+                return Ok(Rejected(ApprovalClaimLost));
+            }
+            if approval_value.status != ApprovalStatus::Sending {
+                return Err(StoreError::Corrupt(
+                    "stored approval payload status does not match row".to_string(),
+                ));
+            }
+            approval_ctx = Some(ApprovalCommitCtx {
+                approval_id: approval_id.to_string(),
+                claim_id: claim_id.to_string(),
+                approval: approval_value,
+            });
+        }
+
+        if let Some(row) = Self::get_postbox_outbox_conn(tx, &item.message_id)? {
+            if row.relationship_id != item.relationship_id || row.generation != item.generation {
+                return Ok(Rejected(MessageConflict));
+            }
+            if let Some(ctx) = approval_ctx.as_ref() {
+                Self::approval_finish_approved_conn(tx, ctx, now_ms)?;
+            }
+            return Ok(Committed {
+                row,
+                message_inserted: false,
+            });
+        }
+
+        let duplicate_deposit: Option<String> = tx
+            .query_row(
+                "SELECT message_id FROM postbox_outbox WHERE routing_id = ?1 AND deposit_id = ?2",
+                params![item.routing_id, item.deposit_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if duplicate_deposit.is_some() {
+            return Ok(Rejected(MessageConflict));
+        }
+
+        let rel_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM postbox_outbox WHERE relationship_id = ?1",
+            params![item.relationship_id],
+            |row| row.get(0),
+        )?;
+        let total_count: i64 =
+            tx.query_row("SELECT COUNT(*) FROM postbox_outbox", [], |row| row.get(0))?;
+        if rel_count >= MAX_POSTBOX_OUTBOX_PER_RELATIONSHIP as i64
+            || total_count >= MAX_POSTBOX_OUTBOX_TOTAL as i64
+        {
+            return Ok(Rejected(QuotaExceeded));
+        }
+
+        let envelope_json = serde_json::to_string(&item.envelope)?;
+        let existing_message: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT relationship_id, direction, envelope_json FROM messages WHERE id = ?1",
+                params![item.message_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let message_inserted = match existing_message {
+            Some((rel_id, direction, json)) => {
+                if rel_id != item.relationship_id
+                    || direction != "outbound"
+                    || json != envelope_json
+                {
+                    return Ok(Rejected(MessageConflict));
+                }
+                false
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO messages (id, relationship_id, direction, envelope_json, created_at_ms)
+                     VALUES (?1, ?2, 'outbound', ?3, ?4)",
+                    params![
+                        item.message_id,
+                        item.relationship_id,
+                        envelope_json,
+                        u64_to_i64(now_ms)?,
+                    ],
+                )?;
+                true
+            }
+        };
+
+        let now_i = u64_to_i64(now_ms)?;
+        tx.execute(
+            "INSERT INTO postbox_outbox
+                (message_id, relationship_id, generation, routing_id, deposit_id,
+                 expires_at_ms, record_json, state, attempts, next_attempt_at_ms,
+                 last_error, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', 0, ?8, NULL, ?9, ?10)",
+            params![
+                item.message_id,
+                item.relationship_id,
+                u64_to_i64(item.generation)?,
+                item.routing_id,
+                item.deposit_id,
+                u64_to_i64(item.expires_at_ms)?,
+                item.record_json,
+                u64_to_i64(item.next_attempt_at_ms)?,
+                u64_to_i64(item.created_at_ms)?,
+                now_i,
+            ],
+        )?;
+
+        if let Some(ctx) = approval_ctx.as_ref() {
+            Self::approval_finish_approved_conn(tx, ctx, now_ms)?;
+        }
+
+        let row = StoredPostboxOutbox {
+            message_id: item.message_id.clone(),
+            relationship_id: item.relationship_id.clone(),
+            generation: item.generation,
+            routing_id: item.routing_id.clone(),
+            deposit_id: item.deposit_id.clone(),
+            expires_at_ms: item.expires_at_ms,
+            record_json: item.record_json.clone(),
+            state: PostboxOutboxState::Pending,
+            attempts: 0,
+            next_attempt_at_ms: item.next_attempt_at_ms,
+            last_error: None,
+            created_at_ms: item.created_at_ms,
+            updated_at_ms: now_ms,
+        };
+        Ok(Committed {
+            row,
+            message_inserted,
+        })
+    }
+
+    /// Atomically commit a queued delivery: validate the relationship is still
+    /// active with matching generation and `chat.send`, purge expired rows,
+    /// enforce per-relationship/global quotas, insert the outbound message row
+    /// and the pending outbox row in one immediate transaction. Reusing an
+    /// existing `message_id` with the same relationship/generation is
+    /// idempotent and does not insert a second message or charge quota again.
+    pub fn commit_queued_postbox(
+        &mut self,
+        item: &NewPostboxOutbox,
+        now_ms: u64,
+    ) -> Result<PostboxCommitOutcome, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let outcome = Self::commit_postbox_tx(&tx, item, None, now_ms)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Same atomic commit as [`Store::commit_queued_postbox`], plus verify the
+    /// approval claim fence (`status='sending'`, matching `claim_id`) and finish
+    /// the approval `approved` in the same transaction. Repeating after a
+    /// successful commit with the same `message_id` is idempotent.
+    pub fn commit_queued_postbox_approval(
+        &mut self,
+        item: &NewPostboxOutbox,
+        approval_id: &str,
+        claim_id: &str,
+        now_ms: u64,
+    ) -> Result<PostboxCommitOutcome, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let outcome = Self::commit_postbox_tx(&tx, item, Some((approval_id, claim_id)), now_ms)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Roll back a just-committed pending outbox row (and optionally the
+    /// outbound message row) after a permanent/expired immediate deposit
+    /// rejection. Only a still-`pending` row is rolled back; if a concurrent
+    /// drain already deposited it this returns `false` and changes nothing, so
+    /// no relay record can be orphaned.
+    pub fn rollback_queued_postbox(
+        &mut self,
+        message_id: &str,
+        delete_message: bool,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "DELETE FROM postbox_outbox WHERE message_id = ?1 AND state = 'pending'",
+            params![message_id],
+        )?;
+        if changed == 1 {
+            if delete_message {
+                tx.execute(
+                    "DELETE FROM messages WHERE id = ?1 AND direction = 'outbound'",
+                    params![message_id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(true)
+        } else {
+            tx.commit()?;
+            Ok(false)
+        }
+    }
+
+    /// Roll back a just-committed pending approval outbox row, optionally
+    /// delete the outbound message row (only when it was newly inserted by the
+    /// commit), and reset the approval back to `pending` with its claim
+    /// cleared. Returns `false` (no changes) if the outbox row is no longer
+    /// pending, the approval is not `approved`, or they do not belong to the
+    /// same relationship.
+    pub fn rollback_queued_postbox_approval(
+        &mut self,
+        approval_id: &str,
+        message_id: &str,
+        delete_message: bool,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(row) = Self::get_postbox_outbox_conn(&tx, message_id)? else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        if row.state != PostboxOutboxState::Pending {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let payload: Option<String> = tx
+            .query_row(
+                "SELECT payload_json FROM approvals WHERE id = ?1 AND status = 'approved'",
+                params![approval_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(payload) = payload else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        let mut approval = Self::parse_approval_json(&payload)?;
+        if approval.relationship_id != row.relationship_id {
+            tx.commit()?;
+            return Ok(false);
+        }
+        approval.status = ApprovalStatus::Pending;
+        approval.resolved_at_ms = None;
+        let new_payload = serde_json::to_string(&approval)?;
+        let approval_changed = tx.execute(
+            "UPDATE approvals SET status = 'pending', resolved_at_ms = NULL,
+                claimed_at_ms = NULL, claim_id = NULL, payload_json = ?1
+             WHERE id = ?2 AND status = 'approved'",
+            params![new_payload, approval_id],
+        )?;
+        if approval_changed != 1 {
+            tx.commit()?;
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM postbox_outbox WHERE message_id = ?1 AND state = 'pending'",
+            params![message_id],
+        )?;
+        if delete_message {
+            tx.execute(
+                "DELETE FROM messages WHERE id = ?1 AND direction = 'outbound'",
+                params![message_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Fetch one outbox row by message id.
+    pub fn get_postbox_outbox(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<StoredPostboxOutbox>, StoreError> {
+        Self::get_postbox_outbox_conn(&self.conn, message_id)
+    }
+
+    /// Outbox row counts by state.
+    pub fn postbox_outbox_counts(&self) -> Result<PostboxOutboxCounts, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT state, COUNT(*) FROM postbox_outbox GROUP BY state")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut counts = PostboxOutboxCounts::default();
+        for row in rows {
+            let (state, count) = row?;
+            let count = usize::try_from(count)
+                .map_err(|_| StoreError::Corrupt(format!("negative outbox count {count}")))?;
+            match PostboxOutboxState::parse(&state)? {
+                PostboxOutboxState::Pending => counts.pending = count,
+                PostboxOutboxState::Deposited => counts.deposited = count,
+                PostboxOutboxState::WithdrawPending => counts.withdraw_pending = count,
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Pending rows due for deposit, limited and ordered deterministically.
+    /// Rows whose relationship is paused, inactive, generation-mismatched, or
+    /// lacks `chat.send` (space-only) are excluded here; reconciliation moves
+    /// inactive/mismatched rows to `withdraw_pending` and paused rows stay
+    /// suspended until resumed or expired.
+    pub fn list_due_postbox_outbox(
+        &self,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<StoredPostboxOutbox>, StoreError> {
+        let sql = format!(
+            "SELECT {} FROM postbox_outbox o
+             JOIN relationships r ON r.id = o.relationship_id
+             WHERE o.state = 'pending' AND o.next_attempt_at_ms <= ?1
+               AND o.expires_at_ms > ?1
+               AND r.state = 'active' AND r.generation = o.generation AND r.space_only = 0
+             ORDER BY o.next_attempt_at_ms ASC, o.created_at_ms ASC, o.message_id ASC
+             LIMIT ?2",
+            Self::OUTBOX_COLUMNS
+                .split(", ")
+                .map(|col| format!("o.{col}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        Self::query_postbox_outbox_rows(
+            &self.conn,
+            &sql,
+            u64_to_i64(now_ms)?,
+            i64::try_from(limit).unwrap_or(i64::MAX),
+        )
+    }
+
+    /// Withdraw-pending rows due for relay acknowledgement.
+    pub fn list_withdraw_postbox_outbox(
+        &self,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<StoredPostboxOutbox>, StoreError> {
+        let sql = format!(
+            "SELECT {} FROM postbox_outbox
+             WHERE state = 'withdraw_pending' AND next_attempt_at_ms <= ?1
+               AND expires_at_ms > ?1
+               AND relationship_id NOT IN (SELECT id FROM relationships WHERE state = 'paused')
+             ORDER BY next_attempt_at_ms ASC, created_at_ms ASC, message_id ASC
+             LIMIT ?2",
+            Self::OUTBOX_COLUMNS
+        );
+        Self::query_postbox_outbox_rows(
+            &self.conn,
+            &sql,
+            u64_to_i64(now_ms)?,
+            i64::try_from(limit).unwrap_or(i64::MAX),
+        )
+    }
+
+    /// CAS `pending -> deposited`, clearing the sealed record and last error.
+    pub fn mark_postbox_deposited(
+        &mut self,
+        message_id: &str,
+        deposit_id: &str,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE postbox_outbox
+             SET state = 'deposited', record_json = '', last_error = NULL, updated_at_ms = ?1
+             WHERE message_id = ?2 AND state = 'pending' AND deposit_id = ?3",
+            params![u64_to_i64(now_ms)?, message_id, deposit_id],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// CAS record a failed deposit attempt on a pending row (attempt counter,
+    /// backoff timestamp, and stable error code supplied by the daemon).
+    pub fn mark_postbox_deposit_failed(
+        &mut self,
+        message_id: &str,
+        deposit_id: &str,
+        now_ms: u64,
+        attempts: u32,
+        next_attempt_at_ms: u64,
+        error: &str,
+    ) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE postbox_outbox
+             SET attempts = ?1, next_attempt_at_ms = ?2, last_error = ?3, updated_at_ms = ?4
+             WHERE message_id = ?5 AND state = 'pending' AND deposit_id = ?6",
+            params![
+                i64::from(attempts),
+                u64_to_i64(next_attempt_at_ms)?,
+                error,
+                u64_to_i64(now_ms)?,
+                message_id,
+                deposit_id,
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    fn mark_postbox_withdraw_pending_conn(
+        conn: &Connection,
+        message_id: &str,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let now_i = u64_to_i64(now_ms)?;
+        let changed = conn.execute(
+            "UPDATE postbox_outbox
+             SET state = 'withdraw_pending', record_json = '', attempts = 0,
+                 next_attempt_at_ms = ?1, last_error = NULL, updated_at_ms = ?1
+             WHERE message_id = ?2 AND state IN ('pending', 'deposited')",
+            params![now_i, message_id],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// CAS `pending|deposited -> withdraw_pending`, clearing the sealed record
+    /// and scheduling an immediate withdraw attempt.
+    pub fn mark_postbox_withdraw_pending(
+        &mut self,
+        message_id: &str,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        Self::mark_postbox_withdraw_pending_conn(&self.conn, message_id, now_ms)
+    }
+
+    /// CAS record a failed withdraw attempt on a withdraw-pending row.
+    pub fn mark_postbox_withdraw_failed(
+        &mut self,
+        message_id: &str,
+        deposit_id: &str,
+        now_ms: u64,
+        attempts: u32,
+        next_attempt_at_ms: u64,
+        error: &str,
+    ) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE postbox_outbox
+             SET attempts = ?1, next_attempt_at_ms = ?2, last_error = ?3, updated_at_ms = ?4
+             WHERE message_id = ?5 AND state = 'withdraw_pending' AND deposit_id = ?6",
+            params![
+                i64::from(attempts),
+                u64_to_i64(next_attempt_at_ms)?,
+                error,
+                u64_to_i64(now_ms)?,
+                message_id,
+                deposit_id,
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// CAS delete an outbox row only if it is still in `expected_state`.
+    pub fn delete_postbox_outbox(
+        &mut self,
+        message_id: &str,
+        expected_state: PostboxOutboxState,
+    ) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "DELETE FROM postbox_outbox WHERE message_id = ?1 AND state = ?2",
+            params![message_id, expected_state.as_str()],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Delete all outbox rows expired at `now_ms` (any state) and return refs
+    /// for audit emission. Local message rows remain as history.
+    pub fn expire_postbox_outbox(
+        &mut self,
+        now_ms: u64,
+    ) -> Result<Vec<PostboxOutboxRef>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now_i = u64_to_i64(now_ms)?;
+        let refs = {
+            let mut stmt = tx.prepare(
+                "SELECT message_id, relationship_id FROM postbox_outbox
+                 WHERE expires_at_ms <= ?1 ORDER BY created_at_ms ASC, message_id ASC",
+            )?;
+            let rows = stmt.query_map(params![now_i], |row| {
+                Ok(PostboxOutboxRef {
+                    message_id: row.get(0)?,
+                    relationship_id: row.get(1)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        tx.execute(
+            "DELETE FROM postbox_outbox WHERE expires_at_ms <= ?1",
+            params![now_i],
+        )?;
+        tx.commit()?;
+        Ok(refs)
+    }
+
+    /// Reconcile pending/deposited rows against the current relationship in one
+    /// transaction. Rows for `Paused` relationships are left untouched
+    /// (suspended); revoked/expired/missing relationships, generation
+    /// mismatches, and missing `chat.send` capabilities are CAS-transitioned to
+    /// `withdraw_pending` and returned once for cancellation auditing.
+    pub fn reconcile_postbox_outbox(
+        &mut self,
+        now_ms: u64,
+    ) -> Result<Vec<PostboxOutboxCancel>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows: Vec<StoredPostboxOutbox> = {
+            let sql = format!(
+                "SELECT {} FROM postbox_outbox
+                 WHERE state IN ('pending', 'deposited')
+                 ORDER BY created_at_ms ASC, message_id ASC",
+                Self::OUTBOX_COLUMNS
+            );
+            let mut stmt = tx.prepare(&sql)?;
+            let mapped = stmt.query_map([], Self::map_postbox_outbox_row)?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row?.into_stored()?);
+            }
+            out
+        };
+        let mut cancels = Vec::new();
+        for row in rows {
+            let reason = match Self::get_relationship_conn(&tx, &row.relationship_id)? {
+                None => Some(PostboxCancelReason::RelationshipInactive),
+                Some(rel) => {
+                    if rel.relationship.state == RelationshipState::Paused {
+                        None
+                    } else if rel.relationship.state != RelationshipState::Active {
+                        Some(PostboxCancelReason::RelationshipInactive)
+                    } else if rel.relationship.generation != row.generation {
+                        Some(PostboxCancelReason::GenerationMismatch)
+                    } else if !rel.relationship.has_capability(Capability::ChatSend) {
+                        Some(PostboxCancelReason::CapabilityMissing)
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(reason) = reason
+                && Self::mark_postbox_withdraw_pending_conn(&tx, &row.message_id, now_ms)?
+            {
+                cancels.push(PostboxOutboxCancel {
+                    message_id: row.message_id,
+                    relationship_id: row.relationship_id,
+                    reason,
+                });
+            }
+        }
+        tx.commit()?;
+        Ok(cancels)
     }
 }
 

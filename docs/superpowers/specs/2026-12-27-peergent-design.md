@@ -1,6 +1,6 @@
 # Peergent — Design Document
 
-- **Status:** Peergent `v0.1.0-alpha.1` (first alpha; M1 implemented; M2 in progress — Tasks 1–5 delivered: iroh transport backend, broker wiring, ACP runtime adapter, Direct mode, deterministic inbound prompt-injection defenses; Task 6 Postbox + M3–M7 planned)
+- **Status:** Peergent `v0.1.0-alpha.1` (first alpha; M1 implemented; M2 Tasks 1–6 delivered — iroh transport backend, broker wiring, ACP runtime adapter, Direct mode, deterministic inbound prompt-injection defenses, and Postbox offline store-and-forward; M2 exit gate met with Tasks 4–6 on `main` Unreleased and no per-task tag; M3–M7 planned)
 - **Project:** Peergent (Peer + Agent; independent open-source project, Apache-2.0)
 - **Org:** `mavec-ai`
 - **Tagline:** *Connect your AI. Get things done together.*
@@ -109,6 +109,8 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
         OpenAI-compatible endpoint(s)              Peer daemon (same stack)
         (optional reviewer/broker; absent reviewer => Strict, absent broker => no broker)
                                                    direct TCP or iroh QUIC (relay/NAT traversal)
+                                                   fallback if unreachable + configured:
+                                                   blind Postbox relay (`peergent-postbox`)
 ```
 
 ### Crates
@@ -121,10 +123,21 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
 - **peergent-crypto** — identity (Ed25519 signing + X25519 Noise static key, `agent_id =
   prg_ + base32(sha256(ed25519_pub || x25519_pub))[..26]`), encrypted keystore (Argon2id
   19 MiB t=2 p=1 + XChaCha20-Poly1305, header bound as AAD, parameter caps), signed
-  single-use invites (`prg1.<payload>.<secret>`), SAS derivation (6 digits + 2 words).
-- **peergent-store** — SQLite (WAL, foreign keys, 5 s busy timeout; schema v4 adds
-  `relationships.mode` in M2 Task 4 after schema v3 added `peer_endpoints_json` in M2
-  Task 1; transactional v1/v2/v3 migrations): identity,
+  single-use invites (`prg1.<payload>.<secret>`), SAS derivation (6 digits + 2 words),
+  and Postbox primitives (static-DH rotating routing IDs, per-message ephemeral X25519 +
+  XChaCha20Poly1305 sealing/opening with pinned key/AAD byte layouts and vectors; M2
+  Task 6).
+- **peergent-postbox** — blind store-and-forward protocol crate (M2 Task 6): strict
+  framed-JSON Deposit/Fetch/Ack wire protocol over TCP, constants/canonical validation,
+  high-level seal/open/routing-window helpers, `PostboxApi` trait + `TcpPostboxClient`
+  (one connection per request, total 10 s deadline, pre-crypto response validation),
+  in-memory `PostboxQueue` + `PostboxServer` reference relay (quotas, tombstones,
+  expiry, DoS bounds, injectable clock). No keys/crypto in the relay; durable/TLS/QUIC/
+  admission-controlled Concierge is M6 on the same protocol.
+- **peergent-store** — SQLite (WAL, foreign keys, 5 s busy timeout; schema v5 adds
+  `postbox_outbox` in M2 Task 6 after schema v4 added `relationships.mode` in M2 Task 4
+  and schema v3 added `peer_endpoints_json` in M2 Task 1; transactional v1/v2/v3/v4
+  migrations): identity,
   relationships with pinned peer keys and a partial unique index enforcing at most one
   live link per peer, invites (atomic conditional consume), messages (dedupe by id),
   rules, approvals (single-resolution transaction; `claimed_at_ms` lease timestamp and
@@ -132,7 +145,10 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
   `<db>.locks/` held by `ApprovalClaim`), append-only hash-chained audit log. v1
   databases migrate in place in one immediate transaction: adds `claimed_at_ms` and
   `claim_id`, revokes older duplicate live relationships, and creates the unique index.
-  Relationship supersede/revoke use single store transactions.
+  Relationship supersede/revoke use single store transactions. Schema v5 adds the durable
+  sender `postbox_outbox` (32/relationship, 256 total, atomic queued-message/approval
+  commits, rollback, CAS transitions, expiry, reconciliation with `Paused` suspension,
+  withdraw tombstones; see `2026-12-28-peergent-m2-postbox-design.md` and PROTOCOL §10).
 - **peergent-transport** — unified `Connection`/`TransportListener` over two backends:
   `Noise_XX_25519_ChaChaPoly_BLAKE2s` over TCP (below) and the iroh 1.7 QUIC backend
   (relay fallback, hole punching, optional n0 discovery, TLS-exporter channel binding,
@@ -153,15 +169,24 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
   pairing host/join, mediated `submit_draft`, `resolve_approval`, `accept_inbound`,
   rules, revoke, `set_preset`, broker runtime (`ask`, opt-in auto-draft, consent-aware
   free/busy wrapper, `StubFreeBusyProvider`), ACP runtime (`ask_acp`, audits, pinned
-  origin `acp_ask`), audit verify. Error type `DaemonError`.
+  origin `acp_ask`), Postbox delivery fallback/outbox drain/recipient fetch (`Queued`
+  outcomes, shared verification/ingest/auto-draft parity, typed `InboundVerifyError`,
+  serialized drain via in-process mutex + OS lock), audit verify. Error type
+  `DaemonError`.
 - **peergent-mcp** — MCP stdio JSON-RPC server with agent-safe tools only.
 - **peergent-cli** — binary `peergent`: init/status/pair/serve/peers/rules/send/inbox/
-  pending/approve/deny/revoke/audit/mcp/setup/doctor.
+  pending/approve/deny/revoke/audit/postbox poll/mcp/setup/doctor; Postbox env
+  `PEERGENT_POSTBOX_URL`/`PEERGENT_POSTBOX_POLL_SECS`, background serve poll task,
+  status/doctor Postbox fields, queued JSON outputs.
 
 ### Key invariants (M1)
 
 1. No relay holds plaintext or keys (M1 had no relay; the M2 Task 1 iroh relay is blind:
-   it forwards QUIC/TLS ciphertext and metadata only).
+   it forwards QUIC/TLS ciphertext and metadata only; the optional M2 Task 6 Postbox
+   relay stores opaque sealed records with rotating routing IDs/deposit IDs/expiry only
+   and cannot decrypt or forge them — sender authenticity remains the inner Ed25519
+   envelope signature against pinned keys, and plain TCP reference-relay metadata
+   residuals are documented until M6 Concierge TLS/QUIC).
 2. State, keys, and audit live locally; the daemon is the policy enforcement point.
 3. Capability is fixed to `chat.send` and data classes are derived by the daemon
    (`message`, plus `file` if a file part exists, plus `link` if any URL is present);
@@ -407,7 +432,13 @@ Threat model summary:
 - **Network attacker**: Noise_XX (mutual auth, forward secrecy), iroh QUIC/TLS 1.3
   with Ed25519 endpoint identity (M2 Task 1), pinned keys checked before application
   data, channel-bound pairing transcripts/SAS, Ed25519 signed envelopes, replay dedupe;
-  relays see ciphertext and metadata only.
+  relays see ciphertext and metadata only. Postbox (M2 Task 6) seals records end-to-end
+  (ephemeral X25519 + XChaCha20Poly1305, key context agent/rel/generation, binary AAD
+  routing/deposit/expiry/ephemeral) with rotating 24 h routing IDs, max 72 h TTL, 5 min
+  skew, relay quotas/tombstones/DoS bounds, durable 32/256 outbox, CAS/reconcile/withdraw,
+  shared inbound verification/dedupe/auto-draft parity; plain TCP metadata/epoch
+  linkability, unauthenticated reference relay, recipient-static-key FS residual, and
+  best-effort revocation withdrawal are explicit residuals in THREAT_MODEL.
 - **Local attacker**: keystore encrypted at rest (Argon2id + XChaCha20-Poly1305; KDF header
   authenticated as AAD; KDF params bounds checked), dir 0700 / keystore 0600, atomic
   rename; `Identity` Debug redacts secrets; decrypted payload/hex/derived keys use
@@ -435,9 +466,11 @@ only reviewer/broker prompt content (draft, rules, request, untrusted peer messa
 consent-granted free/busy slots) is sent to the configured OpenAI-compatible
 reviewer/broker endpoint(s), and — only on explicit `peergent ask --runtime acp` —
 drafting prompt content is sent to the configured external ACP harness and whatever model
-provider it uses; loopback HTTP endpoints are allowed, non-loopback endpoints require
-HTTPS. Auto-draft is off by default; trust-preset changes (`peers set-preset`) are human
-TTY-gated and audited.
+provider it uses; when Postbox is enabled (`PEERGENT_POSTBOX_URL`), sealed opaque records
+(never plaintext/keys/agent or relationship IDs/parts) are sent to the configured relay,
+which sees routing/deposit IDs, ciphertext lengths, expiry, and IP/timing metadata. Loopback
+HTTP endpoints are allowed, non-loopback endpoints require HTTPS. Auto-draft is off by
+default; trust-preset changes (`peers set-preset`) are human TTY-gated and audited.
 
 Explicit non-promises: reviewer can be wrong; prompt injection is not solved; metadata is
 visible to network observers and relay operators; no PQ hybrid handshake yet; real
@@ -472,7 +505,7 @@ competitive bar, and versioning policy; competitive research lives in
 - **M1 — Core + safety foundation (delivered in v0.1.0-alpha.1):** workspace, core, crypto,
   store, Noise/TCP transport, reviewer/broker modules, daemon pairing + mediated pipeline
   + approvals + inbound verification, MCP server, CLI, tests, docs, Apache-2.0.
-- **M2 — Reachability + mediated runtime (in progress):** (1) **iroh transport backend —
+- **M2 — Reachability + mediated runtime (delivered; exit gate met):** (1) **iroh transport backend —
   delivered** (see `2026-12-27-peergent-m2-iroh-design.md`) with multi-endpoint invites
   while keeping Noise/TCP for local/LAN/tests; (2) **broker wiring — delivered** (see
   `2026-12-27-peergent-m2-broker-design.md`): daemon broker runtime, `peergent ask`,
@@ -492,8 +525,14 @@ competitive bar, and versioning policy; competitive research lives in
   `inbound_flagged` audit, auto-draft suppression `inbound_flags`, broker calendar tool
   denial, reviewer/broker/ACP/CLI labeling, deterministic `flagged_inbound` human-review
   hold overriding reviewer allow and Direct model-origin drafts, read/send separation
-  review; classifier model M4; (6) **Postbox**: blind ciphertext-only store-and-forward
-  for offline recipients with explicit expiry/retry/dedupe/revocation semantics.
+  review; classifier model M4; (6) **Postbox — delivered on main (Unreleased; see
+  `2026-12-28-peergent-m2-postbox-design.md`)**: blind ciphertext-only store-and-forward
+  for offline recipients (`peergent-postbox` crate + crypto primitives + schema v5 durable
+  outbox + direct-first `Queued` outcomes + serialized drain/withdraw/tombstone/backoff +
+  recipient fetch/shared verification/ingest/flag/auto-draft parity/ack + CLI env/command/
+  background poll/status + MCP status/queued fields keeping the six-tool cap; reference
+  relay in-memory plain TCP, deployable durable/TLS/QUIC/admission-controlled Concierge
+  M6 on the same protocol; M2 exit gate met, no per-task tag).
 - **M3 — Crypto v3, identity & trust lifecycle, adapters & UX:** hybrid PQ protocol v3
   (ML-KEM-768 + X25519; ML-DSA-65 + Ed25519) designed/reviewed first; multi-device
   enrollment, encrypted backup/recovery codes, key rotation/device revocation;
@@ -522,5 +561,6 @@ competitive bar, and versioning policy; competitive research lives in
   pre-release when documented and tested.
 
 Current repository state: **Peergent `v0.1.0-alpha.1`** (first alpha; bundles Milestone 1
-with M2 Tasks 1–3; M2 Tasks 4–5 are delivered on `main` Unreleased; M2 Task 6 Postbox is
-the next gated task). Not the full v0.1 release.
+with M2 Tasks 1–3; M2 Tasks 4–6 are delivered on `main` Unreleased and the M2 exit gate
+is met; no per-task tag — `v0.1.0-alpha.1` remains at `8372284`, and the next milestone
+tag is a separate gate decision). Not the full v0.1 release.

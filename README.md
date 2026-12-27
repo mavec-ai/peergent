@@ -7,23 +7,29 @@ personal AI agent collaborate with the agents of people you trust — for work a
 Every relationship is 1:1, end-to-end encrypted, governed by explicit sharing rules, and
 mediated so that a compromised or confused agent cannot leak data on its own.
 
-> **Status: v0.1.0-alpha.1 tagged + M2 Tasks 4–5 (Unreleased on main).** Core pairing,
-> encrypted messaging, mediated outbound review/approval, inbound verification, MCP
-> server, CLI, the iroh QUIC transport backend (NAT traversal, relay fallback,
-> multi-endpoint invites), broker wiring (`peergent ask`, optional auto-draft,
+> **Status: v0.1.0-alpha.1 tagged + M2 Tasks 4–6 (Unreleased on main); M2 exit gate met.**
+> Core pairing, encrypted messaging, mediated outbound review/approval, inbound
+> verification, MCP server, CLI, the iroh QUIC transport backend (NAT traversal, relay
+> fallback, multi-endpoint invites), broker wiring (`peergent ask`, optional auto-draft,
 > consent-aware calendar free/busy stub, trust-preset consent), an optional **ACP runtime
 > adapter** (`peergent ask --runtime acp` with process-isolated external harnesses),
 > explicit per-relationship **Direct mode** (human opt-in lower-security tier; bypasses
 > reviewer/hold for benign turns only, keeps precheck/signing/audit/revocation, disables
 > automatic auto-draft, and holds flagged-inbound model-origin drafts as `flagged_inbound`),
-> and **deterministic inbound prompt-injection defenses** (flagged inbound
-> messages suppress auto-draft, disable broker calendar tools, force human review even
-> after reviewer allow or model-origin Direct asks, and are labeled in prompts, audits,
-> and CLI transcript) are implemented and tested; Noise/TCP remains available via
-> `--no-iroh`. Not yet included: kernel-sandboxed harness execution, real calendar
-> connectors, native harness plugins/hooks, web UI, shared Spaces, ML classifier model,
-> Postbox, or a hybrid PQ noise handshake. See [docs/ROADMAP.md](docs/ROADMAP.md). Do not
-> treat this alpha as production security software.
+> **deterministic inbound prompt-injection defenses** (flagged inbound messages suppress
+> auto-draft, disable broker calendar tools, force human review even after reviewer allow
+> or model-origin Direct asks, and are labeled in prompts, audits, and CLI transcript),
+> and **Postbox offline store-and-forward** (optional blind relay; direct-first with
+> explicit `Queued` outcomes, end-to-end sealed records with rotating routing IDs, durable
+> SQLite v5 sender outbox, retry/backoff, idempotent deposit/ack/dedupe, bounded TTL/quotas,
+> revocation/generation-pinning, recipient poll/auto-draft parity, and CLI/MCP status)
+> are implemented and tested; Noise/TCP remains available via `--no-iroh`. The reference
+> relay is an in-memory plain-TCP service for local/private testing; the deployable
+> durable/TLS/QUIC/admission-controlled **Concierge** service is M6 (same protocol). Not
+> yet included: kernel-sandboxed harness execution, real calendar connectors, native
+> harness plugins/hooks, web UI, shared Spaces, ML classifier model, or a hybrid PQ noise
+> handshake. See [docs/ROADMAP.md](docs/ROADMAP.md). Do not treat this alpha as
+> production security software.
 
 Peergent is an independent project, not affiliated with or endorsed by Meta. References to
 Muse Network are comparative only; no Meta code, names, or assets are used.
@@ -47,6 +53,34 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
   TLS exporter over iroh). Invites carry multi-endpoint descriptors (`tcp` and `iroh`)
   and dialing races reachable endpoints, falling back between iroh and TCP. Use
   `--no-iroh` for strict TCP-only/offline operation.
+- **Offline delivery via Postbox (M2 Task 6, optional)**: direct Noise/TCP/iroh delivery
+  always runs first. When a peer is unreachable and `PEERGENT_POSTBOX_URL=tcp://host:port`
+  is configured, the signed envelope is sealed end-to-end (ephemeral X25519 +
+  XChaCha20Poly1305, AAD binding routing/deposit IDs, expiry, and ephemeral pub; key context
+  binding agent/relationship/generation IDs) into an opaque relay record with a rotating
+  24 h routing ID and random deposit ID, then durably committed in one SQLite v5
+  transaction (local message + `postbox_outbox`, and approval finish for approvals) and
+  returned as `Queued` (`SubmitOutcome`/`ResolveOutcome`/`BrokerDraftOutcome`; `Queued`
+  means durable local outbox/relay acceptance, not recipient receipt). The relay sees no
+  keys, plaintext, agent IDs, relationship IDs, or parts, and cannot forge records: sender
+  authorship is proven only by the Ed25519-signed inner envelope verified against the
+  pinned peer key. The sender outbox retries with saturating backoff (5 s → 1 h), enforces
+  TTL (72 h), 32/relationship and 256-total rows, serializes drains (in-process mutex + OS
+  lock), reconciles revocation/generation/capability (cancels or withdraws/tombstones
+  cancelled records; `Paused` suspends), and expires rows with audits. Recipients poll
+  active relationships (`peergent postbox poll`, or a detached background task in
+  `peergent serve`), derive a ≤6-ID routing window, validate one Fetch response per
+  relationship (frame/record limits, unique deposit IDs), decrypt/open, then run the same
+  relationship/pin/generation/expiry/Ed25519 checks and inbound ingest/flag/auto-draft/
+  dedupe pipeline as direct inbound before acking; terminal rejections are acked, and
+  `routing_mismatch` records are not. `postbox_rejected`/`inbound_rejected` record stable
+  reason codes; auto-draft is suppressed for flagged turns and never re-spawned by
+  duplicate redeliveries after a lost ack. CLI/MCP status expose `postbox_mode` and outbox
+  counts (no new MCP tools), `peergent send`/`approve` print queued JSON, and
+  `PEERGENT_POSTBOX_POLL_SECS` (default 30, 1..=3600) controls the serve/poll cadence. The
+  in-memory reference relay (`peergent-postbox`, plain TCP) is local/private/testing scope
+  with strict per-mailbox/global quotas, tombstones, frame caps, connection limits, and
+  timeouts; the durable/TLS/QUIC/admission-controlled Concierge is M6.
 - **Mediated outbound drafts (default)**: deterministic secret/size prechecks → optional
   reviewer model with strict, deterministically validated rule citations → allow, deny,
   or hold for human approval. With **no reviewer configured, every mediated draft is
@@ -185,6 +219,8 @@ Host agents (OpenCode, Claude Code, Codex CLI, Gemini CLI, any MCP client)
         │             └── consent-aware calendar free/busy (per-query capability check)
         │  Noise_XX/TCP or iroh QUIC (relay/NAT traversal), pinned keys,
         │  channel binding, Ed25519-signed envelopes
+        │  fallback if unreachable + configured: blind Postbox relay
+        │  (opaque sealed records; Queued != recipient receipt)
         ▼
    peer's Peergent daemon  ◄──►  human decides via `peergent approve|deny|rules|inbox`
 ```
@@ -248,6 +284,18 @@ peergent peers set-preset --peer prg_<bob_agent_id> --preset collaborator
 peergent ask --peer prg_<bob_agent_id> --request "Suggest two times for dinner next week"
 # -> {"status":"held","runtime":"broker","steps":2,"approval_id":"appr_...","reason":"..."}
 #    (needs a broker model; see "Broker, auto-draft, and calendar consent" below)
+
+# 6. Optional: offline delivery through a Postbox relay (separate blind service)
+#    Both daemons point at the same relay endpoint; direct delivery still runs first.
+export PEERGENT_POSTBOX_URL='tcp://relay.example:7000'   # optional; tcp://host:port only
+export PEERGENT_POSTBOX_POLL_SECS=30                      # optional 1..=3600, default 30
+#    Local/private testing: start the in-memory reference relay with
+#    cargo run -p peergent-postbox --example relay -- 127.0.0.1:7000
+#    (plain TCP, local scope; deployable M6 Concierge adds durability/TLS/QUIC/admission)
+peergent postbox poll    # one-shot drain + fetch; prints PostboxPollReport JSON
+# peergent serve also runs this poll in a detached background task when configured.
+# `send`/`approve`/broker/ACP ask/MCP send_draft return {"status":"queued","message_id":...,"expires_at_ms":...}
+# when the peer is unreachable; `status`/`doctor` show postbox_mode + postbox_outbox counts.
 ```
 
 > Two people on the same machine can test pairing with different `--data-dir` directories
@@ -416,27 +464,28 @@ outbound delivery.
 | Command | Who | Description |
 |---|---|---|
 | `peergent init --name <name>` | human | Create identity + store in `--data-dir` (default `~/.peergent`) |
-| `peergent status` | human | Show identity, peers (with `mode`), pending approvals, review mode, broker mode, ACP mode, `direct_peers`, audit entries |
+| `peergent status` | human | Show identity, peers (with `mode`), pending approvals, review mode, broker mode, ACP mode, `postbox_mode`, `postbox_outbox` counts, `direct_peers`, audit entries |
 | `peergent pair host [--listen ADDR] [--advertise ADDR] [--ttl-hours 168]` | human (TTY) | Create multi-endpoint invite (TCP + iroh by default), wait for invitee, confirm SAS, then serve inbound; `--advertise` is required for wildcard TCP binds |
 | `peergent pair join <INVITE> [--listen ADDR] [--advertise ADDR]` | human (TTY) | Join invite (races all advertised endpoints), confirm SAS, then serve inbound |
-| `peergent serve --listen ADDR [--advertise ADDR]` | human (TTY) | Accept inbound messages from paired peers over TCP and/or iroh; `--advertise` is required for wildcard TCP binds; printed inbound JSON includes `inbound_flags` codes |
+| `peergent serve --listen ADDR [--advertise ADDR]` | human (TTY) | Accept inbound messages from paired peers over TCP and/or iroh; `--advertise` is required for wildcard TCP binds; printed inbound JSON includes `inbound_flags` codes; when a Postbox relay is configured, a detached background poll task runs immediately and every `PEERGENT_POSTBOX_POLL_SECS` without blocking inbound accept/ack (prints activity-only `postbox_poll` report lines, never raw messages) |
+| `peergent postbox poll` | human/agent via CLI | One-shot Postbox poll: drain the sender outbox (expire/reconcile/withdraw/retry) then fetch offline messages for active relationships; prints `PostboxPollReport` JSON; errors if `PEERGENT_POSTBOX_URL` is not configured; no TTY needed |
 | `peergent peers list` | human | List relationships (including `state`, `preset`, `mode`, `lower_security_tier`, `endpoints`, legacy `listen_addr`) |
 | `peergent peers set-preset --peer <peer> --preset <restricted\|collaborator\|trusted>` | human (TTY) | Change trust preset (grants capabilities such as `calendar.freebusy.read`); audited |
 | `peergent peers set-mode --peer <peer> --mode <mediated\|direct>` | human (TTY) | Change outbound mode for one relationship; Direct is an explicit lower-security tier (bypasses reviewer/hold for benign turns only; flagged-inbound model-origin drafts still hold as `flagged_inbound`; warning + audit `relationship_mode_changed`; MCP/agents cannot change it) |
 | `peergent rules list --peer <peer>` | human | List rules |
 | `peergent rules set ...` | human (TTY) | Create a rule (`--effect allow\|deny\|ask`, `--capability`, `--data-class`, `--text`, optional `--expires-in-hours > 0`) |
 | `peergent rules delete <rule_id>` | human (TTY) | Delete a rule |
-| `peergent send --peer <peer> --text <text> [--request <why>]` | human/agent via CLI | Submit a draft: precheck always; Mediated peers go through reviewer/hold, Direct peers send directly |
+| `peergent send --peer <peer> --text <text> [--request <why>]` | human/agent via CLI | Submit a draft: precheck always; Mediated peers go through reviewer/hold, Direct peers send directly; when Postbox is configured and direct delivery is unreachable, returns `{"status":"queued","message_id":...,"expires_at_ms":...}` |
 | `peergent ask --peer <peer> --request <task> [--runtime broker\|acp]` | human/agent via CLI | Ask the built-in broker model (default) or the configured ACP harness to draft a reply (latest inbound message is context; prints JSON with `status` + `runtime`, plus `steps` or ACP `agent`/`tool_calls`/`permissions_denied`; holds/reviews in Mediated, sends directly after precheck in Direct; flagged inbound turns force `flagged_inbound` human review and disable broker calendar tools; automatic auto-draft never runs in Direct or on flagged turns) |
 | `peergent pending` | human/agent (via MCP `peergent_pending`) | List held approvals (held outbound drafts, same scope as MCP) |
-| `peergent approve <approval_id> [--reason <why>]` | human (TTY) | Deliver the exact held draft and mark approved after peer ack |
+| `peergent approve <approval_id> [--reason <why>]` | human (TTY) | Deliver the exact held draft and mark approved after peer ack; with Postbox configured and unreachable peer, finishes the approval atomically with a durably queued outbox row and prints queued JSON |
 | `peergent deny <approval_id> [--reason <why>]` | human (TTY) | Deny a held draft |
 | `peergent inbox --peer <peer>` | human (TTY) | Show conversation messages (includes `inbound_flags` codes per message) |
 | `peergent revoke --peer <peer>` | human (TTY) | Revoke every live relationship with that peer immediately |
 | `peergent audit verify` | human | Verify local audit hash chain |
 | `peergent mcp` | host agent | Run the MCP stdio server |
 | `peergent setup <agent>` | human | Print MCP config for OpenCode, Claude Code, Codex, Gemini, or generic MCP |
-| `peergent doctor` | human | Check identity, audit chain, keystore presence (inherits status including `direct_peers` and peer modes) |
+| `peergent doctor` | human | Check identity, audit chain, keystore presence (inherits status including `direct_peers`, peer modes, and Postbox fields) |
 
 Environment variables: `PEERGENT_PASSPHRASE` (required for any keystore access),
 `PEERGENT_DATA_DIR` (alternative to `--data-dir`), `PEERGENT_REVIEWER_BASE_URL`,
@@ -446,15 +495,21 @@ the broker base URL is unset; orphan broker model/API key without base URL is an
 `PEERGENT_AUTO_DRAFT` (`1/true/yes/on` or `0/false/no/off`, default off; requires a broker
 model), `PEERGENT_ACP_AGENT` (`opencode|claude|codex|gemini`) or `PEERGENT_ACP_COMMAND`
 (shell-words command line, not both), `PEERGENT_ACP_TIMEOUT_SECS` (1..=3600, default 120;
-error if set without an ACP agent).
+error if set without an ACP agent), `PEERGENT_POSTBOX_URL` (optional; `tcp://host:port`,
+IPv4/DNS/bracketed IPv6, no credentials/path/query/fragment; validated whenever the daemon
+opens), `PEERGENT_POSTBOX_POLL_SECS` (optional 1..=3600, default 30; error if set without
+`PEERGENT_POSTBOX_URL`). Empty values count as unset. Postbox is optional and off by
+default; enabling it makes the daemon contact the configured relay for drain/fetch/poll
+and on unreachable-peer fallback.
 
 ## Workspace layout
 
 ```text
 crates/
   peergent-core/      pure domain logic, rules, verdict validation, prechecks
-  peergent-crypto/    identity, keystore, invites, SAS, signatures
-  peergent-store/     SQLite persistence, atomic invite consumption, audit chain
+  peergent-crypto/    identity, keystore, invites, SAS, signatures, Postbox route/seal primitives
+  peergent-postbox/   blind Postbox protocol, sealing helpers, TCP client, in-memory reference relay
+  peergent-store/     SQLite persistence, atomic invite consumption, audit chain, Postbox outbox v5
   peergent-transport/ unified Connection/Listener over Noise_XX/TCP and iroh QUIC
   peergent-llm/       OpenAI-compatible client, reviewer, mediated broker agent
   peergent-acp/       ACP v1 runtime adapter (isolated harness execution, deny-all permissions)
@@ -475,7 +530,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The suite covers 237 tests across the workspace: core validation (including endpoint
+The suite covers 317 tests across the workspace: core validation (including endpoint
 descriptor/address validation, relationship modes, deterministic inbound flag attack +
 benign corpora, and `validate_verdict` blocking empty/vacuous says-nothing contexts),
 crypto/keystore/invite v2 (endpoints, iroh identity binding, v1 rejection), SQLite store (concurrent invite consumption, concurrent approval
@@ -555,7 +610,26 @@ gated revocation/revoke + re-pair, pipeline precheck blocking a secret ACP draft
 `PEERGENT_*` (and case variants) present in the parent environment never reach the harness,
 and a flooding harness tripping the 8 MiB stream cap. CLI tests cover ACP env validation,
 `ask --runtime acp` errors, `--runtime` parsing, `acp_mode`, and ask-JSON mapping for all
-outcomes.
+outcomes. Postbox tests cover crypto route/key/AAD/sealed vectors and routing-window
+minute-by-minute saturation sweeps; protocol strictness/frame caps/endpoint parsing;
+reference queue idempotent deposit/conflict/tombstones (ack-before-deposit, eviction),
+expiry, all quota/routing-ID bounds, fetch order/dedupe/caps, malformed clients, server
+clock injection, connection limits, and client response validation (version, count,
+duplicate deposit IDs, canonical fields, oversize prefix); store v4→v5 migration + outbox
+atomic commits/approval claim fence/idempotent retry/rollback/quotas/CAS/reconcile/paused
+suspension/expiry; and daemon flows for offline→online delivery, direct-preferred online
+path, ciphertext-only recording proxy, AEAD-valid forged-signature rejection, routing/
+generation mismatch, expired pending outbox + expired relay records + lost-ack terminal
+rejection, flaky-ack duplicate dedupe with single benign auto-draft, flagged Postbox
+inbound auto-draft suppression, pending/deposited revocation + withdraw backoff, recipient
+revoked before poll, paused suspend/resume, retry backoff schedule, drain fail-fast,
+hanging-relay deadline, approval queued (retryable + permanent rollback/re-resolve),
+direct permanent rollback, outbox quota error, broker `Queued` outcome/audit, mixed
+TCP+iroh-disabled fallback vs peer `Error` rejection, file-backed reopen persistence,
+revoke-during-in-flight-deposit + drain lock skipping (in-process/OS), and oversized seal
+after direct failure; plus CLI env/status/doctor/`postbox poll`/broker+ACP queued JSON and
+background-poll non-blocking tests, and MCP status/queued send-draft tests keeping the
+six-tool cap.
 
 ## Roadmap
 
@@ -564,9 +638,10 @@ transport backend (NAT traversal/hole punching, blind relay fallback, multi-endp
 invites, protocol v2, store schema v3, `--no-iroh` TCP fallback), broker wiring
 (`peergent ask`, optional auto-draft, consent-aware calendar free/busy stub, trust-preset
 consent), and the optional ACP runtime adapter (`peergent ask --runtime acp` with
-process-isolated external harnesses). The roadmap then continues in gated order:
-**M2 Tasks 4–6** (Tasks 4–5 Direct mode and deterministic inbound prompt-injection
-defenses delivered on `main`, Unreleased; remaining Postbox) → **M3** (hybrid PQ crypto
+process-isolated external harnesses). **M2 Tasks 4–6** are delivered on `main`
+(Unreleased): Direct mode, deterministic inbound prompt-injection defenses, and **Postbox**
+offline store-and-forward with a blind reference relay, schema v5 durable outbox, and the
+M2 exit gate met. The roadmap then continues in gated order: **M3** (hybrid PQ crypto
 v3, identity/multi-device recovery, rule/approval UX, local web UI, adapters) → **M4**
 (adaptive reviewer red-team, optional local multilingual classifier via `InboundDetector`,
 taint-aware policy/Rule of Two + read/send separation, ACP sandbox + egress mediation

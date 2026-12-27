@@ -4,6 +4,283 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project follows semantic
 versioning once 1.0 is reached.
 
+## [Unreleased] — M2 Task 6: Postbox
+
+Blind ciphertext-only store-and-forward for offline recipients, with explicit queued
+delivery semantics, a durable SQLite v5 sender outbox, recipient polling with direct
+inbound parity, and CLI/MCP status integration. Reference relay is an in-memory plain-TCP
+service for local/private/testing scope; the deployable durable/TLS/QUIC/admission-
+controlled **Concierge** service is M6 on the same protocol. No new tag per versioning
+policy (`v0.1.0-alpha.1` remains at `8372284`; M2 exit gate met, next milestone tag is a
+separate decision).
+
+### Added
+
+- **New crate `peergent-postbox`** (Apache-2.0, `#![forbid(unsafe_code)]`; also ships
+  `examples/relay.rs`, a runnable local/private in-memory plain-TCP reference relay:
+  `cargo run -p peergent-postbox --example relay -- 127.0.0.1:7000`; M6 Concierge is the
+  deployable durable/TLS/QUIC/admission service):
+  - Protocol constants and strict `deny_unknown_fields` types: `PostboxRecord`,
+    `PostboxPlaintext`, `PostboxRequest`/`PostboxResponse` (Deposit/Fetch/Ack;
+    Deposited/Fetched/Acked/Error with stable snake_case codes), `DepositResult`,
+    `PostboxErrorCode`/`PostboxError` (retryable vs terminal classification).
+  - Exact bounded framing: 4-byte big-endian length + JSON (request ≤128 KiB, response
+    ≤1 MiB; reader rejects oversize length before allocation; zero/truncated/closed
+    cases typed).
+  - Strict validation: canonical base64url (re-encode equality), 16-byte routing/deposit
+    IDs, 32-byte ephemeral pub, 24-byte nonce, ciphertext 16..=65,552 bytes, record
+    version precedence, relay TTL `now < expires <= now + 72h + 5min`, fetch ≤8 routing
+    IDs, ack ≤64 deposit IDs, request version checked first (top-level `v != 1` →
+    `unsupported_version` even with unknown future fields).
+  - Sealing helpers: `routing_window` (24 h epochs, `[base.saturating_sub(4),
+    base.saturating_add(1)]`, ≤6 IDs, never truncated; minute-by-minute saturation sweep
+    test), `seal_envelope` (ephemeral X25519 + XChaCha20Poly1305; `expires =
+    min(envelope.expires_at_ms, now+72h)` > now; plaintext ≤64 KiB; context-bound
+    key/AAD; low-order keys rejected), `open_record` (derived+expected window check,
+    AEAD open, strict plaintext v1, matching record/plaintext expiry, `expires > now`,
+    `expires <= envelope.ts_ms + 72h + 2*skew`, envelope expiry ≥ sealed expiry; typed
+    `PostboxOpenError` codes). Sender authentication explicitly rests only on the inner
+    Ed25519 envelope signature + pinned relationship key, not AEAD.
+  - `PostboxApi` injectable trait + `TcpPostboxClient` (`PostboxClientConfig
+    { io_timeout_ms }`, default 10 s total deadline covering DNS/connect/write/read;
+    one connection per request; strict response validation before crypto/ack: version,
+    count ≤8, canonical fields/lengths, unique deposit IDs, ack deleted ≤ requested;
+    malformed → `Protocol`, oversize prefix → `FrameTooLarge`, server errors mapped).
+  - `PostboxEndpoint::parse`: `tcp://host:port` only; IPv4/DNS (ASCII labels, ≤253,
+    no trailing dot)/bracketed IPv6; port 1..=65535; no credentials/path/query/fragment/
+    whitespace/control; public hosts allowed with plain-TCP metadata note.
+  - In-memory blind reference relay: `PostboxQueue` + `PostboxServer`
+    (`PostboxServerConfig` defaults 16 records & 512 KiB decoded ciphertext per mailbox,
+    1024 records & 16 MiB global, 1024 routing-ID mailboxes, 4096 tombstones, 64
+    connections, 10 s IO timeout; injectable Unix-ms clock via `start_with_clock`).
+    Idempotent `(routing_id, deposit_id)` deposit with canonical record hash; differing
+    payload conflict; positive tombstones for acked records (record hash + expiry);
+    negative tombstones for ack-before-deposit (expire `now+72h+5min`, late deposit is a
+    duplicate no-op); duplicate ack never downgrades a positive tombstone; bounded
+    tombstones evict earliest-expiring (tie-break key); lazy expiry purge; Fetch dedupes
+    ≤8 IDs in request order/insertion order capped at 8 records without deleting; Ack
+    returns deleted count and tombstones every `(routing_id, deposit_id)` including
+    unknown IDs. TCP server enforces connection semaphore (excess dropped), per-connection
+    timeout, malformed/unknown/oversize request errors while continuing to serve, and
+    never allocates past frame caps.
+- **`peergent-crypto::postbox`**: static-X25519-DH routing secret/routing ID
+  (`SHA-256("peergent/postbox/route/v1\0" || secret || lp(rel_id) || generation_be ||
+  epoch_be)[..16]` base64url), message key (`SHA-256("peergent/postbox/key/v1\0" ||
+  ephemeral_shared || lp(sender) || lp(recipient) || lp(rel_id) || generation_be ||
+  ephemeral_pub || recipient_pub)`), binary AAD (`"peergent/postbox/aad/v1\0" || v ||
+  routing_raw || deposit_raw || expiry_be || ephemeral_pub`), `postbox_seal`/
+  `postbox_open` (XChaCha20Poly1305, 24-byte random nonce, ephemeral pub bound into AAD
+  internally, low-order/zero DH rejected). Published pinned vectors for routing ID, key,
+  AAD, and deterministic ciphertext; wrong-context/tamper/low-order tests.
+- **Store schema v5 + transactional outbox** (`peergent-store`): `postbox_outbox` table
+  + indexes; transactional v1/v2/v3/v4→v5 migrations preserving rows; constants
+  `MAX_POSTBOX_OUTBOX_PER_RELATIONSHIP=32`, `MAX_POSTBOX_OUTBOX_TOTAL=256`; types
+  `StoredPostboxOutbox`, `NewPostboxOutbox` (includes signed envelope for atomic message
+  insert), `PostboxOutboxState`, `PostboxOutboxCounts`, `PostboxOutboxRef`,
+  `PostboxCommitOutcome`/`PostboxCommitRejection`, `PostboxCancelReason`,
+  `PostboxOutboxCancel`. Methods: atomic `commit_queued_postbox` and
+  `commit_queued_postbox_approval` (relationship active/same generation/`chat.send`/
+  envelope-context checks; purge expired rows; idempotent same-`message_id` reuse;
+  conflicting relationship/generation/message/deposit rejection; quota check; outbound
+  message + outbox insert; approval claim fence verification and atomic finish;
+  idempotent post-success retry), `rollback_queued_postbox`/
+  `rollback_queued_postbox_approval` (only still-pending rows; approval reopened pending,
+  claim cleared; deletes the outbound message row only when newly inserted /
+  `delete_message=true`, preserving pre-existing identical history rows), CAS
+  `mark_postbox_deposited`, `mark_postbox_deposit_failed`,
+  `mark_postbox_withdraw_pending`, `mark_postbox_withdraw_failed`,
+  `delete_postbox_outbox(message_id, expected_state)`, `list_due_postbox_outbox`
+  (active + same generation + non-space-only), `list_withdraw_postbox_outbox` (paused
+  relationships excluded), `expire_postbox_outbox`, `reconcile_postbox_outbox`
+  (`Paused` suspended/untouched; inactive/revoked/expired → `relationship_inactive`;
+  generation mismatch → `generation_mismatch`; missing `chat.send` →
+  `capability_missing`; CAS once to `withdraw_pending`), counts.
+- **Daemon Postbox integration** (`crates/peergent/src/postbox.rs` + daemon changes):
+  - `DaemonOptions::with_postbox(Arc<dyn PostboxApi>)`, `Daemon::postbox_enabled`,
+    `Daemon::postbox_outbox_counts`; `DaemonError::Postbox(PostboxError)` carries the
+    typed Postbox failure/code (e.g. `Server(RecordTooLarge|Expired|Conflict|
+    QuotaExceeded|InvalidRecord)`) instead of only display text; new
+    `DaemonError::TransportDisabled` (iroh disabled locally, replacing the old
+    `InvalidRequest` string), `PostboxNotConfigured`. Pure
+    `is_postbox_queueable_delivery_error`: only
+    `MissingPeerAddress`, `Timeout`, `TransportDisabled`, `Transport(Io|Timeout|Closed|
+    Iroh)`; never identity/protocol/peer-`Error`/crypto/json/size/Noise/invalid-address.
+    Multi-endpoint dialing prefers `RemoteKeyMismatch`, then any non-queueable error,
+    then the first queueable error so a reachable peer's rejection is not masked.
+  - Direct-first `deliver_with_postbox`: queue only when Postbox configured and direct
+    error queueable; serialize commit + immediate deposit with outbox drains using an
+    in-process `tokio::sync::Mutex` plus non-blocking 0600 OS lock file
+    `{data_dir}/postbox-drain.lock`; expire and audit `postbox_outbox_expired` rows
+    before reuse/commit (the store commit still purges expired rows for its own
+    contract/quota ordering); reuse existing outbox row by `message_id` without
+    re-sealing; seal (≤72 h expiry; oversize/expired/low-order errors audit
+    `postbox_queue_failed` and store nothing); atomic commit; immediate deposit:
+    success/duplicate → CAS deposited + `postbox_queued`/`postbox_deposited`;
+    retryable → attempts+1 + saturating exponential backoff
+    `min(5s * 2^(attempts-1), 1h)` + `postbox_queued`/`postbox_deposit_failed`, still
+    returns `Queued`; `Expired`/permanent → rollback pending commit (approval reopened
+    pending) + `postbox_queue_failed` and overall delivery error. If the OS lock is held
+    by another process the row is still committed and immediate network deposit skipped.
+  - Explicit outcomes: `SubmitOutcome::Queued { message_id, expires_at_ms }`,
+    `ResolveOutcome::Queued { message_id, expires_at_ms }`,
+    `BrokerDraftOutcome::Queued { message_id, expires_at_ms }` (`status() == "queued"`,
+    `From<SubmitOutcome>`, broker/ACP `drafted` audits include `outcome:"queued"` +
+    `expires_at_ms`). `draft_sent` remains direct-ack-only; queued paths emit
+    `draft_queued` (`trigger` direct/reviewer_allow/approval + context + `expires_at_ms`).
+    `draft_delivery_failed`/`approval_delivery_failed` are emitted only when the overall
+    outcome errors. Approval queued resolution finishes approval + message + outbox
+    atomically, audits `approval_approved` + `draft_queued`, no `draft_sent`; permanent/
+    expired immediate rollback reopens pending and the error path no longer reports a
+    false `approval_claim_lost`. Auto-draft reply-chain suppression treats
+    `broker_drafted` outcome `sent` or `queued` with the last outbound message id as a
+    chain starter.
+  - `Daemon::drain_postbox_outbox(now)` → `PostboxDrainReport { expired, cancelled,
+    withdrawn, deposited, deposit_failed, withdraw_failed, drain_skipped }`: non-blocking
+    in-process + OS locks (`drain_skipped` if busy), expire rows → audit
+    `postbox_outbox_expired`; reconcile → `postbox_outbox_cancelled` with reasons;
+    withdraw due `withdraw_pending` (limit 16): ack → delete + `postbox_withdrawn`;
+    retryable → backoff + `postbox_withdraw_failed`; `Expired` → delete +
+    `postbox_outbox_expired`; permanent → delete + cancelled `permanent_rejection`;
+    deposit due pending (limit 16): corrupt record → cancelled `permanent_rejection`;
+    success → `postbox_deposited {attempts}`; retryable → backoff +
+    `postbox_deposit_failed {attempt}`; `Expired` → delete + `postbox_outbox_expired`;
+    permanent → delete + cancelled `permanent_rejection`; fail fast after first
+    transport-class error (`Io`/`Timeout`/`ConnectionClosed`) across remaining network
+    attempts. `Daemon::poll_postbox(now)` requires configured and returns
+    `PostboxPollReport { drain, fetch }`.
+  - `Daemon::fetch_postbox(now)` → `PostboxFetchReport { relationships, fetched,
+    accepted, duplicates, rejected, acked, ack_failed, fetch_failed }`: polls only
+    `Active` relationships; one `client.fetch` per relationship with ≤6-ID routing
+    window; transport fail-fast; record routing mismatch rejected/audited
+    (`routing_mismatch`) and not acked; `open_record` failures rejected/audited/acked;
+    re-read relationship + `verify_inbound_postbox_envelope` with typed
+    `InboundVerifyError` codes (`relationship_inactive`, `relationship_mismatch`,
+    `sender_mismatch`, `recipient_mismatch`, `generation_mismatch`, `channel_mismatch`
+    direct-only, `invalid_envelope`, `expired`, `invalid_signature`) → failure audits
+    `postbox_rejected` + `inbound_rejected`, acks terminal rejection, no store/auto-draft;
+    direct `verify_inbound_envelope` preserves existing variants/messages. Shared
+    `ingest_verified_inbound` helper (assess flags, insert dedupe, `message_received`/
+    `message_duplicate`, `inbound_flagged` on insert only) used by direct accept and
+    Postbox; shared `maybe_spawn_auto_draft` (conditioned only on `inserted &&
+    auto_draft_enabled`, Direct-first then `inbound_flags` suppression) spawned before
+    the Postbox network ack and independent of ack success. `postbox_received
+    {duplicate}` audit; duplicates after lost ack never re-audit `inbound_flagged` or
+    spawn a second auto-draft; ack failure audits `postbox_ack_failed` and retries next
+    poll; transport ack failure skips remaining acks/fetches while processing the current
+    batch locally.
+- **CLI** (`peergent-cli`): env `PEERGENT_POSTBOX_URL` (validated `tcp://host:port` when
+  any command opens the daemon) and `PEERGENT_POSTBOX_POLL_SECS` (1..=3600, default 30;
+  error if set without URL); empty values unset. New `peergent postbox poll` subcommand
+  (one-shot `poll_postbox`, pretty `PostboxPollReport` JSON, no TTY, errors if not
+  configured). `serve`/pairing serve loops spawn a detached poll task (immediate then
+  interval; errors to stderr; activity-only compact `postbox_poll` report line, never
+  raw messages) so inbound accept/ack is never blocked. `status`/`doctor` add
+  `postbox_mode: "on"|"off"` and `postbox_outbox: {pending, deposited, withdraw_pending}`.
+  `send`/`approve` print queued JSON (`status`, `message_id`, `expires_at_ms`);
+  `broker_ask_json`/`acp_ask_json` map `BrokerDraftOutcome::Queued`.
+- **MCP** (`peergent-mcp`): `peergent_status` adds `postbox_mode` and
+  `postbox_outbox_pending`; `peergent_send_draft` handles `Queued` → `{"status":"queued",
+  "message_id":...,"expires_at_ms":...}`; instructions/descriptions mention queued ≠
+  recipient receipt; six-tool cap unchanged.
+
+### Changed
+
+- **Breaking for 0.x exhaustive matches (pre-1.0):** `SubmitOutcome`, `ResolveOutcome`,
+  and `BrokerDraftOutcome` gained `Queued { message_id, expires_at_ms }`; store schema
+  version is **5** (v1–v4 databases migrate in place and preserve rows). No change to
+  existing Noise/iroh wire protocol, pairing, envelope v1, or MCP tool set.
+- Daemon dialing: iroh-disabled endpoint error is now typed `DaemonError::TransportDisabled`
+  (still queueable fallback class, non-fatal with mixed endpoints); multi-endpoint error
+  selection prefers `RemoteKeyMismatch`, then any non-queueable error, then first queueable.
+- Direct inbound accept now uses the shared ingest/auto-draft helpers (behavior/order and
+  all existing tests unchanged; Postbox spawns auto-draft before ack).
+- `peergent-cli` dev-dependency `async-trait` for background-poll test; `peergent`
+  dev-dependencies `async-trait` (Postbox daemon tests) and `rusqlite` (corrupt-record
+  drain test). `peergent-postbox` example relay added for local/private testing.
+- Docs synced: `docs/PROTOCOL.md` (new §10 Postbox protocol/constants/vectors/wire/outbox/
+  delivery/audit/CLI/MCP + §8 audit events + §9 roadmap), `docs/THREAT_MODEL.md` (new
+  Postbox blind relay/who-can-see table + mitigations/residuals + updated non-promises),
+  `README.md`, `docs/ROADMAP.md` (Task 6 delivered + M2 exit gate met + current state),
+  `docs/ADAPTERS.md`, this changelog, main design spec, Postbox design spec (§8 as-built)
+  and implementation plan (As-built/checkboxes).
+
+### Security notes
+
+- Relay is blind: no keys, plaintext, agent/relationship IDs, message parts, or titles ever
+  cross the wire; records are sealed end-to-end. Relay cannot forge sender authorship:
+  AEAD authenticates only recipient/relationship/generation context; the inner Ed25519
+  envelope signature + pinned peer key is the sole authorship proof (AEAD-valid
+  wrong-signature records are rejected/audited/acked and never stored/auto-drafted).
+- Exact byte layouts and published vectors for routing ID, message key, AAD, and sealed
+  ciphertext; ephemeral public key is bound into AAD internally; low-order X25519 keys
+  rejected; all canonical base64url lengths validated before allocation/decryption.
+- Quotas/DoS: relay per-mailbox/global records+bytes, routing-ID mailboxes, bounded
+  tombstones (ack-before-deposit/duplicates/eviction), Fetch ≤8 IDs/records, Ack ≤64,
+  request ≤128 KiB/response ≤1 MiB, connection limit, IO timeout, malformed/oversize
+  clients get typed errors and server continues; sender outbox 32/256 quotas, expiry
+  purge, saturating backoff ≤1 h, fail-fast drain/fetch, total client IO deadline, and
+  background serve poll task that never blocks inbound accept/ack.
+- Atomic queued commits (message + outbox, approval finish + claim fence), idempotent
+  retries by deterministic/message id, rollback only pending rows (reopens approvals),
+  CAS transitions, serialized drains/immediate deposits (in-process mutex + 0600 OS lock),
+  paused suspension, revoked/generation/capability cancellation/withdraw + tombstones,
+  recipient hard verification + dedupe + terminal ack, and lost-ack redelivery without
+  duplicate storage/auto-draft.
+- Audit events use stable codes/counts/IDs only — verified no plaintext, ciphertext,
+  routing/deposit IDs, or keys in audit details.
+- Residuals explicit in docs/THREAT_MODEL.md: relay epoch linkability via overlapping
+  routing windows/batches; plain TCP metadata until M6 TLS/QUIC Concierge; recipient
+  static-key forward-secrecy gap for ≤72 h queued records (sender static compromise leaks
+  routing metadata, not content); unauthenticated reference relay API/global quota
+  exhaustion (local/private/testing scope); relay drop/withhold/replay (availability);
+  no push/wake (polling only); clock skew beyond ±5 min; `routing_mismatch` records not
+  acked (availability-only fetch-slot residual); tombstone idempotency best-effort under
+  cap pressure; revocation withdrawal best-effort on next sender drain/poll (no remote
+  push; recipient verification is the hard block); `Queued` ≠ delivery receipt.
+
+### Tests
+
+- **317 workspace tests** debug + release (was 237), `cargo fmt --check` and
+  `cargo clippy --workspace --all-targets -- -D warnings` clean; release build, CLI/MCP
+  smoke, doc link check, old-token grep, and `git diff --check` verified.
+- `peergent-crypto` postbox: 5 new unit tests (routing secret symmetry/low-order, pinned
+  routing ID/domain separation, pinned key/AAD vectors, seal/open roundtrip + fixed-nonce
+  vector, tamper/wrong-context/low-order rejection).
+- `peergent-postbox`: 32 tests (16 unit: framing roundtrip/oversize/truncation/zero,
+  error retryable classification/codes, protocol ciphertext limits/canonical lengths/TTL
+  window/request bounds/strict wire shapes/record hash, endpoint valid/invalid forms,
+  fetched response validation, routing-window saturation sweep; 7 seal/open integration
+  tests incl. forged AEAD-valid bad-signature decrypt success + signature failure, expiry/
+  plaintext mismatches/low-order/tamper; 9 queue/server tests: idempotency/tombstones/
+  ack-before-deposit, fetch cap/order, expiry, all quotas, tombstone eviction, dispatch
+  validation, real server roundtrip + bad clients/oversize/half-open, connection limit +
+  hanging relay timeout/closed port, client mock-server malformed responses/v1/v2/error
+  mapping/oversize prefix).
+- `peergent-store`: 7 new outbox tests (fresh v5 + v4→v5 fixture migration preserving
+  rows, atomic commit/idempotent/conflict/context checks, approval atomic finish +
+  idempotent/claim fence/rollback/reopen, rollback pending-only + pre-existing message
+  row preservation, quota purge + 32/256 limits, CAS transitions/due queries/paused
+  suspension, expire/reconcile all reasons + paused withdraw exclusion).
+- `peergent`: 27 `postbox_flow` integration tests (listed in ROADMAP Task 6 exit
+  evidence, including queue-enqueue expiry audit, drain permanent deposit/withdraw and
+  corrupt-record cancellation, and transport ack failure skipping remaining acks while
+  ingesting the whole batch) + unit tests for typed Postbox verification codes,
+  queueable classifier, backoff saturation, storage/rejection codes, and oversized-
+  envelope seal path; broker unit test for queued chain suppression/mapping; existing
+  mediated/Direct/iroh/ACP/inbound tests remain green.
+- CLI: environment validation/status/doctor/poll command integration test, queued JSON
+  mapping unit tests (broker/ACP), background poll task non-blocking inbound test.
+- MCP: status Postbox fields + queued `peergent_send_draft` integration test; six-tool
+  cap unchanged.
+- Independent implementation/security review #1 found no Critical/Important and 8 Minor
+  items (rollback preserving pre-existing message rows, queue-enqueue expiry audit,
+  typed `DaemonError::Postbox(PostboxError)`, inaccurate crypto comment, runnable relay
+  example, missing drain/ack-skip tests, stale design-spec current-state paragraph, and
+  review-log consistency); all 8 were fixed with regression tests/example/docs. Focused
+  re-review (`ses_d4680ae00ffejvaCjoh0KL1yac`) confirmed all 8 resolved with no
+  Critical/Important and no new Minor (clean; logged in Postbox design spec §8 and plan
+  As-built).
+
 ## [Unreleased] — M2 Task 5: Inbound prompt-injection defenses
 
 ### Added

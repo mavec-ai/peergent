@@ -31,6 +31,8 @@ fn configured_command(dir: &Path, pass: &str, args: &[&str]) -> Command {
         "PEERGENT_ACP_AGENT",
         "PEERGENT_ACP_COMMAND",
         "PEERGENT_ACP_TIMEOUT_SECS",
+        "PEERGENT_POSTBOX_URL",
+        "PEERGENT_POSTBOX_POLL_SECS",
     ] {
         command.env_remove(var);
     }
@@ -90,6 +92,11 @@ fn init_status_audit_doctor_setup_and_errors() {
     assert_eq!(status_json["review_mode"], "strict");
     assert_eq!(status_json["broker_mode"], "off");
     assert_eq!(status_json["acp_mode"], "off");
+    assert_eq!(status_json["postbox_mode"], "off");
+    assert_eq!(
+        status_json["postbox_outbox"],
+        serde_json::json!({"pending": 0, "deposited": 0, "withdraw_pending": 0})
+    );
     assert_eq!(status_json["peers"].as_array().unwrap().len(), 0);
     assert_eq!(status_json["direct_peers"], 0);
     assert_eq!(status_json["pending_approvals"], 0);
@@ -111,6 +118,11 @@ fn init_status_audit_doctor_setup_and_errors() {
     assert_eq!(doctor_json["audit_ok"], true);
     assert_eq!(doctor_json["keystore"], true);
     assert_eq!(doctor_json["direct_peers"], 0);
+    assert_eq!(doctor_json["postbox_mode"], "off");
+    assert_eq!(
+        doctor_json["postbox_outbox"],
+        serde_json::json!({"pending": 0, "deposited": 0, "withdraw_pending": 0})
+    );
 
     let peers = run(path, PASS, &["peers", "list"]);
     assert!(peers.status.success());
@@ -708,4 +720,136 @@ async fn status_peers_and_doctor_expose_relationship_mode() {
     assert_eq!(status_json["peers"][0]["state"], "revoked");
     drop(b_listener);
     drop(host);
+}
+
+#[test]
+fn postbox_env_configuration_status_doctor_and_poll_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let init = run(path, PASS, &["init", "--name", "Alice"]);
+    assert!(
+        init.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    // Unconfigured: status/doctor report off + zero outbox; poll fails clearly.
+    let status = run(path, PASS, &["status"]);
+    assert!(status.status.success());
+    let status_json = stdout_json(&status);
+    assert_eq!(status_json["postbox_mode"], "off");
+    assert_eq!(
+        status_json["postbox_outbox"],
+        serde_json::json!({"pending": 0, "deposited": 0, "withdraw_pending": 0})
+    );
+    let poll_unconfigured = run(path, PASS, &["postbox", "poll"]);
+    assert!(!poll_unconfigured.status.success());
+    assert!(
+        String::from_utf8_lossy(&poll_unconfigured.stderr).contains("postbox is not configured"),
+        "stderr: {}",
+        String::from_utf8_lossy(&poll_unconfigured.stderr)
+    );
+
+    // Invalid environment configurations fail at daemon open with clear messages.
+    for (envs, expected) in [
+        (
+            vec![("PEERGENT_POSTBOX_POLL_SECS", "30")],
+            "PEERGENT_POSTBOX_POLL_SECS is set but PEERGENT_POSTBOX_URL is missing",
+        ),
+        (
+            vec![("PEERGENT_POSTBOX_URL", "http://127.0.0.1:7000")],
+            "invalid PEERGENT_POSTBOX_URL",
+        ),
+        (
+            vec![("PEERGENT_POSTBOX_URL", "tcp://user@127.0.0.1:7000")],
+            "invalid PEERGENT_POSTBOX_URL",
+        ),
+        (
+            vec![("PEERGENT_POSTBOX_URL", "tcp://127.0.0.1:7000/path")],
+            "invalid PEERGENT_POSTBOX_URL",
+        ),
+        (
+            vec![
+                ("PEERGENT_POSTBOX_URL", "tcp://127.0.0.1:7000"),
+                ("PEERGENT_POSTBOX_POLL_SECS", "0"),
+            ],
+            "between 1 and 3600",
+        ),
+        (
+            vec![
+                ("PEERGENT_POSTBOX_URL", "tcp://127.0.0.1:7000"),
+                ("PEERGENT_POSTBOX_POLL_SECS", "3601"),
+            ],
+            "between 1 and 3600",
+        ),
+        (
+            vec![
+                ("PEERGENT_POSTBOX_URL", "tcp://127.0.0.1:7000"),
+                ("PEERGENT_POSTBOX_POLL_SECS", "abc"),
+            ],
+            "not an integer",
+        ),
+    ] {
+        let output = run_env(path, PASS, &["status"], &envs);
+        assert!(!output.status.success(), "envs {envs:?} must fail");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected),
+            "envs {envs:?}: expected '{expected}' in stderr: {stderr}"
+        );
+    }
+
+    // Valid configuration: status/doctor expose postbox mode and outbox counts.
+    let on_envs = [
+        ("PEERGENT_POSTBOX_URL", "tcp://127.0.0.1:7000"),
+        ("PEERGENT_POSTBOX_POLL_SECS", " 45 "),
+    ];
+    let on_status = run_env(path, PASS, &["status", "--no-iroh"], &on_envs);
+    assert!(
+        on_status.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&on_status.stderr)
+    );
+    let on_json = stdout_json(&on_status);
+    assert_eq!(on_json["postbox_mode"], "on");
+    assert_eq!(
+        on_json["postbox_outbox"],
+        serde_json::json!({"pending": 0, "deposited": 0, "withdraw_pending": 0})
+    );
+    let on_doctor = run_env(path, PASS, &["doctor", "--no-iroh"], &on_envs);
+    assert!(on_doctor.status.success());
+    let doctor_json = stdout_json(&on_doctor);
+    assert_eq!(doctor_json["postbox_mode"], "on");
+    assert_eq!(doctor_json["postbox_outbox"]["pending"], 0);
+
+    // One-shot poll works with no peers/outbox (no relay connection needed).
+    let poll = run_env(
+        path,
+        PASS,
+        &["postbox", "poll", "--no-iroh"],
+        &[("PEERGENT_POSTBOX_URL", "tcp://127.0.0.1:7000")],
+    );
+    assert!(
+        poll.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&poll.stderr)
+    );
+    let report = stdout_json(&poll);
+    assert_eq!(report["drain"]["drain_skipped"], false);
+    assert_eq!(report["drain"]["deposited"], 0);
+    assert_eq!(report["fetch"]["relationships"], 0);
+    assert_eq!(report["fetch"]["accepted"], 0);
+
+    // Empty values count as unset.
+    let empty = run_env(
+        path,
+        PASS,
+        &["status"],
+        &[
+            ("PEERGENT_POSTBOX_URL", "  "),
+            ("PEERGENT_POSTBOX_POLL_SECS", " "),
+        ],
+    );
+    assert!(empty.status.success());
+    assert_eq!(stdout_json(&empty)["postbox_mode"], "off");
 }

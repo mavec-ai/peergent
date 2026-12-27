@@ -29,10 +29,15 @@ same-UID residual.
 
 ## Tools exposed to host agents
 
-- `peergent_status`
+- `peergent_status` — includes informational `broker_mode`, `acp_mode`,
+  `postbox_mode` (`on`/`off`), and `postbox_outbox_pending` (pending count only);
+  Postbox fields never expose content or IDs.
 - `peergent_list_peers`
 - `peergent_list_rules`
-- `peergent_send_draft`
+- `peergent_send_draft` — returns `status: "sent"|"held"|"denied"|"queued"`. With an
+  optional Postbox relay configured and an unreachable peer, `status: "queued"` carries
+  `message_id` and `expires_at_ms`; this means durably queued locally/relay-accepted, not
+  recipient receipt. Host agents cannot approve, poll/configure Postbox, or change modes.
 - `peergent_pending`
 - `peergent_audit_verify`
 
@@ -53,8 +58,11 @@ own held drafts, widening its own sharing rules, or granting itself
   `peergent_list_peers` and `direct_peers` in `peergent_status`). M2 Task 5 deterministic
   inbound prompt-injection defenses are delivered on `main` (Unreleased; flagged inbound
   messages suppress auto-draft, disable broker calendar tools, force human review, and
-  are labeled in reviewer/broker/ACP prompts/audits/CLI; MCP surface unchanged); next:
-  Postbox.
+  are labeled in reviewer/broker/ACP prompts/audits/CLI; MCP surface unchanged). M2 Task
+  6 Postbox is delivered on `main` (Unreleased; MCP surface unchanged at six tools, only
+  `postbox_mode`/`postbox_outbox_pending` added to `peergent_status` and `queued` output
+  status in `peergent_send_draft`; Postbox configuration/polling/status are CLI/env
+  concerns). M2 exit gate met; next: M3 adapters/plugins/wake/web UI.
 - **M3:** native OpenCode plugin v2 (hooks + MCP), Claude Code plugin/hooks, Codex hooks,
   Gemini extension; push/wake notifications; local web UI.
 - **M6:** OpenClaw, Cursor CLI, Copilot CLI, Hermes, Pi, OpenBot/OpenMausBot adapters.

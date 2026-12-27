@@ -62,7 +62,7 @@ impl McpServer {
                         "protocolVersion": protocol,
                         "capabilities": {"tools": {}},
                         "serverInfo": {"name": "peergent", "version": env!("CARGO_PKG_VERSION")},
-                        "instructions": "peergent lets you coordinate with paired people's agents. Outbound drafts may be held for human approval, except for peers whose human owner explicitly enabled Direct mode (a lower-security tier: prechecked drafts send directly). You cannot approve drafts, change modes, change rules, or read raw peer messages; the human does that with the peergent CLI."
+                        "instructions": "peergent lets you coordinate with paired people's agents. Outbound drafts may be held for human approval, except for peers whose human owner explicitly enabled Direct mode (a lower-security tier: prechecked drafts send directly). When a peer is unreachable and an optional blind Postbox relay is configured, a draft may be durably queued instead of sent; queued means local/relay queueing, not recipient receipt. You cannot approve drafts, change modes, change rules, or read raw peer messages; the human does that with the peergent CLI."
                     }),
                 ))
             }
@@ -107,6 +107,14 @@ impl McpServer {
     fn tool_status(&self) -> Result<Value, String> {
         let peers = self.daemon.list_peers().map_err(|e| e.to_string())?;
         let pending = self.daemon.pending_approvals().map_err(|e| e.to_string())?;
+        let postbox_outbox_pending = if self.daemon.postbox_enabled() {
+            self.daemon
+                .postbox_outbox_counts()
+                .map_err(|e| e.to_string())?
+                .pending
+        } else {
+            0
+        };
         Ok(json!({
             "agent_id": self.daemon.agent_id(),
             "display_name": self.daemon.display_name(),
@@ -115,6 +123,8 @@ impl McpServer {
             "review_mode": if self.daemon.has_reviewer() { "reviewer" } else { "strict" },
             "broker_mode": self.daemon.broker_mode(),
             "acp_mode": self.daemon.acp_agent().unwrap_or("off"),
+            "postbox_mode": if self.daemon.postbox_enabled() { "on" } else { "off" },
+            "postbox_outbox_pending": postbox_outbox_pending,
             "direct_peers": peers
                 .iter()
                 .filter(|peer| {
@@ -184,6 +194,14 @@ impl McpServer {
             SubmitOutcome::Sent { message_id } => {
                 json!({"status": "sent", "message_id": message_id})
             }
+            SubmitOutcome::Queued {
+                message_id,
+                expires_at_ms,
+            } => json!({
+                "status": "queued",
+                "message_id": message_id,
+                "expires_at_ms": expires_at_ms,
+            }),
             SubmitOutcome::Held {
                 approval_id,
                 reason,
@@ -282,7 +300,7 @@ fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "peergent_status",
-            "description": "Show local peergent agent id, peer count, pending approval count, and review mode.",
+            "description": "Show local peergent agent id, peer count, pending approval count, review mode, and informational Postbox mode/outbox-pending status.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
         }),
         json!({
@@ -302,7 +320,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "peergent_send_draft",
-            "description": "Submit a text draft for a peer. The daemon prechecks it; for Mediated peers it is reviewed and either sent, held for human approval, or denied, while for Direct-mode peers (explicit human opt-in, lower-security tier) it is sent directly after precheck. You cannot approve drafts or change modes yourself.",
+            "description": "Submit a text draft for a peer. The daemon prechecks it; for Mediated peers it is reviewed and either sent, held for human approval, or denied, while for Direct-mode peers (explicit human opt-in, lower-security tier) it is sent directly after precheck. If direct delivery is unreachable and a Postbox relay is configured, the result status may be queued (durably queued, not yet recipient-received). You cannot approve drafts or change modes yourself.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

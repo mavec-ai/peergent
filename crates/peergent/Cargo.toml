@@ -18,6 +18,7 @@ peergent-acp.workspace = true
 peergent-core.workspace = true
 peergent-crypto.workspace = true
 peergent-llm.workspace = true
+peergent-postbox.workspace = true
 peergent-store.workspace = true
 peergent-transport.workspace = true
 thiserror.workspace = true
@@ -26,9 +27,11 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 base64.workspace = true
 iroh = { version = "1.7.0", features = ["test-utils"] }
 iroh-relay = { version = "1.7.0", features = ["server", "test-utils"] }
+rusqlite.workspace = true
 tempfile.workspace = true
 
 [lints]

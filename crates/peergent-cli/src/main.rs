@@ -17,8 +17,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use peergent::{
     AcpAgentSpec, AcpAsk, AcpRuntime, BrokerDraft, BrokerDraftOutcome, BrokerOptions, Daemon,
     DaemonError, DaemonOptions, EndpointDescriptor, IrohConfig, MAX_ACP_TIMEOUT_SECS,
-    MessageDirection, PairingHost, ResolveOutcome, StoredMessage, SubmitOutcome, TransportOptions,
-    util::now_ms,
+    MessageDirection, PairingHost, PostboxApi, PostboxClientConfig, PostboxEndpoint,
+    ResolveOutcome, StoredMessage, SubmitOutcome, TcpPostboxClient, TransportOptions, util::now_ms,
 };
 use peergent_core::{
     Capability, Part, RelationshipMode, RelationshipState, RuleEffect, TrustPreset,
@@ -140,6 +140,11 @@ enum Commands {
         #[command(subcommand)]
         command: AuditCommands,
     },
+    /// Poll the optional Postbox relay (drain sender outbox and fetch offline messages)
+    Postbox {
+        #[command(subcommand)]
+        command: PostboxCommands,
+    },
     /// Run the MCP stdio server for host agents
     Mcp,
     /// Print MCP configuration for a host agent
@@ -223,6 +228,12 @@ enum RulesCommands {
 #[derive(Subcommand)]
 enum AuditCommands {
     Verify,
+}
+
+#[derive(Subcommand)]
+enum PostboxCommands {
+    /// Drain the sender outbox once and fetch offline messages from the relay
+    Poll,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -387,6 +398,61 @@ fn build_acp() -> CliResult<Option<AcpRuntime>> {
     Ok(Some(runtime))
 }
 
+const POSTBOX_DEFAULT_POLL_SECS: u64 = 30;
+const POSTBOX_MAX_POLL_SECS: u64 = 3600;
+
+fn parse_postbox_poll_secs(raw: &str) -> CliResult<Option<u64>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let secs: u64 = trimmed.parse().map_err(|_| {
+        CliError(format!(
+            "PEERGENT_POSTBOX_POLL_SECS='{trimmed}' is not an integer number of seconds"
+        ))
+    })?;
+    if secs == 0 || secs > POSTBOX_MAX_POLL_SECS {
+        return Err(Box::new(CliError(format!(
+            "PEERGENT_POSTBOX_POLL_SECS must be between 1 and {POSTBOX_MAX_POLL_SECS} seconds"
+        ))));
+    }
+    Ok(Some(secs))
+}
+
+fn build_postbox() -> CliResult<Option<(Arc<dyn PostboxApi>, u64)>> {
+    let url_raw = std::env::var("PEERGENT_POSTBOX_URL").unwrap_or_default();
+    let url = url_raw.trim();
+    let poll_raw = std::env::var("PEERGENT_POSTBOX_POLL_SECS").unwrap_or_default();
+    let poll = parse_postbox_poll_secs(&poll_raw)?;
+    if url.is_empty() {
+        if poll.is_some() {
+            return Err(Box::new(CliError(
+                "PEERGENT_POSTBOX_POLL_SECS is set but PEERGENT_POSTBOX_URL is missing".to_string(),
+            )));
+        }
+        return Ok(None);
+    }
+    let endpoint = PostboxEndpoint::parse(url).map_err(|_| {
+        CliError(format!(
+            "invalid PEERGENT_POSTBOX_URL '{url}': expected tcp://host:port with no credentials, path, query, or fragment"
+        ))
+    })?;
+    let poll_secs = poll.unwrap_or(POSTBOX_DEFAULT_POLL_SECS);
+    let client: Arc<dyn PostboxApi> = Arc::new(TcpPostboxClient::new(
+        endpoint,
+        PostboxClientConfig::default(),
+    ));
+    Ok(Some((client, poll_secs)))
+}
+
+fn postbox_poll_secs() -> u64 {
+    std::env::var("PEERGENT_POSTBOX_POLL_SECS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|secs| (1..=POSTBOX_MAX_POLL_SECS).contains(secs))
+        .unwrap_or(POSTBOX_DEFAULT_POLL_SECS)
+}
+
 fn cli_transport_options(no_iroh: bool) -> TransportOptions {
     if no_iroh {
         TransportOptions::tcp_only()
@@ -400,6 +466,7 @@ fn open_daemon(dir: &Path, no_iroh: bool) -> CliResult<Daemon> {
     let reviewer = build_reviewer()?;
     let broker = build_broker(reviewer.clone())?;
     let acp = build_acp()?;
+    let postbox = build_postbox()?.map(|(client, _poll_secs)| client);
     Ok(Daemon::open_with_options(
         dir,
         &pass,
@@ -409,6 +476,7 @@ fn open_daemon(dir: &Path, no_iroh: bool) -> CliResult<Daemon> {
             broker,
             acp,
             extra_inbound_detector: None,
+            postbox,
         },
     )?)
 }
@@ -527,6 +595,7 @@ fn status_json(daemon: &Daemon) -> CliResult<serde_json::Value> {
     let peers = daemon.list_peers()?;
     let pending = daemon.pending_approvals()?;
     let audit_entries = daemon.audit_verify()?;
+    let postbox_outbox = daemon.postbox_outbox_counts()?;
     Ok(serde_json::json!({
         "agent_id": daemon.agent_id(),
         "display_name": daemon.display_name(),
@@ -534,6 +603,8 @@ fn status_json(daemon: &Daemon) -> CliResult<serde_json::Value> {
         "review_mode": if daemon.has_reviewer() { "reviewer" } else { "strict" },
         "broker_mode": daemon.broker_mode(),
         "acp_mode": daemon.acp_agent().unwrap_or("off"),
+        "postbox_mode": if daemon.postbox_enabled() { "on" } else { "off" },
+        "postbox_outbox": postbox_outbox,
         "direct_peers": peers
             .iter()
             .filter(|peer| {
@@ -550,6 +621,37 @@ fn status_json(daemon: &Daemon) -> CliResult<serde_json::Value> {
     }))
 }
 
+fn spawn_postbox_poll_task(daemon: Daemon, interval: Duration) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match daemon.poll_postbox(now_ms()).await {
+                Ok(report) => {
+                    let active = report.drain.expired
+                        + report.drain.cancelled
+                        + report.drain.withdrawn
+                        + report.drain.deposited
+                        + report.drain.deposit_failed
+                        + report.drain.withdraw_failed
+                        + report.fetch.fetched
+                        + report.fetch.fetch_failed
+                        + report.fetch.ack_failed
+                        > 0;
+                    if active
+                        && let Ok(line) = serde_json::to_string(&serde_json::json!({
+                            "type": "postbox_poll",
+                            "report": report,
+                        }))
+                    {
+                        println!("{line}");
+                    }
+                }
+                Err(err) => eprintln!("postbox poll error: {err}"),
+            }
+            tokio::time::sleep(interval).await;
+        }
+    })
+}
+
 async fn serve_inbound_loop(daemon: &Daemon, listener: &peergent::TransportListener) {
     let endpoints = listener.descriptors();
     let summary = endpoints
@@ -558,9 +660,24 @@ async fn serve_inbound_loop(daemon: &Daemon, listener: &peergent::TransportListe
         .collect::<Vec<_>>()
         .join(", ");
     println!("Listening for inbound messages on {summary} (Ctrl-C to stop)");
+    let poll_task = if daemon.postbox_enabled() {
+        let secs = postbox_poll_secs();
+        println!(
+            "Postbox polling enabled every {secs}s (metadata-only poll reports; use `peergent inbox` for messages)"
+        );
+        Some(spawn_postbox_poll_task(
+            daemon.clone(),
+            Duration::from_secs(secs),
+        ))
+    } else {
+        None
+    };
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
+                if let Some(task) = &poll_task {
+                    task.abort();
+                }
                 println!("Shutting down.");
                 break;
             }
@@ -668,6 +785,16 @@ fn broker_ask_json(draft: &BrokerDraft) -> serde_json::Value {
             "steps": steps,
             "message_id": message_id,
         }),
+        BrokerDraftOutcome::Queued {
+            message_id,
+            expires_at_ms,
+        } => serde_json::json!({
+            "status": "queued",
+            "runtime": "broker",
+            "steps": steps,
+            "message_id": message_id,
+            "expires_at_ms": expires_at_ms,
+        }),
         BrokerDraftOutcome::Held {
             approval_id,
             reason,
@@ -705,6 +832,18 @@ fn acp_ask_json(ask: &AcpAsk) -> serde_json::Value {
             "tool_calls": tool_calls,
             "permissions_denied": permissions_denied,
             "message_id": message_id,
+        }),
+        BrokerDraftOutcome::Queued {
+            message_id,
+            expires_at_ms,
+        } => serde_json::json!({
+            "status": "queued",
+            "runtime": runtime,
+            "agent": agent,
+            "tool_calls": tool_calls,
+            "permissions_denied": permissions_denied,
+            "message_id": message_id,
+            "expires_at_ms": expires_at_ms,
         }),
         BrokerDraftOutcome::Held {
             approval_id,
@@ -1013,6 +1152,14 @@ async fn run(cli: Cli) -> CliResult<()> {
                 SubmitOutcome::Sent { message_id } => {
                     serde_json::json!({"status": "sent", "message_id": message_id})
                 }
+                SubmitOutcome::Queued {
+                    message_id,
+                    expires_at_ms,
+                } => serde_json::json!({
+                    "status": "queued",
+                    "message_id": message_id,
+                    "expires_at_ms": expires_at_ms,
+                }),
                 SubmitOutcome::Held {
                     approval_id,
                     reason,
@@ -1072,6 +1219,14 @@ async fn run(cli: Cli) -> CliResult<()> {
                 ResolveOutcome::Sent { message_id } => {
                     serde_json::json!({"status": "sent", "message_id": message_id})
                 }
+                ResolveOutcome::Queued {
+                    message_id,
+                    expires_at_ms,
+                } => serde_json::json!({
+                    "status": "queued",
+                    "message_id": message_id,
+                    "expires_at_ms": expires_at_ms,
+                }),
                 ResolveOutcome::Denied => serde_json::json!({"status": "denied"}),
             };
             println!("{}", serde_json::to_string_pretty(&value)?);
@@ -1108,6 +1263,13 @@ async fn run(cli: Cli) -> CliResult<()> {
                 );
             }
         },
+        Commands::Postbox {
+            command: PostboxCommands::Poll,
+        } => {
+            let daemon = open_daemon(&dir, no_iroh)?;
+            let report = daemon.poll_postbox(now_ms()).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         Commands::Mcp => {
             let daemon = open_daemon(&dir, no_iroh)?;
             let server = McpServer::new(daemon);
@@ -1194,6 +1356,17 @@ mod tests {
             denied,
             serde_json::json!({"status":"denied","runtime":"broker","steps":0,"reason":"blocked"})
         );
+        let queued = broker_ask_json(&draft(
+            BrokerDraftOutcome::Queued {
+                message_id: "m1".to_string(),
+                expires_at_ms: 1234,
+            },
+            2,
+        ));
+        assert_eq!(
+            queued,
+            serde_json::json!({"status":"queued","runtime":"broker","steps":2,"message_id":"m1","expires_at_ms":1234})
+        );
         let no_reply = broker_ask_json(&draft(BrokerDraftOutcome::NoReply, 0));
         assert_eq!(
             no_reply,
@@ -1224,6 +1397,14 @@ mod tests {
         assert_eq!(
             denied,
             serde_json::json!({"status":"denied","runtime":"acp","agent":"opencode","tool_calls":3,"permissions_denied":2,"reason":"blocked"})
+        );
+        let queued = acp_ask_json(&ask(BrokerDraftOutcome::Queued {
+            message_id: "m1".to_string(),
+            expires_at_ms: 4321,
+        }));
+        assert_eq!(
+            queued,
+            serde_json::json!({"status":"queued","runtime":"acp","agent":"opencode","tool_calls":3,"permissions_denied":2,"message_id":"m1","expires_at_ms":4321})
         );
         let no_reply = acp_ask_json(&ask(BrokerDraftOutcome::NoReply));
         assert_eq!(
@@ -1331,5 +1512,114 @@ mod tests {
             ),
         );
         assert_eq!(outbound["inbound_flags"], serde_json::json!([]));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_postbox_poll_runs_in_background_and_does_not_block_inbound() {
+        use std::sync::Arc;
+
+        use peergent::{
+            DaemonOptions, DepositResult, PairingHost, PostboxApi, PostboxError, PostboxRecord,
+        };
+        use tokio::sync::Notify;
+
+        struct HangingFetchPostbox {
+            started: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl PostboxApi for HangingFetchPostbox {
+            async fn deposit(
+                &self,
+                _record: &PostboxRecord,
+            ) -> Result<DepositResult, PostboxError> {
+                Ok(DepositResult { duplicate: false })
+            }
+
+            async fn fetch(
+                &self,
+                _routing_ids: &[String],
+            ) -> Result<Vec<PostboxRecord>, PostboxError> {
+                self.started.notify_one();
+                std::future::pending::<Result<Vec<PostboxRecord>, PostboxError>>().await
+            }
+
+            async fn ack(
+                &self,
+                _routing_id: &str,
+                _deposit_ids: &[String],
+            ) -> Result<u64, PostboxError> {
+                Ok(0)
+            }
+        }
+
+        const PASS: &str = "serve-poll-passphrase";
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let a = Daemon::init(dir_a.path(), "Alice", PASS).unwrap();
+        let started = Arc::new(Notify::new());
+        let b = Daemon::init_with_options(
+            dir_b.path(),
+            "Bob",
+            PASS,
+            DaemonOptions::tcp_only().with_postbox(Arc::new(HangingFetchPostbox {
+                started: Arc::clone(&started),
+            })),
+        )
+        .unwrap();
+        let host = PairingHost::start(&a, "127.0.0.1:0", "Alice", 60_000, now_ms(), false)
+            .await
+            .unwrap();
+        let code = host.invite_code().to_string();
+        let b_listener = b.secure_listener("127.0.0.1:0").await.unwrap();
+        let b_addr = b_listener.tcp_local_addr().unwrap().to_string();
+        let (h, j) = tokio::join!(
+            host.wait_for_peer(|_| true),
+            b.join_invite(&code, &b_addr, |_| true)
+        );
+        h.unwrap();
+        j.unwrap();
+        a.set_mode(b.agent_id(), RelationshipMode::Direct, now_ms())
+            .unwrap();
+
+        // Simulates `peergent serve`'s detached Postbox poll loop. The fetch
+        // never resolves, yet inbound accept and direct delivery keep working.
+        let poll_task = spawn_postbox_poll_task(b.clone(), Duration::from_secs(30));
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("postbox poll fetch must start in background");
+
+        let accept = tokio::spawn({
+            let b = b.clone();
+            async move { b.accept_inbound(&b_listener, Duration::from_secs(5)).await }
+        });
+        let sent = tokio::time::timeout(
+            Duration::from_secs(5),
+            a.submit_draft(
+                b.agent_id(),
+                vec![Part::Text {
+                    text: "inbound while postbox poll hangs".to_string(),
+                }],
+                "req",
+                now_ms(),
+            ),
+        )
+        .await
+        .expect("direct submit must not be blocked by the postbox poll task")
+        .unwrap();
+        assert!(matches!(sent, SubmitOutcome::Sent { .. }), "{sent:?}");
+        let inbound = tokio::time::timeout(Duration::from_secs(5), accept)
+            .await
+            .expect("inbound accept must not be blocked by the postbox poll task")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            inbound.envelope.parts,
+            vec![Part::Text {
+                text: "inbound while postbox poll hangs".to_string(),
+            }]
+        );
+        poll_task.abort();
+        drop(host);
     }
 }

@@ -1,6 +1,7 @@
 use peergent_core::CoreError;
 use peergent_crypto::CryptoError;
 use peergent_llm::LlmError;
+use peergent_postbox::PostboxError;
 use peergent_store::StoreError;
 use peergent_transport::TransportError;
 use thiserror::Error;
@@ -54,6 +55,12 @@ pub enum DaemonError {
     DraftIntegrity(String),
     #[error("peer has no transport endpoint")]
     MissingPeerAddress,
+    #[error("peer endpoint requires iroh, but iroh transport is disabled in this daemon")]
+    TransportDisabled,
+    #[error("postbox is not configured")]
+    PostboxNotConfigured,
+    #[error("postbox error: {0}")]
+    Postbox(#[from] PostboxError),
     #[error("protocol error: {0}")]
     Protocol(String),
     #[error("timed out")]

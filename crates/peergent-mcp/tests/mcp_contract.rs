@@ -153,6 +153,8 @@ async fn send_draft_is_held_and_cannot_be_resolved_via_mcp() {
     assert_eq!(status_body["review_mode"], "strict");
     assert_eq!(status_body["broker_mode"], "off");
     assert_eq!(status_body["acp_mode"], "off");
+    assert_eq!(status_body["postbox_mode"], "off");
+    assert_eq!(status_body["postbox_outbox_pending"], 0);
     assert_eq!(status_body["direct_peers"], 0);
     assert_eq!(status_body["protocol_version"], 2);
 
@@ -357,4 +359,73 @@ async fn direct_mode_is_exposed_and_mcp_send_draft_delivers_directly() {
     let status_body: Value = serde_json::from_str(&tool_text(&status)).unwrap();
     assert_eq!(status_body["direct_peers"], 0);
     drop(host);
+}
+
+#[tokio::test]
+async fn postbox_status_and_queued_send_draft_over_mcp() {
+    use std::sync::Arc;
+
+    use peergent::{DaemonOptions, PostboxClientConfig, PostboxEndpoint, TcpPostboxClient};
+    use tokio::net::TcpListener;
+
+    // Reserve then drop a local port so the relay endpoint is closed/offline.
+    let tmp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = tmp.local_addr().unwrap();
+    drop(tmp);
+    let endpoint = PostboxEndpoint::parse(&format!("tcp://{relay_addr}")).unwrap();
+    let client = Arc::new(TcpPostboxClient::new(
+        endpoint,
+        PostboxClientConfig { io_timeout_ms: 300 },
+    ));
+    let dir_a = tempfile::tempdir().unwrap();
+    let a = Daemon::init_with_options(
+        dir_a.path(),
+        "Alice",
+        PASS,
+        DaemonOptions::tcp_only().with_postbox(client),
+    )
+    .unwrap();
+    let (_dir_b, b) = init("Bob");
+    let _guard = pair(&a, &b).await;
+    a.set_mode(
+        b.agent_id(),
+        RelationshipMode::Direct,
+        peergent::util::now_ms(),
+    )
+    .unwrap();
+    let server = McpServer::new(a.clone());
+
+    let status = call(
+        &server,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"peergent_status","arguments":{}}}),
+    )
+    .await;
+    assert_eq!(status["result"]["isError"], false);
+    let body: Value = serde_json::from_str(&tool_text(&status)).unwrap();
+    assert_eq!(body["postbox_mode"], "on");
+    assert_eq!(body["postbox_outbox_pending"], 0);
+
+    let sent = call(
+        &server,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"peergent_send_draft","arguments":{"peer": b.agent_id(), "text": "Offline queued draft via MCP", "request": "test"}}}),
+    )
+    .await;
+    assert_eq!(sent["result"]["isError"], false);
+    let queued: Value = serde_json::from_str(&tool_text(&sent)).unwrap();
+    assert_eq!(queued["status"], "queued");
+    assert!(
+        queued["message_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+    assert!(queued["expires_at_ms"].as_u64().is_some());
+
+    let status = call(
+        &server,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"peergent_status","arguments":{}}}),
+    )
+    .await;
+    let body: Value = serde_json::from_str(&tool_text(&status)).unwrap();
+    assert_eq!(body["postbox_mode"], "on");
+    assert_eq!(body["postbox_outbox_pending"], 1);
 }
