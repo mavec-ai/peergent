@@ -1,8 +1,7 @@
 # Peergent Protocol v2 (M1 + M2 iroh transport + broker wiring + ACP runtime + Direct mode + inbound defenses + Postbox)
 
-Status: implemented by Peergent `v0.1.0-alpha.1` plus Unreleased M2 Tasks 4–6 (Direct
-mode, inbound prompt-injection defenses, and Postbox offline store-and-forward; M1 + M2
-Tasks 1–6).
+Status: implemented by Peergent `v0.1.0-alpha.2` (M1 + M2 Tasks 1–6: Direct mode,
+inbound prompt-injection defenses, and Postbox offline store-and-forward).
 This document describes the wire behavior implemented in the workspace; the binding design
 rationale lives in
 [docs/superpowers/specs/2026-12-27-peergent-design.md](superpowers/specs/2026-12-27-peergent-design.md),

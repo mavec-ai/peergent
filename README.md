@@ -7,7 +7,7 @@ personal AI agent collaborate with the agents of people you trust — for work a
 Every relationship is 1:1, end-to-end encrypted, governed by explicit sharing rules, and
 mediated so that a compromised or confused agent cannot leak data on its own.
 
-> **Status: v0.1.0-alpha.1 tagged + M2 Tasks 4–6 (Unreleased on main); M2 exit gate met.**
+> **Status: v0.1.0-alpha.2 — M1 + M2 Tasks 1–6; M2 exit gate met.**
 > Core pairing, encrypted messaging, mediated outbound review/approval, inbound
 > verification, MCP server, CLI, the iroh QUIC transport backend (NAT traversal, relay
 > fallback, multi-endpoint invites), broker wiring (`peergent ask`, optional auto-draft,
@@ -633,15 +633,15 @@ six-tool cap.
 
 ## Roadmap
 
-Milestone 1 is complete and **Peergent `v0.1.0-alpha.1`** bundles **M2 Tasks 1–3**: iroh
-transport backend (NAT traversal/hole punching, blind relay fallback, multi-endpoint
-invites, protocol v2, store schema v3, `--no-iroh` TCP fallback), broker wiring
-(`peergent ask`, optional auto-draft, consent-aware calendar free/busy stub, trust-preset
-consent), and the optional ACP runtime adapter (`peergent ask --runtime acp` with
-process-isolated external harnesses). **M2 Tasks 4–6** are delivered on `main`
-(Unreleased): Direct mode, deterministic inbound prompt-injection defenses, and **Postbox**
-offline store-and-forward with a blind reference relay, schema v5 durable outbox, and the
-M2 exit gate met. The roadmap then continues in gated order: **M3** (hybrid PQ crypto
+Milestone 1 is complete and `v0.1.0-alpha.1` bundled **M2 Tasks 1–3**: iroh transport
+backend (NAT traversal/hole punching, blind relay fallback, multi-endpoint invites,
+protocol v2, store schema v3, `--no-iroh` TCP fallback), broker wiring (`peergent ask`,
+optional auto-draft, consent-aware calendar free/busy stub, trust-preset consent), and
+the optional ACP runtime adapter (`peergent ask --runtime acp` with process-isolated
+external harnesses). **`v0.1.0-alpha.2`** completes **M2 Tasks 4–6**: Direct mode,
+deterministic inbound prompt-injection defenses, and **Postbox** offline
+store-and-forward with a blind reference relay, schema v5 durable outbox, and the M2 exit
+gate met. The roadmap then continues in gated order: **M3** (hybrid PQ crypto
 v3, identity/multi-device recovery, rule/approval UX, local web UI, adapters) → **M4**
 (adaptive reviewer red-team, optional local multilingual classifier via `InboundDetector`,
 taint-aware policy/Rule of Two + read/send separation, ACP sandbox + egress mediation

@@ -75,7 +75,7 @@ Peergent's principles:
 | Milestone | Theme | Status | Gate |
 |---|---|---|---|
 | **M1** | Core + safety foundation | **Delivered** (`v0.1.0-alpha.1`) | Met |
-| **M2** | Reachability + mediated runtime | In progress: Tasks 1–3 in `v0.1.0-alpha.1`; Tasks 4–5 delivered on `main` (Unreleased); Task 6 next | Tasks 1–6 + evidence |
+| **M2** | Reachability + mediated runtime | **Delivered** (`v0.1.0-alpha.2`; Tasks 1–3 in `v0.1.0-alpha.1`) | Met |
 | **M3** | Crypto v3 (hybrid PQ), identity & trust lifecycle, adapters & UX | Planned | Specs + crypto identity/UX exit evidence |
 | **M4** | Reviewer/classifier, sandbox, connector security, audit & hardening | Planned | Eval + sandbox/egress tests + audit findings closed |
 | **M5** | Shared Spaces, real connectors, packaging, v0.1 launch | Planned | Security tests + audit + release checklist |
@@ -92,8 +92,8 @@ Peergent's principles:
 - **Experimental alpha tags:** tag only commits with green CI, clean
   fmt/clippy/tests (debug + release), updated docs, and closed review findings. Version
   bumps happen at milestone gates, not per task; milestone tags stay on the
-  `0.1.0-alpha.N` → `0.1.0-beta.N` train until M5 ships `v0.1.0` (the next milestone
-  tag after M2 is `v0.1.0-alpha.2`).
+  `0.1.0-alpha.N` → `0.1.0-beta.N` train until M5 ships `v0.1.0` (`v0.1.0-alpha.2` is the
+  M2 gate; the M3 gate will be `v0.1.0-alpha.3`).
 - **v0.1.0 public release (M5):** first public early release (beta-quality 0.x, still
   not 1.0); from here on avoid silent breaking changes; schema/protocol changes require
   migrations/rollback notes.
@@ -154,16 +154,14 @@ Non-goals intentionally excluded: iroh/NAT traversal, relay, plugins/hooks, web 
 Spaces, real connectors, classifier model, ACP runtime, broker daemon wiring, group
 messaging, PQ handshake.
 
-## M2 — Reachability + mediated runtime (delivered; exit gate met)
+## M2 — Reachability + mediated runtime (delivered: v0.1.0-alpha.2)
 
 M2 makes the 1:1 relationship work across networks (iroh transport), supports real
 conversation runtimes (daemon broker + optional ACP harness), and hardens the
 relationship for real teammates (Direct mode, inbound injection defenses, Postbox).
 Tasks 1–3 shipped in `v0.1.0-alpha.1`; Tasks 4 (Direct mode), 5 (deterministic inbound
-prompt-injection defenses), and 6 (Postbox offline store-and-forward) are delivered on
-`main` for the next alpha/milestone tag decision. The M2 exit gate is met; the next tag is
-a separate milestone-gate decision (no per-task tag; `v0.1.0-alpha.1` remains at
-`8372284`).
+prompt-injection defenses), and 6 (Postbox offline store-and-forward) ship in
+`v0.1.0-alpha.2`. The M2 exit gate is met; `v0.1.0-alpha.1` remains at `8372284`.
 
 ### Ordered tasks
 
@@ -268,7 +266,7 @@ a separate milestone-gate decision (no per-task tag; `v0.1.0-alpha.1` remains at
    and pure ask-JSON mapping for all outcomes. 175 workspace tests; fmt/clippy/
    `-D warnings` clean.
 
-4. **Direct mode — DELIVERED on `main` (Unreleased; design
+4. **Direct mode — DELIVERED (in `v0.1.0-alpha.2`; design
    `docs/superpowers/specs/2026-12-27-peergent-m2-direct-design.md`).**
    Goal: let two teammates exchange 1:1 messages without mediated reviewer/hold when the
    human explicitly opts in, as a clearly labelled lower-security tier, without
@@ -326,7 +324,7 @@ a separate milestone-gate decision (no per-task tag; `v0.1.0-alpha.1` remains at
      CHANGELOG, main design spec); independent review findings fixed + focused re-review;
      195 workspace tests debug + release; fmt/clippy clean.
 
-5. **Inbound prompt-injection defenses — DELIVERED on `main` (Unreleased; design
+5. **Inbound prompt-injection defenses — DELIVERED (in `v0.1.0-alpha.2`; design
    `docs/superpowers/specs/2026-12-27-peergent-m2-inbound-defense-design.md`).**
    Goal: make untrusted peer content safe by default across broker, ACP, reviewer,
    prompts, CLI transcript, and audit, following defense-in-depth principles without
@@ -665,8 +663,8 @@ ciphertext-only relay tests green (met: two-daemon offline→online via real rel
 recording proxy, expiry, duplicate retry/lost-ack dedupe, revocation pending/deposited/
 recipient/one-live-link, forged-signature rejection, quotas/DoS, schema v4→v5 migration,
 CLI/MCP/status); fmt/clippy/tests debug + release clean; docs and threat model synced;
-independent review findings closed. Next milestone tag decision is separate
-(`v0.1.0-alpha.1` remains on `8372284`; no per-task tag).
+independent review findings closed. Milestone tag `v0.1.0-alpha.2` placed after green CI
+(`v0.1.0-alpha.1` remains on `8372284`).
 
 ## M3 — Crypto v3, identity & trust lifecycle, adapters & UX (planned)
 
@@ -866,24 +864,23 @@ compatibility promise published.
 
 ## Current state
 
-- Version: `v0.1.0-alpha.1` (first Peergent alpha; bundles M1 + M2 Tasks 1–3). M2 Tasks
-  4–6 are delivered on `main` (Unreleased); the M2 exit gate is met. No per-task tag:
-  `v0.1.0-alpha.1` remains at `8372284`; the next milestone tag is a separate gate decision.
+- Version: **`v0.1.0-alpha.2`** (bundles M1 + M2 Tasks 1–6). M2 exit gate met;
+  `v0.1.0-alpha.1` remains at `8372284`. Next milestone gate: M3 (`v0.1.0-alpha.3`).
 - M1 complete; M2 Tasks 1–3 delivered: iroh transport backend (protocol v2, schema v3),
   broker wiring (`peergent ask`, optional auto-draft, consent-aware free/busy stub,
   trust-preset consent), optional ACP runtime adapter (`peergent ask --runtime acp`,
   process-isolated mock-tested harness execution).
-- M2 Task 4 Direct mode delivered (Unreleased on `main`; schema v4, CLI `peers set-mode`,
+- M2 Task 4 Direct mode delivered in `v0.1.0-alpha.2` (schema v4, CLI `peers set-mode`,
   MCP status/list mode fields, Direct send path, auto-draft suppression, docs synced;
   195 workspace tests at Task 4).
-- M2 Task 5 inbound prompt-injection defenses delivered (Unreleased on `main`;
+- M2 Task 5 inbound prompt-injection defenses delivered in `v0.1.0-alpha.2`;
   deterministic `inbound` module with bounded language-agnostic normalization/decoding
   and name+MIME metadata screening, additive `InboundDetector` pipeline, `inbound_flagged`
   audit, `broker_suppressed` reason `inbound_flags`, broker tool denial, deterministic
   `flagged_inbound` force-hold in Mediated and Direct, reviewer/broker/ACP/CLI labels;
   initial review findings fixed + hardening; seven review rounds (final clean); docs
   synced; 237 workspace tests).
-- M2 Task 6 Postbox delivered (Unreleased on `main`): blind `peergent-postbox` crate
+- M2 Task 6 Postbox delivered in `v0.1.0-alpha.2`: blind `peergent-postbox` crate
   (framed JSON protocol, X25519/XChaCha20Poly1305 sealed records with pinned vectors,
   TCP client with 10 s total deadline + strict response validation, in-memory reference
   relay with quotas/tombstones/DoS bounds/injectable clock), schema v5 durable outbox
@@ -895,7 +892,7 @@ compatibility promise published.
   status/queued fields (six-tool cap unchanged), docs/threat model/roadmap synced;
   317 workspace tests debug + release; independent implementation/security review round 1
   (no Critical/Important; 8 Minor fixed) + clean focused re-review (see Postbox spec
-  §8). M2 exit gate met; next: milestone tag decision / M3.
+  §8). M2 exit gate met and tagged `v0.1.0-alpha.2`; next: M3 Task 1 Crypto v3.
 - M3–M7 as above; competitive research baseline:
   [`research/2026-12-27-muse-network-deep-dive.md`](research/2026-12-27-muse-network-deep-dive.md).
 - CI: `ubuntu-latest` on push/PR (fmt + clippy `-D warnings` + workspace tests);

@@ -1,7 +1,8 @@
 # Peergent M2 Task 6 — Postbox (blind store-and-forward) design
 
-Status: **design approved for implementation** (builder-check review tracked in §8). This is
-the binding design for M2 Task 6 and builds on `2026-12-27-peergent-design.md`,
+Status: **implemented and shipped in `v0.1.0-alpha.2`** (builder-check/design review and
+independent implementation/security review rounds tracked in §8). This is the binding
+design for M2 Task 6 and builds on `2026-12-27-peergent-design.md`,
 `2026-12-27-peergent-m2-iroh-design.md`, `2026-12-27-peergent-m2-broker-design.md`,
 `2026-12-27-peergent-m2-acp-design.md`, `2026-12-27-peergent-m2-direct-design.md`,
 `2026-12-27-peergent-m2-inbound-defense-design.md` and `docs/ROADMAP.md` M2 item 6.
@@ -514,8 +515,8 @@ Recipient:
   plan, test counts everywhere.
 - Verification: fmt/clippy `-D warnings`/workspace tests debug + release/release build/
   CLI + MCP smoke/link check/old-token grep/diff check; independent implementation/
-  security review + focused re-reviews until clean; CI ubuntu green; no new tag (after
-  M2 task gate decision; v0.1.0-alpha.1 unchanged unless milestone tag chosen).
+  security review + focused re-reviews until clean; CI ubuntu green; shipped in
+  `v0.1.0-alpha.2` at the M2 milestone gate (`v0.1.0-alpha.1` remains at `8372284`).
 
 ## 6. Known limitations / residuals
 
@@ -624,6 +625,8 @@ Recipient:
   `cargo clippy --workspace --all-targets -- -D warnings` clean; 313 workspace tests
   debug + release green; release build OK; CLI/MCP smoke; 30 local markdown links checked,
   0 broken; tracked-tree old-token grep 0; `git diff --check` clean.
+
+Release: shipped in `v0.1.0-alpha.2` (M2 milestone tag; M2 exit gate met).
 
 ### Independent review rounds
 

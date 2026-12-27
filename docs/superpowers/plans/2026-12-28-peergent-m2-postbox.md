@@ -209,7 +209,7 @@
 
 - [x] **Step 1: Update docs** with all facts/constants/audit events/residuals/current state; remove stale "M2 Task 6 pending"/M2 exit gate pending; keep v0.1.0-alpha.1 tag policy note (no new tag unless milestone gate separately chosen).
 - [x] **Step 2: Update test counts** after `cargo test --workspace -- --list` (all crates including new postbox tests), update README/ROADMAP/CHANGELOG/spec/plan counts.
-- [x] **Step 3: Full verification:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, debug + release workspace tests, release build, CLI/MCP smoke (status fields, six tools, postbox poll without URL error), local markdown link check 0 broken, old-token grep 0 (`tensord|TENSORD|tsd1|td_` tracked files), `git diff --check`.
+- [x] **Step 3: Full verification:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, debug + release workspace tests, release build, CLI/MCP smoke (status fields, six tools, postbox poll without URL error), local markdown link check 0 broken, old-token grep 0 (legacy daemon-name tokens absent from tracked files), `git diff --check`.
 - [x] **Step 4: Independent review** subagent over full diff/spec/security/crypto/protocol/concurrency/docs; fix findings with tests; focused re-reviews until no Critical/Important (Minor fixed or justified), update spec §8/plan As-built with honest review history and verification counts.
 - [x] **Step 5: Commit Task 6**, push `main`, watch ubuntu CI green, update ledger; no new tag per versioning policy (next milestone tag decision); next gated work M3 or roadmap.
 

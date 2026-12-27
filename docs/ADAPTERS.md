@@ -53,13 +53,13 @@ own held drafts, widening its own sharing rules, or granting itself
   calendar free/busy stub, `peers set-preset`) and **ACP runtime adapter delivered**
   (`peergent ask --runtime acp` for OpenCode/Claude Code/Codex/Gemini or a custom command,
   process-isolated; MCP surface unchanged apart from `broker_mode`/`acp_mode` in
-  `peergent_status`). M2 Task 4 Direct mode is delivered on `main` (Unreleased; human
+  `peergent_status`). M2 Task 4 Direct mode is delivered in `v0.1.0-alpha.2` (human
   opt-in per relationship; MCP surface only gains `mode`/`lower_security_tier` in
   `peergent_list_peers` and `direct_peers` in `peergent_status`). M2 Task 5 deterministic
-  inbound prompt-injection defenses are delivered on `main` (Unreleased; flagged inbound
+  inbound prompt-injection defenses are delivered in `v0.1.0-alpha.2` (flagged inbound
   messages suppress auto-draft, disable broker calendar tools, force human review, and
   are labeled in reviewer/broker/ACP prompts/audits/CLI; MCP surface unchanged). M2 Task
-  6 Postbox is delivered on `main` (Unreleased; MCP surface unchanged at six tools, only
+  6 Postbox is delivered in `v0.1.0-alpha.2` (MCP surface unchanged at six tools, only
   `postbox_mode`/`postbox_outbox_pending` added to `peergent_status` and `queued` output
   status in `peergent_send_draft`; Postbox configuration/polling/status are CLI/env
   concerns). M2 exit gate met; next: M3 adapters/plugins/wake/web UI.

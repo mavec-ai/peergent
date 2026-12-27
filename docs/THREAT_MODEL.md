@@ -1,10 +1,9 @@
 # Peergent Threat Model (M1 + M2 Tasks 1–6)
 
-This document describes what Peergent (v0.1.0-alpha.1 plus Unreleased M2 Tasks 4–6:
-Direct mode, deterministic inbound prompt-injection defenses, and Postbox offline
-store-and-forward; M1 with M2 Task 1 iroh transport backend, M2 Task 2 broker wiring,
-M2 Task 3 ACP runtime adapter, M2 Task 4 Direct mode, M2 Task 5 inbound prompt-injection
-defenses, and M2 Task 6 Postbox) defends against, how, and what it does **not** defend
+This document describes what Peergent (`v0.1.0-alpha.2`; M1 with M2 Task 1 iroh
+transport backend, M2 Task 2 broker wiring, M2 Task 3 ACP runtime adapter, M2 Task 4
+Direct mode, M2 Task 5 deterministic inbound prompt-injection defenses, and M2 Task 6
+Postbox offline store-and-forward) defends against, how, and what it does **not** defend
 against. It is meant to be read alongside
 [docs/PROTOCOL.md](PROTOCOL.md) and [SECURITY.md](../SECURITY.md).
 
@@ -649,7 +648,8 @@ stale-generation link, or race revocation against an in-flight deposit.
   Tailscale, port-forward, or public host).
 - **No full post-quantum handshake yet.** Noise/TCP is classical X25519; iroh uses TLS
   1.3 via `tls-ring-ml-kem` (hybrid key exchange where negotiated), but identity
-  signatures remain Ed25519. A hybrid PQ Noise handshake is planned for M4.
+  signatures remain Ed25519. A hybrid PQ Noise handshake and hybrid ML-DSA/Ed25519
+  signatures are planned for M3 (Crypto v3).
 - **No kernel-sandboxed agent runtime yet.** The built-in broker is wired into the
   daemon for manual `ask` and optional auto-draft, but it is not an autonomous
   multi-turn agent and has no tools beyond `calendar_freebusy`. Its default connector is

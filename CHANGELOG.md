@@ -4,17 +4,33 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project follows semantic
 versioning once 1.0 is reached.
 
-## [Unreleased] — M2 Task 6: Postbox
+## [0.1.0-alpha.2] — 2026-12-28
+
+Milestone 2 release of **Peergent** (Peer + Agent): M2 Tasks 4–6 — explicit
+per-relationship Direct mode, deterministic inbound prompt-injection defenses, and
+Postbox blind offline store-and-forward with a durable SQLite v5 sender outbox — on top
+of M1 + M2 Tasks 1–3 from `v0.1.0-alpha.1`. M2 exit gate met.
+
+Pre-1.0 breaking changes documented in this release (non-exhaustive; see each task's
+`Changed` section): `SubmitOutcome`, `ResolveOutcome`, and `BrokerDraftOutcome` gained
+`Queued`; SQLite schema is v5 with in-place migrations from v1–v4; `ReviewInput`,
+`BrokerInput`, and `AcpDraftRequest` gained required `inbound_flags`; `Part::File.mime`
+validation tightened; no change to the existing Noise/iroh wire protocol, pairing,
+envelope v1, or the six-tool MCP surface. The reference Postbox relay is
+in-memory plain TCP for local/private/testing scope; the deployable Concierge service is
+M6. Alpha software: do not use it to protect sensitive data in adversarial settings; see
+`docs/THREAT_MODEL.md`.
+
+### M2 Task 6 — Postbox
 
 Blind ciphertext-only store-and-forward for offline recipients, with explicit queued
 delivery semantics, a durable SQLite v5 sender outbox, recipient polling with direct
 inbound parity, and CLI/MCP status integration. Reference relay is an in-memory plain-TCP
 service for local/private/testing scope; the deployable durable/TLS/QUIC/admission-
-controlled **Concierge** service is M6 on the same protocol. No new tag per versioning
-policy (`v0.1.0-alpha.1` remains at `8372284`; M2 exit gate met, next milestone tag is a
-separate decision).
+controlled **Concierge** service is M6 on the same protocol. Shipped in
+`v0.1.0-alpha.2` (M2 exit gate met).
 
-### Added
+#### Added
 
 - **New crate `peergent-postbox`** (Apache-2.0, `#![forbid(unsafe_code)]`; also ships
   `examples/relay.rs`, a runnable local/private in-memory plain-TCP reference relay:
@@ -183,7 +199,7 @@ separate decision).
   "message_id":...,"expires_at_ms":...}`; instructions/descriptions mention queued ≠
   recipient receipt; six-tool cap unchanged.
 
-### Changed
+#### Changed
 
 - **Breaking for 0.x exhaustive matches (pre-1.0):** `SubmitOutcome`, `ResolveOutcome`,
   and `BrokerDraftOutcome` gained `Queued { message_id, expires_at_ms }`; store schema
@@ -204,7 +220,7 @@ separate decision).
   `docs/ADAPTERS.md`, this changelog, main design spec, Postbox design spec (§8 as-built)
   and implementation plan (As-built/checkboxes).
 
-### Security notes
+#### Security notes
 
 - Relay is blind: no keys, plaintext, agent/relationship IDs, message parts, or titles ever
   cross the wire; records are sealed end-to-end. Relay cannot forge sender authorship:
@@ -238,7 +254,7 @@ separate decision).
   cap pressure; revocation withdrawal best-effort on next sender drain/poll (no remote
   push; recipient verification is the hard block); `Queued` ≠ delivery receipt.
 
-### Tests
+#### Tests
 
 - **317 workspace tests** debug + release (was 237), `cargo fmt --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` clean; release build, CLI/MCP
@@ -281,9 +297,9 @@ separate decision).
   Critical/Important and no new Minor (clean; logged in Postbox design spec §8 and plan
   As-built).
 
-## [Unreleased] — M2 Task 5: Inbound prompt-injection defenses
+### M2 Task 5 — Inbound prompt-injection defenses
 
-### Added
+#### Added
 
 - **Deterministic inbound prompt-injection screen** (`peergent-core::inbound`, I/O-free,
   bounded linear-time regex/character checks, `MAX_INBOUND_SCAN_CHARS = 32_000`; scan
@@ -392,7 +408,7 @@ separate decision).
   JSON include `"inbound_flags": [codes]` (empty array for outbound/benign), via a
   unit-tested `inbox_message_json` helper.
 
-### Changed
+#### Changed
 
 - `Part::File.mime` is now bounded to 255 printable ASCII characters by envelope
   validation (`MAX_FILE_MIME_CHARS`) and rejected for control/non-ASCII characters;
@@ -408,11 +424,11 @@ separate decision).
   daemon's configured detector; `serve` JSON uses the same path.
 - Docs synced: `PROTOCOL` (inbound screening, prompt fields, audit events, CLI labels),
   `THREAT_MODEL` (inbound defense section + read/send separation review + residuals),
-  `README`, `ROADMAP` (Task 5 delivered on `main`, Unreleased; Task 6 Postbox next),
+  `README`, `ROADMAP` (Task 5 delivered; Task 6 Postbox followed in `v0.1.0-alpha.2`),
   main design spec, `ADAPTERS`; new design spec `2026-12-27-peergent-m2-inbound-defense-design.md`
   + plan.
 
-### Security notes
+#### Security notes
 
 - Deterministic daemon-enforced tightening: a flagged inbound message cannot trigger
   auto-draft/broker model calls, cannot unlock the broker calendar tool, cannot be
@@ -476,7 +492,7 @@ separate decision).
   corrections. Focused re-review #7 found no Critical or Important issues and one Minor
   stale spec §5 threshold/random-token wording item, fixed; final re-review clean.
 
-### Tests
+#### Tests
 
 - 237 workspace tests (debug + release): core `inbound_flags` suite (25 tests: attack +
   benign English/Indonesian/smart-apostrophe corpora, obfuscation/encoding decoders
@@ -499,9 +515,9 @@ separate decision).
   daemon flagged hold test; CLI `inbox_message_json` unit test. Existing mediated/
   Direct/ACP/broker/CLI/MCP suites stay green.
 
-## [Unreleased] — M2 Task 4: Direct mode
+### M2 Task 4 — Direct mode
 
-### Added
+#### Added
 
 - **Per-relationship Direct mode (explicit human opt-in, lower security tier).**
   `RelationshipMode::{Mediated, Direct}` in `peergent-core` (default `mediated`), stored
@@ -539,7 +555,7 @@ separate decision).
   explicitly resolvable/deniable by a human (no automatic send); switching back to
   mediated returns subsequent drafts to reviewer/hold.
 
-### Changed
+#### Changed
 
 - `draft_blocked` audits now include `mode` (`mediated`/`direct`); direct delivery
   failures include `origin` and `mode`.
@@ -550,7 +566,7 @@ separate decision).
   lower-tier controls/residuals), `README` (features, MCP/CLI tables, tests), `ROADMAP`
   (Task 4 delivered), main design spec, `ADAPTERS`.
 
-### Security notes
+#### Security notes
 
 - Direct mode bypasses only reviewer/rule lookup and human hold/approval; precheck,
   Ed25519 signing, E2EE, envelope limits, active/revocation/pinning checks, one-live-link
@@ -564,7 +580,7 @@ separate decision).
   reviewer/hold; no per-conversation read/send separation or inbound classifier yet
   (Task 5/M4); no UI beyond CLI warnings yet (M3).
 
-### Tests
+#### Tests
 
 - 195 workspace tests (debug + release): core mode model; store schema v4 migrations and
   transactional mode updates (expired/corrupt cases); `direct_flow` daemon suite (mode

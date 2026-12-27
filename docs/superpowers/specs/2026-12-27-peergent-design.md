@@ -1,6 +1,6 @@
 # Peergent — Design Document
 
-- **Status:** Peergent `v0.1.0-alpha.1` (first alpha; M1 implemented; M2 Tasks 1–6 delivered — iroh transport backend, broker wiring, ACP runtime adapter, Direct mode, deterministic inbound prompt-injection defenses, and Postbox offline store-and-forward; M2 exit gate met with Tasks 4–6 on `main` Unreleased and no per-task tag; M3–M7 planned)
+- **Status:** Peergent `v0.1.0-alpha.2` (M1 + M2 Tasks 1–6 delivered — iroh transport backend, broker wiring, ACP runtime adapter, Direct mode, deterministic inbound prompt-injection defenses, and Postbox offline store-and-forward; M2 exit gate met and tagged; M3–M7 planned)
 - **Project:** Peergent (Peer + Agent; independent open-source project, Apache-2.0)
 - **Org:** `mavec-ai`
 - **Tagline:** *Connect your AI. Get things done together.*
@@ -53,9 +53,10 @@ personal agents collaborate on behalf of people who trust each other — for wor
 - No group chat primitive (groups later via orchestrated 1:1 threads + Shared Spaces).
 - No hosted control plane, cloud VMs, mobile app, web UI, plugins/hooks, Spaces, email
   connector, payments, A2A bridge, Poppy client, kernel-sandboxed ACP runtime, or
-  classifier model (M2 Tasks 1–5 later added iroh transport, broker wiring, an opt-in
-  process-isolated ACP runtime adapter, Direct mode, and deterministic inbound
-  prompt-injection defenses; the optional local classifier and sandbox remain M4).
+  classifier model (M2 Tasks 1–6 later added iroh transport, broker wiring, an opt-in
+  process-isolated ACP runtime adapter, Direct mode, deterministic inbound
+  prompt-injection defenses, and Postbox blind offline store-and-forward; the optional
+  local classifier and sandbox remain M4).
 - No custom LLM model and no training on user data.
 - No claim of solving prompt injection; the design bounds impact and fails closed.
 
@@ -513,19 +514,19 @@ competitive bar, and versioning policy; competitive research lives in
   runtime adapter — delivered** (see `2026-12-27-peergent-m2-acp-design.md`):
   process-isolated external harness execution for explicit `ask --runtime acp` via
   `peergent-acp`/`peergent-acp-mock`, deny-all permissions, nonce-framed untrusted peer
-  context, audits; (4) **Direct mode — delivered on main (Unreleased; see
+  context, audits; (4) **Direct mode — delivered in `v0.1.0-alpha.2` (see
   `2026-12-27-peergent-m2-direct-design.md`)**: explicit human opt-in per relationship,
   clearly labelled lower-security tier, schema v4 `relationships.mode`, CLI
   `peers set-mode` + MCP status/list exposure, bypasses only reviewer/hold while
   preserving precheck/signing/audit/revocation/pinning/`chat.send`, suppresses automatic
   `broker_auto`, resets to mediated on re-pair; (5) **inbound prompt-injection defenses —
-  delivered on main (Unreleased; see `2026-12-27-peergent-m2-inbound-defense-design.md`)**:
+  delivered in `v0.1.0-alpha.2` (see `2026-12-27-peergent-m2-inbound-defense-design.md`)**:
   deterministic `peergent-core::inbound` flags (`forged_authority`, `already_approved`,
   `instruction_override`, `hidden_content`, `credential_exfiltration`, `link_anomaly`),
   `inbound_flagged` audit, auto-draft suppression `inbound_flags`, broker calendar tool
   denial, reviewer/broker/ACP/CLI labeling, deterministic `flagged_inbound` human-review
   hold overriding reviewer allow and Direct model-origin drafts, read/send separation
-  review; classifier model M4; (6) **Postbox — delivered on main (Unreleased; see
+  review; classifier model M4; (6) **Postbox — delivered in `v0.1.0-alpha.2` (see
   `2026-12-28-peergent-m2-postbox-design.md`)**: blind ciphertext-only store-and-forward
   for offline recipients (`peergent-postbox` crate + crypto primitives + schema v5 durable
   outbox + direct-first `Queued` outcomes + serialized drain/withdraw/tombstone/backoff +
@@ -560,7 +561,7 @@ competitive bar, and versioning policy; competitive research lives in
   policy; only then tag v1.0.0. Breaking changes remain acceptable during 0.x
   pre-release when documented and tested.
 
-Current repository state: **Peergent `v0.1.0-alpha.1`** (first alpha; bundles Milestone 1
-with M2 Tasks 1–3; M2 Tasks 4–6 are delivered on `main` Unreleased and the M2 exit gate
-is met; no per-task tag — `v0.1.0-alpha.1` remains at `8372284`, and the next milestone
-tag is a separate gate decision). Not the full v0.1 release.
+Current repository state: **Peergent `v0.1.0-alpha.2`** (bundles Milestone 1 with M2
+Tasks 1–3 from `v0.1.0-alpha.1` plus M2 Tasks 4–6: Direct mode, deterministic inbound
+prompt-injection defenses, and Postbox; M2 exit gate met and tagged). Not the full v0.1
+release.
