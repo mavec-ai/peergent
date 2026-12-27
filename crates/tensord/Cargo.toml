@@ -6,14 +6,10 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "tensord daemon library and CLI"
+description = "tensord daemon library"
 
-[[bin]]
-name = "tensord"
-path = "src/main.rs"
 
 [dependencies]
-clap.workspace = true
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

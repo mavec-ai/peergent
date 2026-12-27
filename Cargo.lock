@@ -1200,7 +1200,6 @@ dependencies = [
 name = "tensord"
 version = "0.1.0-alpha.1"
 dependencies = [
- "clap",
  "hex",
  "serde",
  "serde_json",
@@ -1214,6 +1213,22 @@ dependencies = [
  "tokio",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "tensord-cli"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "clap",
+ "serde_json",
+ "tempfile",
+ "tensord",
+ "tensord-core",
+ "tensord-crypto",
+ "tensord-llm",
+ "tensord-mcp",
+ "tensord-transport",
+ "tokio",
 ]
 
 [[package]]

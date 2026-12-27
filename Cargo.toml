@@ -8,6 +8,7 @@ members = [
     "crates/tensord-llm",
     "crates/tensord",
     "crates/tensord-mcp",
+    "crates/tensord-cli",
 ]
 
 [workspace.package]
@@ -26,6 +27,7 @@ tensord-transport = { path = "crates/tensord-transport" }
 tensord-llm = { path = "crates/tensord-llm" }
 tensord = { path = "crates/tensord" }
 tensord-mcp = { path = "crates/tensord-mcp" }
+tensord-cli = { path = "crates/tensord-cli" }
 
 argon2 = "0.5"
 async-trait = "0.1"
@@ -44,7 +46,7 @@ sha2 = "0.10"
 snow = "0.9"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time", "signal"] }
 ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }

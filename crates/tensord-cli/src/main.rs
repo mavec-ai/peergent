@@ -1,0 +1,654 @@
+#![forbid(unsafe_code)]
+//! `tensord` command-line interface.
+//!
+//! Human-only actions (approving/denying held drafts, changing rules, reading
+//! raw inbound messages, revoking peers) live here and are intentionally NOT
+//! exposed over the MCP server used by host agents.
+
+use std::{
+    io::Write as StdIoWrite,
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::Arc,
+    time::Duration,
+};
+
+use clap::{Parser, Subcommand, ValueEnum};
+use tensord::{
+    Daemon, DaemonError, MessageDirection, PairingHost, ResolveOutcome, SubmitOutcome, util::now_ms,
+};
+use tensord_core::{Capability, Part, RuleEffect};
+use tensord_llm::{ChatModel, OpenAiCompatClient};
+use tensord_mcp::McpServer;
+use tokio::io::BufReader;
+
+#[derive(Debug)]
+struct CliError(String);
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CliError {}
+
+type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Parser)]
+#[command(
+    name = "tensord",
+    version,
+    about = "tensord — the open trust daemon for personal AI agents"
+)]
+struct Cli {
+    /// Data directory (defaults to ~/.tensord)
+    #[arg(long, global = true, env = "TENSORD_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Create a new local identity and empty store
+    Init {
+        #[arg(long)]
+        name: String,
+    },
+    /// Show identity, peers, pending approvals, review mode, and audit status
+    Status,
+    /// Pair with another person's agent
+    Pair {
+        #[command(subcommand)]
+        command: PairCommands,
+    },
+    /// Listen for inbound messages from paired peers
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:7777")]
+        listen: String,
+    },
+    /// Inspect paired peers
+    Peers {
+        #[command(subcommand)]
+        command: PeersCommands,
+    },
+    /// Manage per-peer sharing rules
+    Rules {
+        #[command(subcommand)]
+        command: RulesCommands,
+    },
+    /// Submit a draft for mediated review/delivery
+    Send {
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        text: String,
+        #[arg(long)]
+        request: Option<String>,
+    },
+    /// Show the conversation with a peer (human only)
+    Inbox {
+        #[arg(long)]
+        peer: String,
+    },
+    /// List drafts held for human approval
+    Pending,
+    /// Approve a held draft and deliver it (human only)
+    Approve {
+        approval_id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Deny a held draft (human only)
+    Deny {
+        approval_id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Revoke a relationship immediately
+    Revoke {
+        #[arg(long)]
+        peer: String,
+    },
+    /// Verify the local audit hash chain
+    Audit {
+        #[command(subcommand)]
+        command: AuditCommands,
+    },
+    /// Run the MCP stdio server for host agents
+    Mcp,
+    /// Print MCP configuration for a host agent
+    Setup {
+        #[arg(value_enum)]
+        agent: SetupAgent,
+    },
+    /// Check local state, audit chain, and configuration
+    Doctor,
+}
+
+#[derive(Subcommand)]
+enum PairCommands {
+    /// Create an invite, wait for one invitee, and confirm the SAS
+    Host {
+        #[arg(long)]
+        display_name: Option<String>,
+        #[arg(long, default_value = "127.0.0.1:0")]
+        listen: String,
+        #[arg(long, default_value_t = 168)]
+        ttl_hours: u64,
+    },
+    /// Join an invite, confirm the SAS, and start listening for messages
+    Join {
+        invite: String,
+        #[arg(long, default_value = "127.0.0.1:0")]
+        listen: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum PeersCommands {
+    List,
+}
+
+#[derive(Subcommand)]
+enum RulesCommands {
+    List {
+        #[arg(long)]
+        peer: String,
+    },
+    Set {
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        effect: String,
+        #[arg(long = "capability", value_delimiter = ',')]
+        capabilities: Vec<String>,
+        #[arg(long = "data-class", value_delimiter = ',')]
+        data_classes: Vec<String>,
+        #[arg(long)]
+        text: String,
+        #[arg(long)]
+        expires_in_hours: Option<u64>,
+    },
+    Delete {
+        rule_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuditCommands {
+    Verify,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum SetupAgent {
+    Opencode,
+    ClaudeCode,
+    Codex,
+    Gemini,
+    Mcp,
+}
+
+fn default_data_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".tensord")
+}
+
+fn resolve_data_dir(cli: &Cli) -> PathBuf {
+    cli.data_dir.clone().unwrap_or_else(default_data_dir)
+}
+
+fn passphrase() -> CliResult<String> {
+    match std::env::var("TENSORD_PASSPHRASE") {
+        Ok(value) if !value.is_empty() => Ok(value),
+        _ => Err(Box::new(CliError(
+            "TENSORD_PASSPHRASE is not set; export it before running tensord".to_string(),
+        ))),
+    }
+}
+
+fn build_reviewer() -> CliResult<Option<Arc<dyn ChatModel>>> {
+    let Ok(base_url) = std::env::var("TENSORD_REVIEWER_BASE_URL") else {
+        return Ok(None);
+    };
+    if base_url.trim().is_empty() {
+        return Ok(None);
+    }
+    let model = std::env::var("TENSORD_REVIEWER_MODEL").map_err(|_| {
+        CliError(
+            "TENSORD_REVIEWER_MODEL is required when TENSORD_REVIEWER_BASE_URL is set".to_string(),
+        )
+    })?;
+    let api_key = std::env::var("TENSORD_REVIEWER_API_KEY")
+        .ok()
+        .filter(|key| !key.is_empty());
+    let client = OpenAiCompatClient::new(base_url, api_key, model)?;
+    Ok(Some(Arc::new(client)))
+}
+
+fn open_daemon(dir: &Path) -> CliResult<Daemon> {
+    let pass = passphrase()?;
+    let reviewer = build_reviewer()?;
+    Ok(Daemon::open_with_reviewer(dir, &pass, reviewer)?)
+}
+
+fn prompt_sas(sas: &tensord_crypto::Sas) -> bool {
+    println!("SAS: {}", sas.display());
+    print!("Do both sides show the same code? Type 'yes' to confirm: ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn peer_json(peer: &tensord::StoredRelationship) -> serde_json::Value {
+    serde_json::json!({
+        "agent_id": peer.relationship.peer_agent_id,
+        "display_name": peer.relationship.peer_display_name,
+        "relationship_id": peer.relationship.id,
+        "state": peer.relationship.state.as_str(),
+        "preset": peer.relationship.preset.as_str(),
+        "listen_addr": peer.peer_listen_addr,
+    })
+}
+
+fn status_json(daemon: &Daemon) -> CliResult<serde_json::Value> {
+    let peers = daemon.list_peers()?;
+    let pending = daemon.pending_approvals()?;
+    let audit_entries = daemon.audit_verify()?;
+    Ok(serde_json::json!({
+        "agent_id": daemon.agent_id(),
+        "display_name": daemon.display_name(),
+        "data_dir": daemon.data_dir().display().to_string(),
+        "review_mode": if daemon.has_reviewer() { "reviewer" } else { "strict" },
+        "peers": peers.iter().map(peer_json).collect::<Vec<_>>(),
+        "pending_approvals": pending.len(),
+        "audit_entries": audit_entries,
+    }))
+}
+
+async fn serve_inbound_loop(daemon: &Daemon, listener: &tensord_transport::SecureListener) {
+    let addr = listener
+        .local_addr()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| "?".to_string());
+    println!("Listening for inbound messages on {addr} (Ctrl-C to stop)");
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                println!("Shutting down.");
+                break;
+            }
+            result = daemon.accept_inbound(listener, Duration::from_secs(3600)) => {
+                match result {
+                    Ok(message) => {
+                        let value = serde_json::json!({
+                            "type": "inbound",
+                            "relationship_id": message.relationship_id,
+                            "duplicate": message.duplicate,
+                            "message_id": message.envelope.id,
+                            "from": message.envelope.from,
+                            "parts": message.envelope.parts,
+                        });
+                        println!("{value}");
+                    }
+                    Err(err) => eprintln!("inbound error: {err}"),
+                }
+            }
+        }
+    }
+}
+
+fn setup_text(agent: SetupAgent) -> String {
+    match agent {
+        SetupAgent::Opencode => r#"# OpenCode (opencode.jsonc / ~/.config/opencode/opencode.jsonc)
+# Add this MCP server entry:
+{
+  "mcp": {
+    "tensord": {
+      "type": "local",
+      "command": ["tensord", "mcp"],
+      "enabled": true
+    }
+  }
+}
+
+# Then restart OpenCode. The agent can call tensord_status, tensord_list_peers,
+# tensord_list_rules, tensord_send_draft, tensord_pending, tensord_audit_verify.
+# Approvals, rule changes and raw inbox stay with the human via `tensord` CLI.
+"#
+        .to_string(),
+        SetupAgent::ClaudeCode => r#"# Claude Code (.mcp.json in the project, or ~/.claude.json)
+{
+  "mcpServers": {
+    "tensord": {
+      "command": "tensord",
+      "args": ["mcp"]
+    }
+  }
+}
+
+# Or from a shell:
+claude mcp add tensord -- tensord mcp
+
+# The agent gets agent-safe tools only; approve held drafts with `tensord pending`
+# and `tensord approve <id>` (the agent cannot approve its own drafts).
+"#
+        .to_string(),
+        SetupAgent::Codex => r#"# Codex CLI (~/.codex/config.toml)
+[mcp_servers.tensord]
+command = "tensord"
+args = ["mcp"]
+
+# Restart Codex. The agent gets agent-safe tools only.
+"#
+        .to_string(),
+        SetupAgent::Gemini => r#"# Gemini CLI (~/.gemini/settings.json)
+{
+  "mcpServers": {
+    "tensord": {
+      "command": "tensord",
+      "args": ["mcp"]
+    }
+  }
+}
+
+# Restart Gemini CLI. The agent gets agent-safe tools only.
+"#
+        .to_string(),
+        SetupAgent::Mcp => r#"# Generic MCP client (stdio)
+{
+  "mcpServers": {
+    "tensord": {
+      "command": "tensord",
+      "args": ["mcp"]
+    }
+  }
+}
+
+# Tools: tensord_status, tensord_list_peers, tensord_list_rules,
+#        tensord_send_draft, tensord_pending, tensord_audit_verify
+"#
+        .to_string(),
+    }
+}
+
+async fn run(cli: Cli) -> CliResult<()> {
+    let dir = resolve_data_dir(&cli);
+    match cli.command {
+        Commands::Init { name } => {
+            let pass = passphrase()?;
+            let daemon = Daemon::init(&dir, &name, &pass)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "initialized": true,
+                    "agent_id": daemon.agent_id(),
+                    "display_name": daemon.display_name(),
+                    "data_dir": daemon.data_dir().display().to_string(),
+                }))?
+            );
+        }
+        Commands::Status => {
+            let daemon = open_daemon(&dir)?;
+            println!("{}", serde_json::to_string_pretty(&status_json(&daemon)?)?);
+        }
+        Commands::Pair { command } => match command {
+            PairCommands::Host {
+                display_name,
+                listen,
+                ttl_hours,
+            } => {
+                let daemon = open_daemon(&dir)?;
+                let display = display_name.unwrap_or_else(|| daemon.display_name().to_string());
+                let ttl_ms = ttl_hours.saturating_mul(3_600_000).max(1);
+                let host =
+                    PairingHost::start(&daemon, &listen, &display, ttl_ms, now_ms(), false).await?;
+                println!(
+                    "Invite link (single use): tensord://pair#{}",
+                    host.invite_code()
+                );
+                println!("Waiting for the invitee to connect...");
+                let peer = host.wait_for_peer(prompt_sas).await?;
+                println!(
+                    "Paired with {} ({}) — relationship {} is active",
+                    peer.relationship.peer_display_name,
+                    peer.relationship.peer_agent_id,
+                    peer.relationship.id
+                );
+                serve_inbound_loop(&daemon, host.listener()).await;
+            }
+            PairCommands::Join { invite, listen } => {
+                let daemon = open_daemon(&dir)?;
+                let listener = daemon.secure_listener(&listen).await?;
+                let my_addr = listener.local_addr()?.to_string();
+                println!("Our listening address (shared with the host): {my_addr}");
+                let peer = daemon.join_invite(&invite, &my_addr, prompt_sas).await?;
+                println!(
+                    "Paired with {} ({}) — relationship {} is active",
+                    peer.relationship.peer_display_name,
+                    peer.relationship.peer_agent_id,
+                    peer.relationship.id
+                );
+                serve_inbound_loop(&daemon, &listener).await;
+            }
+        },
+        Commands::Serve { listen } => {
+            let daemon = open_daemon(&dir)?;
+            let listener = daemon.secure_listener(&listen).await?;
+            serve_inbound_loop(&daemon, &listener).await;
+        }
+        Commands::Peers { command } => match command {
+            PeersCommands::List => {
+                let daemon = open_daemon(&dir)?;
+                let peers = daemon.list_peers()?;
+                let values: Vec<_> = peers.iter().map(peer_json).collect();
+                println!("{}", serde_json::to_string_pretty(&values)?);
+            }
+        },
+        Commands::Rules { command } => match command {
+            RulesCommands::List { peer } => {
+                let daemon = open_daemon(&dir)?;
+                let rules = daemon.list_rules(&peer)?;
+                println!("{}", serde_json::to_string_pretty(&rules)?);
+            }
+            RulesCommands::Set {
+                peer,
+                effect,
+                capabilities,
+                data_classes,
+                text,
+                expires_in_hours,
+            } => {
+                let effect = match effect.to_ascii_lowercase().as_str() {
+                    "allow" => RuleEffect::Allow,
+                    "deny" => RuleEffect::Deny,
+                    "ask" => RuleEffect::Ask,
+                    other => {
+                        return Err(Box::new(CliError(format!(
+                            "invalid --effect '{other}' (use allow, deny, or ask)"
+                        ))));
+                    }
+                };
+                if capabilities.is_empty() {
+                    return Err(Box::new(CliError(
+                        "at least one --capability is required".to_string(),
+                    )));
+                }
+                let mut parsed_capabilities = Vec::new();
+                for capability in capabilities {
+                    parsed_capabilities.push(Capability::from_str(&capability)?);
+                }
+                let now = now_ms();
+                let expires_at_ms = match expires_in_hours {
+                    Some(hours) => Some(
+                        now.checked_add(hours.saturating_mul(3_600_000))
+                            .ok_or_else(|| CliError("expiry overflow".to_string()))?,
+                    ),
+                    None => None,
+                };
+                let daemon = open_daemon(&dir)?;
+                let rule = daemon.set_rule(
+                    &peer,
+                    effect,
+                    parsed_capabilities,
+                    data_classes,
+                    &text,
+                    None,
+                    expires_at_ms,
+                    now,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&rule)?);
+            }
+            RulesCommands::Delete { rule_id } => {
+                let daemon = open_daemon(&dir)?;
+                let deleted = daemon.delete_rule(&rule_id)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({"deleted": deleted}))?
+                );
+            }
+        },
+        Commands::Send {
+            peer,
+            text,
+            request,
+        } => {
+            let daemon = open_daemon(&dir)?;
+            let outcome = daemon
+                .submit_draft(
+                    &peer,
+                    vec![Part::Text { text }],
+                    request.as_deref().unwrap_or(""),
+                    now_ms(),
+                )
+                .await?;
+            let value = match outcome {
+                SubmitOutcome::Sent { message_id } => {
+                    serde_json::json!({"status": "sent", "message_id": message_id})
+                }
+                SubmitOutcome::Held {
+                    approval_id,
+                    reason,
+                } => {
+                    serde_json::json!({"status": "held", "approval_id": approval_id, "reason": reason})
+                }
+                SubmitOutcome::Denied { reason } => {
+                    serde_json::json!({"status": "denied", "reason": reason})
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        Commands::Inbox { peer } => {
+            let daemon = open_daemon(&dir)?;
+            let messages = daemon.messages(&peer)?;
+            let values: Vec<_> = messages
+                .iter()
+                .map(|message| {
+                    let direction = match message.direction {
+                        MessageDirection::Inbound => "inbound",
+                        MessageDirection::Outbound => "outbound",
+                    };
+                    serde_json::json!({
+                        "direction": direction,
+                        "message_id": message.envelope.id,
+                        "ts_ms": message.envelope.ts_ms,
+                        "from": message.envelope.from,
+                        "parts": message.envelope.parts,
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&values)?);
+        }
+        Commands::Pending => {
+            let daemon = open_daemon(&dir)?;
+            let approvals = daemon.pending_approvals()?;
+            println!("{}", serde_json::to_string_pretty(&approvals)?);
+        }
+        Commands::Approve {
+            approval_id,
+            reason,
+        } => {
+            let daemon = open_daemon(&dir)?;
+            let outcome = daemon
+                .resolve_approval(&approval_id, true, reason.as_deref(), now_ms())
+                .await?;
+            let value = match outcome {
+                ResolveOutcome::Sent { message_id } => {
+                    serde_json::json!({"status": "sent", "message_id": message_id})
+                }
+                ResolveOutcome::Denied => serde_json::json!({"status": "denied"}),
+            };
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        Commands::Deny {
+            approval_id,
+            reason,
+        } => {
+            let daemon = open_daemon(&dir)?;
+            daemon
+                .resolve_approval(&approval_id, false, reason.as_deref(), now_ms())
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({"status": "denied"}))?
+            );
+        }
+        Commands::Revoke { peer } => {
+            let daemon = open_daemon(&dir)?;
+            let peer = daemon.revoke(&peer, now_ms())?;
+            println!("{}", serde_json::to_string_pretty(&peer_json(&peer))?);
+        }
+        Commands::Audit { command } => match command {
+            AuditCommands::Verify => {
+                let daemon = open_daemon(&dir)?;
+                let entries = daemon.audit_verify()?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({"ok": true, "entries": entries})
+                    )?
+                );
+            }
+        },
+        Commands::Mcp => {
+            let daemon = open_daemon(&dir)?;
+            let server = McpServer::new(daemon);
+            let stdin = tokio::io::stdin();
+            let mut reader = BufReader::new(stdin);
+            let mut stdout = tokio::io::stdout();
+            tensord_mcp::serve_stdio(&server, &mut reader, &mut stdout).await?;
+        }
+        Commands::Setup { agent } => {
+            print!("{}", setup_text(agent));
+        }
+        Commands::Doctor => {
+            let daemon = open_daemon(&dir)?;
+            let mut status = status_json(&daemon)?;
+            status["audit_ok"] = serde_json::json!(true);
+            status["keystore"] = serde_json::json!(dir.join("identity.json").exists());
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    if let Err(err) = run(cli).await {
+        // A connection dropped mid-loop is reported but does not panic.
+        if let Some(daemon_err) = err.downcast_ref::<DaemonError>() {
+            eprintln!("error: {daemon_err}");
+        } else {
+            eprintln!("error: {err}");
+        }
+        std::process::exit(1);
+    }
+}
