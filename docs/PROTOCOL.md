@@ -177,16 +177,23 @@ both signed confirmations were verified.
   data_classes(sorted, deduped), parts})))`.
 - `Approval`: `{ id, relationship_id, peer_agent_id, draft_hash, draft, trigger, status:
   pending|approved|denied, reason, created_at_ms, resolved_at_ms }`.
-- Resolution (human CLI only):
+- Resolution (human CLI only). Status flow: `pending → sending → approved|denied`,
+  where `sending` is a transient claim:
   - missing → `ApprovalNotFound`; non-pending → `ApprovalAlreadyResolved`;
   - `verify_integrity()` recomputes the draft hash and rejects tampering;
-  - deny atomically marks `denied` (single-resolution transaction) and audits
-    `approval_denied`;
-  - approve requires the relationship to be active, re-verifies integrity, builds and
-    signs the envelope from the stored parts, delivers, requires an `ack`, inserts the
-    outbound message, and only then marks the approval `approved` (single-resolution
-    transaction) and audits `approval_approved` + `draft_sent`.
-  - Any delivery failure leaves the approval `pending` (retryable).
+  - the resolver must atomically claim the approval (`pending → sending`, SQLite
+    immediate transaction). Only one concurrent resolver can win, so double-send is
+    impossible; losing resolvers get `ApprovalAlreadyResolved`;
+  - deny finishes the claim as `denied` (audits `approval_denied`);
+  - approve re-verifies integrity and the active relationship, builds and signs the
+    envelope from the stored parts, delivers, requires an `ack`, then finishes the claim
+    as `approved` and records the outbound message (audits `approval_approved` +
+    `draft_sent`);
+  - any failure after claiming (delivery error, revoked relationship, hash mismatch)
+    releases the claim back to `pending` (audits `approval_delivery_failed`) so it stays
+    retryable;
+  - when a daemon opens the store, any leftover `sending` approvals (e.g. from a crash)
+    are reset to `pending` and audited as `approvals_recovered`.
 
 ## 7. Rules
 
@@ -219,7 +226,7 @@ mismatch. Events in M1: `identity_created`, `invite_created`, `pairing_completed
 `pairing_rejected`, `rule_set`, `rule_deleted`, `draft_blocked`, `draft_held`,
 `draft_denied`, `draft_sent`, `draft_delivery_failed`, `approval_approved`,
 `approval_denied`, `message_received`, `message_duplicate`, `inbound_rejected`,
-`relationship_revoked`.
+`relationship_revoked`, `approval_delivery_failed`, `approvals_recovered`.
 
 ## 9. Transport roadmap (M2)
 

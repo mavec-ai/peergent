@@ -32,8 +32,11 @@ tensord gives each person a daemon that can talk to another person's daemon with
 - **Mediated outbound drafts**: deterministic secret/size prechecks → optional reviewer
   model with strict, deterministically validated rule citations → allow, deny, or hold for
   human approval. With **no reviewer configured, every draft is held** (Strict mode).
-- **Hash-pinned approvals**: held drafts are delivered only after a human approves and the
-  peer acknowledges; tampering with a held draft is detected.
+- **Hash-pinned approvals with at-most-once claims**: a held draft is first claimed
+  (`pending → sending`), delivered only after a human approves, and marked approved only
+  after the peer acknowledges. Tampering, concurrent approvals, and delivery failures are
+  handled safely (failures release the claim so the draft stays pending; in-flight claims
+  recover to pending on restart).
 - **Human control that the host agent cannot bypass**: the MCP server exposes only
   agent-safe tools. Approving drafts, changing rules, reading raw inbound messages, and
   revoking peers happen only in the human CLI.
@@ -206,12 +209,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The suite covers 64 tests across the workspace: core validation, crypto/keystore/invites,
+The suite covers 67 tests across the workspace: core validation, crypto/keystore/invites,
 SQLite store (including concurrent invite consumption and audit tampering), Noise
 transport (including key pinning, frame bounds, handshake timeout), reviewer/broker mock
 flows, HTTP client behavior, full two-daemon pairing + hold/approve/deliver flows,
 asymmetric SAS rejection, single-use invites, reviewer allow/downgrade paths, revocation,
-inbound envelope verification, MCP surface restrictions, CLI end-to-end, and stdio MCP.
+inbound envelope verification, concurrent approval claims, crash recovery of in-flight
+approvals, MCP surface restrictions, CLI end-to-end, and stdio MCP.
 
 ## Roadmap
 

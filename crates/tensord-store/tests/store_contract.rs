@@ -272,7 +272,7 @@ fn messages_dedupe_and_preserve_order() {
 }
 
 #[test]
-fn approvals_persist_and_resolve_once() {
+fn approvals_claim_finish_and_release_once() {
     let mut store = Store::open_in_memory().unwrap();
     let sr = stored_relationship("rel-1", "td_bob");
     store.upsert_relationship(&sr).unwrap();
@@ -295,25 +295,43 @@ fn approvals_persist_and_resolve_once() {
             .is_empty()
     );
 
+    assert!(store.claim_approval("appr-1", 2_000).unwrap());
+    assert!(!store.claim_approval("appr-1", 2_001).unwrap());
     assert!(
         store
-            .resolve_approval("appr-1", ApprovalStatus::Approved, Some("ok"), 2_000)
+            .list_approvals(Some(ApprovalStatus::Pending))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store.get_approval("appr-1").unwrap().unwrap().status,
+        ApprovalStatus::Sending
+    );
+
+    // Releasing makes it pending again (delivery failed).
+    assert!(store.release_approval("appr-1").unwrap());
+    assert!(!store.release_approval("appr-1").unwrap());
+    assert_eq!(
+        store.get_approval("appr-1").unwrap().unwrap().status,
+        ApprovalStatus::Pending
+    );
+
+    assert!(store.claim_approval("appr-1", 2_100).unwrap());
+    assert!(
+        store
+            .finish_approval("appr-1", ApprovalStatus::Approved, Some("ok"), 2_200)
             .unwrap()
     );
     assert!(
         !store
-            .resolve_approval("appr-1", ApprovalStatus::Denied, None, 2_001)
+            .finish_approval("appr-1", ApprovalStatus::Denied, None, 2_300)
             .unwrap()
     );
-    assert!(
-        !store
-            .resolve_approval("missing", ApprovalStatus::Denied, None, 2_001)
-            .unwrap()
-    );
-    let resolved = store.get_approval("appr-1").unwrap().unwrap();
-    assert_eq!(resolved.status, ApprovalStatus::Approved);
-    assert_eq!(resolved.reason.as_deref(), Some("ok"));
-    assert_eq!(resolved.resolved_at_ms, Some(2_000));
+    assert!(!store.claim_approval("appr-1", 2_400).unwrap());
+    let finished = store.get_approval("appr-1").unwrap().unwrap();
+    assert_eq!(finished.status, ApprovalStatus::Approved);
+    assert_eq!(finished.reason.as_deref(), Some("ok"));
+    assert_eq!(finished.resolved_at_ms, Some(2_200));
     assert!(
         store
             .list_approvals(Some(ApprovalStatus::Pending))
@@ -328,11 +346,59 @@ fn approvals_persist_and_resolve_once() {
         1
     );
 
+    let second = sample_approval("appr-2", "rel-1", "td_bob");
+    store.create_approval(&second).unwrap();
+    assert!(
+        !store
+            .finish_approval("appr-2", ApprovalStatus::Denied, None, 2_500)
+            .unwrap()
+    );
+    assert!(!store.claim_approval("missing", 2_500).unwrap());
+
+    // Recovery resets in-flight (sending) approvals to pending after a crash.
+    assert!(store.claim_approval("appr-2", 2_600).unwrap());
+    assert_eq!(store.recover_in_flight_approvals().unwrap(), 1);
+    assert_eq!(
+        store.get_approval("appr-2").unwrap().unwrap().status,
+        ApprovalStatus::Pending
+    );
+
     assert!(
         store
             .create_approval(&sample_approval("appr-orphan", "rel-missing", "td_bob"))
             .is_err()
     );
+}
+
+#[test]
+fn concurrent_claim_has_exactly_one_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("claims.sqlite");
+    {
+        let mut store = Store::open(&path).unwrap();
+        store
+            .upsert_relationship(&stored_relationship("rel-1", "td_bob"))
+            .unwrap();
+        store
+            .create_approval(&sample_approval("appr-race", "rel-1", "td_bob"))
+            .unwrap();
+    }
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let path = path.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let mut store = Store::open(&path).unwrap();
+            barrier.wait();
+            store.claim_approval("appr-race", 2_000).unwrap()
+        }));
+    }
+    let wins: usize = handles
+        .into_iter()
+        .map(|handle| usize::from(handle.join().unwrap()))
+        .sum();
+    assert_eq!(wins, 1);
 }
 
 #[test]

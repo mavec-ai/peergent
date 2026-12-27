@@ -41,7 +41,7 @@ versioning once 1.0 is reached.
   CLI, generic MCP.
 - Documentation: design spec, M1 implementation plan, protocol, threat model, roadmap,
   adapters, security policy, contributing guide.
-- 64 workspace tests covering core, crypto, store, transport, LLM client, daemon flows,
+- 67 workspace tests covering core, crypto, store, transport, LLM client, daemon flows,
   MCP surface, and CLI/MCP stdio.
 
 ### Known limitations (explicit)

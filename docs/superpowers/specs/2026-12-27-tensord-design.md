@@ -147,8 +147,10 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
    `allow` requires a cited, unexpired `allow` rule covering capability and all data
    classes; `says_nothing_about_user` is accepted only for all-text drafts with no
    redactions; any non-empty `redactions` downgrades to ask (v0.1 never auto-sends edits).
-6. Held drafts are hash-pinned; resolution re-verifies the hash and active relationship,
-   delivers the exact stored parts, and flips to approved only after peer ack.
+6. Held drafts are hash-pinned; resolution first claims the approval atomically
+   (`pending → sending → approved|denied`), re-verifies the hash and active relationship,
+   delivers the exact stored parts, and flips to approved only after peer ack. Claims are
+   released on failure; leftover claims recover to pending when the daemon opens the store.
 7. Inbound envelopes must pass pinned-key, relationship-active, generation, sender,
    recipient, expiry/structure, and Ed25519 signature checks before storage.
 8. The host agent (MCP) cannot approve drafts, change rules, or read raw inbound
@@ -250,12 +252,15 @@ Rules are per relationship. No message-count or task-scoped constraints in M1.
   store outbound message (peer ack required; delivery failure returns error and audits
   `draft_delivery_failed`); deny: audit + `Denied`; ask/downgraded: hold approval.
 - `Approval { id, relationship_id, peer_agent_id, draft_hash, draft, trigger, status:
-  pending|approved|denied, reason, created_at_ms, resolved_at_ms }`. Integrity check
-  recomputes the hash. `resolve_approval` (human CLI only): pending check + hash check;
-  deny resolves atomically; approve requires active relationship, re-checks integrity,
-  builds and signs the envelope from stored parts, delivers, requires ack, then inserts
-  outbound message and marks approved in the store; delivery failure leaves the approval
-  pending and retryable.
+  pending|sending|approved|denied, reason, created_at_ms, resolved_at_ms }`. Integrity
+  check recomputes the hash. `resolve_approval` (human CLI only): missing/non-pending
+  checks + hash check; the resolver atomically claims the approval (`pending → sending`)
+  so concurrent resolutions cannot double-send; deny finishes as `denied`; approve
+  requires an active relationship, re-checks integrity, builds and signs the envelope
+  from stored parts, delivers, requires ack, then finishes as `approved` and records the
+  outbound message. Any failure after claiming releases the claim back to `pending`
+  (retryable); `Daemon::open` resets leftover `sending` approvals to `pending` (audit
+  `approvals_recovered`).
 
 ### Wire messages
 

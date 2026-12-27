@@ -148,7 +148,16 @@ impl Daemon {
         let keystore = std::fs::read_to_string(&keystore_path)
             .map_err(|_| DaemonError::NotInitialized(keystore_path.display().to_string()))?;
         let identity = tensord_crypto::decrypt_keystore(&keystore, passphrase)?;
-        let store = Store::open(&data_dir.join(STORE_FILE))?;
+        let mut store = Store::open(&data_dir.join(STORE_FILE))?;
+        let recovered = store.recover_in_flight_approvals()?;
+        if recovered > 0 {
+            store.append_audit(
+                identity.agent_id(),
+                "approvals_recovered",
+                &json!({"count": recovered}).to_string(),
+                now_ms(),
+            )?;
+        }
         let row = store
             .get_identity()?
             .ok_or_else(|| DaemonError::NotInitialized("store has no identity row".to_string()))?;
@@ -587,8 +596,10 @@ impl Daemon {
     }
 
     /// Resolve a held approval. Approving re-verifies the draft hash and
-    /// relationship state, delivers the exact stored draft, and only marks the
-    /// approval approved after the peer acknowledges.
+    /// relationship state, claims the approval (`pending -> sending`) so it can
+    /// never be delivered twice, delivers the exact stored draft, and finishes
+    /// the approval only after the peer acknowledges. Delivery failures release
+    /// the claim so the approval is pending and retryable.
     pub async fn resolve_approval(
         &self,
         approval_id: &str,
@@ -611,23 +622,21 @@ impl Daemon {
                 .map_err(|e| DaemonError::DraftIntegrity(e.to_string()))?;
             approval
         };
-        let peer = {
-            let store = self.lock_store()?;
-            store
-                .get_relationship(&approval.relationship_id)?
-                .ok_or_else(|| {
-                    DaemonError::RelationshipNotFound(approval.relationship_id.clone())
-                })?
-        };
 
         if !approve {
-            let changed = self.lock_store()?.resolve_approval(
+            let claimed = self.lock_store()?.claim_approval(approval_id, now)?;
+            if !claimed {
+                return Err(DaemonError::ApprovalAlreadyResolved(
+                    approval_id.to_string(),
+                ));
+            }
+            let finished = self.lock_store()?.finish_approval(
                 approval_id,
                 ApprovalStatus::Denied,
                 reason,
                 now,
             )?;
-            if !changed {
+            if !finished {
                 return Err(DaemonError::ApprovalAlreadyResolved(
                     approval_id.to_string(),
                 ));
@@ -644,26 +653,70 @@ impl Daemon {
             return Ok(ResolveOutcome::Denied);
         }
 
-        if peer.relationship.state != RelationshipState::Active {
-            return Err(DaemonError::RelationshipNotActive);
+        // Claim before delivering so concurrent or repeated resolutions can
+        // never deliver the same approval twice.
+        let claimed = self.lock_store()?.claim_approval(approval_id, now)?;
+        if !claimed {
+            return Err(DaemonError::ApprovalAlreadyResolved(
+                approval_id.to_string(),
+            ));
         }
-        approval
-            .verify_integrity()
-            .map_err(|e| DaemonError::DraftIntegrity(e.to_string()))?;
-        let envelope = self.build_signed_envelope(&peer, &approval.draft.parts, now)?;
-        // Delivery failure leaves the approval pending and retryable.
-        let ack = self.deliver_envelope(&peer, &envelope).await?;
-        let changed = {
-            let mut store = self.lock_store()?;
-            store.insert_message(
-                &peer.relationship.id,
-                MessageDirection::Outbound,
-                &envelope,
-                now,
-            )?;
-            store.resolve_approval(approval_id, ApprovalStatus::Approved, reason, now)?
+
+        let deliver_result: Result<(MessageEnvelope, AckResult, StoredRelationship), DaemonError> =
+            async {
+                approval
+                    .verify_integrity()
+                    .map_err(|e| DaemonError::DraftIntegrity(e.to_string()))?;
+                let peer = {
+                    let store = self.lock_store()?;
+                    store
+                        .get_relationship(&approval.relationship_id)?
+                        .ok_or_else(|| {
+                            DaemonError::RelationshipNotFound(approval.relationship_id.clone())
+                        })?
+                };
+                if peer.relationship.state != RelationshipState::Active {
+                    return Err(DaemonError::RelationshipNotActive);
+                }
+                let envelope = self.build_signed_envelope(&peer, &approval.draft.parts, now)?;
+                let ack = self.deliver_envelope(&peer, &envelope).await?;
+                Ok((envelope, ack, peer))
+            }
+            .await;
+
+        let (envelope, ack, peer) = match deliver_result {
+            Ok(value) => value,
+            Err(err) => {
+                // Delivery failed: release the claim so the approval stays pending.
+                let _ = self.lock_store().and_then(|mut store| {
+                    store
+                        .release_approval(approval_id)
+                        .map_err(DaemonError::from)
+                });
+                self.audit(
+                    "approval_delivery_failed",
+                    json!({"approval_id": approval.id, "error": err.to_string()}),
+                    now,
+                )?;
+                return Err(err);
+            }
         };
-        if !changed {
+
+        let finished = {
+            let mut store = self.lock_store()?;
+            let finished =
+                store.finish_approval(approval_id, ApprovalStatus::Approved, reason, now)?;
+            if finished {
+                store.insert_message(
+                    &peer.relationship.id,
+                    MessageDirection::Outbound,
+                    &envelope,
+                    now,
+                )?;
+            }
+            finished
+        };
+        if !finished {
             return Err(DaemonError::ApprovalAlreadyResolved(
                 approval_id.to_string(),
             ));

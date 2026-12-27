@@ -17,8 +17,9 @@ Scope shipped:
   approvals, hash-chained audit log).
 - Mediated outbound pipeline: precheck → reviewer (optional) → deterministic verdict
   validation → allow/deny/hold; no reviewer ⇒ Strict hold-all.
-- Hash-pinned approvals: exact stored draft delivered, approved only after peer ack;
-  failures remain pending.
+- Hash-pinned approvals with atomic claims (`pending → sending → approved|denied`): exact
+  stored draft delivered, approved only after peer ack; failures release back to pending;
+  concurrent resolutions cannot double-send; crash recovery resets in-flight claims.
 - Inbound envelope verification (relationship, state, generation, sender, recipient,
   pinned channel key, expiry, signature) + dedupe + ack.
 - MCP stdio server with **agent-safe** tools only; human-only CLI for approvals, rules,
@@ -27,7 +28,7 @@ Scope shipped:
   standalone broker module with tool loop and step budget.
 - Docs: design spec, implementation plan, protocol, threat model, roadmap, adapters;
   integration configs for OpenCode, Claude Code, Codex CLI, Gemini CLI, generic MCP.
-- Tests: 64 workspace tests; clippy `-D warnings`; fmt check.
+- Tests: 67 workspace tests; clippy `-D warnings`; fmt check.
 
 Exit criteria (all met):
 

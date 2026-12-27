@@ -113,6 +113,7 @@ pub struct AuditEntry {
 fn approval_status_str(status: ApprovalStatus) -> &'static str {
     match status {
         ApprovalStatus::Pending => "pending",
+        ApprovalStatus::Sending => "sending",
         ApprovalStatus::Approved => "approved",
         ApprovalStatus::Denied => "denied",
     }
@@ -685,19 +686,17 @@ impl Store {
         Ok(out)
     }
 
-    /// Resolve a pending approval exactly once. Returns false when it was not pending.
-    pub fn resolve_approval(
-        &mut self,
-        id: &str,
-        status: ApprovalStatus,
-        reason: Option<&str>,
-        now_ms: u64,
-    ) -> Result<bool, StoreError> {
-        if status == ApprovalStatus::Pending {
-            return Err(StoreError::Corrupt(
-                "cannot resolve an approval to pending".to_string(),
-            ));
-        }
+    fn parse_approval_json(payload: &str) -> Result<Approval, StoreError> {
+        serde_json::from_str(payload)
+            .map_err(|e| StoreError::Corrupt(format!("stored approval is invalid JSON: {e}")))
+    }
+
+    /// Atomically claim a pending approval for resolution (`pending -> sending`).
+    ///
+    /// Exactly one concurrent caller can win this compare-and-swap. The claim is
+    /// released back to `pending` on delivery failure and recovered to `pending`
+    /// on daemon restart, so a crash never strands an approval in `sending`.
+    pub fn claim_approval(&mut self, id: &str, _now_ms: u64) -> Result<bool, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -712,15 +711,54 @@ impl Store {
             tx.commit()?;
             return Ok(false);
         };
-        let mut approval: Approval = serde_json::from_str(&payload)
-            .map_err(|e| StoreError::Corrupt(format!("stored approval is invalid JSON: {e}")))?;
+        let mut approval = Self::parse_approval_json(&payload)?;
+        approval.status = ApprovalStatus::Sending;
+        approval.resolved_at_ms = None;
+        let new_payload = serde_json::to_string(&approval)?;
+        let changed = tx.execute(
+            "UPDATE approvals SET status = 'sending', resolved_at_ms = NULL, payload_json = ?1
+             WHERE id = ?2 AND status = 'pending'",
+            params![new_payload, id],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Finish a claimed approval (`sending -> approved|denied`) exactly once.
+    pub fn finish_approval(
+        &mut self,
+        id: &str,
+        status: ApprovalStatus,
+        reason: Option<&str>,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        if !matches!(status, ApprovalStatus::Approved | ApprovalStatus::Denied) {
+            return Err(StoreError::Corrupt(
+                "finish_approval requires approved or denied".to_string(),
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let payload: Option<String> = tx
+            .query_row(
+                "SELECT payload_json FROM approvals WHERE id = ?1 AND status = 'sending'",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(payload) = payload else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        let mut approval = Self::parse_approval_json(&payload)?;
         approval.status = status;
         approval.reason = reason.map(str::to_string);
         approval.resolved_at_ms = Some(now_ms);
         let new_payload = serde_json::to_string(&approval)?;
         let changed = tx.execute(
             "UPDATE approvals SET status = ?1, resolved_at_ms = ?2, payload_json = ?3
-             WHERE id = ?4 AND status = 'pending'",
+             WHERE id = ?4 AND status = 'sending'",
             params![
                 approval_status_str(status),
                 u64_to_i64(now_ms)?,
@@ -730,6 +768,74 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(changed == 1)
+    }
+
+    /// Release a claimed approval back to `pending` (`sending -> pending`).
+    pub fn release_approval(&mut self, id: &str) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let payload: Option<String> = tx
+            .query_row(
+                "SELECT payload_json FROM approvals WHERE id = ?1 AND status = 'sending'",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(payload) = payload else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        let mut approval = Self::parse_approval_json(&payload)?;
+        approval.status = ApprovalStatus::Pending;
+        approval.resolved_at_ms = None;
+        let new_payload = serde_json::to_string(&approval)?;
+        let changed = tx.execute(
+            "UPDATE approvals SET status = 'pending', resolved_at_ms = NULL, payload_json = ?1
+             WHERE id = ?2 AND status = 'sending'",
+            params![new_payload, id],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Reset every in-flight (`sending`) approval back to `pending`.
+    ///
+    /// Called when the daemon opens the store so a crash or kill during delivery
+    /// never strands an approval. Returns the number of recovered approvals.
+    pub fn recover_in_flight_approvals(&mut self) -> Result<u64, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, payload_json FROM approvals WHERE status = 'sending' ORDER BY id ASC",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row?);
+            }
+            out
+        };
+        let mut recovered = 0u64;
+        for (id, payload) in rows {
+            let mut approval = Self::parse_approval_json(&payload)?;
+            approval.status = ApprovalStatus::Pending;
+            approval.resolved_at_ms = None;
+            let new_payload = serde_json::to_string(&approval)?;
+            recovered += u64::from(
+                tx.execute(
+                    "UPDATE approvals SET status = 'pending', resolved_at_ms = NULL, payload_json = ?1
+                     WHERE id = ?2 AND status = 'sending'",
+                    params![new_payload, id],
+                )? == 1,
+            );
+        }
+        tx.commit()?;
+        Ok(recovered)
     }
 
     // ----- audit log -----

@@ -66,7 +66,8 @@ brute-force passphrase.
 - Keystore encrypted with Argon2id (19 MiB, t=2, p=1) + XChaCha20-Poly1305; random salt
   and nonce; KDF header authenticated as AAD; KDF params capped on read; atomic write;
   directory mode 0700 and keystore mode 0600 on Unix.
-- Held drafts are hash-pinned; resolution recomputes the hash and refuses modified drafts.
+- Held drafts are hash-pinned; resolution recomputes the hash and refuses modified drafts;
+  atomic claims (`pending → sending`) prevent concurrent double-resolution/double-send.
 - Audit log is hash-chained and `audit verify` detects modification of any row (tested).
 - `Identity` has a redacted `Debug` implementation; keystore plaintext is zeroized.
 

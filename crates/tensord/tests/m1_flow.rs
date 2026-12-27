@@ -647,3 +647,84 @@ async fn keystore_file_is_private_and_wrong_passphrase_fails() {
     assert_eq!(reopened.agent_id(), agent_id);
     assert_eq!(reopened.list_peers().unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn concurrent_approval_resolution_delivers_once() {
+    let (_da, a) = init("Alice");
+    let (_db, b) = init("Bob");
+    let (_host, b_listener, _pair) = pair(&a, &b, "Alice").await;
+    let approval_id = match a
+        .submit_draft(
+            b.agent_id(),
+            vec![text("Concurrent approval")],
+            "Coordinate",
+            2_000,
+        )
+        .await
+        .unwrap()
+    {
+        SubmitOutcome::Held { approval_id, .. } => approval_id,
+        other => panic!("expected Held, got {other:?}"),
+    };
+    let (r1, r2, inbound) = tokio::join!(
+        a.resolve_approval(&approval_id, true, Some("first"), 2_100),
+        a.resolve_approval(&approval_id, true, Some("second"), 2_101),
+        b.accept_inbound(&b_listener, Duration::from_secs(3))
+    );
+    let results = [&r1, &r2];
+    let successes = results
+        .iter()
+        .filter(|r| matches!(r, Ok(ResolveOutcome::Sent { .. })))
+        .count();
+    let already = results
+        .iter()
+        .filter(|r| matches!(r, Err(DaemonError::ApprovalAlreadyResolved(_))))
+        .count();
+    assert_eq!(successes, 1, "r1={r1:?}, r2={r2:?}");
+    assert_eq!(already, 1, "r1={r1:?}, r2={r2:?}");
+    assert!(inbound.is_ok());
+    assert_eq!(b.messages(a.agent_id()).unwrap().len(), 1);
+    assert!(a.pending_approvals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn in_flight_approvals_recover_to_pending_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Daemon::init(dir.path(), "Alice", PASS).unwrap();
+    let (_db, b) = init("Bob");
+    let (_host, _listener, _pair) = pair(&a, &b, "Alice").await;
+    let approval_id = match a
+        .submit_draft(
+            b.agent_id(),
+            vec![text("Crash recovery")],
+            "Coordinate",
+            2_000,
+        )
+        .await
+        .unwrap()
+    {
+        SubmitOutcome::Held { approval_id, .. } => approval_id,
+        other => panic!("expected Held, got {other:?}"),
+    };
+    drop(a);
+    {
+        let mut store = tensord_store::Store::open(&dir.path().join("tensord.sqlite")).unwrap();
+        assert!(store.claim_approval(&approval_id, 2_100).unwrap());
+        assert_eq!(
+            store.get_approval(&approval_id).unwrap().unwrap().status,
+            ApprovalStatus::Sending
+        );
+    }
+    let reopened = Daemon::open(dir.path(), PASS).unwrap();
+    let pending = reopened.pending_approvals().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, approval_id);
+    assert_eq!(pending[0].status, ApprovalStatus::Pending);
+    let events: Vec<String> = reopened
+        .audit_events()
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.event)
+        .collect();
+    assert!(events.contains(&"approvals_recovered".to_string()));
+}

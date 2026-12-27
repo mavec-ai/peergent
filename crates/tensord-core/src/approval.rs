@@ -56,6 +56,8 @@ pub fn draft_hash(relationship_id: &str, draft: &Draft) -> String {
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalStatus {
     Pending,
+    /// Transient claim while a human resolution is being delivered (crash-recovered to pending).
+    Sending,
     Approved,
     Denied,
 }
