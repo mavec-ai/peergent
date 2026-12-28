@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod error;
+pub mod merge;
 pub mod paths;
 pub mod templates;
 
