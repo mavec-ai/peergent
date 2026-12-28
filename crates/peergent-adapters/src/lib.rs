@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod error;
 pub mod paths;
+pub mod templates;
 
 pub use agent::Agent;
 pub use error::{AdapterError, MergeError};

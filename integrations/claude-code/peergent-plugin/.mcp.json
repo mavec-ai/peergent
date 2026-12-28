@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "peergent": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/mcp-wrapper.sh",
+      "args": []
+    }
+  }
+}
