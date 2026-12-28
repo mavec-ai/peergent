@@ -1,6 +1,6 @@
 use std::{fmt, path::PathBuf, time::Duration};
 
-use peergent_core::{new_device_id, validate_device_id, validate_device_name};
+use peergent_core::{EndpointDescriptor, new_device_id, validate_device_id, validate_device_name};
 use peergent_crypto::{
     DEVICE_ENROLL_DIAL_TIMEOUT, Identity, Sas, SignatureDomain, b64url_decode, b64url_encode,
     create_device_enrollment_code, decode_device_enrollment_code, derive_sas,
@@ -130,6 +130,7 @@ pub struct DeviceJoinHost {
     code: String,
     secret_hash: String,
     expires_at_ms: u64,
+    endpoints: Vec<EndpointDescriptor>,
     listener: TransportListener,
     expected_agent_id: Option<String>,
     timeouts: EnrollmentTimeouts,
@@ -203,6 +204,7 @@ impl DeviceJoinHost {
             code,
             secret_hash: secret_hash_hex(&secret),
             expires_at_ms,
+            endpoints,
             listener,
             expected_agent_id: options.expected_agent_id,
             timeouts,
@@ -218,6 +220,11 @@ impl DeviceJoinHost {
     /// Expiry timestamp embedded in the signed code payload.
     pub fn expires_at_ms(&self) -> u64 {
         self.expires_at_ms
+    }
+
+    /// Advertised TCP endpoint(s) embedded in the enrollment code.
+    pub fn endpoints(&self) -> &[EndpointDescriptor] {
+        &self.endpoints
     }
 
     /// Wait for an existing device, run dual human SAS confirmation, receive the

@@ -6,7 +6,7 @@
 //! exposed over the MCP server used by host agents.
 
 use std::{
-    io::{IsTerminal, Write as StdIoWrite},
+    io::{IsTerminal, Read as _, Write as StdIoWrite},
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
@@ -16,16 +16,23 @@ use std::{
 use clap::{Parser, Subcommand, ValueEnum};
 use peergent::{
     AcpAgentSpec, AcpAsk, AcpRuntime, BrokerDraft, BrokerDraftOutcome, BrokerOptions, Daemon,
-    DaemonError, DaemonOptions, EndpointDescriptor, IrohConfig, MAX_ACP_TIMEOUT_SECS,
-    MessageDirection, PairingHost, PostboxApi, PostboxClientConfig, PostboxEndpoint,
-    ResolveOutcome, StoredMessage, SubmitOutcome, TcpPostboxClient, TransportOptions, util::now_ms,
+    DaemonError, DaemonOptions, DeviceEnrollPrompt, DeviceJoinHost, DeviceJoinOptions,
+    DeviceJoinPrompt, EndpointDescriptor, IdentityRotationOutcome, IrohConfig,
+    MAX_ACP_TIMEOUT_SECS, MessageDirection, PairingHost, PostboxApi, PostboxClientConfig,
+    PostboxEndpoint, ResolveOutcome, StoredMessage, SubmitOutcome, TcpPostboxClient,
+    TransportOptions, util::now_ms, write_backup_file_new,
 };
 use peergent_core::{
     Capability, Part, RelationshipMode, RelationshipState, RuleEffect, TrustPreset,
 };
+use peergent_crypto::{
+    DEVICE_ENROLL_SCHEME_PREFIX, DEVICE_ENROLL_TTL_MS, MAX_BACKUP_FILE_BYTES,
+    MAX_DEVICE_ENROLL_CODE_BYTES,
+};
 use peergent_llm::{ChatModel, OpenAiCompatClient};
 use peergent_mcp::McpServer;
 use tokio::io::BufReader;
+use zeroize::Zeroizing;
 
 #[derive(Debug)]
 struct CliError(String);
@@ -65,6 +72,9 @@ enum Commands {
     Init {
         #[arg(long)]
         name: String,
+        /// Local device name (defaults to "Primary device")
+        #[arg(long)]
+        device_name: Option<String>,
     },
     /// Show identity, peers, pending approvals, review mode, and audit status
     Status,
@@ -144,6 +154,16 @@ enum Commands {
     Postbox {
         #[command(subcommand)]
         command: PostboxCommands,
+    },
+    /// Identity lifecycle actions (human only): rotate keys and manage backups
+    Identity {
+        #[command(subcommand)]
+        command: IdentityCommands,
+    },
+    /// Manage local device records, device enrollment, and revocation
+    Devices {
+        #[command(subcommand)]
+        command: DevicesCommands,
     },
     /// Run the MCP stdio server for host agents
     Mcp,
@@ -234,6 +254,69 @@ enum AuditCommands {
 enum PostboxCommands {
     /// Drain the sender outbox once and fetch offline messages from the relay
     Poll,
+}
+
+#[derive(Subcommand)]
+enum IdentityCommands {
+    /// Rotate operational keys to the next generation and revoke local links/devices
+    Rotate,
+    /// Create or restore an encrypted identity backup
+    Backup {
+        #[command(subcommand)]
+        command: BackupCommands,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum BackupMode {
+    Passphrase,
+    RecoveryCode,
+}
+
+#[derive(Subcommand)]
+enum BackupCommands {
+    /// Create an encrypted backup file (refuses to overwrite existing files)
+    Create {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, value_enum, default_value = "passphrase")]
+        mode: BackupMode,
+    },
+    /// Restore an encrypted backup into a fresh data directory
+    Restore {
+        #[arg(long = "in")]
+        input: PathBuf,
+        #[arg(long)]
+        device_name: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DevicesCommands {
+    /// List local device records
+    List,
+    /// Start enrollment as a new device and wait for an existing device
+    Join {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "127.0.0.1:7777")]
+        listen: String,
+        /// Reachable host:port to advertise when --listen is a wildcard
+        #[arg(long)]
+        advertise: Option<String>,
+        /// Optional expected existing agent_id to pin before prompting
+        #[arg(long)]
+        expect_agent: Option<String>,
+    },
+    /// Enroll this existing device's identity to a waiting new device
+    Enroll {
+        code: Option<String>,
+        /// Read the bearer enrollment code from a bounded file instead of argv
+        #[arg(long)]
+        code_file: Option<PathBuf>,
+    },
+    /// Revoke a local device record (human only; rotates shared identity keys)
+    Revoke { device_id: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -461,24 +544,213 @@ fn cli_transport_options(no_iroh: bool) -> TransportOptions {
     }
 }
 
-fn open_daemon(dir: &Path, no_iroh: bool) -> CliResult<Daemon> {
-    let pass = passphrase()?;
+fn build_daemon_options(no_iroh: bool) -> CliResult<DaemonOptions> {
     let reviewer = build_reviewer()?;
     let broker = build_broker(reviewer.clone())?;
     let acp = build_acp()?;
     let postbox = build_postbox()?.map(|(client, _poll_secs)| client);
-    Ok(Daemon::open_with_options(
-        dir,
-        &pass,
-        DaemonOptions {
-            reviewer,
-            transport: cli_transport_options(no_iroh),
-            broker,
-            acp,
-            extra_inbound_detector: None,
-            postbox,
-        },
-    )?)
+    Ok(DaemonOptions {
+        reviewer,
+        transport: cli_transport_options(no_iroh),
+        broker,
+        acp,
+        extra_inbound_detector: None,
+        postbox,
+    })
+}
+
+fn open_daemon(dir: &Path, no_iroh: bool) -> CliResult<Daemon> {
+    let pass = passphrase()?;
+    let options = build_daemon_options(no_iroh)?;
+    Ok(Daemon::open_with_options(dir, &pass, options)?)
+}
+
+fn backup_secret() -> CliResult<Zeroizing<String>> {
+    match std::env::var("PEERGENT_BACKUP_SECRET") {
+        Ok(value) if !value.is_empty() => Ok(Zeroizing::new(value)),
+        _ => Err(Box::new(CliError(
+            "PEERGENT_BACKUP_SECRET is not set; export the backup passphrase or 24-word recovery code before running this command".to_string(),
+        ))),
+    }
+}
+
+fn ensure_backup_passphrase_distinct(local: &str, backup: &str) -> CliResult<()> {
+    if local == backup {
+        return Err(Box::new(CliError(
+            "backup passphrase must not equal the local keystore passphrase; choose a distinct backup secret".to_string(),
+        )));
+    }
+    Ok(())
+}
+
+fn read_bounded_utf8(path: &Path, max_bytes: u64, label: &str) -> CliResult<String> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| CliError(format!("failed to read {label} {}: {e}", path.display())))?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(Box::new(CliError(format!(
+            "{label} exceeds {max_bytes} bytes"
+        ))));
+    }
+    Ok(String::from_utf8(bytes)
+        .map_err(|_| Box::new(CliError(format!("{label} is not valid UTF-8"))))?)
+}
+
+fn normalize_enrollment_code(raw: &str) -> CliResult<String> {
+    let trimmed = raw.trim();
+    let bare = trimmed
+        .strip_prefix(DEVICE_ENROLL_SCHEME_PREFIX)
+        .unwrap_or(trimmed);
+    if bare.is_empty() {
+        return Err(Box::new(CliError("enrollment code is empty".to_string())));
+    }
+    if bare.len() > MAX_DEVICE_ENROLL_CODE_BYTES {
+        return Err(Box::new(CliError(format!(
+            "enrollment code exceeds {MAX_DEVICE_ENROLL_CODE_BYTES} bytes"
+        ))));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn read_enrollment_code(code: Option<String>, code_file: Option<PathBuf>) -> CliResult<String> {
+    match (code, code_file) {
+        (Some(code), None) => normalize_enrollment_code(&code),
+        (None, Some(path)) => {
+            let max = (MAX_DEVICE_ENROLL_CODE_BYTES + DEVICE_ENROLL_SCHEME_PREFIX.len() + 4) as u64;
+            let text = read_bounded_utf8(&path, max, "enrollment code file")?;
+            normalize_enrollment_code(&text)
+        }
+        (None, None) => Err(Box::new(CliError(
+            "provide an enrollment code or --code-file <path>".to_string(),
+        ))),
+        (Some(_), Some(_)) => Err(Box::new(CliError(
+            "provide either an enrollment code or --code-file <path>, not both".to_string(),
+        ))),
+    }
+}
+
+fn read_backup_file(path: &Path) -> CliResult<String> {
+    read_bounded_utf8(path, MAX_BACKUP_FILE_BYTES as u64, "backup file")
+}
+
+fn rotation_confirmation_prompt(target_device_id: Option<&str>) -> String {
+    let action = match target_device_id {
+        Some(id) => format!("Revoke device {id}"),
+        None => "Rotate identity keys".to_string(),
+    };
+    format!(
+        "{action}: this rotates your operational keys and revokes local links/device records. Other devices keep old keys/data and are not erased; every peer must re-pair with you, any backup made before rotation still contains old/root keys, and any `serve`/MCP process already running on this data dir must be stopped and restarted after rotation (it keeps old keys in memory and is not hot-reloaded). Continue?"
+    )
+}
+
+fn device_join_prompt_lines(prompt: &DeviceJoinPrompt) -> Vec<String> {
+    vec![
+        "warning: only confirm if the agent_id and ML-DSA fingerprint match your existing device; otherwise you may be installing an impostor identity.".to_string(),
+        format!("Existing agent: {} ({})", prompt.display_name, prompt.agent_id),
+        format!("Key generation: {}", prompt.key_generation),
+        format!("ML-DSA fingerprint: {}", prompt.ml_dsa_fingerprint),
+        format!(
+            "Existing device: {} ({})",
+            prompt.existing_device_name, prompt.existing_device_id
+        ),
+        format!("SAS: {}", prompt.sas.display()),
+    ]
+}
+
+fn device_enroll_prompt_lines(prompt: &DeviceEnrollPrompt) -> Vec<String> {
+    vec![
+        "warning: only approve if you just generated this code on a new device you control; approving transfers your full identity (including root recovery authority) to that device.".to_string(),
+        "warning: any SAS shown here is computable by whoever generated the code; verify the new device name and id.".to_string(),
+        format!("Your agent_id: {}", prompt.agent_id),
+        format!("Key generation: {}", prompt.key_generation),
+        format!("ML-DSA fingerprint: {}", prompt.ml_dsa_fingerprint),
+        format!(
+            "New device: {} ({})",
+            prompt.new_device_name, prompt.new_device_id
+        ),
+        format!("SAS: {}", prompt.sas.display()),
+    ]
+}
+
+fn prompt_device_join(prompt: &DeviceJoinPrompt) -> bool {
+    if !std::io::stdin().is_terminal() {
+        eprintln!("enrollment confirmation requires an interactive terminal");
+        return false;
+    }
+    for line in device_join_prompt_lines(prompt) {
+        println!("{line}");
+    }
+    print!(
+        "Do both sides show the same code, and does the existing agent match? Type 'yes' to confirm: "
+    );
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn prompt_device_enroll(prompt: &DeviceEnrollPrompt) -> bool {
+    if !std::io::stdin().is_terminal() {
+        eprintln!("enrollment confirmation requires an interactive terminal");
+        return false;
+    }
+    for line in device_enroll_prompt_lines(prompt) {
+        println!("{line}");
+    }
+    print!(
+        "Did you just generate this code on your own new device, and do both sides show the same code? Type 'yes' to confirm: "
+    );
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn doctor_warnings(status: &serde_json::Value) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if status["legacy_pq_keys"] == true {
+        warnings.push(
+            "warning: legacy v1 keystore provenance: operational PQ keys were derived from the legacy Ed25519 seed; run `peergent identity rotate` to generate fresh operational PQ keys".to_string(),
+        );
+    }
+    if status["legacy_root_keys"] == true {
+        warnings.push(
+            "warning: root ML-DSA key is legacy-derived and remains legacy root authority; old v1 keystores/backups stay root-equivalent until you create a fresh identity".to_string(),
+        );
+    }
+    warnings
+}
+
+fn device_json(device: &peergent::StoredDevice) -> serde_json::Value {
+    serde_json::json!({
+        "device_id": device.device_id,
+        "display_name": device.display_name,
+        "status": device.status.as_str(),
+        "is_current": device.is_current,
+        "enrolled_at_ms": device.enrolled_at_ms,
+        "revoked_at_ms": device.revoked_at_ms,
+    })
+}
+
+fn rotation_outcome_json(outcome: &IdentityRotationOutcome) -> serde_json::Value {
+    serde_json::json!({
+        "agent_id": outcome.agent_id,
+        "old_generation": outcome.old_generation,
+        "new_generation": outcome.new_generation,
+        "old_ml_dsa_fingerprint": outcome.old_ml_dsa_fingerprint,
+        "new_ml_dsa_fingerprint": outcome.new_ml_dsa_fingerprint,
+        "old_pq_key_origin": outcome.old_pq_key_origin,
+        "new_pq_key_origin": outcome.new_pq_key_origin,
+        "root_pq_origin": outcome.root_pq_origin,
+        "revoked_relationships": outcome.revoked_relationships,
+        "revoked_devices": outcome.revoked_devices.iter().map(device_json).collect::<Vec<_>>(),
+        "target_device_id": outcome.target_device_id,
+    })
 }
 
 fn sanitize_prompt(text: &str) -> String {
@@ -608,6 +880,7 @@ fn peer_json(peer: &peergent::StoredRelationship) -> serde_json::Value {
         "lower_security_tier": peer.relationship.mode == RelationshipMode::Direct,
         "key_state": key_state,
         "legacy_v2": key_state == "legacy_v2",
+        "peer_key_generation": peer.peer_key_generation,
         "endpoints": peer.peer_endpoints,
         // Legacy M1 display field: first TCP endpoint, if any.
         "listen_addr": peer.primary_tcp_addr(),
@@ -650,9 +923,23 @@ fn status_json(daemon: &Daemon) -> CliResult<serde_json::Value> {
     let pending = daemon.pending_approvals()?;
     let audit_entries = daemon.audit_verify()?;
     let postbox_outbox = daemon.postbox_outbox_counts()?;
+    let current_device = daemon.current_device()?;
+    let keystore_version = daemon.keystore_version();
+    let pq_key_origin = daemon.pq_key_origin();
+    let root_pq_origin = daemon.root_pq_origin();
     Ok(serde_json::json!({
         "agent_id": daemon.agent_id(),
         "display_name": daemon.display_name(),
+        "key_generation": daemon.key_generation(),
+        "device_id": current_device.device_id,
+        "device_name": current_device.display_name,
+        "devices_active": daemon.active_device_count()?,
+        "keystore_version": keystore_version,
+        "legacy_keystore": keystore_version == 1,
+        "pq_key_origin": pq_key_origin,
+        "legacy_pq_keys": pq_key_origin == "legacy_v1_derived",
+        "root_pq_origin": root_pq_origin,
+        "legacy_root_keys": root_pq_origin == "legacy_v1_derived",
         "protocol_version": peergent::PROTOCOL_VERSION,
         "data_dir": daemon.data_dir().display().to_string(),
         "review_mode": if daemon.has_reviewer() { "reviewer" } else { "strict" },
@@ -967,15 +1254,19 @@ async fn run(cli: Cli) -> CliResult<()> {
     let dir = resolve_data_dir(&cli);
     let no_iroh = cli.no_iroh;
     match cli.command {
-        Commands::Init { name } => {
+        Commands::Init { name, device_name } => {
             let pass = passphrase()?;
-            let daemon = Daemon::init(&dir, &name, &pass)?;
+            let device_name = device_name.unwrap_or_else(|| "Primary device".to_string());
+            let daemon = Daemon::init_with_device_name(&dir, &name, &device_name, &pass)?;
+            let current = daemon.current_device()?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "initialized": true,
                     "agent_id": daemon.agent_id(),
                     "display_name": daemon.display_name(),
+                    "device_id": current.device_id,
+                    "device_name": current.display_name,
                     "data_dir": daemon.data_dir().display().to_string(),
                 }))?
             );
@@ -1325,6 +1616,190 @@ async fn run(cli: Cli) -> CliResult<()> {
             let report = daemon.poll_postbox(now_ms()).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        Commands::Identity { command } => match command {
+            IdentityCommands::Rotate => {
+                require_tty("identity rotate (human-only key rotation)")?;
+                confirm_human(&rotation_confirmation_prompt(None))?;
+                let pass = passphrase()?;
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let (_, outcome) = daemon.rotate_identity(&pass, now_ms())?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rotation_outcome_json(&outcome))?
+                );
+            }
+            IdentityCommands::Backup { command } => match command {
+                BackupCommands::Create { out, mode } => {
+                    require_tty("identity backup create (human-only)")?;
+                    confirm_human(
+                        "Create an encrypted identity backup? Anyone with the backup file and its secret can act as this identity, including its root recovery authority.",
+                    )?;
+                    if out.exists() {
+                        return Err(Box::new(CliError(format!(
+                            "backup output already exists: {}",
+                            out.display()
+                        ))));
+                    }
+                    let local_pass = passphrase()?;
+                    match mode {
+                        BackupMode::Passphrase => {
+                            let backup_pass = backup_secret()?;
+                            ensure_backup_passphrase_distinct(&local_pass, &backup_pass)?;
+                            let daemon = open_daemon(&dir, no_iroh)?;
+                            let backup =
+                                daemon.create_backup_with_passphrase(&backup_pass, now_ms())?;
+                            write_backup_file_new(&out, &backup)?;
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "created": true,
+                                    "path": out.display().to_string(),
+                                    "mode": "passphrase",
+                                    "agent_id": daemon.agent_id(),
+                                    "key_generation": daemon.key_generation(),
+                                }))?
+                            );
+                        }
+                        BackupMode::RecoveryCode => {
+                            let daemon = open_daemon(&dir, no_iroh)?;
+                            let (backup, code) =
+                                daemon.create_backup_with_recovery_code(now_ms())?;
+                            write_backup_file_new(&out, &backup)?;
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "created": true,
+                                    "path": out.display().to_string(),
+                                    "mode": "recovery_code",
+                                    "agent_id": daemon.agent_id(),
+                                    "key_generation": daemon.key_generation(),
+                                    "recovery_code": code.to_words(),
+                                }))?
+                            );
+                        }
+                    }
+                }
+                BackupCommands::Restore { input, device_name } => {
+                    require_tty("identity backup restore (human-only)")?;
+                    confirm_human(
+                        "Restore an identity backup into this fresh data directory? Restoring creates a new device with full identity/root authority; the backup file and its secret are equivalent to your identity.",
+                    )?;
+                    let local_pass = passphrase()?;
+                    let backup = read_backup_file(&input)?;
+                    let secret = backup_secret()?;
+                    let device_name = device_name.unwrap_or_else(|| "Recovered device".to_string());
+                    let options = build_daemon_options(no_iroh)?;
+                    let restored = Daemon::restore_from_backup(
+                        &dir,
+                        &local_pass,
+                        &backup,
+                        &secret,
+                        &device_name,
+                        options,
+                    )?;
+                    let current = restored.current_device()?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "restored": true,
+                            "agent_id": restored.agent_id(),
+                            "display_name": restored.display_name(),
+                            "key_generation": restored.key_generation(),
+                            "device_id": current.device_id,
+                            "device_name": current.display_name,
+                        }))?
+                    );
+                }
+            },
+        },
+        Commands::Devices { command } => match command {
+            DevicesCommands::List => {
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let current = daemon.current_device()?;
+                let devices = daemon
+                    .list_devices()?
+                    .iter()
+                    .map(device_json)
+                    .collect::<Vec<_>>();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "current_device_id": current.device_id,
+                        "devices": devices,
+                    }))?
+                );
+            }
+            DevicesCommands::Join {
+                name,
+                listen,
+                advertise,
+                expect_agent,
+            } => {
+                require_tty("devices join (enrollment SAS confirmation)")?;
+                let local_pass = passphrase()?;
+                let options = DeviceJoinOptions {
+                    data_dir: dir.clone(),
+                    passphrase: local_pass,
+                    device_name: name.unwrap_or_else(|| "Linked device".to_string()),
+                    device_id: None,
+                    listen_addr: listen,
+                    advertise,
+                    ttl_ms: DEVICE_ENROLL_TTL_MS,
+                    now_ms: now_ms(),
+                    expected_agent_id: expect_agent,
+                };
+                let host = DeviceJoinHost::start(options).await?;
+                println!(
+                    "Enrollment code (single use): {DEVICE_ENROLL_SCHEME_PREFIX}{}",
+                    host.enrollment_code()
+                );
+                for endpoint in host.endpoints() {
+                    println!("Advertised endpoint: {}", describe_endpoint(endpoint));
+                }
+                println!("Waiting for the existing device to connect...");
+                let outcome = host.wait_for_existing_device(prompt_device_join).await?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "agent_id": outcome.agent_id,
+                        "display_name": outcome.display_name,
+                        "key_generation": outcome.key_generation,
+                        "device_id": outcome.device_id,
+                        "device_name": outcome.device_name,
+                        "parent_device_id": outcome.parent_device_id,
+                        "parent_device_name": outcome.parent_device_name,
+                        "sas": outcome.sas.display(),
+                    }))?
+                );
+            }
+            DevicesCommands::Enroll { code, code_file } => {
+                require_tty("devices enroll (enrollment SAS confirmation)")?;
+                let code = read_enrollment_code(code, code_file)?;
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let outcome = daemon.enroll_device(&code, prompt_device_enroll).await?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "agent_id": outcome.agent_id,
+                        "key_generation": outcome.key_generation,
+                        "new_device_id": outcome.new_device_id,
+                        "new_device_name": outcome.new_device_name,
+                        "sas": outcome.sas.display(),
+                    }))?
+                );
+            }
+            DevicesCommands::Revoke { device_id } => {
+                require_tty("devices revoke (human-only key rotation)")?;
+                confirm_human(&rotation_confirmation_prompt(Some(&device_id)))?;
+                let pass = passphrase()?;
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let (_, outcome) = daemon.revoke_device(&pass, &device_id, now_ms())?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rotation_outcome_json(&outcome))?
+                );
+            }
+        },
         Commands::Mcp => {
             let daemon = open_daemon(&dir, no_iroh)?;
             let server = McpServer::new(daemon);
@@ -1339,6 +1814,8 @@ async fn run(cli: Cli) -> CliResult<()> {
         Commands::Doctor => {
             let daemon = open_daemon(&dir, no_iroh)?;
             let mut status = status_json(&daemon)?;
+            let warnings = doctor_warnings(&status);
+            status["warnings"] = serde_json::json!(warnings);
             status["audit_ok"] = serde_json::json!(true);
             status["keystore"] = serde_json::json!(dir.join("identity.json").exists());
             println!("{}", serde_json::to_string_pretty(&status)?);
@@ -1839,5 +2316,135 @@ mod tests {
         assert!(lines[0].contains("identity keys rotated"));
         assert!(lines[1].contains("post-quantum keys changed"));
         assert!(lines[1].contains("sha256:old") && lines[1].contains("sha256:new"));
+    }
+
+    #[test]
+    fn lifecycle_helper_validation_caps_warnings_and_prompt_copy() {
+        use peergent::{DeviceEnrollPrompt, DeviceJoinPrompt, DeviceStatus, StoredDevice};
+        use peergent_crypto::{
+            DEVICE_ENROLL_SCHEME_PREFIX, MAX_BACKUP_FILE_BYTES, MAX_DEVICE_ENROLL_CODE_BYTES,
+            derive_sas,
+        };
+
+        assert!(ensure_backup_passphrase_distinct("local-pass", "backup-pass").is_ok());
+        assert!(ensure_backup_passphrase_distinct("same-pass", "same-pass").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let code_file = dir.path().join("code.txt");
+        std::fs::write(&code_file, "  dev1.payload.secret \n").unwrap();
+        assert_eq!(
+            read_enrollment_code(None, Some(code_file.clone())).unwrap(),
+            "dev1.payload.secret"
+        );
+        assert_eq!(
+            read_enrollment_code(Some("  dev1.positional.secret  ".to_string()), None).unwrap(),
+            "dev1.positional.secret"
+        );
+        assert!(read_enrollment_code(None, None).is_err());
+        assert!(read_enrollment_code(Some("x".to_string()), Some(code_file.clone())).is_err());
+        std::fs::write(
+            &code_file,
+            "x".repeat(MAX_DEVICE_ENROLL_CODE_BYTES + DEVICE_ENROLL_SCHEME_PREFIX.len() + 1),
+        )
+        .unwrap();
+        assert!(read_enrollment_code(None, Some(code_file.clone())).is_err());
+        std::fs::write(&code_file, "x".repeat(MAX_DEVICE_ENROLL_CODE_BYTES)).unwrap();
+        assert!(read_enrollment_code(None, Some(code_file.clone())).is_ok());
+
+        let backup_file = dir.path().join("backup.json");
+        assert!(read_backup_file(&backup_file).is_err());
+        std::fs::write(&backup_file, "x".repeat(MAX_BACKUP_FILE_BYTES + 1)).unwrap();
+        assert!(read_backup_file(&backup_file).is_err());
+        std::fs::write(&backup_file, "{}").unwrap();
+        assert_eq!(read_backup_file(&backup_file).unwrap(), "{}");
+
+        let fresh_status = serde_json::json!({
+            "legacy_pq_keys": false,
+            "legacy_root_keys": false,
+        });
+        assert!(doctor_warnings(&fresh_status).is_empty());
+        let legacy_status = serde_json::json!({
+            "legacy_pq_keys": true,
+            "legacy_root_keys": true,
+        });
+        let warnings = doctor_warnings(&legacy_status).join("\n").to_lowercase();
+        assert!(warnings.contains("rotate") && warnings.contains("pq"));
+        assert!(warnings.contains("root") && warnings.contains("fresh identity"));
+
+        let sas = derive_sas(&[7u8; 32]);
+        let join_lines = device_join_prompt_lines(&DeviceJoinPrompt {
+            sas: sas.clone(),
+            agent_id: "prg_existing".to_string(),
+            display_name: "Alice".to_string(),
+            key_generation: 1,
+            ml_dsa_fingerprint: "sha256:abcd".to_string(),
+            existing_device_id: "existingdeviceid".to_string(),
+            existing_device_name: "Existing Laptop".to_string(),
+        })
+        .join("\n");
+        let join_lower = join_lines.to_lowercase();
+        assert!(join_lower.contains("only confirm"));
+        assert!(join_lower.contains("impostor"));
+        assert!(join_lines.contains("prg_existing"));
+        assert!(join_lines.contains("sha256:abcd"));
+        assert!(join_lines.contains("Existing Laptop"));
+        assert!(join_lines.contains("existingdeviceid"));
+        assert!(join_lines.contains("Key generation: 1"));
+        assert!(join_lines.contains(&sas.display()));
+
+        let enroll_lines = device_enroll_prompt_lines(&DeviceEnrollPrompt {
+            sas,
+            agent_id: "prg_existing".to_string(),
+            key_generation: 2,
+            ml_dsa_fingerprint: "sha256:ef01".to_string(),
+            new_device_id: "newdeviceid".to_string(),
+            new_device_name: "New Laptop".to_string(),
+        })
+        .join("\n");
+        let enroll_lower = enroll_lines.to_lowercase();
+        assert!(enroll_lower.contains("only approve"));
+        assert!(enroll_lower.contains("root"));
+        assert!(enroll_lower.contains("recovery"));
+        assert!(enroll_lower.contains("sas"));
+        assert!(enroll_lines.contains("prg_existing"));
+        assert!(enroll_lines.contains("sha256:ef01"));
+        assert!(enroll_lines.contains("New Laptop"));
+        assert!(enroll_lines.contains("newdeviceid"));
+        assert!(enroll_lines.contains("Key generation: 2"));
+
+        let rotate_copy = rotation_confirmation_prompt(None).to_lowercase();
+        for needle in [
+            "other devices keep old keys/data",
+            "not erased",
+            "re-pair",
+            "backup",
+            "serve",
+            "stopped",
+            "restarted",
+        ] {
+            assert!(
+                rotate_copy.contains(needle),
+                "missing {needle} in {rotate_copy}"
+            );
+        }
+        let targeted = rotation_confirmation_prompt(Some("device-123")).to_lowercase();
+        assert!(targeted.contains("device-123"));
+        assert!(targeted.contains("not erased"));
+
+        let device = StoredDevice {
+            device_id: "a".repeat(32),
+            display_name: "Laptop".to_string(),
+            status: DeviceStatus::Active,
+            is_current: false,
+            enrolled_at_ms: 100,
+            revoked_at_ms: None,
+        };
+        let json = device_json(&device);
+        assert_eq!(json["device_id"], "a".repeat(32));
+        assert_eq!(json["display_name"], "Laptop");
+        assert_eq!(json["status"], "active");
+        assert_eq!(json["is_current"], false);
+        assert_eq!(json["enrolled_at_ms"], 100);
+        assert!(json["revoked_at_ms"].is_null());
     }
 }

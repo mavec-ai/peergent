@@ -118,6 +118,7 @@ impl McpServer {
         Ok(json!({
             "agent_id": self.daemon.agent_id(),
             "display_name": self.daemon.display_name(),
+            "key_generation": self.daemon.key_generation(),
             "peers": peers.len(),
             "pending_approvals": pending.len(),
             "review_mode": if self.daemon.has_reviewer() { "reviewer" } else { "strict" },
@@ -155,6 +156,7 @@ impl McpServer {
                     "lower_security_tier": peer.relationship.mode == RelationshipMode::Direct,
                     "key_state": key_state,
                     "legacy_v2": key_state == "legacy_v2",
+                    "peer_key_generation": peer.peer_key_generation,
                     "endpoints": peer.peer_endpoints,
                     // Legacy M1 display field: first TCP endpoint, if any.
                     "listen_addr": peer.primary_tcp_addr(),

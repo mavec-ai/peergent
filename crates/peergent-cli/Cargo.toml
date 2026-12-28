@@ -22,6 +22,7 @@ peergent-transport.workspace = true
 peergent-llm.workspace = true
 peergent-mcp.workspace = true
 tokio.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true

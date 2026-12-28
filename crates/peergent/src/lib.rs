@@ -51,8 +51,8 @@ pub use peergent_postbox::{
     open_record, record_hash, routing_window, seal_envelope,
 };
 pub use peergent_store::{
-    AuditEntry, MessageDirection, PostboxOutboxCounts, StoredEnvelope, StoredIdentity,
-    StoredMessage, StoredRelationship,
+    AuditEntry, DeviceStatus, MessageDirection, PostboxOutboxCounts, StoredDevice, StoredEnvelope,
+    StoredIdentity, StoredMessage, StoredRelationship,
 };
 pub use peergent_transport::{
     AuthenticatedPeer, Connection, IrohConfig, IrohRelayMode, IrohTransport, TransportError,

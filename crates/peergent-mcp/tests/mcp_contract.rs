@@ -524,3 +524,48 @@ async fn list_peers_exposes_key_state_for_v3_legacy_and_corrupt_rows() {
     assert_eq!(corrupt["key_state"], "corrupt");
     assert_eq!(corrupt["legacy_v2"], false);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_status_and_peers_expose_key_generation_without_new_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::init(dir.path(), "Alice", PASS).unwrap();
+    let b_dir = tempfile::tempdir().unwrap();
+    let b = Daemon::init(b_dir.path(), "Bob", PASS).unwrap();
+    pair(&daemon, &b).await;
+    let (rotated, outcome) = daemon.rotate_identity(PASS, 1_000).unwrap();
+    assert_eq!(outcome.new_generation, 1);
+    let server = McpServer::new(rotated);
+
+    let status = call(
+        &server,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"peergent_status","arguments":{}}}),
+    )
+    .await;
+    let status_body: Value = serde_json::from_str(&tool_text(&status)).unwrap();
+    assert_eq!(status_body["key_generation"], 1);
+    assert_eq!(status_body["protocol_version"], 3);
+
+    let peers = call(
+        &server,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"peergent_list_peers","arguments":{}}}),
+    )
+    .await;
+    let peers_body: Value = serde_json::from_str(&tool_text(&peers)).unwrap();
+    let items = peers_body["peers"].as_array().unwrap();
+    assert!(!items.is_empty());
+    for peer in items {
+        assert_eq!(peer["peer_key_generation"], 0);
+    }
+
+    let listed = call(
+        &server,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
+    )
+    .await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 6);
+    assert!(!tools.iter().any(|tool| {
+        let name = tool["name"].as_str().unwrap_or("");
+        name.contains("identity") || name.contains("device") || name.contains("rotate")
+    }));
+}
