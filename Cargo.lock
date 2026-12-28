@@ -3024,6 +3024,7 @@ dependencies = [
  "clap",
  "hex",
  "peergent",
+ "peergent-adapters",
  "peergent-core",
  "peergent-crypto",
  "peergent-llm",
@@ -3034,6 +3035,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "toml_edit",
  "url",
  "zeroize",
 ]

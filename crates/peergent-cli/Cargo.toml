@@ -22,6 +22,7 @@ peergent-transport.workspace = true
 peergent-llm.workspace = true
 peergent-mcp.workspace = true
 peergent-web.workspace = true
+peergent-adapters.workspace = true
 tokio.workspace = true
 url.workspace = true
 zeroize.workspace = true
@@ -33,6 +34,7 @@ chacha20poly1305.workspace = true
 hex.workspace = true
 peergent-store.workspace = true
 tempfile.workspace = true
+toml_edit.workspace = true
 
 [lints]
 workspace = true

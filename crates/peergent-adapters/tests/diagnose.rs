@@ -69,6 +69,36 @@ fn install_all(ctx: &InstallContext) {
 }
 
 #[test]
+fn existing_user_configs_without_peergent_are_not_installed() {
+    let fx = Fixture::new();
+    let ctx = fx.ctx();
+    fs::create_dir(fx.home.join(".claude")).unwrap();
+    fs::create_dir(fx.home.join(".codex")).unwrap();
+    fs::write(
+        fx.home.join(".claude/settings.json"),
+        "{\"theme\":\"dark\"}\n",
+    )
+    .unwrap();
+    fs::write(fx.home.join(".claude.json"), "{\"numStartups\":3}\n").unwrap();
+    fs::write(
+        fx.home.join(".codex/config.toml"),
+        "model = \"gpt-5\"\n[mcp_servers.other]\ncommand = \"x\"\n",
+    )
+    .unwrap();
+    fs::write(fx.home.join(".codex/hooks.json"), "{\"hooks\":{}}\n").unwrap();
+    for agent in Agent::ALL_INSTALLABLE {
+        let diag = diagnose(agent, &ctx, NOW);
+        assert_eq!(diag.status, AdapterStatusKind::NotInstalled, "{agent:?}");
+        assert_eq!(diag.detail, "not installed");
+    }
+    // Invalid user config without any Peergent artifact is still not installed.
+    fs::write(fx.home.join(".claude/settings.json"), "{broken").unwrap();
+    let diag = diagnose(Agent::ClaudeCode, &ctx, NOW);
+    assert_eq!(diag.status, AdapterStatusKind::NotInstalled);
+    assert_eq!(diag.detail, "not installed");
+}
+
+#[test]
 fn status_transitions_not_installed_installed_stale() {
     let fx = Fixture::new();
     let ctx = fx.ctx();

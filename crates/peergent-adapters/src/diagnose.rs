@@ -5,8 +5,85 @@ use serde::Serialize;
 
 use crate::error::AdapterError;
 use crate::paths::display_safe_path;
-use crate::plan::plan_install;
-use crate::{Agent, InstallContext};
+use crate::plan::{PlanAction, plan_install};
+use crate::{Agent, HarnessPaths, InstallContext};
+
+const HANDLER_MARKER: &str = "# peergent-adapter";
+
+fn file_contains_marker(path: &Path, marker: &str) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => fs::read(path)
+            .map(|bytes| String::from_utf8_lossy(&bytes).contains(marker))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn json_has_peergent_mcp(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|value| {
+                value
+                    .get("mcpServers")
+                    .and_then(|servers| servers.get("peergent"))
+                    .map(|_| ())
+            })
+            .is_some(),
+        _ => false,
+    }
+}
+
+fn toml_has_peergent_mcp(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => fs::read_to_string(path)
+            .ok()
+            .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
+            .map(|doc| {
+                doc.as_table()
+                    .get("mcp_servers")
+                    .and_then(toml_edit::Item::as_table)
+                    .map(|table| table.get("peergent").is_some())
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Whether any Peergent adapter artifact exists: the managed directory or a
+/// Peergent entry/marker inside one of the merged config files. Plain user
+/// configs that merely exist are not evidence of installation.
+fn peergent_installed(paths: &HarnessPaths) -> bool {
+    if fs::symlink_metadata(&paths.managed_dir).is_ok() {
+        return true;
+    }
+    match paths.agent {
+        Agent::Opencode | Agent::Gemini => false,
+        Agent::ClaudeCode => {
+            paths
+                .settings_file
+                .as_deref()
+                .is_some_and(|path| file_contains_marker(path, HANDLER_MARKER))
+                || paths
+                    .state_file
+                    .as_deref()
+                    .is_some_and(json_has_peergent_mcp)
+        }
+        Agent::Codex => {
+            paths
+                .hooks_file
+                .as_deref()
+                .is_some_and(|path| file_contains_marker(path, HANDLER_MARKER))
+                || paths
+                    .config_toml
+                    .as_deref()
+                    .is_some_and(toml_has_peergent_mcp)
+        }
+        Agent::GenericMcp => false,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -77,23 +154,20 @@ pub fn diagnose(agent: Agent, ctx: &InstallContext, now_ms: u64) -> AdapterDiagn
         }
     };
     let display = display_paths(&ctx.home, &paths.target_paths());
-    let target_exists = paths
-        .target_paths()
-        .iter()
-        .any(|target| fs::symlink_metadata(target).is_ok());
+    let installed = peergent_installed(&paths);
     match plan_install(agent, ctx, now_ms) {
         Ok(plan) => {
             if plan
                 .entries
                 .iter()
-                .all(|entry| entry.action == crate::plan::PlanAction::Unchanged)
+                .all(|entry| entry.action == PlanAction::Unchanged)
             {
                 AdapterDiagnosis {
                     status: AdapterStatusKind::Installed,
                     paths: display,
                     detail: "installed".to_string(),
                 }
-            } else if target_exists {
+            } else if installed {
                 AdapterDiagnosis {
                     status: AdapterStatusKind::Stale,
                     paths: display,
@@ -107,18 +181,28 @@ pub fn diagnose(agent: Agent, ctx: &InstallContext, now_ms: u64) -> AdapterDiagn
                 }
             }
         }
-        Err(AdapterError::InvalidConfig { .. }) => AdapterDiagnosis {
-            status: AdapterStatusKind::Stale,
-            paths: display,
-            detail: "invalid or unreadable configuration file".to_string(),
-        },
+        Err(AdapterError::InvalidConfig { .. }) => {
+            if installed {
+                AdapterDiagnosis {
+                    status: AdapterStatusKind::Stale,
+                    paths: display,
+                    detail: "invalid or unreadable configuration file".to_string(),
+                }
+            } else {
+                AdapterDiagnosis {
+                    status: AdapterStatusKind::NotInstalled,
+                    paths: display,
+                    detail: "not installed".to_string(),
+                }
+            }
+        }
         Err(AdapterError::UnsafePath { .. } | AdapterError::MissingHome(_)) => AdapterDiagnosis {
             status: AdapterStatusKind::Stale,
             paths: display,
             detail: "unsafe target path".to_string(),
         },
         Err(_) => {
-            if target_exists {
+            if installed {
                 AdapterDiagnosis {
                     status: AdapterStatusKind::Stale,
                     paths: display,

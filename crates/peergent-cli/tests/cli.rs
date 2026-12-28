@@ -162,20 +162,20 @@ fn init_status_audit_doctor_setup_and_errors() {
     );
     assert!(!send.status.success());
 
-    let setup_codex = run(path, PASS, &["setup", "codex"]);
+    let setup_codex = run(path, PASS, &["setup", "codex", "--print"]);
     assert!(setup_codex.status.success());
     assert!(String::from_utf8_lossy(&setup_codex.stdout).contains("[mcp_servers.peergent]"));
 
-    let setup_claude = run(path, PASS, &["setup", "claude-code"]);
+    let setup_claude = run(path, PASS, &["setup", "claude-code", "--print"]);
     assert!(String::from_utf8_lossy(&setup_claude.stdout).contains("mcpServers"));
 
-    let setup_opencode = run(path, PASS, &["setup", "opencode"]);
+    let setup_opencode = run(path, PASS, &["setup", "opencode", "--print"]);
     assert!(String::from_utf8_lossy(&setup_opencode.stdout).contains("\"mcp\""));
 
-    let setup_gemini = run(path, PASS, &["setup", "gemini"]);
+    let setup_gemini = run(path, PASS, &["setup", "gemini", "--print"]);
     assert!(String::from_utf8_lossy(&setup_gemini.stdout).contains("mcpServers"));
 
-    let setup_mcp = run(path, PASS, &["setup", "mcp"]);
+    let setup_mcp = run(path, PASS, &["setup", "mcp", "--print"]);
     assert!(String::from_utf8_lossy(&setup_mcp.stdout).contains("peergent"));
 }
 

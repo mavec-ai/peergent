@@ -30,6 +30,14 @@ use peergent::{
     util::now_ms,
     write_backup_file_new,
 };
+use peergent_adapters::{
+    AdapterError, Agent, InstallContext, PathOverrides,
+    diagnose::diagnose,
+    hook::hook_json,
+    plan::{InstallPlan, PlanAction, apply_install, plan_install},
+    resolve_binary, resolve_data_dir as resolve_adapters_data_dir, resolve_home,
+    templates::print_snippet,
+};
 use peergent_core::{
     Approval, ApprovalDecision, ApprovalStatus, Capability, ExpiryBasis, JobPreview,
     MAX_JOB_TTL_MS, MIN_JOB_TTL_MS, OngoingJob, OngoingJobKind, Part, RelationshipMode,
@@ -67,7 +75,7 @@ type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
 )]
 struct Cli {
     /// Data directory (defaults to ~/.peergent)
-    #[arg(long, global = true, env = "PEERGENT_DATA_DIR")]
+    #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
 
     /// Disable iroh (QUIC/NAT traversal) and use Noise/TCP only
@@ -212,13 +220,41 @@ enum Commands {
     },
     /// Run the MCP stdio server for host agents
     Mcp,
-    /// Print MCP configuration for a host agent
+    /// Install Peergent adapter (hooks + MCP) for a host agent, or print a snippet
     Setup {
         #[arg(value_enum)]
         agent: SetupAgent,
+        /// Print the copy-ready MCP snippet instead of installing
+        #[arg(long)]
+        print: bool,
+        /// Show the install plan without writing anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip the interactive confirmation prompt
+        #[arg(long)]
+        yes: bool,
+        /// Home directory to install under (defaults to $HOME)
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// Peergent executable to embed in wrappers (defaults to this binary)
+        #[arg(long)]
+        binary: Option<PathBuf>,
+    },
+    /// Emit counts-only hook output for a host agent (read-only; no passphrase)
+    Hook {
+        /// Host agent harness
+        #[arg(long, value_enum)]
+        agent: SetupAgent,
+        /// Hook event name (e.g. SessionStart, UserPromptSubmit, Notification, Stop, Context, Idle, BeforeAgent, AfterAgent)
+        #[arg(long)]
+        event: String,
     },
     /// Check local state, audit chain, and configuration
-    Doctor,
+    Doctor {
+        /// Home directory to inspect for adapters (defaults to $HOME)
+        #[arg(long)]
+        home: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -477,8 +513,37 @@ fn default_data_dir() -> PathBuf {
         .join(".peergent")
 }
 
+fn env_data_dir() -> Option<PathBuf> {
+    std::env::var_os("PEERGENT_DATA_DIR")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
+fn env_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
 fn resolve_data_dir(cli: &Cli) -> PathBuf {
-    cli.data_dir.clone().unwrap_or_else(default_data_dir)
+    cli.data_dir
+        .clone()
+        .or_else(env_data_dir)
+        .unwrap_or_else(default_data_dir)
+}
+
+fn setup_agent(agent: SetupAgent) -> Agent {
+    match agent {
+        SetupAgent::Opencode => Agent::Opencode,
+        SetupAgent::ClaudeCode => Agent::ClaudeCode,
+        SetupAgent::Codex => Agent::Codex,
+        SetupAgent::Gemini => Agent::Gemini,
+        SetupAgent::Mcp => Agent::GenericMcp,
+    }
+}
+
+fn adapter_cli_error(err: AdapterError) -> Box<dyn std::error::Error> {
+    Box::new(CliError(err.to_string()))
 }
 
 fn passphrase() -> CliResult<String> {
@@ -858,6 +923,19 @@ fn doctor_warnings(status: &serde_json::Value) -> Vec<String> {
         warnings.push(
             "warning: root ML-DSA key is legacy-derived and remains legacy root authority; old v1 keystores/backups stay root-equivalent until you create a fresh identity".to_string(),
         );
+    }
+    if let Some(adapters) = status["adapters"].as_object() {
+        for agent in ["opencode", "claude-code", "codex", "gemini"] {
+            if adapters
+                .get(agent)
+                .and_then(|value| value["status"].as_str())
+                == Some("stale")
+            {
+                warnings.push(format!(
+                    "adapter {agent} is installed but differs from the current setup; run `peergent setup {agent}` to refresh (backups are kept)."
+                ));
+            }
+        }
     }
     warnings
 }
@@ -1772,80 +1850,6 @@ async fn serve_inbound_loop(daemon: &Daemon, listener: &peergent::TransportListe
     }
 }
 
-fn setup_text(agent: SetupAgent) -> String {
-    match agent {
-        SetupAgent::Opencode => r#"# OpenCode (opencode.jsonc / ~/.config/opencode/opencode.jsonc)
-# Add this MCP server entry:
-{
-  "mcp": {
-    "peergent": {
-      "type": "local",
-      "command": ["peergent", "mcp"],
-      "enabled": true
-    }
-  }
-}
-
-# Then restart OpenCode. The agent can call peergent_status, peergent_list_peers,
-# peergent_list_rules, peergent_send_draft, peergent_pending, peergent_audit_verify.
-# Approvals, rule changes and raw inbox stay with the human via `peergent` CLI.
-"#
-        .to_string(),
-        SetupAgent::ClaudeCode => r#"# Claude Code (.mcp.json in the project, or ~/.claude.json)
-{
-  "mcpServers": {
-    "peergent": {
-      "command": "peergent",
-      "args": ["mcp"]
-    }
-  }
-}
-
-# Or from a shell:
-claude mcp add peergent -- peergent mcp
-
-# The agent gets agent-safe tools only; approve held drafts with `peergent pending`
-# and `peergent approve <id>` (the agent cannot approve its own drafts).
-"#
-        .to_string(),
-        SetupAgent::Codex => r#"# Codex CLI (~/.codex/config.toml)
-[mcp_servers.peergent]
-command = "peergent"
-args = ["mcp"]
-
-# Restart Codex. The agent gets agent-safe tools only.
-"#
-        .to_string(),
-        SetupAgent::Gemini => r#"# Gemini CLI (~/.gemini/settings.json)
-{
-  "mcpServers": {
-    "peergent": {
-      "command": "peergent",
-      "args": ["mcp"]
-    }
-  }
-}
-
-# Restart Gemini CLI. The agent gets agent-safe tools only.
-"#
-        .to_string(),
-        SetupAgent::Mcp => r#"# Generic MCP client (stdio)
-{
-  "mcpServers": {
-    "peergent": {
-      "command": "peergent",
-      "args": ["mcp"]
-    }
-  }
-}
-
-# Tools: peergent_status, peergent_list_peers, peergent_list_rules,
-#        peergent_send_draft, peergent_pending, peergent_audit_verify
-"#
-        .to_string(),
-    }
-}
-
 fn broker_ask_json(draft: &BrokerDraft) -> serde_json::Value {
     let steps = draft.steps;
     match &draft.outcome {
@@ -1976,6 +1980,192 @@ async fn ask_acp_interruptible(daemon: &Daemon, peer: &str, request: &str) -> Cl
             "interrupted; ACP agent stopped".to_string(),
         ))),
     }
+}
+
+fn build_adapter_context(
+    cli_home: Option<&Path>,
+    cli_data_dir: Option<&Path>,
+    cli_binary: Option<&Path>,
+    resolved_home: &Path,
+    overrides: PathOverrides,
+) -> CliResult<InstallContext> {
+    let data_dir = resolve_adapters_data_dir(
+        cli_home.map(|_| resolved_home),
+        cli_data_dir,
+        env_data_dir().as_deref(),
+        env_home_dir().as_deref(),
+    );
+    let binary = resolve_binary(cli_binary).map_err(adapter_cli_error)?;
+    InstallContext::new(
+        resolved_home.to_path_buf(),
+        data_dir,
+        binary,
+        cli_home.is_some(),
+        overrides,
+    )
+    .map_err(adapter_cli_error)
+}
+
+fn print_setup_plan(plan: &InstallPlan, now: u64) {
+    println!(
+        "Adapter: {} ({})",
+        plan.agent.display_name(),
+        plan.agent.cli_name()
+    );
+    println!("Home: {}", peergent_adapters::display_safe_path(&plan.home));
+    println!(
+        "Data dir: {}",
+        peergent_adapters::display_safe_path(&plan.data_dir)
+    );
+    println!(
+        "Binary: {}",
+        peergent_adapters::display_safe_path(&plan.binary)
+    );
+    println!("Targets:");
+    let backup_root = plan.backup_root(now);
+    for entry in &plan.entries {
+        let relative = peergent_adapters::display_safe_path(&entry.relative);
+        match entry.action {
+            PlanAction::Update | PlanAction::ReplaceDir => {
+                let backup = backup_root.join(&entry.relative);
+                println!(
+                    "  {:<9} {} (backup: {})",
+                    entry.action.label(),
+                    relative,
+                    peergent_adapters::display_safe_path(&backup)
+                );
+            }
+            _ => println!("  {:<9} {}", entry.action.label(), relative),
+        }
+    }
+    for warning in &plan.warnings {
+        println!("warning: {warning}");
+    }
+}
+
+fn print_setup_next_steps(agent: Agent, backup_root: Option<&Path>) {
+    println!("Next steps:");
+    println!("  - Close the harness before setup or restore, then restart it afterwards.");
+    if agent == Agent::Codex {
+        println!(
+            "  - Codex: open /hooks and review/trust the Peergent hooks (required before they run)."
+        );
+    }
+    println!(
+        "  - Passphrase: the MCP wrapper reads PEERGENT_PASSPHRASE from the MCP environment or the OS keychain (service 'peergent'); hooks never need it."
+    );
+    if agent == Agent::ClaudeCode {
+        println!(
+            "  - If Claude Code was open and overwrote .claude.json, re-run setup with it closed."
+        );
+    }
+    if let Some(backup) = backup_root {
+        println!(
+            "  - Backups: {} (restore files from this directory if needed)",
+            peergent_adapters::display_safe_path(backup)
+        );
+    }
+    println!("  - Run `peergent doctor` to verify the adapter.");
+}
+
+fn run_setup(
+    agent: SetupAgent,
+    print: bool,
+    dry_run: bool,
+    yes: bool,
+    home: Option<PathBuf>,
+    binary: Option<PathBuf>,
+    cli_data_dir: Option<&Path>,
+) -> CliResult<()> {
+    let agent = setup_agent(agent);
+    if print || agent == Agent::GenericMcp {
+        print!("{}", print_snippet(agent));
+        return Ok(());
+    }
+    let overrides = if home.is_some() {
+        PathOverrides::default()
+    } else {
+        PathOverrides::from_env()
+    };
+    let resolved_home = resolve_home(home.as_deref(), &overrides).map_err(adapter_cli_error)?;
+    let ctx = build_adapter_context(
+        home.as_deref(),
+        cli_data_dir,
+        binary.as_deref(),
+        &resolved_home,
+        overrides,
+    )?;
+    let now = now_ms();
+    let plan = plan_install(agent, &ctx, now).map_err(adapter_cli_error)?;
+    print_setup_plan(&plan, now);
+    if dry_run {
+        print_setup_next_steps(agent, None);
+        return Ok(());
+    }
+    if !yes {
+        require_tty("setup (writes harness configuration and hooks)")?;
+        confirm_human(&format!(
+            "Install Peergent adapter for {} in {}",
+            agent.display_name(),
+            peergent_adapters::display_safe_path(&ctx.home)
+        ))?;
+    }
+    let now = now_ms();
+    let plan = plan_install(agent, &ctx, now).map_err(adapter_cli_error)?;
+    let report = apply_install(&plan, now).map_err(adapter_cli_error)?;
+    println!("changed {}, unchanged {}", report.changed, report.unchanged);
+    if let Some(backup) = &report.backup_root {
+        println!(
+            "backup: {} (restore files from this directory if needed)",
+            peergent_adapters::display_safe_path(backup)
+        );
+    }
+    print_setup_next_steps(agent, report.backup_root.as_deref());
+    Ok(())
+}
+
+fn run_hook(agent: SetupAgent, event: &str, cli_data_dir: Option<&Path>) -> CliResult<()> {
+    let dir = resolve_adapters_data_dir(
+        None,
+        cli_data_dir,
+        env_data_dir().as_deref(),
+        env_home_dir().as_deref(),
+    );
+    if let Some(line) = hook_json(setup_agent(agent), event, &dir, now_ms()) {
+        let mut payload = line;
+        payload.push('\n');
+        let _ = std::io::Write::write_all(&mut std::io::stdout(), payload.as_bytes());
+    }
+    Ok(())
+}
+
+fn adapters_status_json(
+    home: Option<&Path>,
+    overrides: &PathOverrides,
+    data_dir: &Path,
+) -> serde_json::Value {
+    let Ok(resolved_home) = resolve_home(home, overrides) else {
+        return serde_json::json!({});
+    };
+    let binary = resolve_binary(None).unwrap_or_else(|_| PathBuf::from("peergent"));
+    let Ok(ctx) = InstallContext::new(
+        resolved_home,
+        data_dir.to_path_buf(),
+        binary,
+        home.is_some(),
+        overrides.clone(),
+    ) else {
+        return serde_json::json!({});
+    };
+    let now = now_ms();
+    let mut map = serde_json::Map::new();
+    for agent in Agent::ALL_INSTALLABLE {
+        let diagnosis = diagnose(agent, &ctx, now);
+        if let Ok(value) = serde_json::to_value(&diagnosis) {
+            map.insert(agent.cli_name().to_string(), value);
+        }
+    }
+    serde_json::Value::Object(map)
 }
 
 async fn run(cli: Cli) -> CliResult<()> {
@@ -2906,16 +3096,52 @@ async fn run(cli: Cli) -> CliResult<()> {
             let mut stdout = tokio::io::stdout();
             peergent_mcp::serve_stdio(&server, &mut reader, &mut stdout).await?;
         }
-        Commands::Setup { agent } => {
-            print!("{}", setup_text(agent));
+        Commands::Setup {
+            agent,
+            print,
+            dry_run,
+            yes,
+            home,
+            binary,
+        } => {
+            run_setup(
+                agent,
+                print,
+                dry_run,
+                yes,
+                home,
+                binary,
+                cli.data_dir.as_deref(),
+            )?;
         }
-        Commands::Doctor => {
-            let daemon = open_daemon(&dir, no_iroh)?;
+        Commands::Hook { agent, event } => {
+            run_hook(agent, &event, cli.data_dir.as_deref())?;
+        }
+        Commands::Doctor { home } => {
+            let overrides = if home.is_some() {
+                PathOverrides::default()
+            } else {
+                PathOverrides::from_env()
+            };
+            let resolved_home = resolve_home(home.as_deref(), &overrides).ok();
+            let explicit_home = if home.is_some() {
+                resolved_home.as_deref()
+            } else {
+                None
+            };
+            let doctor_dir = resolve_adapters_data_dir(
+                explicit_home,
+                cli.data_dir.as_deref(),
+                env_data_dir().as_deref(),
+                env_home_dir().as_deref(),
+            );
+            let daemon = open_daemon(&doctor_dir, no_iroh)?;
             let mut status = status_json(&daemon)?;
+            status["adapters"] = adapters_status_json(home.as_deref(), &overrides, &doctor_dir);
             let warnings = doctor_warnings(&status);
             status["warnings"] = serde_json::json!(warnings);
             status["audit_ok"] = serde_json::json!(true);
-            status["keystore"] = serde_json::json!(dir.join("identity.json").exists());
+            status["keystore"] = serde_json::json!(doctor_dir.join("identity.json").exists());
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
     }
