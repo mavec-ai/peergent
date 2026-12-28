@@ -281,6 +281,9 @@ async fn job_triggers_are_bounded_held_and_audited() {
     send_inbound_direct(&b, &a, &guard, "First question").await;
     wait_until("job trigger 1 and held draft", || {
         audit_details(&a, "ongoing_job_triggered").len() == 1
+            && audit_details(&a, "broker_drafted")
+                .iter()
+                .any(|d| d["source"] == "job")
             && !a.pending_approvals().unwrap().is_empty()
     })
     .await;
@@ -502,6 +505,9 @@ async fn global_auto_draft_runs_job_first_then_falls_back_to_auto() {
     wait_until("job reply held", || {
         !a.pending_approvals().unwrap().is_empty()
             && audit_details(&a, "ongoing_job_triggered").len() == 1
+            && audit_details(&a, "broker_drafted")
+                .iter()
+                .any(|d| d["source"] == "job")
     })
     .await;
     let drafted = audit_details(&a, "broker_drafted");
