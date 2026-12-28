@@ -391,7 +391,7 @@ fn secret_bundle_rejects_caps_tampering_and_unknown_fields() {
     let exported = alice.export_secret_bundle("Alice").unwrap();
     let value: serde_json::Value = serde_json::from_str(&exported).unwrap();
 
-    let too_large = format!("{}{}", " ".repeat(MAX_BUNDLE), &*exported);
+    let too_large = format!("{}{}", " ".repeat(MAX_BUNDLE), exported.as_str());
     assert!(matches!(
         Identity::import_secret_bundle(&too_large),
         Err(CryptoError::InvalidSecretBundle(_))
