@@ -18,6 +18,7 @@ pub mod inbound;
 pub mod loopguard;
 pub mod relationship;
 pub mod rule;
+pub mod rule_authoring;
 pub mod verdict;
 
 pub use approval::{Approval, ApprovalStatus, Draft, draft_hash};
@@ -40,6 +41,12 @@ pub use inbound::{
 pub use loopguard::check_rate;
 pub use relationship::{Relationship, RelationshipMode, RelationshipState, TrustPreset};
 pub use rule::{Rule, RuleConstraints, RuleEffect};
+pub use rule_authoring::{
+    DEFAULT_RULE_TTL_MS, ExpiryBasis, MAX_RULE_REQUEST_CHARS, MAX_RULE_TEXT_CHARS, MAX_RULE_TTL_MS,
+    MIN_RULE_TTL_MS, ParsedRuleRequest, RULE_CAPABILITIES, RULE_DATA_CLASSES, RuleAuthoringError,
+    RuleValidationError, ValidatedRuleFields, canonical_rule_text, format_utc_ms,
+    normalize_supported_data_classes, parse_rule_request, validate_rule_fields,
+};
 pub use verdict::{
     DraftContext, ReviewerVerdict, ValidatedVerdict, VerdictDecision, validate_verdict,
 };
