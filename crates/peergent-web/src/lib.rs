@@ -7,6 +7,7 @@ mod auth;
 mod dto;
 mod error;
 mod events;
+mod pairing;
 mod security;
 mod util;
 mod views;
@@ -34,7 +35,7 @@ use peergent::Daemon;
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 use url::Url;
 
-use crate::{auth::AuthState, security::AccessPolicy};
+use crate::{auth::AuthState, pairing::PairingManager, security::AccessPolicy};
 
 /// Configuration for the local web server.
 #[derive(Debug, Clone)]
@@ -46,6 +47,7 @@ pub struct WebOptions {
     pub session_absolute_ms: u64,
     pub pairing_max_active: usize,
     pub pairing_session_retention_ms: u64,
+    pub pairing_housekeeping_ms: u64,
     pub event_poll_ms: u64,
     pub sse_keepalive_ms: u64,
 }
@@ -60,6 +62,7 @@ impl Default for WebOptions {
             session_absolute_ms: 24 * 60 * 60 * 1000,
             pairing_max_active: 4,
             pairing_session_retention_ms: 10 * 60 * 1000,
+            pairing_housekeeping_ms: 2_000,
             event_poll_ms: 750,
             sse_keepalive_ms: 15_000,
         }
@@ -86,6 +89,7 @@ pub(crate) struct WebState {
     pub access: AccessPolicy,
     pub auth: AuthState,
     pub events: Arc<events::RevisionBus>,
+    pub pairing: Arc<PairingManager>,
 }
 
 /// Running loopback web server. Dropping it aborts the server task.
@@ -96,6 +100,7 @@ pub struct RunningWebServer {
     shutdown: Option<oneshot::Sender<()>>,
     join: Option<JoinHandle<()>>,
     poller: Option<JoinHandle<()>>,
+    housekeeping: Option<JoinHandle<()>>,
 }
 
 impl RunningWebServer {
@@ -123,6 +128,10 @@ impl RunningWebServer {
         if let Some(poller) = self.poller.take() {
             poller.abort();
         }
+        if let Some(housekeeping) = self.housekeeping.take() {
+            housekeeping.abort();
+        }
+        self.state.pairing.shutdown();
         if let Some(join) = self.join.take() {
             let _ = join.await;
         }
@@ -137,6 +146,10 @@ impl Drop for RunningWebServer {
         if let Some(poller) = self.poller.take() {
             poller.abort();
         }
+        if let Some(housekeeping) = self.housekeeping.take() {
+            housekeeping.abort();
+        }
+        self.state.pairing.shutdown();
         if let Some(join) = self.join.take() {
             join.abort();
         }
@@ -178,15 +191,32 @@ impl WebServer {
         let bootstrap_url = access.bootstrap_url(&initial_token);
         let initial_revision = daemon.latest_audit_seq().unwrap_or(0);
         let events = Arc::new(events::RevisionBus::new(initial_revision));
+        let pairing = Arc::new(PairingManager::new(
+            daemon.clone(),
+            events.clone(),
+            options.pairing_max_active,
+            options.pairing_session_retention_ms,
+        ));
         let state = Arc::new(WebState {
             daemon: daemon.clone(),
             options: options.clone(),
             access,
             auth,
             events,
+            pairing,
         });
         let poller =
             events::spawn_audit_poller(daemon, state.events.clone(), options.event_poll_ms);
+        let housekeeping = {
+            let pairing = state.pairing.clone();
+            let interval_ms = options.pairing_housekeeping_ms.clamp(10, 60_000);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+                    pairing.housekeep();
+                }
+            })
+        };
         let app = build_router(state.clone());
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let join = tokio::spawn(async move {
@@ -203,6 +233,7 @@ impl WebServer {
             shutdown: Some(shutdown_tx),
             join: Some(join),
             poller: Some(poller),
+            housekeeping: Some(housekeeping),
         })
     }
 }
@@ -228,6 +259,21 @@ fn build_router(state: Arc<WebState>) -> Router {
         .route("/api/audit", get(api::audit))
         .route("/api/audit/verify", get(api::audit_verify))
         .route("/api/events", get(events::events))
+        .route("/api/pairing/sessions", get(api::pairing_sessions))
+        .route("/api/pairing/host", post(api::pairing_host))
+        .route(
+            "/api/pairing/join",
+            post(api::pairing_join).layer(DefaultBodyLimit::max(PAIRING_JOIN_BODY_LIMIT)),
+        )
+        .route("/api/pairing/sessions/{id}", get(api::pairing_session))
+        .route(
+            "/api/pairing/sessions/{id}/decision",
+            post(api::pairing_decision),
+        )
+        .route(
+            "/api/pairing/sessions/{id}/cancel",
+            post(api::pairing_cancel),
+        )
         .fallback(assets::fallback_handler)
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(

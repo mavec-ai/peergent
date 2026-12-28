@@ -13,10 +13,12 @@ use crate::{
     auth::{AuthContext, BootstrapAttemptError, clear_cookie_header, session_cookie_header},
     dto::{
         ApprovalResponse, ApprovalsResponse, AuditResponse, AuditVerifyResponse, DoctorView,
-        InboundListenerView, JobsResponse, MessagesResponse, PeerResponse, PeersResponse,
-        RulesResponse, StatusView, UserMessageView, UserMessagesResponse,
+        InboundListenerView, JobsResponse, MessagesResponse, PairingSessionResponse,
+        PairingSessionsResponse, PeerResponse, PeersResponse, RulesResponse, StatusView,
+        UserMessageView, UserMessagesResponse,
     },
     error::{ApiError, parse_json},
+    pairing::HostStart,
     util::now_ms,
     views,
 };
@@ -175,16 +177,12 @@ fn validate_id(label: &str, value: &str) -> Result<(), ApiError> {
 }
 
 // Placeholder listener integration until the pairing manager lands (Task 4).
-fn listener_views(_state: &WebState) -> Vec<InboundListenerView> {
-    Vec::new()
+fn listener_views(state: &WebState) -> Vec<InboundListenerView> {
+    state.pairing.listener_views()
 }
 
-fn inbound_listener_active(
-    _state: &WebState,
-    _peer_agent_id: &str,
-    _relationship_id: &str,
-) -> bool {
-    false
+fn inbound_listener_active(state: &WebState, peer_agent_id: &str, relationship_id: &str) -> bool {
+    state.pairing.inbound_active(peer_agent_id, relationship_id)
 }
 
 fn scoped_pending_for(
@@ -366,4 +364,102 @@ pub async fn audit_verify(
 ) -> Result<Json<AuditVerifyResponse>, ApiError> {
     let entries = state.daemon.audit_verify()?;
     Ok(Json(AuditVerifyResponse { ok: true, entries }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PairingHostRequest {
+    pub display_name: Option<String>,
+    pub listen: Option<String>,
+    pub advertise: Option<String>,
+    pub ttl_hours: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PairingJoinRequest {
+    pub invite: String,
+    pub listen: Option<String>,
+    pub advertise: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairingDecisionRequest {
+    pub accept: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmptyRequest {}
+
+pub async fn pairing_sessions(State(state): State<Arc<WebState>>) -> Json<PairingSessionsResponse> {
+    Json(PairingSessionsResponse {
+        sessions: state.pairing.list(),
+    })
+}
+
+pub async fn pairing_host(
+    State(state): State<Arc<WebState>>,
+    payload: Result<Json<PairingHostRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<(StatusCode, Json<PairingSessionResponse>), ApiError> {
+    let request = parse_json(payload)?;
+    let session = state
+        .pairing
+        .start_host(HostStart {
+            display_name: request.display_name,
+            listen: request.listen,
+            advertise: request.advertise,
+            ttl_hours: request.ttl_hours,
+        })
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(PairingSessionResponse { session }),
+    ))
+}
+
+pub async fn pairing_join(
+    State(state): State<Arc<WebState>>,
+    payload: Result<Json<PairingJoinRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<(StatusCode, Json<PairingSessionResponse>), ApiError> {
+    let request = parse_json(payload)?;
+    let session = state
+        .pairing
+        .start_join(&request.invite, request.listen, request.advertise)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(PairingSessionResponse { session }),
+    ))
+}
+
+pub async fn pairing_session(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+) -> Result<Json<PairingSessionResponse>, ApiError> {
+    validate_id("pairing session", &id)?;
+    let session = state.pairing.get(&id)?;
+    Ok(Json(PairingSessionResponse { session }))
+}
+
+pub async fn pairing_decision(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    payload: Result<Json<PairingDecisionRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<PairingSessionResponse>, ApiError> {
+    validate_id("pairing session", &id)?;
+    let request = parse_json(payload)?;
+    let session = state.pairing.decide(&id, request.accept)?;
+    Ok(Json(PairingSessionResponse { session }))
+}
+
+pub async fn pairing_cancel(
+    State(state): State<Arc<WebState>>,
+    Path(id): Path<String>,
+    payload: Result<Json<EmptyRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<PairingSessionResponse>, ApiError> {
+    validate_id("pairing session", &id)?;
+    let _: EmptyRequest = parse_json(payload)?;
+    let session = state.pairing.cancel(&id)?;
+    Ok(Json(PairingSessionResponse { session }))
 }

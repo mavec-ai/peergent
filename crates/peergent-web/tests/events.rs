@@ -228,6 +228,43 @@ async fn sse_auth_ready_change_keepalive_and_expiry() {
     let kept = stream.read_until(": keepalive", 3_000).await;
     assert!(kept.contains(": keepalive"));
 
+    // SSE change payloads never include pairing invite secrets.
+    let mut invite_stream = SseConn::connect(&app, &sse_req(&app, &session)).await;
+    assert_eq!(invite_stream.status(), 200);
+    invite_stream.read_until("event: ready", 3_000).await;
+    let host_response = app
+        .send(
+            app.authed_req(&session, "POST", "/api/pairing/host")
+                .body_json(&serde_json::json!({})),
+        )
+        .await;
+    assert_eq!(host_response.status, 201);
+    let host_body = host_response.json();
+    let invite_link = host_body["session"]["inviteLink"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let host_session_id = host_body["session"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(invite_link.starts_with("peergent://pair#"));
+    let invite_changed = invite_stream.read_until("event: change", 3_000).await;
+    assert!(!invite_changed.contains("peergent://pair"));
+    assert!(!invite_changed.contains("prg3."));
+    assert!(!invite_changed.contains(&invite_link));
+    let cancel = app
+        .send(
+            app.authed_req(
+                &session,
+                "POST",
+                &format!("/api/pairing/sessions/{host_session_id}/cancel"),
+            )
+            .body_json(&serde_json::json!({})),
+        )
+        .await;
+    assert_eq!(cancel.status, 200);
+
     // Logout closes the live stream at the next validity check.
     let logout = app
         .send(

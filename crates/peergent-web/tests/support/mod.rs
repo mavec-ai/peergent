@@ -27,19 +27,36 @@ pub struct TestApp {
 
 impl TestApp {
     pub async fn start() -> Self {
-        Self::start_with(|_| {}).await
+        Self::start_named_with("Alice", |_| {}).await
+    }
+
+    pub async fn start_named(name: &str) -> Self {
+        Self::start_named_with(name, |_| {}).await
     }
 
     pub async fn start_with(mutate: impl FnOnce(&mut WebOptions)) -> Self {
-        Self::start_with_daemon_options(mutate, peergent::DaemonOptions::tcp_only()).await
+        Self::start_named_with("Alice", mutate).await
+    }
+
+    pub async fn start_named_with(name: &str, mutate: impl FnOnce(&mut WebOptions)) -> Self {
+        Self::start_with_daemon_options_and_name(name, mutate, peergent::DaemonOptions::tcp_only())
+            .await
     }
 
     pub async fn start_with_daemon_options(
         mutate: impl FnOnce(&mut WebOptions),
         daemon_options: peergent::DaemonOptions,
     ) -> Self {
+        Self::start_with_daemon_options_and_name("Alice", mutate, daemon_options).await
+    }
+
+    async fn start_with_daemon_options_and_name(
+        name: &str,
+        mutate: impl FnOnce(&mut WebOptions),
+        daemon_options: peergent::DaemonOptions,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let daemon = Daemon::init_with_options(dir.path(), "Alice", PASS, daemon_options).unwrap();
+        let daemon = Daemon::init_with_options(dir.path(), name, PASS, daemon_options).unwrap();
         let mut options = WebOptions::new("127.0.0.1:0".parse().unwrap());
         mutate(&mut options);
         let server = WebServer::bind(daemon.clone(), options).await.unwrap();
