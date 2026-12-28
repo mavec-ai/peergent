@@ -22,15 +22,17 @@ schema v5 (`postbox_outbox`), CLI env/command/status fields, and `Queued` outcom
 does not change the existing Noise/iroh wire protocol, pairing, envelope v1, or the
 six-tool MCP set.
 
-# Peergent Protocol v3 (hybrid post-quantum; M1 + M2 + M3 Task 1)
+# Peergent Protocol v3 (hybrid post-quantum; M1 + M2 + M3 Tasks 1–2)
 
-Status: **M3 Task 1 (protocol v3) is implemented on `main` after `v0.1.0-alpha.2`**; the
-M3 milestone tag `v0.1.0-alpha.3` waits until the remaining M3 tasks and exit gate are
-complete. This document describes the wire, storage-migration, and CLI/MCP behavior
+Status: **M3 Tasks 1–2 are implemented on `main` after `v0.1.0-alpha.2`** (protocol v3
+hybrid PQ cryptography + identity/trust lifecycle); the M3 milestone tag
+`v0.1.0-alpha.3` waits until the remaining M3 tasks and exit gate are complete. This document describes the wire, storage-migration, and CLI/MCP behavior
 implemented in the workspace. The binding design rationale lives in
 [docs/superpowers/specs/2026-12-27-peergent-design.md](superpowers/specs/2026-12-27-peergent-design.md),
 [docs/superpowers/specs/2026-12-28-peergent-m3-crypto-v3-design.md](superpowers/specs/2026-12-28-peergent-m3-crypto-v3-design.md),
-and the M2 specs
+the identity lifecycle spec
+[docs/superpowers/specs/2026-12-28-peergent-m3-identity-lifecycle-design.md](superpowers/specs/2026-12-28-peergent-m3-identity-lifecycle-design.md)
+(§13 below summarizes its wire/storage contract), and the M2 specs
 ([iroh](superpowers/specs/2026-12-27-peergent-m2-iroh-design.md),
 [broker](superpowers/specs/2026-12-27-peergent-m2-broker-design.md),
 [ACP](superpowers/specs/2026-12-27-peergent-m2-acp-design.md),
@@ -41,7 +43,8 @@ and the M2 specs
 Protocol v3 is a deliberate, pre-1.0 breaking protocol change: hybrid key exchange
 (X25519 + ML-KEM-768) and hybrid signatures (Ed25519 + ML-DSA-65, **both required**), new
 versioned wire framing, mandatory responder channel authentication, `prg3` invites,
-envelope `v = 3`, keystore v2, and SQLite schema v6. **There is no protocol v2
+envelope `v = 3`, keystore v3 (v1/v2 read-only), and SQLite schema v7 (root-anchored key
+generations, pinned peer root keys, and local device records; §13). **There is no protocol v2
 compatibility or cryptographic downgrade**: v2 invites, v2 invite payloads, bare v2 wire
 frames, v2/legacy envelopes on active paths, v2 Noise/ALPN peers, and classical-only iroh
 TLS groups are rejected. Local data is not silently lost: keystore v1 remains readable
@@ -63,13 +66,17 @@ envelopes/signatures and the protocol-v3 fields noted here.
   remains derived from Ed25519 + X25519 only; v3 authentication requires the pinned
   hybrid keys and both signature algorithms.
 - `PublicIdentity` JSON (strict `deny_unknown_fields`):
-  `{ agent_id, display_name, ed25519_pub, x25519_pub, ml_dsa_pub, ml_kem_pub, endpoints }`
-  where all public keys are canonical unpadded base64url of their exact byte lengths and
-  `endpoints` is a list of [`EndpointDescriptor`](#endpoint-descriptors).
-  `validate()` checks non-empty display name, canonical encoding + lengths, Ed25519 point
-  validation, X25519 contributory-key validation (rejects all-zero/low-order points),
-  ML-KEM encapsulation-key decoding, ML-DSA verifying-key decoding, and
-  `agent_id_for(ed25519, x25519) == agent_id`. `ed25519_pub_bytes`, `x25519_pub_bytes`,
+  generation 0 is `{ agent_id, display_name, ed25519_pub, x25519_pub, ml_dsa_pub,
+  ml_kem_pub, endpoints }` (byte-identical to M3 Task 1). Generation > 0 adds optional
+  fields before `endpoints`: `key_generation` (u32, omitted when 0), `root_ed25519_pub`,
+  `root_x25519_pub`, `root_ml_dsa_pub`, `rotation_cert`, `previous_cert`; all five are
+  required together for generation > 0 and absent at generation 0. All public keys are
+  canonical unpadded base64url of their exact byte lengths and `endpoints` is a list of
+  [`EndpointDescriptor`](#endpoint-descriptors). `validate()` checks non-empty display
+  name, canonical encoding + lengths, Ed25519 point validation, X25519 contributory-key
+  validation (rejects all-zero/low-order points), ML-KEM encapsulation-key decoding,
+  ML-DSA verifying-key decoding, root-anchor/certificate rules (§13.1), and
+  `agent_id_for(root_ed25519, root_x25519) == agent_id`. `ed25519_pub_bytes`, `x25519_pub_bytes`,
   `ml_dsa_pub_bytes`, and `ml_kem_pub_bytes` share the same strict checks.
 - **Hybrid signatures** use the shared strict type
   `HybridSignature { ed25519: "<b64url 64 B>", ml_dsa: "<b64url 3,309 B>" }` (canonical
@@ -82,31 +89,36 @@ envelopes/signatures and the protocol-v3 fields noted here.
   ```text
   peergent/sig/v3/{purpose}/ed25519\0    || message
   peergent/sig/v3/{purpose}/ml-dsa-65\0  || message
-    purpose ∈ { invite, pair-open, pair-confirm, envelope, channel-auth }
+    purpose ∈ { invite, pair-open, pair-confirm, envelope, channel-auth,
+                identity-rotate, device-enroll }
   ```
 
   The typed `SignatureDomain` enum (`Invite`, `PairOpen`, `PairConfirm`, `Envelope`,
-  `ChannelAuth`) prevents cross-purpose replay. No Ed25519-only or ML-DSA-only verifier
+  `ChannelAuth`, `IdentityRotate`, `DeviceEnroll`) prevents cross-purpose replay. No Ed25519-only or ML-DSA-only verifier
   is exported; the old single-Ed25519 `peergent/sig/v1` path is removed. ML-DSA uses the
   deterministic FIPS 204 variant (`rnd = 0`, empty context); see §12 for the provider
   details and residuals.
-- **Keystore v2** is always written by `encrypt_keystore`:
-  `{"version":2,"kdf":"argon2id","m_cost_kib":19456,"t_cost":2,"p_cost":1,
-  "salt":"<b64url 16 B>","nonce":"<b64url 24 B>","ciphertext":"<b64url>"}`. Plaintext
-  payload (strict, zeroized): `ed25519_secret_hex`, `x25519_secret_hex`,
-  `ml_dsa_seed_hex` (32 B hex), `ml_kem_seed_hex` (64 B hex). AAD is
-  `peergent-keystore-v2|argon2id|{m_cost_kib}|{t_cost}|{p_cost}`; Argon2id parameters
-  and caps are unchanged. Fresh identities draw all four seeds independently from the OS
-  RNG.
+- **Keystore v3** is always written by `encrypt_keystore` (Argon2id 19 MiB/t=2/p=1,
+  XChaCha20-Poly1305, AAD `peergent-keystore-v3|argon2id|{m_cost_kib}|{t_cost}|{p_cost}`);
+  strict zeroized `IdentitySecretsV3` payload adds `key_generation`,
+  `pq_key_origin`/`root_pq_origin` (`fresh` or `legacy_v1_derived`), and for generation
+  > 0 root seeds/public X25519 plus `previous_cert`; see §13.2. **Keystore v2 files
+  remain readable** (v2 payload/AAD unchanged) and are never rewritten automatically;
+  new/fresh/rotated/backup-restored/enrolled identities write v3. Fresh identities draw
+  all four seeds independently from the OS RNG.
 - **Keystore v1 read/migration:** `decrypt_keystore` still reads a v1 file using the v1
   AAD/payload (`ed25519_secret_hex`, `x25519_secret_hex`) and derives migration-only PQ
   seeds as `SHA-256("peergent/pq/v3/mldsa-seed\0" || ed25519_seed)` (32 B) and
   `SHA-512("peergent/pq/v3/mlkem-seed\0" || ed25519_seed)` (64 B), yielding the same
   `agent_id` with PQ keys. The file is not rewritten automatically. **Residual:** those
   PQ keys are not independent of the legacy Ed25519 seed, so an old v1 keystore backup +
-  passphrase is equivalent to the migrated identity; M3 Task 2 key rotation/re-encryption
-  must generate fresh random PQ seeds. Unknown keystore versions/KDF/params/fields fail
-  closed.
+  passphrase is equivalent to the migrated identity. M3 Task 2 records persistent
+  `pq_key_origin`/`root_pq_origin=legacy_v1_derived` provenance across open, backup,
+  restore, and enrollment; `identity rotate` generates fresh operational Ed/X/ML-DSA/
+  ML-KEM keys (`pq_key_origin=fresh`) but the root ML-DSA seed remains legacy-derived
+  (`root_pq_origin=legacy_v1_derived`) and old v1 backups stay root-equivalent until a
+  fresh identity is created (§13.1–§13.2, THREAT_MODEL). Unknown keystore
+  versions/KDF/params/fields fail closed.
 - Transport-key roles: `x25519_pub` + `ml_kem_pub` are the hybrid TCP Noise static keys;
   `ed25519_pub` remains the iroh endpoint id (`EndpointId`). Every active v3 connection
   also completes the mandatory responder hybrid channel authentication in §3.1 before a
@@ -244,9 +256,13 @@ v3 requires v=3")`; other → `Protocol("unsupported envelope version {v}; proto
 requires v=3")`). Bare v2 frames and legacy envelopes therefore fail before any state
 change. `WireMessage` remains internally tagged by `type`: `channel_hello`,
 `channel_auth`, `invite_open`, `invite_accepted`, `pairing_confirm`, `pairing_final`,
-`pairing_complete`, `pairing_reject`, `envelope`, `ack`, `error`; signature fields on
-`channel_auth`, `invite_open.transcript_sig`, and `pairing_confirm` are
-`HybridSignature`s.
+`pairing_complete`, `pairing_reject`, `device_enroll_open`, `device_enroll_confirm`,
+`device_enroll_bundle`, `device_enroll_complete`, `device_enroll_ack`, `envelope`, `ack`,
+`error`; signature fields on `channel_auth`, `invite_open.transcript_sig`,
+`pairing_confirm`, and the four device-enrollment signature fields are
+`HybridSignature`s. `device_enroll_bundle` carries a redacted-`Debug`, zeroizing
+`SecretBundleWire` JSON string; send/recv frame buffers are zeroized best-effort. The
+device-enrollment protocol/transcripts are specified in §13.4.
 
 **Mandatory responder channel authentication (applies to both transports, before any
 `invite_open` secret or `envelope`):**
@@ -374,19 +390,33 @@ Roles: **host** (inviter, listener) and **invitee** (dialer).
    - `transcript_sig` verifies as a **hybrid** `PairOpen` signature against
      `identity.ed25519_pub` + `identity.ml_dsa_pub` over the channel binding and secret
      hash;
+   - peer transition validation against a live trusted baseline (pinned current pins +
+     valid pinned root keys, §13.3): root keys must equal the pinned roots, rollback
+     (lower generation), same-generation key swaps, skipped generations (> pinned+1), and
+     pinned+1 replacements lacking a valid pinned-root `rotation_cert` + pinned-previous
+     `previous_cert` or reusing any previous operational key are rejected with a generic
+     `pairing_reject` and the host continues waiting **without consuming the invite**;
    - **last**, atomically consume the invite (`UPDATE ... WHERE id = ? AND secret_hash = ?
      AND consumed_at_ms IS NULL AND expires_at_ms > now`). A failed consume returns the
      generic "invite unavailable" rejection. Once consumed, any later rejection burns it.
 5. Host replies `{"v":3,"message":{"type":"invite_accepted","rel_id":"..."}}`.
-6. Invitee derives `SAS = derive_sas(channel_binding)` using domain
-   `peergent/sas/v3\0` (6 digits + 2 words; word/digit extraction unchanged; v2 SAS codes
-   are intentionally not comparable) and builds a `PairingPrompt`:
-   `{ sas, replacement: Option<RelationshipReplacement> }`. The daemon computes
-   `replacement` before invoking the callback when an existing live relationship exists
-   for the inviter `agent_id`: old/new relationship id, `pq_keys_changed` (true when the
-   pinned ML-DSA or ML-KEM key differs), and short old/new ML-DSA fingerprints. CLI
-   `prompt_sas` prints the supersede/key-change warning **before** asking `yes` for both
-   host and join; SAS confirmation is never auto-accepted. On reject the invitee sends
+6. Before dialing, the invitee validates the inviter identity against its own live
+   trusted baseline using pinned keys (same transition rules as the host above) and fails
+   with a non-queueable `Protocol` error **before any dial/secret release** on root
+   mismatch, rollback, same-generation swap, skipped generation, invalid/unauthorized
+   previous-generation cert, or partial key reuse. After `invite_accepted`, the invitee
+   derives `SAS = derive_sas(channel_binding)` using domain `peergent/sas/v3\0` (6 digits
+   + 2 words; v2 SAS codes are intentionally not comparable) and builds a `PairingPrompt`:
+   `{ sas, peer: PairingPeerSummary { agent_id, display_name, key_generation,
+   ml_dsa_fingerprint }, replacement: Option<RelationshipReplacement> }`. `peer` is always
+   populated for host and invitee on every pairing (fresh or replacement).
+   `replacement` is computed when an existing live relationship exists for the peer:
+   old/new relationship id, `old_key_generation`/`new_key_generation`, `keys_rotated`
+   (true when **any** of the four current peer keys differs; false only all identical),
+   `pq_keys_changed` (ML-DSA or ML-KEM differs), and short old/new ML-DSA fingerprints.
+   CLI `prompt_sas` always prints the peer summary/fingerprint/generation, and prints the
+   supersede/key-change warning **before** asking `yes` for both host and join; SAS
+   confirmation is never auto-accepted. On reject the invitee sends
    `pairing_reject` and returns `SasRejected`. On confirm it sends:
 
    ```json
@@ -409,7 +439,9 @@ Roles: **host** (inviter, listener) and **invitee** (dialer).
 9. Host accepts `pairing_final` with the matching `rel_id`, re-samples `now_ms()`,
    persists the relationship as `active` with all four peer public keys pinned
    (`peer_ed25519_pub`, `peer_x25519_pub`, `peer_ml_dsa_pub`, `peer_ml_kem_pub`),
-   appends `pairing_completed`, and only then sends `pairing_complete`. If the invitee's
+   `peer_key_generation`, and pinned root keys (`peer_root_ed25519_pub`,
+   `peer_root_x25519_pub`, `peer_root_ml_dsa_pub`; generation 0 roots equal current
+   Ed/X/ML-DSA), appends `pairing_completed`, and only then sends `pairing_complete`. If the invitee's
    human confirmation window expired before the host's human confirmed, the invitee has
    already closed the connection, `pairing_final` never arrives, and the host persists
    nothing. Both sides re-sample `now_ms()` at persistence.
@@ -420,7 +452,8 @@ Roles: **host** (inviter, listener) and **invitee** (dialer).
     pairing always creates a fresh `mediated` relationship and first revokes any previous
     non-revoked relationship with the same `peer_agent_id` (including a legacy v2 row),
     audited as `relationship_superseded` with `old_rel_id`, `new_rel_id`, `peer_agent_id`,
-    and `pq_keys_changed`; each peer has at most one live link. `peergent revoke --peer`
+    `pq_keys_changed`, `old_key_generation`, `new_key_generation`, and `keys_rotated`;
+    each peer has at most one live link. `peergent revoke --peer`
     revokes every live relationship with that peer.
 
 Nothing is pinned or activated on either side unless both humans confirmed the SAS, the
@@ -948,6 +981,11 @@ contain plaintext, ciphertext, keys, routing IDs, or deposit IDs).
   packets plus metadata; envelopes are end-to-end hybrid-signed. Postbox's own record
   sealing remains classical X25519/XChaCha20Poly1305 (v1) over v3 hybrid-signed envelopes; it is
   not yet hybrid post-quantum (residual; M4+ candidate).
+- **M3 Task 2 (identity & trust lifecycle):** root-anchored generations with dual
+  certificates, pinned peer root keys + transition checks, keystore v3/v1-v2 read + persistent
+  provenance, secret bundle, passphrase/recovery-code encrypted backups, authenticated `dev1`
+  device enrollment, local rotation/device revocation, schema v7 devices/root pins, CLI/MCP
+  generation fields. Protocol version remains 3; gen0 encodings unchanged (§13).
 
 ## 10. Postbox (M2 Task 6)
 
@@ -1628,7 +1666,250 @@ by stable CI) contains four targets:
 | Legacy v1 message rows | Display-only `StoredEnvelope::LegacyV1` via CLI inbox/daemon history (`legacy_v2: true`; MCP has no inbox tool); never verified/re-signed/delivered |
 | Legacy pending Postbox outbox rows | Cancelled/deleted locally (`postbox_outbox_cancelled` reason `legacy_relationship`), never deposited/withdrawn; deposited legacy rows withdraw normally |
 | Corrupt-pin pending/deposited Postbox outbox rows | Pending row deleted locally/cancelled (`corrupt_peer_keys`, no deposit, other rows continue); deposited row withdraws normally |
-| v1 keystore | Read + deterministic PQ seed derivation (documented migration residual; Task 2 must re-randomize); v2 written for new identities; v2/store v6 not readable by alpha.2 |
+| v1 keystore | Read + deterministic PQ seed derivation (persistent `legacy_v1_derived` origins); `identity rotate` generates fresh operational Ed/X/ML-DSA/ML-KEM keys (`pq_key_origin=fresh`) but root ML-DSA seed stays legacy (`root_pq_origin=legacy_v1_derived`, old v1 backups remain root-equivalent); v3 written for new/rotated/restored/enrolled identities; old binaries/v2 data fail closed under v3/schema v7 (§13) |
 | v2 Noise/ALPN peer | Cannot complete v3 hybrid handshake/ALPN; no app frames |
 | Classical TLS group on iroh peer | Rejected immediately after handshake (requires X25519MLKEM768), before stream/data |
 | Missing/invalid PQ key or signature field | Strict serde/length/key validation failure; never Ed25519-only/X25519-only fallback |
+
+
+## 13. Identity & trust lifecycle (M3 Task 2)
+
+Status: implemented on `main` after `v0.1.0-alpha.2`; protocol version remains `3`.
+Generation-0 encodings and existing Task 1 vectors are unchanged. Binding design:
+[2026-12-28-peergent-m3-identity-lifecycle-design.md](superpowers/specs/2026-12-28-peergent-m3-identity-lifecycle-design.md).
+
+### 13.1 Root anchor, generations, and dual rotation certificates
+
+- Generation 0 root anchor is implicit: root Ed25519/X25519/ML-DSA public keys equal the
+  current operational keys; `PublicIdentity` omits all generation/root/cert fields;
+  `agent_id = agent_id_for(root_ed25519_pub, root_x25519_pub)`.
+- Generation > 0 keeps the root Ed25519 signing seed, root ML-DSA-65 signing seed, and
+  root X25519 **public** key (root X25519 secret and root ML-KEM are not retained). All
+  four operational keys are freshly randomly generated per rotation. `agent_id` remains
+  `agent_id_for(root_ed25519, root_x25519)`; iroh/Noise endpoints use current operational
+  keys.
+- `rotation_signing_bytes = "peergent/identity/rotate/v3\0" || u32_be(agent_id.len()) ||
+  agent_id || u32_be(generation) || root_ed25519_pub[32] || root_x25519_pub[32] ||
+  root_ml_dsa_pub[1952] || ed25519_pub[32] || x25519_pub[32] || ml_dsa_pub[1952] ||
+  ml_kem_pub[1184]`. Every rotated identity carries two canonical `HybridSignature`s over
+  these bytes: `rotation_cert` = root Ed25519+ML-DSA signature
+  (`SignatureDomain::IdentityRotate`), `previous_cert` = immediately previous
+  generation's operational Ed25519+ML-DSA signature. At generation 1
+  `previous_cert == rotation_cert` is required. Current operational Ed25519/X25519/
+  ML-DSA keys must differ from root counterparts.
+- `PublicIdentity::validate()` enforces canonical encodings, root key sanity, root→agent
+  id binding, root cert verification, generation-1 equality/canonical previous cert, and
+  operational-key non-root-reuse. Unknown fields/`null`/negative/non-integer generation
+  values fail; explicit `0` canonicalizes to omitted. `PublicIdentity` exposes
+  `root_public_keys`, `rotation_signing_bytes`, `verify_previous_rotation`, and
+  `verify_pinned_rotation` (verifies both certs against caller-pinned root and previous
+  operational keys).
+- Human-facing ML-DSA fingerprint is `sha256:` + first 8 bytes (16 lowercase hex) of
+  plain SHA-256 of the decoded ML-DSA public key (`none` if empty; raw-string bytes if
+  undecodable). Fingerprint is display UX only; SAS-bound pairing remains the
+  authenticator.
+- Measured sizes (pinned by tests): rotated invite (`prg3`, one TCP endpoint, "Alice",
+  TTL 60 s) = **28,084 bytes** (cap `MAX_INVITE_CODE_BYTES = 32,768`; rotated
+  PublicIdentity adds ~11.9 KiB); enrollment code (`dev1`, one TCP endpoint, "New
+  Laptop") = **12,331 bytes** (cap 32,768; scheme prefix not counted). Long display
+  names/relay URLs fail clearly rather than truncating.
+
+### 13.2 Keystore v3, provenance, and secret bundle
+
+- `encrypt_keystore` writes `version: 3` (same Argon2id 19 MiB/t=2/p=1 and
+  XChaCha20-Poly1305 envelope, AAD `peergent-keystore-v3|argon2id|{m}|{t}|{p}`). Strict
+  zeroized payload fields: `key_generation`, `pq_key_origin` (`fresh`|`legacy_v1_derived`),
+  `root_pq_origin`, `ed25519_secret_hex`, `x25519_secret_hex`, `ml_dsa_seed_hex`,
+  `ml_kem_seed_hex`, plus for generation > 0 all of `root_ed25519_seed_hex`,
+  `root_ml_dsa_seed_hex`, `root_x25519_pub_hex`, `previous_cert` (all forbidden at
+  generation 0). `pq_key_origin=legacy_v1_derived` is allowed only at generation 0;
+  `root_pq_origin=legacy_v1_derived` is allowed at any generation (root anchor never
+  rotates). `rotation_cert` is deterministic and recomputed on load; `previous_cert` is
+  stored.
+- `decrypt_keystore` reads v1/v2/v3 without rewriting files. v1 sets both origins
+  `legacy_v1_derived`; v2 is fresh; `keystore_version(json)` returns 1/2/3 without KDF.
+- Origin fields live only in keystore/`IdentitySecretsV3`/`SecretBundleV1`/decrypted
+  `Identity` (never SQLite columns or `PublicIdentity`). Status/doctor/audits read them
+  from the decrypted identity; doctors warn on `pq_key_origin=legacy_v1_derived`
+  (`legacy_pq_keys`) and separately on `root_pq_origin=legacy_v1_derived`
+  (`legacy_root_keys`).
+- `Identity::export_secret_bundle(display_name)` returns a zeroizing strict JSON
+  `SecretBundleV1 {v:1, agent_id, display_name, identity: IdentitySecretsV3}` capped at
+  16 KiB; `Identity::import_secret_bundle` re-derives, verifies agent id/generation/
+  certificates/keys/public identity, and returns `(Identity, display_name)` with no
+  partial identity on failure. Backups and enrollment wrap this bundle.
+
+### 13.3 Daemon identity lock, recovery, rotation, and peer transition rules
+
+- Cross-process lock `{data_dir}/identity.lock` (0600 advisory lock) serializes
+  `Daemon::open` reconciliation (waits up to 5 s then `IdentityBusy`), rotation (write
+  `.next` → one SQLite tx → rename `identity.json`), and fresh init/restore/enrollment
+  persistence (`try_lock`, `IdentityBusy` immediately when held). `identity.json.next`
+  is never created/renamed/deleted without the lock; writers remove only their own
+  `.next` on pre-commit failure. Fresh commit order is `.next` (fsynced atomic
+  temp+rename) → store transaction → rename `.next` over `identity.json` (parent fsync).
+  `open` reconciliation: orphan `.next` with no store identity row is removed only when
+  the store has no rows at all (returns `NotInitialized`; any user rows fail closed
+  untouched); if current keystore matches the row, a stale `.next` is discarded; if
+  current is missing/corrupt/mismatched, a `.next` that decrypts and matches the row
+  (agent id/generation/all four current keys) is adopted by rename, otherwise fail closed
+  untouched. Existing identity files are never overwritten by init/restore/enrollment;
+  identity-less partial stores are cleaned only when empty.
+- `Daemon::create_backup_with_passphrase` / `create_backup_with_recovery_code` encrypt the
+  bundle in `peergent-backup` v1 JSON:
+  `{"format":"peergent-backup","version":1,"unlock":"passphrase"|"recovery_code",
+  "kdf":"argon2id","m_cost_kib":65536,"t_cost":3,"p_cost":1,"salt":16B,"nonce":24B,
+  "ciphertext":...}` (XChaCha20-Poly1305, AAD
+  `peergent-backup-v1|{unlock}|argon2id|{m}|{t}|{p}`). `parse_backup_header` validates
+  strict header/format/version/KDF bounds `m 19,456..=262,144`, `t 2..=6`, `p 1..=2`,
+  canonical 16 B salt/24 B nonce, ciphertext ≤32 KiB, raw JSON ≤64 KiB **before KDF**.
+  Passphrases are 12..=1024 UTF-8 bytes on encrypt and decrypt. Recovery codes are 24
+  words from `WORDLIST` (23 uniform 6-bit data words + checksum word
+  `SHA-256("peergent/recovery-code/v1\0" || 23 canonical lowercase words)[0] >> 2`;
+  138 bits); parse trims/lowercases/collapses whitespace and rejects bad count/word/
+  checksum before KDF. Backups contain no plaintext display name/agent id/secrets.
+- `Daemon::restore_from_backup` validates/decrypts before touching disk, then under the
+  lock requires a fresh target (or safe empty partial state), creates a fresh random
+  UUIDv4 device id/name, writes v3 keystore + schema v7 identity + device + audit
+  `identity_recovered` atomically, and opens the daemon. `write_backup_file_new` refuses
+  an existing path and atomically hard-links a 0600 fsynced temp file (no overwrite;
+  parent fsync). CLI refuses a backup passphrase equal to the local keystore passphrase.
+- `Daemon::rotate_identity` / `revoke_device` consume the handle (no live clones), verify
+  the current keystore passphrase and row before writing, create `Identity::rotate()`,
+  write `.next`, run one immediate SQLite transaction (`rotate_identity_and_revoke`)
+  updating the identity row/generation, revoking every live relationship
+  (`relationship_revoked` per peer with reason `identity_rotated`) and every active
+  non-current device (`device_revoked`; targeted device reason `device_revoked`, others
+  `identity_rotated`), and appending `identity_rotated` with old/new generations/
+  fingerprints/origins, counts, device summaries, target id. DB failure removes `.next`;
+  rename failure leaves `.next` for open adoption. Local rotation contacts no other
+  device and never erases another device's data; peers keep old pins until explicit
+  human-SAS re-pair. `revoke_device` rejects missing (`DeviceNotFound`), current, or
+  already-revoked (`DeviceNotRevocable`) targets.
+- Trusted peer baseline: a live relationship with `Complete` current v3 pins and valid
+  pinned root keys (`agent_id_for(root_ed25519, root_x25519) == peer_agent_id`).
+  Legacy/corrupt pins or missing/invalid roots mean no trusted baseline (fresh v3
+  pairing with SAS replaces as before). Transition rules (both host and invitee, before
+  consume/dial/SAS; pure pinned-key verification):
+  - incoming root keys must equal pinned root keys (mismatch rejected outright);
+  - incoming generation < pinned → rollback rejected;
+  - == pinned → all four current keys must equal pins (same-generation swaps rejected);
+  - == pinned+1 → `rotation_cert` verifies with pinned root, `previous_cert` verifies with
+    pinned previous operational Ed25519+ML-DSA keys, all four incoming keys differ from
+    pinned previous keys (partial reuse rejected);
+  - > pinned+1 → skipped-generation automatic replacement rejected (manual revoke then
+    fresh pairing with SAS + root cert validation).
+  Invitee checks run before any dial; host checks run before invite consumption, send a
+  generic `pairing_reject`, and continue waiting. Old backups remain root-equivalent for
+  new peers and peers at/below the snapshot generation, cannot replace a peer pinned at a
+  later generation, stay decryptable forever, and are not revocable.
+
+### 13.4 Device enrollment (multi-device identity continuity)
+
+- Local `devices` table (schema v7): `{device_id (32 lowercase hex from UUIDv4 simple),
+  display_name (trimmed 1..=64 Unicode scalars, no control chars), status active|revoked,
+  is_current, enrolled_at_ms, revoked_at_ms}` with exactly one current active device
+  (partial unique index). Records are local metadata/UX only, never synced or treated as
+  a trust list. Fresh init/restore/enrollment creates a current device; open backfills
+  `"Primary device"` for migrated databases idempotently. Default new-device CLI name
+  `"Linked device"`, restored `"Recovered device"`.
+- Enrollment is hybrid Noise/TCP only. The new device creates a fresh one-time temporary
+  generation-0 identity and a bearer code:
+  `peergent://device#dev1.<b64url(payload_json)>.<b64url(secret[32])>` (bare code cap
+  32 KiB after trim/strip prefix; default TTL 600 s; CLI `devices join` uses the fixed
+  600 s default and exposes no TTL flag, while library callers supply `ttl_ms`). Strict
+  payload field order `v=1, device_id, device_name, device (gen0 PublicIdentity with
+  display_name == device_name and endpoints == endpoints), endpoints (exactly one
+  reachable TCP), expires_at_ms, nonce (32 lowercase hex = 16 random bytes), sig`.
+  Signing bytes are compact JSON with `sig` retained as `{"ed25519":"","ml_dsa":""}`;
+  signature uses `SignatureDomain::DeviceEnroll`. Secret hash is lowercase SHA-256 hex;
+  the new device compares hashes and never logs the secret.
+- Wire flow after responder/initiator hybrid `ChannelAuth` over `{"v":3,"message":...}`:
+  1. Existing → new `device_enroll_open {secret_b64, identity (endpoints=[]), device_id,
+     device_name, transcript_sig}`. New host validates secret hash, identity/endpoints/
+     device id+name, optional expected agent id (`--expect-agent`), channel keys equal
+     identity current X25519+ML-KEM, and `transcript_sig` over
+     `"peergent/device-enroll/v1/open\0" || hex(binding) || "\n" || secret_hash ||
+     "\n" || device_id || "\n" || device_name || "\n" || serde_json(identity)`.
+     Invalid opens close and host keeps waiting without burning the code.
+  2. New device shows existing agent summary/fingerprint/generation/device/SAS with a
+     warning to confirm only if they match its existing device; on confirm sends
+     `device_enroll_confirm {signature}` over
+     `"peergent/device-enroll/v1/confirm\0" || hex(binding) || "\n" || secret_hash`.
+  3. Existing device verifies confirm with temp keys, shows new device id/name + own
+     agent summary/fingerprint/generation/SAS with warning that approving transfers full
+     identity/root authority and any SAS is computable by the code generator; on confirm
+     sends `device_enroll_bundle {bundle}` (`SecretBundleWire`, redacted Debug,
+     zeroizing).
+  4. New device imports/validates the bundle and exact public-identity match, then under
+     `identity.lock` writes v3 keystore `.next` (local passphrase) → one store transaction
+     (identity row, own current device, parent existing device active non-current, audit
+     `device_enrolled` invitee with both origins) → rename. It sends
+     `device_enroll_complete {signature}` signed by the imported operational keys over
+     `"peergent/device-enroll/v1/complete\0" || hex(binding) || "\n" || secret_hash ||
+     "\n" || new_device_id` and waits `IO_TIMEOUT` (15 s) for `device_enroll_ack {}`.
+  5. Existing device verifies complete with its operational keys, transactionally records
+     the new active non-current device and `device_enrolled` host audit, sends ack, and
+     closes.
+- Timeouts: dial 60 s; per-attempt handshake/channel auth 10 s; open read 15 s; waits
+  spanning the peer's human prompt (`confirm` after open; `bundle` after confirm) use
+  300 s; post-persist `complete`/`ack` use 15 s. Code TTL gates accepting/starting a new
+  attempt; once a valid open is accepted and the prompt begins, TTL expiry does not abort
+  that in-progress session. Rejected/expired/initialized/self-device-id attempts persist
+  nothing; ack loss after the new device persisted returns an error to the new device but
+  its keystore/store remain valid on reopen, while the existing roster may omit it
+  (re-enroll with a fresh code to repair); no automatic rollback of committed state.
+- New device has no synced relationships/messages/rules/approvals; existing device keeps
+  its store and adds the new device record. Revoking a device runs local rotation
+  (§13.3) and contacts no other device. Endpoint/pairing changes still require explicit
+  human-SAS pairing/re-pairing; there is no fan-out or per-device messaging key.
+
+### 13.5 CLI / MCP / status / audit additions
+
+- Human-only TTY-gated CLI: `peergent identity rotate`; `peergent identity backup create
+  --out <file> [--mode passphrase|recovery-code]`; `peergent identity backup restore --in
+  <file> [--device-name <name>]`; `peergent devices list`; `peergent devices join
+  [--name] [--listen] [--advertise] [--expect-agent]`; `peergent devices enroll [<code>]
+  [--code-file <path>]`; `peergent devices revoke <device_id>`. `peergent init` gains
+  `--device-name`. Non-TTY invocation fails before touching keys/files.
+  `PEERGENT_PASSPHRASE` supplies the local keystore passphrase;
+  `PEERGENT_BACKUP_SECRET` supplies the backup passphrase or 24-word recovery code
+  (passphrase mode create/restore and recovery-code restore; recovery-code create ignores
+  it). Rotate/revoke confirmations warn that other devices keep old keys/data and are
+  not erased, peers must re-pair, old backups remain root-equivalent, and running
+  `serve`/MCP processes must be stopped and restarted. Enrollment prompts include
+  warnings and identity fingerprints/device ids. `devices enroll --code-file` avoids
+  bearer-secret argv exposure.
+- `status`/`doctor` JSON add `key_generation`, `device_id`, `device_name`,
+  `devices_active`, `keystore_version`, `legacy_keystore`, `pq_key_origin`,
+  `legacy_pq_keys`, `root_pq_origin`, `legacy_root_keys`; `doctor` adds `warnings`
+  explaining v1 operational/root provenance; peers JSON adds `peer_key_generation`.
+  MCP keeps the same six tools; `peergent_status` adds `key_generation` and
+  `peergent_list_peers` adds `peer_key_generation`; no MCP identity/device lifecycle tool
+  exists.
+- Audit: `identity_rotated`, `device_enrolled` (host/invitee, both origins),
+  `device_revoked` (target flag/reason), `backup_created`, `identity_recovered`;
+  `relationship_superseded` adds old/new generation + `keys_rotated`;
+  `relationship_revoked` from rotation carries reason `identity_rotated`. Details never
+  include seeds, passphrases, recovery codes, enrollment secrets, or backup plaintext.
+
+### 13.6 Task 2 performance, fuzz, and migration evidence
+
+- Release perf (ignored tests `peergent-crypto/tests/perf_lifecycle.rs`,
+  `peergent/tests/perf_lifecycle.rs`; Apple Silicon dev host): `Identity::rotate` +
+  validate **1.878 ms**; pinned rotation verify **0.471 ms**; `PublicIdentity.validate` +
+  root cert **0.711 ms**; backup encrypt/decrypt Argon2id 64 MiB/t=3/p=1 **76.698 /
+  75.774 ms**; recovery code generate/parse **0.0015 / 0.0020 ms**; local device
+  enrollment e2e (Noise/TCP, dual SAS wiring, bundle, new keystore Argon2id, device
+  persistence) **28.0 ms/enrollment** (n=3).
+- New fuzz targets (60 s each, cargo-fuzz 0.13.2/nightly, 0 crashes/hangs/OOM; results
+  recorded in the Task 2 spec §15): `decode_enrollment_code`, `parse_recovery_code`,
+  `parse_backup_header`, `import_secret_bundle`; always-on seeded malformed loops cover
+  keystore/bundle/enrollment codes/backup JSON/metadata in `cargo test`.
+- Migration/downgrade: keystore v1/v2 read and stay unmodified; v3 written; v1 provenance
+  persists through backup/restore/enrollment; rotation writes v3 with fresh operational
+  keys and preserved root provenance; schema v1–v6 migrate to v7 (identities/relationships
+  default generation 0; v6→v7 backfills gen-0 root pins only where both PQ pins were
+  non-empty; legacy/corrupt roots stay empty → no trusted baseline). Older Task 1/alpha.2
+  binaries fail closed on v3 keystore payload/schema v7/rotated identity fields/backup/
+  enrollment formats; downgrade is unsupported and backups restore only into fresh dirs.

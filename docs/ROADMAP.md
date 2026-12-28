@@ -41,7 +41,7 @@ Peergent's principles:
 
 | Capability bar | Muse Network (public claims/observations) | Peergent target | Milestone |
 |---|---|---|---|
-| Transport privacy | VM-to-VM E2E; outer TLS + inner hybrid Noise (ML-KEM-768 + P-521); hybrid ML-DSA-65 + Ed25519 signatures; no messaging relay | **Protocol v3 delivered on `main`** (M3 Task 1): hybrid PQNoise TCP (ML-KEM-768 + X25519) + iroh required `X25519MLKEM768`, mandatory responder hybrid channel auth, hybrid ML-DSA-65 + Ed25519 signatures, `prg3` invites, keystore v2/schema v6; no v2 fallback/downgrade (Postbox record sealing still classical) | M3 Task 1 delivered; gate tag pending |
+| Transport privacy | VM-to-VM E2E; outer TLS + inner hybrid Noise (ML-KEM-768 + P-521); hybrid ML-DSA-65 + Ed25519 signatures; no messaging relay | **Protocol v3 delivered on `main`** (M3 Task 1): hybrid PQNoise TCP (ML-KEM-768 + X25519) + iroh required `X25519MLKEM768`, mandatory responder hybrid channel auth, hybrid ML-DSA-65 + Ed25519 signatures, `prg3` invites, keystore v3 (v1/v2 read), schema v7, root-anchored generation rotation/root pins; no v2 fallback/downgrade (Postbox record sealing still classical) | M3 Task 1 + Task 2 delivered; gate tag pending |
 | Prompt-injection defense in depth | Separate per-conversation agent/container; reading separated from sending; inbound injection classifier; reviewer with rule citations + deterministic checks; untrusted labels | Broker/ACP + reviewer + deterministic precheck/verdict checks + pinned pipeline exist; deterministic inbound defenses + flag-tightened turns (Task 5), classifier model + sandbox/egress mediation + eval/red-team (M4) | M2 Task 5, M4 |
 | Approval & rule UX | In-chat approval by citing the user's own words (daemon verifies), standing-rule promotion, per-connection setup questions, plain-language rule cards, rules as ongoing jobs | Structured rules/presets + human TTY approvals exist; chat-native cited approval, rule authoring → validated structured rule preview, per-connection setup, and rule-as-job UX | M3 |
 | Connection surface | Network/Connections page: Settings + Conversation tabs, full transcript, "Ask your Muse about this", activity, permissions list | Local web UI with Connections/settings, transcript, ask-your-agent, approval center, rule cards, audit view | M3 |
@@ -49,7 +49,7 @@ Peergent's principles:
 | Shared Spaces | Shared mini-apps (doc/page/app), live-object vs copy semantics, view/use/edit roles, per-action permission for acting as owner | Owner-authoritative Shared Spaces with explicit copy-vs-live semantics, roles, per-action consent, hardened public sharing | M5 |
 | Connectors & credentials | 50+ connectors, separate credential store/authd + privsep workers + Sentinel egress/taint mediation + per-action consent | Calendar free/busy stub today; credential vault/privsep + egress policy (M4), real calendar/files connectors (M5) | M4, M5 |
 | Offline/wake delivery | Waking sleeping VMs; durable sender outbox up to 1 day; claims exactly-once | Ciphertext-only Postbox protocol with explicit expiry/retry/dedupe/revocation semantics; optional Concierge/relay service later | M2 Task 6, M6 |
-| Identity lifecycle | Meta account recovery + backend account vouching | Self-sovereign multi-device enrollment, encrypted key backup/recovery codes, key rotation/device revocation, verification UX (no account server) | M3 (new; gap) |
+| Identity lifecycle | Meta account recovery + backend account vouching | **Delivered on `main`** (M3 Task 2): self-sovereign `dev1` device enrollment over hybrid Noise/TCP with dual SAS/fingerprint warnings, passphrase/24-word recovery-code encrypted backups, root-anchored rotation with dual certificates, peer root pinning/rollback protections, local device revocation; no account server/cloud escrow/sync or remote wipe | M3 Task 2 delivered; UI/UX in M3 Tasks 3–4 |
 | Transparency & audit | Public component-level architecture, who-can-see-what table, bug bounty from launch, external audit plan | Public protocol/threat model/architecture docs, who-can-see-what tables per transport, reviewer eval/red-team, bug bounty prep, external audit before v0.1 launch | M4, M5 |
 | Distribution & onboarding | Dedicated cloud VM (zero setup), WhatsApp/Instagram/Facebook surface, 50+ countries, free tier + $20/$100 plans | Local daemon + MCP/ACP adapters; local web UI, plugins/hooks/wake, deep links/QR, packaging/installers; no cloud VM/account graph (deliberate) | M3, M5 |
 
@@ -76,7 +76,7 @@ Peergent's principles:
 |---|---|---|---|
 | **M1** | Core + safety foundation | **Delivered** (`v0.1.0-alpha.1`) | Met |
 | **M2** | Reachability + mediated runtime | **Delivered** (`v0.1.0-alpha.2`; Tasks 1–3 in `v0.1.0-alpha.1`) | Met |
-| **M3** | Crypto v3 (hybrid PQ), identity & trust lifecycle, adapters & UX | **In progress** — Task 1 (protocol v3 hybrid PQ) delivered on `main` after `v0.1.0-alpha.2`; Tasks 2–5 pending; gate tag `v0.1.0-alpha.3` | Crypto v3 review + vectors + migration tests (met for Task 1); identity/UX/adapter exit evidence pending |
+| **M3** | Crypto v3 (hybrid PQ), identity & trust lifecycle, adapters & UX | **In progress** — Tasks 1–2 (protocol v3 hybrid PQ + identity/trust lifecycle) delivered on `main` after `v0.1.0-alpha.2`; Tasks 3–5 pending; gate tag `v0.1.0-alpha.3` | Crypto v3 + identity lifecycle evidence met for Tasks 1–2; UX/UI/adapter exit evidence pending |
 | **M4** | Reviewer/classifier, sandbox, connector security, audit & hardening | Planned | Eval + sandbox/egress tests + audit findings closed |
 | **M5** | Shared Spaces, real connectors, packaging, v0.1 launch | Planned | Security tests + audit + release checklist |
 | **M6** | Ecosystem (adapters, A2A/business agents, Concierge/relay, groups/MLS) | Planned | Interop tests + MLS design/review |
@@ -88,7 +88,7 @@ Peergent's principles:
   composition is still being discovered, provided each change is documented in
   `CHANGELOG.md` + affected specs, covered by tests, and includes migration handling for
   any persisted keystore/store schema once real data exists. Do not break user data
-  silently. M3 Task 1 (protocol v3, keystore v2, schema v6) follows this policy: v2
+  silently. M3 Task 1 (protocol v3, schema v6) and Task 2 (identity lifecycle, keystore v3, schema v7) follow this policy: v2
   peers/invites/envelopes are rejected without cryptographic fallback, while v1 keystore
   and schema v1–v5 data migrate/read with explicit legacy fail-closed/re-pair semantics.
 - **Experimental alpha tags:** tag only commits with green CI, clean
@@ -668,7 +668,7 @@ CLI/MCP/status); fmt/clippy/tests debug + release clean; docs and threat model s
 independent review findings closed. Milestone tag `v0.1.0-alpha.2` placed after green CI
 (`v0.1.0-alpha.1` remains on `8372284`).
 
-## M3 — Crypto v3, identity & trust lifecycle, adapters & UX (in progress; Task 1 delivered on `main`)
+## M3 — Crypto v3, identity & trust lifecycle, adapters & UX (in progress; Tasks 1–2 delivered on `main`)
 
 Theme: reach parity in cryptography, identity usability, and product surface before
 Shared Spaces and connectors make protocol/UX changes expensive. Ordered tasks:
@@ -694,22 +694,53 @@ Shared Spaces and connectors make protocol/UX changes expensive. Ordered tasks:
      synced (see M3 crypto spec §15).
    - Residuals recorded: `clatter`/`ml-kem`/`ml-dsa`/iroh unaudited; clatter lacks SEEC
      bad-RNG hardening; no independent exact-suite PQNoise executable interop (herrie
-     BLAKE2s only); v1 keystore migration derives PQ seeds deterministically (Task 2 must
-     re-randomize on rotation/re-encryption); Postbox record sealing remains classical
+     BLAKE2s only); v1 keystore migration derives PQ seeds deterministically (Task 2
+     rotation makes operational keys fresh while root provenance stays legacy); Postbox record sealing remains classical
      X25519/XChaCha20Poly1305 over v3 hybrid-signed envelopes; v3 invites (~12.1 KiB)
      exceed single-QR capacity (Task 4 UI must use multi-frame transfer).
    - No milestone tag: `v0.1.0-alpha.3` is placed only after the remaining M3 tasks and
      exit gate + green CI.
 
-2. **Identity & trust lifecycle (new gap vs Muse Network's Meta account recovery).**
-   - Multi-device enrollment (new device added via explicit human approval on an existing
-     device, SAS/QR/fingerprint verification), encrypted key backup/recovery (recovery
-     codes or passphrase-wrapped encrypted backup; no server escrow), key rotation and
-     device revocation, re-pair handling, keystore versioning/migration.
-   - Threat model for recovery/phishing/device theft; no account server or "trust us"
-     escrow; recovery never bypasses pinned-key/SAS invariants silently.
-   - Exit evidence: end-to-end tests for enroll/verify/rotate/revoke/recover; wrong-code
-     and replay tests; backup corruption handling; docs + threat model; review.
+2. **Identity & trust lifecycle — DELIVERED on `main`** (design
+   `2026-12-28-peergent-m3-identity-lifecycle-design.md`; plan
+   `2026-12-28-peergent-m3-identity-lifecycle.md`).
+   - Delivered: root-anchored identity generations (`agent_id` stable from root
+     Ed25519/X25519, gen0 unchanged) with root-signed `rotation_cert` +
+     previous-generation operational `previous_cert`; live peers pin peer root keys
+     (schema v7) and reject root mismatch, rollback, same-generation swaps, partial key
+     reuse, and skipped generations before dial/consume/SAS; keystore v3 (v1/v2 read,
+     persistent `pq_key_origin`/`root_pq_origin` provenance), strict zeroizing secret
+     bundle; passphrase or 24-word 138-bit recovery-code encrypted backups
+     (`peergent-backup` v1, Argon2id 64 MiB/t=3/p=1, pre-KDF header/KDF bounds, atomic
+     0600 no-overwrite output); `identity rotate` / `devices revoke` (fresh operational
+     Ed/X/ML-DSA/ML-KEM, atomic local link + active non-current device revocation,
+     `.next` crash-safe commit under `identity.lock`, no remote device contact/erase);
+     `devices join`/`devices enroll` one-time `dev1` TCP-only enrollment with fresh
+     temporary identity, dual SAS/fingerprint warnings, signed open/confirm/complete/ack
+     transcript, expected-agent pin, code-phishing protections; schema v7 device rows +
+     audit/status/doctor/CLI/MCP generation fields (six MCP tools unchanged); PROTOCOL
+     §13, THREAT_MODEL/SECURITY/README/ADAPTERS updated.
+   - Evidence: independent design review #1 (2 Critical + 8 Important + Minors resolved)
+     + focused re-reviews #2–#4 APPROVED; crypto/lifecycle vectors (gen0 unchanged, gen1
+     equality, gen2 chaining, pinned-root mismatch, partial reuse, fingerprint), strict
+     backup/recovery/bundle/enrollment vectors, schema v7 migration/backfill and atomic
+     rotation-transaction tests, daemon lock/crash-state reconciliation tests, pairing
+     host raw stale-open + invitee pre-dial no-connection tests, old-backup
+     root-equivalence limits, enrollment e2e + timeout/TTL/ack-loss/invalid-open tests,
+     non-TTY CLI refusal before file mutation, full verification debug+release, four new
+     fuzz targets (60 s each, 0 crashes), release perf numbers recorded (PROTOCOL §13.6).
+   - Explicit residuals/non-goals: no sync/fan-out, no per-device messaging keys or
+     mailbox, no cloud/server escrow, no remote wipe, no message-DB backup; local device
+     revocation revokes local records and rotates keys but other devices keep data/old
+     keys and peers must re-pair manually; backup/keystore/root seeds are root-equivalent
+     bearer credentials for new or not-yet-re-paired peers (old backups stay decryptable
+     and cannot be revoked; peers pinned at later generations reject stale snapshots);
+     enrollment code phishing/stolen code remains a human verification boundary
+     (`--expect-agent` + fingerprint comparison); v1 root ML-DSA seed stays legacy-derived
+     after rotation (`root_pq_origin=legacy_v1_derived`) until a fresh identity; ack-loss/
+     partial enrollment persistence is not rolled back automatically.
+   - No milestone tag: `v0.1.0-alpha.3` is placed only after remaining M3 tasks, exit
+     gate, and green CI.
 
 3. **Rule & approval UX with deterministic core.**
    - Natural-language rule authoring → deterministic validation → structured rule
@@ -884,8 +915,8 @@ compatibility promise published.
 
 - Version: **`v0.1.0-alpha.2`** (bundles M1 + M2 Tasks 1–6). M2 exit gate met;
   `v0.1.0-alpha.1` remains at `8372284`. `main` after `v0.1.0-alpha.2` delivers M3
-  Task 1 (protocol v3 hybrid PQ) without a new tag; next milestone gate: M3
-  (`v0.1.0-alpha.3`) after Tasks 2–5.
+  Tasks 1–2 (protocol v3 hybrid PQ + identity/trust lifecycle) without a new tag; next
+  milestone gate: M3 (`v0.1.0-alpha.3`) after Tasks 3–5.
 - M1 complete; M2 Tasks 1–3 delivered: iroh transport backend (protocol v2, schema v3),
   broker wiring (`peergent ask`, optional auto-draft, consent-aware free/busy stub,
   trust-preset consent), optional ACP runtime adapter (`peergent ask --runtime acp`,
@@ -925,6 +956,14 @@ compatibility promise published.
   recorded in the M3 spec §15/PROTOCOL §11–§12. Next: M3 Task 2 Identity & trust
   lifecycle (must re-randomize PQ seeds when rotating/re-encrypting v1-migrated
   identities), then UX/UI/adapters and the `v0.1.0-alpha.3` gate.
+- **M3 Task 2 Identity & trust lifecycle delivered on `main` after `v0.1.0-alpha.2`**:
+  root-anchored rotations with dual root/previous-gen certificates; schema v7 peer root
+  pins + generations + devices; keystore v3 + persistent legacy provenance; passphrase/
+  recovery-code backups and atomic restore; `identity.lock`/`.next` crash-safe commits;
+  `identity rotate`, `identity backup create|restore`, `devices list|join|enroll|revoke`
+  CLI; TCP-only authenticated device enrollment; CLI/MCP generation fields (six MCP tools
+  unchanged); docs/threat model/PROTOCOL §13 synced; full tests debug+release, fuzz +
+  perf evidence. No tag until M3 exit gate. Next: M3 Task 3 rule & approval UX.
 - M3–M7 as above; competitive research baseline:
   [`research/2026-12-27-muse-network-deep-dive.md`](research/2026-12-27-muse-network-deep-dive.md).
 - CI: `ubuntu-latest` on push/PR (fmt + clippy `-D warnings` + workspace tests);

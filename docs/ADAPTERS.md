@@ -1,12 +1,15 @@
-# Peergent Adapters (M1 + M2 + M3 Task 1 status)
+# Peergent Adapters (M1 + M2 + M3 Tasks 1–2 status)
 
 The universal adapter is **MCP over stdio** (`peergent mcp`). Any agent that can launch
 an MCP server can use Peergent's agent-safe tools today. `peergent setup <agent>` prints
 the right snippet; copy-ready files live in [`../integrations/`](../integrations/).
-Protocol v3 (M3 Task 1) changes no MCP tool names or count (six tools); it adds
-`protocol_version: 3` to `peergent_status`, `key_state`/`legacy_v2` to peer JSON, and
-`legacy_v2` to inbox/queued reporting as described below. Native plugin/hook adapters
-remain M3 work after Task 1; the M3 milestone tag is `v0.1.0-alpha.3`.
+Protocol v3 (M3 Tasks 1–2) changes no MCP tool names or count (six tools); it adds
+`protocol_version: 3` and `key_generation` to `peergent_status`,
+`key_state`/`legacy_v2`/`peer_key_generation` to peer JSON, and `legacy_v2` to
+inbox/queued reporting as described below. No identity rotation, backup, enrollment, or
+device-revocation operation is exposed over MCP — those remain human-only CLI/TTY
+actions. Native plugin/hook adapters remain M3 work; the M3 milestone tag is
+`v0.1.0-alpha.3`.
 
 ## Supported in M1 (MCP surface)
 
@@ -74,9 +77,14 @@ own held drafts, widening its own sharing rules, or granting itself
   `main` after `v0.1.0-alpha.2` without new MCP tools: `peergent_status` reports
   `protocol_version: 3`, `peergent_list_peers` reports `key_state`/`legacy_v2`, and
   `peergent_send_draft` returns queued outcomes for v3 envelopes only (legacy/corrupt
-  peers fail closed). Next M3 work: identity/multi-device lifecycle, rule/approval UX,
-  local web UI, native adapters/plugins/hooks/wake and multi-frame QR invite handling
-  (12.1 KiB v3 invites exceed a single QR; never downgrade the protocol).
+  peers fail closed). **M3 Task 2 (identity & trust lifecycle)** is delivered on `main`
+  after `v0.1.0-alpha.2` without new MCP tools: `peergent_status` adds
+  `key_generation`, `peergent_list_peers` adds `peer_key_generation`; rotation, backup/
+  restore, device enrollment/list/revoke are human-only TTY CLI commands (the daemon
+  still enforces protocol transition rules for host agents' pairing). Next M3 work:
+  rule/approval UX, local web UI, native adapters/plugins/hooks/wake and multi-frame QR
+  invite/enrollment handling (rotated `prg3` invites are 28,084 B, > single QR; never
+  downgrade the protocol).
 - **M3:** native OpenCode plugin v2 (hooks + MCP), Claude Code plugin/hooks, Codex hooks,
   Gemini extension; push/wake notifications; local web UI.
 - **M6:** OpenClaw, Cursor CLI, Copilot CLI, Hermes, Pi, OpenBot/OpenMausBot adapters.

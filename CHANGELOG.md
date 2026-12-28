@@ -6,6 +6,160 @@ versioning once 1.0 is reached.
 
 ## [Unreleased]
 
+### M3 Task 2 — Identity & trust lifecycle (root-anchored rotation, backups, device enrollment)
+
+Self-sovereign identity lifecycle on top of protocol v3 (protocol version remains `3`;
+generation-0 encodings/vectors unchanged): root-anchored generations with dual
+certificates, peer root pinning, encrypted backup/recovery, authenticated multi-device
+enrollment, and local device revocation. Implemented on `main` after `v0.1.0-alpha.2`;
+the M3 milestone tag `v0.1.0-alpha.3` remains reserved until the remaining M3 tasks/exit
+gate.
+
+#### Added
+
+- **Crypto (`peergent-crypto`):** `PqKeyOrigin` (`fresh`/`legacy_v1_derived`),
+  `RootPublicKeys`, `SignatureDomain::{IdentityRotate, DeviceEnroll}`;
+  `Identity::{generation, pq_key_origin, root_pq_origin, root_public_keys,
+  rotation_cert, previous_cert, rotate}` with root-signed `rotation_cert` +
+  previous-generation operational `previous_cert` over exact
+  `peergent/identity/rotate/v3\0` bytes (gen1 equality enforced; root
+  Ed25519+ML-DSA seeds and root X25519 public retained; fresh operational keys per
+  rotation); generation-aware `PublicIdentity` optional fields (omitted at gen0,
+  explicit zero canonicalized, strict validation/root cert/pinned rotation helpers,
+  `root_public_keys`, `verify_previous_rotation`, `verify_pinned_rotation`);
+  `ml_dsa_fingerprint`; keystore v3 (`IdentitySecretsV3`, origins, root fields,
+  `previous_cert`, v1/v2/v3 read-only legacy support, `keystore_version`);
+  `Zeroizing<String>` `SecretBundleV1` export/import capped at 16 KiB;
+  `peergent-backup` v1 passphrase/recovery-code encryption/decryption with pre-KDF
+  `parse_backup_header` (`m 19,456..=262,144 KiB`, `t 2..=6`, `p 1..=2`, 16 B salt,
+  24 B nonce, ciphertext ≤32 KiB, raw ≤64 KiB), 12..=1024-byte passphrase rule,
+  zeroizing/redacted `RecoveryCode` (24 words, 23 uniform 6-bit data words + checksum
+  `SHA-256("peergent/recovery-code/v1\0" || canonical words)[0] >> 2`, 138 bits);
+  `dev1` enrollment payload/code (`DeviceEnrollmentPayload`, `create/decode`,
+  strict signing bytes with default-empty retained `sig`, 32 KiB cap) and
+  device-enroll open/confirm/complete transcript builders;
+  `peergent_core::{validate_device_name, validate_device_id, new_device_id}`.
+- **Crypto errors/types:** `CryptoError::{InvalidEnrollment, InvalidRecoveryCode,
+  InvalidBackup, InvalidSecretBundle}`; `MAX_SECRET_BUNDLE_BYTES`,
+  `MAX_BACKUP_FILE_BYTES`, `MAX_BACKUP_CIPHERTEXT_BYTES`,
+  `MAX_DEVICE_ENROLL_CODE_BYTES`, `DEVICE_ENROLL_TTL_MS`, `DEVICE_ENROLL_DIAL_TIMEOUT`.
+- **Store schema v7 (`peergent-store`):** `SCHEMA_VERSION = 7`; identity
+  `key_generation`; relationship `peer_key_generation` + `peer_root_ed25519_pub`/
+  `peer_root_x25519_pub`/`peer_root_ml_dsa_pub` with v6→v7 backfill only for rows with
+  both PQ pins non-empty; `devices` table (canonical UUIDv4 simple id, validated name,
+  active/revoked, exactly one current active via partial unique index); `DeviceStatus`,
+  `StoredDevice`, `IdentityRotationStoreOutcome`; `has_any_state`,
+  `insert/get/get_current/list_devices`, `ensure_current_device`,
+  `record_enrolled_device` (atomic audit), `initialize_identity_with_devices` (atomic
+  identity+devices+audit), `rotate_identity_and_revoke` (atomic identity update, live
+  relationship revocation + per-peer audits, active non-current device revocation +
+  per-device audits, `identity_rotated` audit with old/new/root origins passed from the
+  decrypted identity, rollback on any validation error).
+- **Daemon identity lifecycle (`peergent`):** per-data-dir 0600 `identity.lock`
+  (`IDENTITY_LOCK_WAIT=5s`; open waits, writers try-lock → `IdentityBusy`),
+  `identity.json.next` commit ordering with fsync/parent-dir fsync and open
+  reconciliation (adopt committed `.next` matching row, discard stale `.next`, remove
+  orphan `.next` only when store has no rows, fail closed untouched for user rows/
+  mismatches, identity-less partial cleanup); `Daemon::init_with_device_name` /
+  `init_with_options_and_device_name`; getters `key_generation`, `keystore_version`,
+  `pq_key_origin`, `root_pq_origin`, `current_device`, `list_devices`,
+  `active_device_count`; `create_backup_with_passphrase`,
+  `create_backup_with_recovery_code`, `restore_from_backup` (fresh device, v3 keystore,
+  audit), `write_backup_file_new` (0600 atomic no-overwrite hard-link writer);
+  `rotate_identity`, `revoke_device`, `IdentityRotationOutcome`; errors
+  `IdentityBusy`, `DeviceEnrollmentUnavailable`, `DeviceEnrollmentExpired`,
+  `DeviceEnrollmentRejected`, `DeviceNotFound`, `DeviceNotRevocable`.
+- **Pairing root pinning/transition rules:** relationships pin generation + root keys;
+  `TrustedPeerBaseline`, `validate_transition_against_baseline`,
+  `validate_pairing_transition`, `peer_keys_rotated`; root mismatch/rollback/same-gen
+  swap/skipped generation/partial reuse/unauthorized previous-generation cert rejected
+  before dial (invitee) or before consume/SAS (host, generic `pairing_reject`, continue
+  waiting); `PairingPeerSummary` always in `PairingPrompt`; `RelationshipReplacement`
+  adds old/new generation + `keys_rotated`; `relationship_superseded` audit adds those
+  fields; pinned root/current keys persisted.
+- **Device enrollment (`peergent`):** wire frames `device_enroll_open/confirm/bundle/
+  complete/ack` (strict v3 frames; `SecretBundleWire` redacted Debug/zeroizing; frame
+  buffers zeroized best-effort); `DeviceJoinHost` (`start`, `enrollment_code`,
+  `expires_at_ms`, `endpoints`, `wait_for_existing_device`), `DeviceJoinOptions`,
+  `DeviceJoinPrompt/Outcome`, `Daemon::enroll_device`, `DeviceEnrollPrompt/Outcome`;
+  hybrid Noise/TCP only, fresh temporary gen0 identity, hash-compared one-time secret,
+  expected-agent pin, invalid pre-prompt opens close/continue without burning code,
+  dual human SAS prompts, signed open/confirm/complete/ack, fresh-dir locked commit
+  with `.next`→store→rename, atomic existing-device roster record/audit; production
+  timeout budgets (dial 60 s, accept/IO 10/15 s, human waits 300 s, post-persist 15 s,
+  TTL 600 s; TTL expiry during accepted prompt does not abort).
+- **CLI (`peergent-cli`):** `init --device-name`; `identity rotate`; `identity backup
+  create --out <file> [--mode passphrase|recovery-code]`; `identity backup restore
+  --in <file> [--device-name]`; `devices list|join|enroll|revoke` with TTY gates,
+  confirmation warnings (device data/keys kept, manual re-pair, backups root-equivalent,
+  stop/restart serve/MCP), code-phishing/fingerprint warnings, `--expect-agent`,
+  `--code-file`, bounded code/backup file reads, backup-output no-overwrite/atomic
+  0600 writing, backup passphrase distinct from local passphrase; status/doctor fields
+  `key_generation`, `device_id`, `device_name`, `devices_active`, `keystore_version`,
+  `legacy_keystore`, `pq_key_origin`, `legacy_pq_keys`, `root_pq_origin`,
+  `legacy_root_keys`, doctor `warnings`; peer JSON `peer_key_generation`;
+  `PEERGENT_BACKUP_SECRET`.
+- **MCP:** unchanged six tools; `peergent_status` adds `key_generation`,
+  `peergent_list_peers` adds `peer_key_generation`; no identity/device lifecycle tool.
+- **Tests/evidence:** `lifecycle_vectors`, `secrets_contract`, `backup_contract`,
+  `enrollment_contract` (crypto); `identity_store_v7`; `identity_lifecycle_flow`,
+  `pairing_transition_flow`, `enrollment_flow`; CLI `lifecycle_cli`; MCP generation
+  test; daemon unit tests for transition helper/root mismatch/partial reuse/keys_rotated
+  and pairing host raw stale-open; enrollment timeout/TTL/ack-loss/invalid-open tests;
+  fuzz targets `decode_enrollment_code`, `parse_recovery_code`, `parse_backup_header`,
+  `import_secret_bundle` (60 s each locally, 0 crashes/hangs; 1,315,509 / 1,388,815 /
+  1,386,949 / 1,375,762 runs); ignored release perf
+  `peergent-crypto/tests/perf_lifecycle.rs`, `peergent/tests/perf_lifecycle.rs`
+  (rotation 1.878 ms, pinned verify 0.471 ms, backup 76.698/75.774 ms, recovery
+  0.0015/0.0020 ms, enrollment e2e 28.0 ms); measured rotated `prg3` invite 28,084 B
+  and `dev1` enrollment code 12,331 B.
+- **Docs:** PROTOCOL §13 (+ updated identity/wire/pairing headers), THREAT_MODEL
+  identity lifecycle section/residuals, SECURITY scope/non-promises, README commands/
+  env/features/tests, ROADMAP Task 2 delivered, ADAPTERS status, main design spec,
+  Task 2 spec §15 as-built.
+
+#### Changed / fixed
+
+- `encrypt_keystore` now always writes v3 (was v2); v2/v1 remain readable and are never
+  rewritten automatically.
+- `PairingPrompt` gains `peer` summary (CLI prints peer summary/fingerprint/generation
+  for every pairing); `RelationshipReplacement` gains generation transition +
+  `keys_rotated`; `relationship_superseded` audit adds old/new generation/keys_rotated.
+- `PublicIdentity` gains optional generation/root/cert fields (omitted at gen0);
+  `SignatureDomain` adds `IdentityRotate` and `DeviceEnroll`.
+- `write_private_file` now uses unique sibling temp + parent-dir fsync.
+- `DeviceJoinOptions` Debug redacts passphrase; `SecretBundleWire`/bundle and
+  `WireMessage` bearer `secret_b64` fields are Debug-redacted; wire frame buffers and
+  `DecodedDeviceEnrollment.secret` are zeroized; `IdentitySecretsV3::to_identity` and
+  `Identity::from_rotated_material` reject operational root-key reuse and decoded secret
+  arrays are zeroized.
+- Pairing baseline lookup uses the live relationship only
+  (`Store::get_live_relationship_by_agent`), so a newer revoked/expired history row can
+  never bypass transition checks or hide replacement warnings.
+
+#### Residuals / non-goals (explicit)
+
+- No sync/fan-out, per-device messaging keys, multi-device mailbox, cloud/server
+  escrow, remote wipe, or message-DB backup; device records are local metadata only.
+- Local rotation/revocation never contacts/erases other devices; they keep old
+  keys/data and can serve peers not yet re-paired. Existing peers keep old pins until
+  manual human-SAS re-pair.
+- Root seeds, keystores, v1/v2 legacy files, and backups are root-equivalent bearer
+  credentials for new peers or peers still at that snapshot generation; old backups
+  stay decryptable forever/are not revocable; peers pinned at later generations reject
+  stale snapshots (same-gen swap/missing previous-gen cert/skipped generation).
+- Enrollment code phishing/stolen-code remains a human-verification boundary
+  (`--expect-agent` + fingerprint comparison mitigate); TCP-only enrollment; TTL does
+  not interrupt an already-accepted human prompt.
+- v1 operational origin becomes `fresh` after rotation, but root ML-DSA seed stays
+  `legacy_v1_derived` (`root_pq_origin`) until a fresh identity.
+- Ack-loss/partial enrollment persistence is not rolled back; reopening/new-code
+  re-enrollment repairs rosters. Lock protects files, not already-running serve/MCP
+  processes (restart after cross-process rotation). TTY is an automation guard, not
+  proof of a human; same-user env/file access and SQLite tampering are outside scope.
+- Backups restore only into fresh data dirs; downgrade to older binaries is unsupported
+  and fails closed.
+
 ### M3 Task 1 — Protocol v3 hybrid post-quantum cryptography
 
 Protocol v3 makes peer-to-peer key exchange hybrid **X25519 + ML-KEM-768** and peer

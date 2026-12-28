@@ -1,8 +1,9 @@
 # Security Policy
 
 Peergent is an alpha-stage security project: the latest release is `v0.1.0-alpha.2`
-(M1 + M2 Tasks 1–6), and `main` now implements **M3 Task 1 — protocol v3 hybrid
-post-quantum cryptography** (tag `v0.1.0-alpha.3` is reserved until the M3 exit gate).
+(M1 + M2 Tasks 1–6), and `main` now implements **M3 Tasks 1–2 — protocol v3 hybrid
+post-quantum cryptography + identity/trust lifecycle** (tag `v0.1.0-alpha.3` is reserved
+until the M3 exit gate).
 We take security reports seriously and welcome responsible disclosure.
 
 ## Reporting a vulnerability
@@ -25,7 +26,7 @@ for a fix before public disclosure.
 
 ## Scope
 
-In scope (M1 + M2 Tasks 1–6 + M3 Task 1; protocol v3, store schema v6, envelope v3):
+In scope (M1 + M2 Tasks 1–6 + M3 Tasks 1–2; protocol v3, store schema v7, envelope v3):
 - pairing protocol and invite handling (single-use expiring signed multi-endpoint `prg3`
   invites, maximal 32 KiB code cap, hybrid Ed25519 + ML-DSA-65 signatures, atomic consume,
   v2 `prg1`/payload rejection, channel-auth-ordered pairing, SAS v3, pre-SAS replacement
@@ -35,6 +36,19 @@ In scope (M1 + M2 Tasks 1–6 + M3 Task 1; protocol v3, store schema v6, envelop
   iroh QUIC/TLS 1.3 with mandatory `X25519MLKEM768` group enforcement immediately after
   handshake and ALPN/exporter `/3`, and mandatory responder hybrid channel authentication
   on every connection before invite secrets or envelopes are sent;
+- identity generations/root anchor: root-signed `rotation_cert` + previous-generation
+  operational `previous_cert`, pinned peer root keys, rollback/same-generation/partial-
+  reuse/skipped-generation rejection on both host and invitee before consume/dial/SAS,
+  strict generation-0 compatibility; keystore v3 (`pq_key_origin`/`root_pq_origin`,
+  v1/v2 read-only), zeroizing secret bundle; passphrase/recovery-code encrypted backups
+  (Argon2id 64 MiB/t=3/p=1, pre-KDF strict header/KDF bounds/caps, 12..=1024 byte
+  passphrase, 24-word checksummed 138-bit recovery code, no plaintext metadata, atomic
+  0600 no-overwrite backup file writer); authenticated TCP-only device enrollment
+  (`dev1` code, temporary generation-0 identity, dual human SAS, signed
+  open/confirm/complete/ack transcripts, redacted/zeroized bundle wire wrapper, expected
+  agent pin, wrong-code/replay/phishing boundaries); `identity.lock` + `.next`/store
+  atomic ordering/open reconciliation for init/restore/enroll/rotate; human-only TTY CLI
+  gates and warnings;
 - v3 envelopes and hybrid signatures (Ed25519 + ML-DSA-65 both required, purpose/domain
   separation, strict lengths/canonical encodings), legacy v1/v2 ingress rejection, hybrid
   inbound verification, precheck/verdict validation, approval integrity, deterministic
@@ -42,13 +56,15 @@ In scope (M1 + M2 Tasks 1–6 + M3 Task 1; protocol v3, store schema v6, envelop
   adapter (process isolation, env scrubbing, deny-all permissions, bounded output),
   Postbox blind store-and-forward (v3 envelopes/sealing boundaries, legacy/corrupt outbox
   handling, schema v6 outbox), audit chain, MCP tool boundary, CLI input handling;
-- local data migrations: keystore v2 writes + v1 read/derivation, SQLite v1–v5 → v6
-  in-place migrations, identity PQ backfill + audit-once, legacy v1 message display-only
-  history, legacy v2 relationship fail-closed and v3 re-pair semantics, partial/corrupt
-  pin failure;
+- local data migrations: keystore v3 writes + v1/v2 read, SQLite v1–v6 → v7 in-place
+  migrations, v6→v7 generation defaults + root-pin backfill for normal v3 rows (legacy/
+  corrupt roots stay empty → no trusted baseline), device records/current uniqueness,
+  identity PQ backfill + audit-once, legacy v1 message display-only history, legacy v2
+  relationship fail-closed and v3 re-pair semantics, partial/corrupt pin failure;
 - published vectors/KATs and independent checks (FIPS 203/204 ACVP KATs, OpenSSL 4.1.0
   signature composition script, deterministic PQNoise transcript, SAS/invite/transcript
-  vectors), fuzz targets, and performance bounds.
+  vectors), identity lifecycle vectors/size pins/backup-header and enrollment transcript
+  tests, fuzz targets, and performance bounds.
 
 Out of scope / known limitations (see `docs/THREAT_MODEL.md`): prompt-injection success
 against a human-approved flow; kernel-level sandboxing for ACP harnesses
@@ -64,11 +80,16 @@ relay/discovery metadata visibility; the Postbox reference relay is in-memory pl
 for local/private/testing scope (durable/TLS/QUIC/admission-controlled Concierge is M6)
 with documented unauthenticated-relay/linkability/static-key-FS residuals; protocol v2
 peers are intentionally unsupported (no downgrade); v2-era recorded traffic is not
-retroactively protected; a v1 keystore migration derives PQ seeds deterministically from
-the legacy Ed25519 seed (old v1 backup + passphrase equals the migrated identity; Task 2
-must re-randomize); compromise of the local OS/account.
+retroactively protected; v1 migration sets persistent `legacy_v1_derived` provenance —
+rotation makes operational PQ keys fresh but the root ML-DSA seed and old v1 backups
+remain root-equivalent until a fresh identity is created (no remote wipe/escrow; root
+seeds/backups carry full identity authority); no sync/fan-out or per-device messaging
+keys; enrollment code-phishing/stolen-code requires human fingerprint/code hygiene; ack
+loss/partial enrollment persistence is not rolled back; same-UID local processes and
+running daemons not restarted after rotation are outside the lock protection; compromise
+of the local OS/account.
 
-## Hardening already in place (M1 + M2 Tasks 1–6 + M3 Task 1)
+## Hardening already in place (M1 + M2 Tasks 1–6 + M3 Tasks 1–2)
 
 - **Hybrid PQ key exchange:** TCP PQNoise `Noise_hybridXX_25519+MLKEM768_ChaChaPoly_SHA256`
   (clatter 2.3.0, prologue `peergent/transport/v3\0`, 4-message handshake, 4-byte frame
@@ -86,8 +107,20 @@ must re-randomize); compromise of the local OS/account.
   authenticated by hybrid signature on its first application frame.
 - **Hybrid signatures:** Ed25519 + ML-DSA-65, both required, over purpose/algorithm
   domain-separated prefixes (`Invite`, `PairOpen`, `PairConfirm`, `Envelope`,
-  `ChannelAuth`); strict canonical base64url/length/key validation; deterministic
-  signatures; old Ed25519-only verification removed from active paths.
+  `ChannelAuth`, `IdentityRotate`, `DeviceEnroll`); strict canonical base64url/length/
+  key validation; deterministic signatures; old Ed25519-only verification removed from
+  active paths.
+- **Identity lifecycle hardening:** root-anchored generations with dual certificates
+  (root + immediately previous operational Ed25519/ML-DSA), live peer root pins, strict
+  transition checks on both pairing roles (root mismatch/rollback/same-gen swap/skipped
+  generation/partial reuse rejected before consume/dial/SAS); rotation atomically updates
+  identity/revokes live links + active non-current devices/audits with `.next` crash
+  recovery; keystore v3 persists origins; `identity.lock` + fsync/rename commit ordering;
+  strict bundle/backup/recovery parsers validated before KDF with caps and zeroization;
+  enrollment authenticates temporary and existing identities over hybrid PQNoise, uses
+  dual SAS warnings/fingerprint summaries, signed transcript domains, one-time code
+  secret hash, expected-agent pin, fresh-dir-only persistence, and transactional device
+  records; six MCP tools unchanged with no lifecycle authority.
 - **Protocol v3 strictness:** `prg3`/payload v3 invites (max 32 KiB before parsing),
   `WireFrame {v:3}` wrapper, envelope `v=3` prechecks on wire and in Postbox plaintext,
   v2 invites/bare frames/classical Noise/ALPN peers rejected; no downgrade.
@@ -98,12 +131,14 @@ must re-randomize); compromise of the local OS/account.
   pins fail closed; legacy v1 messages are display-only history, never verified/stored
   via active ingress; legacy/corrupt Postbox outbox rows are cancelled locally or
   withdrawn without depositing new work.
-- **Migrations:** keystore v2 (four independent OS-random seeds when generated;
-  Argon2id 19 MiB/t=2/p=1 + XChaCha20-Poly1305, random salt/nonce, KDF header AAD, caps,
-  atomic 0600 write in 0700 dir); v1 read with deterministic PQ derivation; SQLite schema
-  v6 adds PQ pin columns with in-place v1–v5 migrations; legacy identity row PQ columns
-  backfilled transactionally with `identity_pq_migrated` audited once; partial identity
-  columns fail `IdentityMismatch`; no automatic keystore rewrite.
+- **Migrations:** keystore v3 (four independent OS-random operational seeds when
+  generated; Argon2id 19 MiB/t=2/p=1 + XChaCha20-Poly1305, random salt/nonce, KDF header
+  AAD, caps, atomic fsynced 0600 write in 0700 dir); v1/v2 read-only; SQLite schema v7
+  adds generations/root pins/devices with in-place v1–v6 migrations; legacy identity row
+  PQ columns backfilled transactionally with `identity_pq_migrated` audited once; partial
+  identity columns fail `IdentityMismatch`; no automatic keystore rewrite; v1 provenance
+  warnings persist until operational rotation (root provenance remains until fresh
+  identity).
 - **Vectors/evidence:** FIPS 203 ML-KEM-768 and FIPS 204 ML-DSA-65 ACVP KATs with upstream
   provenance; pinned identity/signature/transcript/SAS/invite-size vectors; independent
   OpenSSL 4.1.0 script verifies all 12 published signature halves over exact
@@ -165,8 +200,12 @@ shipped for transports, channel auth, invitations, pairing transcripts, and enve
 Postbox record sealing remains classical X25519/XChaCha20Poly1305, `clatter`/`ml-kem`/
 `ml-dsa`/iroh are not formally audited, clatter lacks SEEC bad-RNG hardening, and no
 independent exact-suite PQNoise executable interop is claimed. v2 peers are intentionally
-rejected; v2-era traffic is not retroactively protected; v1-migrated keystores retain the
-deterministic PQ-seed residual until Task 2 rotation. Postbox reference-relay plain-TCP
+rejected; v2-era traffic is not retroactively protected; v1-migrated keystores retain
+persistent `legacy_v1_derived` warnings until operational rotation, and their root ML-DSA
+seed/old backups remain root-equivalent credentials until a fresh identity is created.
+Backups, keystores, and enrolled devices contain the full identity/root authority;
+revocation is local rotation + manual peer re-pair, without remote wipe or cloud escrow.
+Postbox reference-relay plain-TCP
 metadata / static-key forward-secrecy and unauthenticated-relay residuals are documented
 in `docs/THREAT_MODEL.md`; there is no kernel-level sandbox for ACP harnesses yet (M4), so
 a same-UID harness is trusted software whose model behavior is contained rather than a

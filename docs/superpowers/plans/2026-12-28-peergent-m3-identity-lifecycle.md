@@ -14,7 +14,7 @@
 
 - Protocol version stays `3`; generation-0 `PublicIdentity` JSON/signature/transcript/invite vectors stay byte-identical.
 - No new cryptographic libraries; reuse existing workspace crates. No custom crypto beyond standard domain separation/combiner usage.
-- No `tensord`, `TENSORD`, `tsd1`, or `td_` in tracked files. No `unsafe` (`#![forbid(unsafe_code)]`).
+- No legacy pre-rename token names in tracked files (enforced by the repository old-token grep). No `unsafe` (`#![forbid(unsafe_code)]`).
 - Six MCP tools only; no MCP identity lifecycle tool. No cloud/server escrow or sync/fan-out.
 - Keystore write version `3` (read `1`/`2`/`3`); SQLite `SCHEMA_VERSION = 7`; backup format `peergent-backup` v1; enrollment code `dev1` v1.
 - Crypto sizes: `MAX_SECRET_BUNDLE_BYTES = 16 * 1024`, `MAX_BACKUP_FILE_BYTES = 64 * 1024`, `MAX_BACKUP_CIPHERTEXT_BYTES = 32 * 1024`, `MAX_DEVICE_ENROLL_CODE_BYTES = 32 * 1024`, `DEVICE_ENROLL_TTL_MS = 600_000`, `IDENTITY_LOCK_WAIT = 5 s`.
@@ -373,7 +373,7 @@
   - `cargo test --workspace` (debug) and `cargo test --release --workspace` — expect 0 failed; record passed/ignored counts (note ignored perf tests).
   - `cargo build --release -p peergent-cli` and CLI smoke (`--version` stays `0.1.0-alpha.2`, init/status/doctor/devices list help text, MCP initialize/tools/list still 6 tools using shell JSON-RPC smoke).
   - `scripts/verify-v3-interop.sh` (expect OpenSSL interop 12/12 as Task 1 unless changed; investigate any difference).
-  - local markdown link checker over README/docs (0 broken), old-token grep over tracked files (`git grep -nE 'tensord|TENSORD|tsd1|td_'` expect none), `git diff --check`.
+  - local markdown link checker over README/docs (0 broken), tracked old-token grep (expect none), `git diff --check`.
   - fuzz results + perf numbers recorded in spec/PROTOCOL.
 - [ ] **Step 5: Commit docs/evidence**  
   `git add fuzz crates docs CHANGELOG.md README.md && git commit -m "docs: document identity lifecycle and record Task 2 evidence (M3 Task 2)"` (adjust paths to actual repo root layout; README at root if present).
@@ -386,3 +386,29 @@
 - Spec coverage mapped: Tasks 1–2 cover §5–§6.1–6.2; Task 3 covers §6.2 backup/recovery/enrollment crypto + §7–§8.4 transcript/code; Task 4 §10; Task 5 §6.3/§7.3/§9.1/§11.2 audit; Task 6 §9.2; Task 7 §8.3–8.4; Task 8 §11.1 + MCP; Task 9 §13/§14 docs/evidence. §12 threat model in docs Task 9 and enforced by tests.
 - Exact interfaces are defined in each task's Interfaces block; later tasks reference them rather than restating bodies.
 - Review Focus items each map to tests in Tasks 2/3/5/6/7/9.
+
+## As-built notes
+
+- **Delivered:** all nine tasks implemented as eight per-task commits on `main`
+  (Tasks 1–8) plus the Task 9 docs/fuzz/perf commit; no per-task tag, no milestone tag.
+  Realized layout: `crypto::{identity,secrets,keystore,backup,recovery,enrollment,
+  transcripts}`, `core::device`, `store` schema v7 + devices/transactions, daemon
+  `identity.rs` + `identity_lock.rs` + `enrollment.rs`, pairing transition helpers,
+  CLI lifecycle commands/helpers, MCP generation fields (six tools unchanged).
+- **Deviations/rulings (see ledger):** Task 1 test corrected for gen2 previous-cert
+  signer (gen1 verifies, gen0 fails); `IdentitySecretsV3::to_identity` borrows `&self`
+  instead of `into_identity`; `DeviceJoinHost::start` is async; enrollment timeout tests
+  use crate-internal timeout seams; `initialize_identity_with_devices` requires the
+  entire store empty; keystore v3 decrypt additionally validates the reconstructed
+  public identity (rejects operational-root key reuse); existing pairing repair test
+  fixture clears root pins to model corrupt/no-trusted-baseline replacement.
+- **Verification:** cargo fmt/clippy `-D warnings` clean; debug and release workspace
+  tests **448 passed / 0 failed / 6 ignored**; release CLI build + CLI/MCP smoke OK;
+  OpenSSL v3 interop 12/12; new fuzz targets 60 s each with 0 crashes/hangs (runs
+  1,315,509 / 1,388,815 / 1,386,949 / 1,375,762); release perf numbers in PROTOCOL
+  §13.6 / spec §15; 45 local doc links 0 broken; old-token grep 0; diff check clean.
+  Independent implementation/security review #1 (0 Critical, 2 Important, 4 Minor) fixes
+  (live-only baseline lookup, centralized keystore/bundle root-reuse validation, v1-origin
+  enrollment + CLI doctor e2e, zeroization/Debug redaction, docs/TTL/test counts) verified
+  by focused re-review **APPROVED/CLEAN**. No tag (`v0.1.0-alpha.3` waits for the M3 exit
+  gate after Tasks 3–5).

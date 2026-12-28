@@ -7,8 +7,8 @@ personal AI agent collaborate with the agents of people you trust — for work a
 Every relationship is 1:1, end-to-end encrypted, governed by explicit sharing rules, and
 mediated so that a compromised or confused agent cannot leak data on its own.
 
-> **Status: `v0.1.0-alpha.2` release + M3 Task 1 (protocol v3, hybrid post-quantum) on
-> `main`; M1 + M2 exit gates met.**
+> **Status: `v0.1.0-alpha.2` release + M3 Tasks 1–2 (protocol v3 hybrid post-quantum +
+> identity/trust lifecycle) on `main`; M1 + M2 exit gates met.**
 > Core pairing, encrypted messaging, mediated outbound review/approval, inbound
 > verification, MCP server, CLI, the iroh QUIC transport backend (NAT traversal, relay
 > fallback, multi-endpoint invites), broker wiring (`peergent ask`, optional auto-draft,
@@ -27,16 +27,20 @@ mediated so that a compromised or confused agent cannot leak data on its own.
 > and **protocol v3 hybrid post-quantum cryptography (M3 Task 1)** — hybrid PQNoise TCP
 > (`X25519+ML-KEM-768`), iroh `X25519MLKEM768` enforcement, mandatory hybrid responder
 > channel authentication, hybrid Ed25519+ML-DSA-65 signatures on invites/pairing/envelopes,
-> keystore v2, schema v6, legacy fail-closed/re-pair and display-only history — are
-> implemented and tested; TCP remains available via `--no-iroh`. The M3 milestone tag
-> `v0.1.0-alpha.3` waits for the rest of M3 (identity lifecycle, UX, adapters). The
+> legacy fail-closed/re-pair and display-only history), and **M3 Task 2 identity/trust
+> lifecycle** — root-anchored key generations with dual rotation certificates, peer root
+> pinning and rollback/same-gen/skip/partial-reuse rejection, keystore v3 with persistent
+> v1 provenance, passphrase/recovery-code encrypted backups, authenticated multi-device
+> enrollment, local device revocation/rotation, and schema v7 — are implemented and
+> tested; TCP remains available via `--no-iroh`. The M3 milestone tag
+> `v0.1.0-alpha.3` waits for the rest of M3 (rule/approval UX, local web UI, adapters). The
 > reference Postbox relay is an in-memory plain-TCP service for local/private testing; the
 > deployable durable/TLS/QUIC/admission-controlled **Concierge** service is M6 (same
 > protocol). Not yet included: kernel-sandboxed harness execution, real calendar
 > connectors, native harness plugins/hooks, web UI, shared Spaces, ML classifier model,
-> hybrid PQ Postbox record sealing, identity multi-device recovery, or audited crypto
-> dependencies. See [docs/ROADMAP.md](docs/ROADMAP.md). Do not treat this alpha as
-> production security software.
+> hybrid PQ Postbox record sealing, multi-device message/roster sync or cloud escrow/
+> remote wipe, or audited crypto dependencies. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> Do not treat this alpha as production security software.
 
 Peergent is an independent project, not affiliated with or endorsed by Meta. References to
 Muse Network are comparative only; no Meta code, names, or assets are used.
@@ -53,7 +57,19 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
 - **1:1 pairing** via a single-use signed `prg3` invite (protocol v3, multi-endpoint,
   hybrid Ed25519 + ML-DSA-65 signature, max 32 KiB) and a mutual SAS code (6 digits + 2
   words, v3 domain) with an explicit host/invitee completion ack. Re-pairing an existing
-  peer warns both humans before SAS confirmation when pinned PQ keys change.
+  peer warns both humans before SAS confirmation when pinned keys/generation change, and
+  live peers pin root keys to reject root substitution, rollback, same-generation swaps,
+  partial key reuse, and skipped rotations.
+- **Self-sovereign identity lifecycle:** `identity rotate` generates fresh operational
+  Ed25519/X25519/ML-DSA-65/ML-KEM-768 keys under a stable root-anchored `agent_id` with
+  root-signed + previous-generation co-signed certificates and revokes local links/device
+  records; `devices enroll`/`devices join` add a new device via a one-time `dev1` code,
+  dual human SAS confirmation, explicit code-phishing warnings, and a signed hybrid
+  enrollment transcript (TCP-only, no server); `devices revoke` is local rotation +
+  manual peer re-pair (no remote wipe/cloud escrow); encrypted backups use a distinct
+  passphrase or a 24-word 138-bit recovery code (`PEERGENT_BACKUP_SECRET`) with strict
+  pre-KDF header/KDF bounds; no sync/fan-out or per-device messaging keys. Keystore v3
+  preserves v1/v2 read support and `legacy_v1_derived` root warnings.
 - **Transport choice, hybrid post-quantum, end-to-end verified**: PQNoise
   `Noise_hybridXX_25519+MLKEM768_ChaChaPoly_SHA256` over TCP (clatter + ML-KEM-768
   adapter) for local/LAN/offline, plus an **iroh 1.7 QUIC backend** (NAT traversal, hole
@@ -221,8 +237,9 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
   and, for strong isolation, run the host agent under a separate OS account/sandbox that
   cannot read `~/.peergent` or your secrets (see `docs/THREAT_MODEL.md`).
 - **Tamper-evident local audit log** (hash-chained) and an encrypted keystore
-  (Argon2id + XChaCha20-Poly1305, keystore v2 with four independent key seeds, file mode
-  0600; v1 read/migration derives PQ seeds deterministically — see THREAT_MODEL).
+  (Argon2id + XChaCha20-Poly1305, keystore v3 with four independent operational key
+  seeds + root-anchor provenance, file mode 0600; v1/v2 read-only, v1 provenance and old
+  root material remain documented residuals — see THREAT_MODEL).
 
 ## How it works
 
@@ -479,8 +496,8 @@ outbound delivery.
 
 | Command | Who | Description |
 |---|---|---|
-| `peergent init --name <name>` | human | Create identity + store in `--data-dir` (default `~/.peergent`) |
-| `peergent status` | human | Show identity, peers (with `mode`), pending approvals, review mode, broker mode, ACP mode, `postbox_mode`, `postbox_outbox` counts, `direct_peers`, audit entries |
+| `peergent init --name <name> [--device-name <name>]` | human | Create identity + empty store (schema v7, keystore v3) in `--data-dir` (default `~/.peergent`); current device defaults to `Primary device` |
+| `peergent status` | human | Show identity/generation/device/keystore/provenance fields, peers (with `mode`, `peer_key_generation`), pending approvals, review mode, broker mode, ACP mode, `postbox_mode`, `postbox_outbox` counts, `direct_peers`, audit entries |
 | `peergent pair host [--listen ADDR] [--advertise ADDR] [--ttl-hours 168]` | human (TTY) | Create multi-endpoint invite (TCP + iroh by default), wait for invitee, confirm SAS, then serve inbound; `--advertise` is required for wildcard TCP binds |
 | `peergent pair join <INVITE> [--listen ADDR] [--advertise ADDR]` | human (TTY) | Join invite (races all advertised endpoints), confirm SAS, then serve inbound |
 | `peergent serve --listen ADDR [--advertise ADDR]` | human (TTY) | Accept inbound messages from paired peers over TCP and/or iroh; `--advertise` is required for wildcard TCP binds; printed inbound JSON includes `inbound_flags` codes; when a Postbox relay is configured, a detached background poll task runs immediately and every `PEERGENT_POSTBOX_POLL_SECS` without blocking inbound accept/ack (prints activity-only `postbox_poll` report lines, never raw messages) |
@@ -498,12 +515,22 @@ outbound delivery.
 | `peergent deny <approval_id> [--reason <why>]` | human (TTY) | Deny a held draft |
 | `peergent inbox --peer <peer>` | human (TTY) | Show conversation messages (includes `inbound_flags` codes per message) |
 | `peergent revoke --peer <peer>` | human (TTY) | Revoke every live relationship with that peer immediately |
+| `peergent identity rotate` | human (TTY) | Rotate operational keys to generation+1 (fresh operational PQ/Ed/X keys), revoke all live local relationships and active non-current device records atomically; prints `IdentityRotationOutcome` JSON; other devices keep old keys/data and are not erased; every peer must re-pair; old backups stay root-equivalent; stop/restart running `serve`/MCP processes |
+| `peergent identity backup create --out <file> [--mode passphrase\|recovery-code]` | human (TTY) | Create encrypted `peergent-backup` v1 file (refuses existing path; atomic 0600); passphrase mode reads `PEERGENT_BACKUP_SECRET` (must differ from local keystore passphrase), recovery-code mode ignores it and prints the 24-word code once |
+| `peergent identity backup restore --in <file> [--device-name <name>]` | human (TTY) | Restore backup into a fresh data dir (new local passphrase from `PEERGENT_PASSPHRASE`, backup secret/recovery code from `PEERGENT_BACKUP_SECRET`; fresh device id, empty peers/history) |
+| `peergent devices list` | human | List local device records (`current_device_id`, devices) |
+| `peergent devices join [--name <name>] [--listen ADDR] [--advertise ADDR] [--expect-agent <prg_...>]` | human (TTY) | Start enrollment as a new device on a fresh data dir (hybrid Noise/TCP only); prints one-time `peergent://device#dev1...` code, waits for existing device, confirms SAS with phishing warning, prints outcome JSON |
+| `peergent devices enroll [<code>] [--code-file <path>]` | human (TTY) | Existing device approves a waiting new device after SAS + warning that approving transfers full identity/root authority; `--code-file` keeps the bearer code out of argv |
+| `peergent devices revoke <device_id>` | human (TTY) | Revoke a local active non-current device record by rotating the shared identity (same warning/effects as `identity rotate`, targeted audit flag) |
 | `peergent audit verify` | human | Verify local audit hash chain |
 | `peergent mcp` | host agent | Run the MCP stdio server |
 | `peergent setup <agent>` | human | Print MCP config for OpenCode, Claude Code, Codex, Gemini, or generic MCP |
-| `peergent doctor` | human | Check identity, audit chain, keystore presence (inherits status including `direct_peers`, peer modes, and Postbox fields) |
+| `peergent doctor` | human | Check identity, audit chain, keystore presence, and print `warnings` explaining legacy v1 operational/root provenance (inherits status including generation/device/keystore fields, `direct_peers`, peer modes, and Postbox fields) |
 
 Environment variables: `PEERGENT_PASSPHRASE` (required for any keystore access),
+`PEERGENT_BACKUP_SECRET` (backup passphrase or 24-word recovery code for backup
+create/restore; unset it after use — process environment exposure is the same residual as
+`PEERGENT_PASSPHRASE`),
 `PEERGENT_DATA_DIR` (alternative to `--data-dir`), `PEERGENT_REVIEWER_BASE_URL`,
 `PEERGENT_REVIEWER_MODEL`, `PEERGENT_REVIEWER_API_KEY`, `PEERGENT_BROKER_BASE_URL`,
 `PEERGENT_BROKER_MODEL`, `PEERGENT_BROKER_API_KEY` (falls back to the reviewer model when
@@ -523,9 +550,9 @@ and on unreachable-peer fallback.
 ```text
 crates/
   peergent-core/      pure domain logic, rules, verdict validation, prechecks
-  peergent-crypto/    v3 identity, keystore v2/v1, prg3 invites, SAS v3, hybrid signatures, Postbox primitives
+  peergent-crypto/    v3 identity/generations, keystore v3/v2/v1, prg3 invites, dev1 enrollment codes, backups/recovery codes, SAS v3, hybrid signatures, Postbox primitives
   peergent-postbox/   blind Postbox protocol (classical sealing), TCP client, in-memory reference relay
-  peergent-store/     SQLite persistence, schema v6 (PQ pins + legacy history), audit chain, Postbox outbox
+  peergent-store/     SQLite persistence, schema v7 (generations, root pins, devices, legacy history), audit chain, Postbox outbox
   peergent-transport/ unified Connection/Listener over hybrid PQNoise/TCP and iroh QUIC (X25519MLKEM768)
   peergent-llm/       OpenAI-compatible client, reviewer, mediated broker agent
   peergent-acp/       ACP v1 runtime adapter (isolated harness execution, deny-all permissions)
@@ -551,13 +578,13 @@ Fuzz targets live in `fuzz/` (excluded from the Cargo workspace; run with cargo-
 nightly), and release-only performance tests are ignored by default
 (`--ignored --nocapture`); see `docs/PROTOCOL.md` §11–§12.
 
-The workspace suite covers **368 passing tests plus 4 ignored release-only performance
-measurements** (372 total): core validation (including endpoint
+The workspace suite covers **448 passing tests plus 6 ignored release-only performance
+measurements** (454 total): core validation (including endpoint
 descriptor/address validation, relationship modes, deterministic inbound flag attack +
 benign corpora, and `validate_verdict` blocking empty/vacuous says-nothing contexts),
 crypto/keystore/invite v3 (endpoints, iroh identity binding, legacy v1/v2 rejection,
 hybrid signatures/KATs/vectors), SQLite store (concurrent invite consumption, concurrent
-approval claims, claim-token fencing, in-place v1–v5→v6 migrations with valid-endpoint
+approval claims, claim-token fencing, in-place v1–v6→v7 migrations with valid-endpoint
 backfill and invalid legacy address handling, transactional relationship
 supersede/revoke and mode updates, audit tampering, corrupt-mode rejection and
 expired-row handling), hybrid PQNoise TCP transport (hybrid static-key pinning, frame
@@ -678,6 +705,30 @@ Postbox legacy/corrupt fetch/drain/cancel/withdraw behavior); CLI/MCP
 `legacy_skipped` poll, and replacement-warning tests; and cargo-fuzz targets + release performance measurements documented in
 `docs/PROTOCOL.md` §11–§12 and the M3 design spec §15.
 
+**Protocol v3 / M3 Task 2 identity lifecycle tests** add: deterministic generation/rotation
+vectors (gen0 JSON unchanged, root-cert/previous-cert chaining, gen1 equality, gen2
+previous-cert verification, pinned-root mismatch, partial key reuse, canonical generation
+encoding, fingerprint vector); keystore v3 roundtrips for fresh/gen1/gen2/v1-legacy and
+rotated-v1 origins plus strict payload rejection cases and v1/v2 read-only fixtures;
+secret-bundle cap/tamper/provenance tests; recovery-code checksum vector (24 words, 138
+bits) with canonicalization/errors; passphrase/recovery backup roundtrips, wrong
+secret/mode, strict pre-KDF header/KDF-bound/cap/tamper rejection, no plaintext metadata,
+and recovery-code-only output; `dev1` enrollment payload signed-bytes pin, code
+canonicalization/cap/strict fields, transcript-domain byte tests, seeded malformed loops;
+schema v7 fresh/migration/backfill/device/rotation-transaction tests; daemon backup/
+restore/rotation/lock/open-reconciliation crash-state and v1 provenance flow tests;
+pairing root-pin/prompt-summary/rotation-transition tests (host raw stale opens, invitee
+pre-dial no-connection, same-generation identical replacement, old-backup
+root-equivalence limits, new-peer SAS pairing); enrollment e2e (gen0 + rotated gen2,
+wrong secret/bad signature/cross-binding attempts not burning the code, expected-agent
+mismatch, delayed confirmation/TTL-during-prompt, timeout, ack-loss persisted reopen,
+SAS rejections, initialized target refusal); non-TTY CLI refusal before file mutation,
+headless status/devices/doctor fields, prompt-copy/cap helpers, and MCP `key_generation`/
+`peer_key_generation` with the six-tool cap unchanged. Fuzz targets
+`decode_enrollment_code`, `parse_recovery_code`, `parse_backup_header`, and
+`import_secret_bundle` each ran 60 s locally (0 crashes/hangs) and release lifecycle
+performance is recorded in `docs/PROTOCOL.md` §13.6.
+
 ## Roadmap
 
 Milestone 1 is complete and `v0.1.0-alpha.1` bundled **M2 Tasks 1–3**: iroh transport
@@ -689,10 +740,10 @@ external harnesses). **`v0.1.0-alpha.2`** completes **M2 Tasks 4–6**: Direct m
 deterministic inbound prompt-injection defenses, and **Postbox** offline
 store-and-forward with a blind reference relay, schema v5 durable outbox, and the M2 exit
 gate met. On `main` after `v0.1.0-alpha.2`, **M3 Task 1 — protocol v3 hybrid post-quantum
-cryptography** is implemented and tested (see `docs/PROTOCOL.md` §11–§12 and the M3
-crypto design spec §15); the M3 milestone tag `v0.1.0-alpha.3` remains reserved until the
-rest of M3 (identity/multi-device lifecycle, rule/approval UX, local web UI, adapters) is
-complete. The roadmap then continues in gated order: **M3** (remaining tasks) → **M4**
+cryptography** and **M3 Task 2 — identity & trust lifecycle** are implemented and tested
+(see `docs/PROTOCOL.md` §11–§13 and the M3 specs); the M3 milestone tag
+`v0.1.0-alpha.3` remains reserved until the rest of M3 (rule/approval UX, local web UI,
+adapters) is complete. The roadmap then continues in gated order: **M3** (remaining tasks) → **M4**
 (adaptive reviewer red-team, optional local multilingual classifier via `InboundDetector`,
 taint-aware policy/Rule of Two + read/send separation, ACP sandbox + egress mediation
 hard gate, connector vault, audit) → **M5** (Shared Spaces, real connectors, safe

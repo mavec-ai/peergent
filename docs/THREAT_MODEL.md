@@ -1,17 +1,19 @@
-# Peergent Threat Model (M1 + M2 + M3 Task 1)
+# Peergent Threat Model (M1 + M2 + M3 Tasks 1–2)
 
-This document describes what Peergent (`v0.1.0-alpha.2` release plus **M3 Task 1
-protocol v3 hybrid post-quantum cryptography** on `main`; M1 with M2 Tasks 1–6 —
-iroh transport, broker wiring, ACP runtime, Direct mode, deterministic inbound
-prompt-injection defenses, Postbox — and protocol v3) defends against, how, and what it
-does **not** defend against. It is meant to be read alongside
+This document describes what Peergent (`v0.1.0-alpha.2` release plus **M3 Tasks 1–2** on
+`main`: protocol v3 hybrid post-quantum cryptography and the identity/trust lifecycle;
+M1 with M2 Tasks 1–6 — iroh transport, broker wiring, ACP runtime, Direct mode,
+deterministic inbound prompt-injection defenses, Postbox) defends against, how, and what
+it does **not** defend against. It is meant to be read alongside
 [docs/PROTOCOL.md](PROTOCOL.md) and [SECURITY.md](../SECURITY.md). The M3 milestone tag
 `v0.1.0-alpha.3` is reserved until the remaining M3 tasks and exit gate complete.
 
 ## Assets
 
-- Long-term Ed25519 signing key, X25519 static key, ML-DSA-65 signing key, and
-  ML-KEM-768 static key (encrypted keystore v2 file; v1 read/migration path).
+- Long-term current operational Ed25519/X25519/ML-DSA-65/ML-KEM-768 keys, plus the
+  persistent root anchor (root Ed25519/ML-DSA-65 signing seeds and root X25519 public
+  key) from which future generations are certified (encrypted keystore v3 file; v1/v2
+  read paths). Backups and enrollment bundles contain these full identity secrets.
 - Relationship state, pinned peer keys, sharing rules, held drafts, message history, and
   the audit log (local SQLite database).
 - The user's attention and consent (approval decisions must reflect real user intent).
@@ -225,10 +227,12 @@ recorded traffic is not retroactively protected by v3.
   interop with a second implementation remains unverified and is recorded as a residual.
 - **Keystore v1 migration KDF:** a v1-migrated identity's ML-DSA/ML-KEM seeds are derived
   from the legacy Ed25519 seed, so possession of the old v1 keystore + passphrase (or
-  Ed25519 seed) implies the PQ keys. This is migration-only; fresh v2 identities draw all
-  four seeds independently. M3 Task 2 must re-randomize PQ seeds when rotating/re-encrypting
-  migrated identities. Old v1 backups must be treated as equivalent to the current
-  identity.
+  Ed25519 seed) implies the PQ keys. This is migration-only; fresh identities draw all
+  four operational seeds independently. M3 Task 2 records persistent v1 provenance and
+  `identity rotate` generates fresh operational Ed/X/ML-DSA/ML-KEM keys, but the root
+  ML-DSA seed stays legacy-derived (`root_pq_origin=legacy_v1_derived`); old v1 backups
+  and keystores remain root-equivalent credentials for new/not-yet-re-paired peers and
+  cannot be revoked.
 - **Postbox sealing is still classical:** Postbox record keys use ephemeral X25519 +
   XChaCha20Poly1305 and routing IDs use static X25519 DH (protocol v1 unchanged); only the
   inner envelope is hybrid-signed. Harvest-now-decrypt-later against queued Postbox
@@ -760,10 +764,122 @@ stale-generation link, or race revocation against an in-flight deposit.
   still-unexpired identical redeposit); `routing_mismatch` records are not acked and can
   consume fetch slots/relay quota (availability only; still rejected locally).
 - Clocks beyond ±5 min skew can cause expiry/window misses; polling requires relay
-  reachability and there is no push/mobile wake (best-effort poll only). Multi-device key
-  recovery/sync is M3.
+  reachability and there is no push/mobile wake (best-effort poll only). Identity backup/
+  enrollment are local-only and do not sync messages or device rosters (M3 Task 2).
 
-## Out of scope / explicit non-promises (M1 + M2 Tasks 1–6 + M3 Task 1)
+
+## Identity lifecycle: root anchor, rotation, backups, and device enrollment (M3 Task 2)
+
+Peergent's identity lifecycle is self-sovereign: multi-device enrollment, encrypted
+backups/recovery codes, key rotation, and device revocation all happen locally/client-side
+with no account server, cloud escrow, or remote wipe. The full format/rules are in
+PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecycle-design.md`.
+
+### What is defended
+
+- **Root substitution / key-directory attack:** every live relationship pins the peer's
+  root Ed25519/X25519/ML-DSA keys (schema v7) in addition to its current keys and
+  `peer_key_generation`. Incoming root keys must exactly equal pinned roots; `agent_id`
+  is derived from the root keys. A mismatched root is rejected outright before SAS or
+  invite consumption, closing a truncated-`agent_id` hash-collision substitution attack.
+- **Rollback, same-generation swap, partial reuse, and skipped generations:** on a live
+  trusted baseline, lower generation is rollback-rejected; same-generation requires all
+  four current keys unchanged; pinned+1 requires `rotation_cert` (root-signed) verified
+  with the **pinned root**, `previous_cert` verified with the **pinned previous
+  operational Ed25519+ML-DSA keys**, and all four incoming operational keys differing
+  from pinned keys; >pinned+1 is rejected (manual revoke + fresh SAS pairing required).
+  Invitees enforce this before any dial/secret release; hosts enforce before consume/SAS
+  and continue waiting on rejection. Every accepted replacement still requires explicit
+  human SAS confirmation and displays generation transition/`keys_rotated`/
+  fingerprints/peer summary.
+- **Stale devices/backups cannot silently replace pinned peers:** an old device or backup
+  at generation N can mint at most generation N+1 from that snapshot; a peer already
+  pinned at legitimate N+1 rejects that snapshot as same-generation swap (as-is) or via
+  `previous_cert` failure (if rotated to N+2 using stale N+1 keys). Backup/keystore/old
+  v1 files stay root-equivalent for **new** peers and peers still pinned at/below the
+  snapshot generation, remain decryptable forever, and cannot be revoked; users must
+  treat them as current identity material.
+- **Lost/stolen enrolled device (local revocation semantics):** `devices revoke` /
+  `identity rotate` rotates all operational keys, revokes local live relationships, and
+  marks all active non-current local device records revoked in one atomic transaction.
+  Peers that re-pair pin the new generation and reject rollback/same-gen/skip; the stale
+  device cannot pass hybrid channel auth/envelope signatures or decrypt new Postbox
+  records. This is **local device-record revocation + manual peer re-pair**, not remote
+  disable/erase.
+- **Backup brute force and crafted-file DoS:** Argon2id 64 MiB/t=3/p=1 by default;
+  passphrases 12..=1024 bytes; recovery codes are 24 words / 138 bits with a checksum
+  verified before KDF. Backup reads validate strict format/version/unlock/KDF bounds
+  (`m 19,456..=262,144 KiB`, `t 2..=6`, `p 1..=2`), canonical 16 B salt/24 B nonce,
+  ciphertext ≤32 KiB, raw JSON ≤64 KiB **before** running KDF/AEAD; headers expose only
+  framing, no identity/agent metadata. Wrong secret/tamper fails AEAD; a decrypted but
+  invalid bundle fails closed.
+- **Enrollment wrong-code/replay/forgery attempts:** enrollment is hybrid Noise/TCP with
+  mandatory channel auth using a fresh one-time temporary generation-0 identity. The new
+  device validates the existing device's signed open (secret hash, identity/endpoint
+  binding, channel keys, transcript signature); wrong secret, bad signature, replayed
+  cross-binding open, or wrong expected agent is closed and the host keeps waiting
+  without burning the code. Complete signatures are verified with operational keys; the
+  new device only provisions fresh/empty data dirs under `identity.lock` and exact-
+  matches the imported bundle to the announced identity.
+- **Code phishing / stolen code (human-verification boundary):** both sides show explicit
+  warnings. On the existing device, SAS alone does not prove the code came from the
+  user's own new device (a malicious code generator can compute the same SAS); only
+  approving a code the user just generated on their own new device prevents disclosure
+  of the full identity/root bundle. On the new device, a holder of a stolen code can
+  present an arbitrary identity; the human must verify `agent_id`/fingerprint against
+  the existing device, and optional `--expect-agent` pins it in advance. Code secrecy,
+  TTL hygiene, and comparing fingerprints out-of-band remain human responsibilities.
+- **v1 provenance:** v1 keystores (and backups/enrollments derived from them) keep
+  `pq_key_origin`/`root_pq_origin=legacy_v1_derived` warnings across keystore v3;
+  `identity rotate` generates fresh operational keys (`pq_key_origin=fresh`) while
+  `root_pq_origin` remains legacy and `doctor` explains that the root ML-DSA seed and
+  old v1 backups stay root-equivalent until a fresh identity is created.
+- **Local persistence consistency:** `identity.lock` serializes open reconciliation,
+  rotation, and fresh-install commits; `.next` is written before the store transaction and
+  adopted on crash after commit; only empty identity-less stores/orphan `.next` files are
+  cleaned; stores with user rows fail closed untouched. Backup files are created 0600,
+  fsynced, and never overwrite an existing path.
+
+### Residuals and explicit limits
+
+- **Root seeds are root-equivalent.** A stolen enrolled device, keystore, old backup, or
+  v1 keystore contains root signing seeds; an attacker with it and the passphrase/secret
+  can mint valid root certificates for the immediate next generation from that snapshot
+  and pair as the identity after human SAS with new/unpinned peers. Existing live peers
+  pinned at a later legitimate generation reject stale snapshots (same-generation swap /
+  missing previous-gen co-signature / skipped generation), so silent replacement is
+  prevented, but unexpected pairing/rotation prompts must be treated as possible
+  compromise. There is no cryptographic clone detection and no remote wipe; total root
+  compromise requires a fresh identity.
+- **Backup file + secret is a bearer credential** equivalent to the identity snapshot at
+  that generation; restoring creates an equivalent device (new local device id only).
+  CLI refuses a backup passphrase equal to the local keystore passphrase, but users may
+  reuse weak secrets; weak backup passphrases remain brute-forceable offline. Old backups
+  stay decryptable forever and cannot be revoked.
+- **No sync/fan-out/multi-device mailbox or per-device keys.** Enrolled devices share the
+  same identity secrets/generation but do not sync history, rules, approvals, rosters, or
+  keys; peers pin one live endpoint set per relationship, so simultaneous multi-device
+  messaging is not provided and each device must pair/re-pair. Revoking one device does
+  not erase its data or prevent it from using peers that have not re-paired or new
+  peers. Postbox records addressed to old X25519 keys cannot be opened after rotation.
+- **Code phishing/stolen-code human boundary** described above cannot be removed
+  cryptographically without an out-of-band authenticator; `--expect-agent` mitigates but
+  does not replace comparing fingerprints. Enrollment is TCP-only; code TTL gates new
+  attempts and does not abort an already-accepted in-progress human prompt.
+- **Ack-loss/partial persistence:** if the new device persists and sends `complete` but
+  the existing device crashes before recording/acking, the new device reports an error
+  yet remains valid on reopen while the existing roster may omit it; re-enrolling with a
+  fresh code repairs the roster. If the existing device records but ack is lost, only the
+  new CLI reports an error. No automatic rollback of committed identity state occurs.
+- **Cross-process/daemon limits:** the lock protects file consistency, not a running
+  `serve`/MCP process that loaded old keys before a cross-process rotation; stop and
+  restart such processes after rotation. Same-UID malicious local processes and SQLite
+  tampering are outside the boundary, as before. TTY checks are automation guards, not
+  proof of a human; env/file access by the same user (including
+  `PEERGENT_BACKUP_SECRET` and `PEERGENT_PASSPHRASE`) remains a local residual. Six MCP
+  tools expose no identity lifecycle operation.
+
+## Out of scope / explicit non-promises (M1 + M2 Tasks 1–6 + M3 Tasks 1–2)
 
 - **Prompt injection is not solved.** Defence in depth reduces impact; the reviewer can
   be wrong. The broker treats peer content as untrusted and cannot grant capabilities,
@@ -785,13 +901,15 @@ stale-generation link, or race revocation against an in-flight deposit.
   pooling are not implemented yet. Without a reachable iroh relay/direct path or a
   configured Postbox relay, a peer still needs a reachable TCP listen address (LAN,
   Tailscale, port-forward, or public host).
-- **M3 Task 1 hybrid PQ is implemented with explicit residuals above.** TCP PQNoise,
-  iroh `X25519MLKEM768` enforcement, mandatory hybrid channel auth, and hybrid
-  Ed25519+ML-DSA-65 signatures are in v3; not yet included are hybrid PQ Postbox sealing
-  (still classical X25519/XChaCha20Poly1305), independent exact-suite PQNoise interop,
-  a commissioned audit of `clatter`/RustCrypto crates/iroh, SEEC bad-RNG hardening,
-  multi-device/identity lifecycle and fresh PQ-key rotation for v1-migrated identities
-  (M3 Task 2), per-message ratchets, and UI/QR multi-frame invite handling (M3 Task 4).
+- **M3 Task 1 hybrid PQ and M3 Task 2 identity lifecycle are implemented with explicit
+  residuals above.** TCP PQNoise, iroh `X25519MLKEM768` enforcement, mandatory hybrid
+  channel auth, hybrid Ed25519+ML-DSA-65 signatures, root-anchored rotations, encrypted
+  backups/recovery codes, local device revocation, and authenticated multi-device
+  enrollment exist. Not yet included are hybrid PQ Postbox sealing (still classical
+  X25519/XChaCha20Poly1305), independent exact-suite PQNoise interop, a commissioned audit
+  of `clatter`/RustCrypto crates/iroh, SEEC bad-RNG hardening, per-message ratchets,
+  multi-device sync/fan-out or per-device messaging keys, cloud/server escrow or remote
+  wipe, and UI/QR multi-frame invite/enrollment handling (M3 Task 4).
 - **No kernel-sandboxed agent runtime yet.** The built-in broker is wired into the
   daemon for manual `ask` and optional auto-draft, but it is not an autonomous
   multi-turn agent and has no tools beyond `calendar_freebusy`. Its default connector is
