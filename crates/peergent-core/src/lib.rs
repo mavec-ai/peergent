@@ -9,6 +9,7 @@ pub const PROTOCOL_VERSION: u32 = 3;
 
 pub mod approval;
 pub mod capability;
+pub mod citation;
 pub mod device;
 pub mod endpoint;
 pub mod envelope;
@@ -23,6 +24,13 @@ pub mod verdict;
 
 pub use approval::{Approval, ApprovalStatus, Draft, draft_hash};
 pub use capability::Capability;
+pub use citation::{
+    ApprovalDecision, CitationError, MAX_APPROVAL_CITATIONS, MAX_CITATION_AGE_MS,
+    MAX_USER_MESSAGE_CHARS, RULE_CONFIRMATION_MAX_AGE_MS, UserMessage, UserMessageKind,
+    VerifiedCitation, has_affirmative_approval_cue, has_confirmation_cue, has_negative_cue,
+    user_quote_hash, validate_user_message_text, verify_approval_citations,
+    verify_rule_confirmation,
+};
 pub use device::{MAX_DEVICE_NAME_CHARS, new_device_id, validate_device_id, validate_device_name};
 pub use endpoint::{
     EndpointDescriptor, MAX_ENDPOINTS, is_wildcard_addr, resolve_advertised_addr,
