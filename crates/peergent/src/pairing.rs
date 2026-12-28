@@ -25,15 +25,39 @@ use crate::{
 pub struct RelationshipReplacement {
     pub old_rel_id: String,
     pub new_rel_id: String,
+    pub old_key_generation: u32,
+    pub new_key_generation: u32,
+    pub keys_rotated: bool,
     pub pq_keys_changed: bool,
     pub old_ml_dsa_fingerprint: String,
     pub new_ml_dsa_fingerprint: String,
+}
+
+/// Peer identity summary shown to the human for every pairing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingPeerSummary {
+    pub agent_id: String,
+    pub display_name: String,
+    pub key_generation: u32,
+    pub ml_dsa_fingerprint: String,
+}
+
+impl PairingPeerSummary {
+    pub(crate) fn from_identity(identity: &PublicIdentity) -> Self {
+        Self {
+            agent_id: identity.agent_id.clone(),
+            display_name: identity.display_name.clone(),
+            key_generation: identity.key_generation,
+            ml_dsa_fingerprint: peergent_crypto::ml_dsa_fingerprint(&identity.ml_dsa_pub),
+        }
+    }
 }
 
 /// Structured SAS confirmation prompt shown to the human before accepting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairingPrompt {
     pub sas: Sas,
+    pub peer: PairingPeerSummary,
     pub replacement: Option<RelationshipReplacement>,
 }
 
@@ -340,6 +364,11 @@ impl PairingHost {
                 reject_with(&mut conn, "invalid pairing transcript signature").await;
                 continue;
             }
+            if self.daemon.validate_pairing_transition(&identity).is_err() {
+                // Generic rejection; do not consume the invite or leak why.
+                reject_with(&mut conn, "pairing rejected").await;
+                continue;
+            }
             break (
                 conn,
                 channel_binding,
@@ -440,13 +469,15 @@ impl PairingHost {
         }
 
         let sas = derive_sas(&channel_binding);
-        let replacement = self.daemon.pairing_replacement_preview(
-            &identity.agent_id,
-            &self.payload.rel_id,
-            &identity.ml_dsa_pub,
-            &identity.ml_kem_pub,
-        )?;
-        if !confirm_sas(&PairingPrompt { sas, replacement }) {
+        let peer = PairingPeerSummary::from_identity(&identity);
+        let replacement = self
+            .daemon
+            .pairing_replacement_preview(&identity, &self.payload.rel_id)?;
+        if !confirm_sas(&PairingPrompt {
+            sas,
+            peer,
+            replacement,
+        }) {
             let _ = self.daemon.audit(
                 "pairing_rejected",
                 json!({"rel_id": self.payload.rel_id, "reason": "sas rejected by host"}),
@@ -635,6 +666,10 @@ impl Daemon {
                 "cannot accept your own invite".to_string(),
             ));
         }
+        // Transition checks use pinned local keys and run before any dial, so
+        // a rollback/same-generation/skipped-generation inviter never sees a
+        // connection or secret from this device.
+        self.validate_pairing_transition(&payload.inviter)?;
         self.validate_own_endpoints(my_endpoints)?;
         let dial_endpoints: Vec<EndpointDescriptor> = if tcp_only {
             let tcp: Vec<EndpointDescriptor> = payload
@@ -737,13 +772,13 @@ impl Daemon {
         }
 
         let sas = derive_sas(&channel_binding);
-        let replacement = self.pairing_replacement_preview(
-            &payload.inviter.agent_id,
-            &payload.rel_id,
-            &payload.inviter.ml_dsa_pub,
-            &payload.inviter.ml_kem_pub,
-        )?;
-        if !confirm_sas(&PairingPrompt { sas, replacement }) {
+        let peer = PairingPeerSummary::from_identity(&payload.inviter);
+        let replacement = self.pairing_replacement_preview(&payload.inviter, &payload.rel_id)?;
+        if !confirm_sas(&PairingPrompt {
+            sas,
+            peer,
+            replacement,
+        }) {
             let _ = self.audit(
                 "pairing_rejected",
                 json!({"rel_id": payload.rel_id, "reason": "sas rejected by invitee"}),
@@ -1362,6 +1397,11 @@ mod tests {
                 .unwrap();
             stored.peer_ml_dsa_pub = b64url_encode(fake_pq.ml_dsa_public());
             stored.peer_ml_kem_pub = b64url_encode(fake_pq.ml_kem_public());
+            // No valid pinned root baseline: legacy/corrupt rows allow a fresh
+            // v3 replacement with SAS (and show pq_keys_changed).
+            stored.peer_root_ed25519_pub.clear();
+            stored.peer_root_x25519_pub.clear();
+            stored.peer_root_ml_dsa_pub.clear();
             store.upsert_relationship(&stored).unwrap();
         }
 
@@ -1398,6 +1438,7 @@ mod tests {
             assert_eq!(replacement.old_rel_id, first_rel_id);
             assert_eq!(replacement.new_rel_id, host_rel.relationship.id);
             assert!(replacement.pq_keys_changed);
+            assert!(replacement.keys_rotated);
             assert_ne!(
                 replacement.old_ml_dsa_fingerprint,
                 replacement.new_ml_dsa_fingerprint
@@ -1591,5 +1632,165 @@ mod tests {
         assert_eq!(host_rel.relationship.id, join_rel.relationship.id);
         assert_eq!(host_rel.relationship.peer_agent_id, bob_agent_id);
         assert_eq!(host_daemon.list_peers().unwrap().len(), 1);
+    }
+
+    async fn raw_stale_open(
+        host_payload: &InvitePayload,
+        secret: &[u8; 32],
+        host_addr: &str,
+        stale: &Identity,
+        stale_listen: &str,
+    ) -> WireMessage {
+        use peergent_crypto::secret_hash_hex;
+        let stale_keys = peergent_transport::NoiseStaticKeys::new(
+            &stale.x25519_secret_bytes(),
+            &stale.ml_kem_seed_bytes(),
+        );
+        let expected_host = peergent_transport::ExpectedTcpPeer::new(
+            host_payload.inviter.x25519_pub_bytes().unwrap(),
+            host_payload.inviter.ml_kem_pub_bytes().unwrap(),
+        );
+        let noise = peergent_transport::connect_tcp(
+            host_addr,
+            &stale_keys,
+            &expected_host,
+            PAIRING_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        let mut conn = Connection::Tcp(noise);
+        crate::wire::initiator_channel_auth(
+            &mut conn,
+            &host_payload.inviter.ed25519_pub_bytes().unwrap(),
+            &host_payload.inviter.ml_dsa_pub_bytes().unwrap(),
+            crate::wire::IO_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        let binding = conn.channel_binding();
+        let secret_hash = secret_hash_hex(secret);
+        let transcript_sig = stale.sign(
+            SignatureDomain::PairOpen,
+            &pair_open_signing_bytes(&binding, &secret_hash),
+        );
+        let identity = stale.public_identity("Alice", vec![EndpointDescriptor::tcp(stale_listen)]);
+        send_wire(
+            &mut conn,
+            &WireMessage::InviteOpen {
+                secret_b64: b64url_encode(secret),
+                identity,
+                transcript_sig,
+            },
+        )
+        .await
+        .unwrap();
+        recv_wire_timeout(&mut conn, Duration::from_secs(5))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_rejects_stale_rollback_swap_and_skipped_generation_without_consuming_invite() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let a0 = Daemon::init(dir_a.path(), "Alice", PASS).unwrap();
+        let b = Daemon::init(dir_b.path(), "Bob", PASS).unwrap();
+
+        // Pair gen0, then capture stale identities with the same root anchor.
+        let host0 = PairingHost::start(&a0, "127.0.0.1:0", "Alice", 60_000, now_ms(), false)
+            .await
+            .unwrap();
+        let code0 = host0.invite_code().to_string();
+        let (h0, j0) = tokio::join!(
+            host0.wait_for_peer(|_| true),
+            b.join_invite(&code0, "127.0.0.1:19901", |_| true)
+        );
+        h0.unwrap();
+        j0.unwrap();
+        drop(host0);
+
+        let a0_identity = peergent_crypto::decrypt_keystore(
+            &std::fs::read_to_string(dir_a.path().join("identity.json")).unwrap(),
+            PASS,
+        )
+        .unwrap();
+        let stale0 = Identity::from_secret_material(
+            &a0_identity.ed25519_secret_bytes(),
+            &a0_identity.x25519_secret_bytes(),
+            &a0_identity.ml_dsa_seed_bytes(),
+            &a0_identity.ml_kem_seed_bytes(),
+        )
+        .unwrap();
+        let stale1 = stale0.rotate().unwrap();
+        let stale2 = stale1.rotate().unwrap();
+
+        // Legitimately rotate Alice to gen1 and re-pair so B is pinned at gen1.
+        let (a1, _) = a0.rotate_identity(PASS, 2_000).unwrap();
+        let host1 = PairingHost::start(&b, "127.0.0.1:0", "Bob", 60_000, now_ms(), false)
+            .await
+            .unwrap();
+        let code1 = host1.invite_code().to_string();
+        let (h1, j1) = tokio::join!(
+            host1.wait_for_peer(|_| true),
+            a1.join_invite(&code1, "127.0.0.1:19902", |_| true)
+        );
+        let pinned = h1.unwrap();
+        j1.unwrap();
+        assert_eq!(pinned.peer_key_generation, 1);
+
+        // Host a fresh invite and receive raw stale opens (no invitee-side precheck).
+        let host2 = PairingHost::start(&b, "127.0.0.1:0", "Bob", 60_000, now_ms(), false)
+            .await
+            .unwrap();
+        let code2 = host2.invite_code().to_string();
+        let decoded = decode_invite(&code2).unwrap();
+        let payload = decoded.payload.clone();
+        let secret = decoded.secret;
+        let host_addr = payload
+            .endpoints
+            .iter()
+            .find_map(|endpoint| match endpoint {
+                EndpointDescriptor::Tcp { addr } => Some(addr.clone()),
+                EndpointDescriptor::Iroh { .. } => None,
+            })
+            .unwrap();
+        let prompt_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prompt_count_cb = prompt_count.clone();
+        let host_task = async {
+            host2
+                .wait_for_peer(move |prompt| {
+                    prompt_count_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    prompt.replacement.is_some()
+                })
+                .await
+        };
+        let client_task = async {
+            for (label, stale) in [
+                ("rollback", &stale0),
+                ("same-generation swap", &stale1),
+                ("skipped generation", &stale2),
+            ] {
+                let reply =
+                    raw_stale_open(&payload, &secret, &host_addr, stale, "127.0.0.1:19903").await;
+                match reply {
+                    WireMessage::PairingReject { reason } => {
+                        assert_eq!(reason, "pairing rejected", "{label}");
+                    }
+                    other => panic!("{label}: expected pairing_reject, got {other:?}"),
+                }
+            }
+            // Invite remained unconsumed: a legitimate gen1 invitee now succeeds.
+            a1.join_invite(&code2, "127.0.0.1:19904", |_| true).await
+        };
+        let (host_result, join_result) = tokio::join!(host_task, client_task);
+        let active = host_result.unwrap();
+        let joined = join_result.unwrap();
+        assert_eq!(active.relationship.id, joined.relationship.id);
+        assert_eq!(active.peer_key_generation, 1);
+        assert_eq!(
+            prompt_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "stale opens must be rejected before any SAS prompt"
+        );
     }
 }

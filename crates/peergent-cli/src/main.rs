@@ -510,6 +510,20 @@ fn confirm_human(action: &str) -> CliResult<()> {
     }
 }
 
+fn pairing_peer_lines(prompt: &peergent::PairingPrompt) -> Vec<String> {
+    vec![
+        format!(
+            "Peer: {} ({})",
+            prompt.peer.display_name, prompt.peer.agent_id
+        ),
+        format!("Peer key generation: {}", prompt.peer.key_generation),
+        format!(
+            "Peer ML-DSA fingerprint: {}",
+            prompt.peer.ml_dsa_fingerprint
+        ),
+    ]
+}
+
 fn replacement_warning_lines(prompt: &peergent::PairingPrompt) -> Vec<String> {
     let Some(replacement) = &prompt.replacement else {
         return Vec::new();
@@ -519,10 +533,18 @@ fn replacement_warning_lines(prompt: &peergent::PairingPrompt) -> Vec<String> {
     } else {
         "unchanged"
     };
+    let identity_keys = if replacement.keys_rotated {
+        "rotated"
+    } else {
+        "unchanged"
+    };
     vec![
         format!(
-            "warning: pairing will replace existing live relationship {} with {}",
-            replacement.old_rel_id, replacement.new_rel_id
+            "warning: pairing will replace existing live relationship {} with {} (key generation {} -> {}; identity keys {identity_keys})",
+            replacement.old_rel_id,
+            replacement.new_rel_id,
+            replacement.old_key_generation,
+            replacement.new_key_generation
         ),
         format!(
             "warning: pinned ML-DSA fingerprint {} -> {} (post-quantum keys {key_state})",
@@ -535,6 +557,9 @@ fn prompt_sas(prompt: &peergent::PairingPrompt) -> bool {
     if !std::io::stdin().is_terminal() {
         eprintln!("SAS confirmation requires an interactive terminal");
         return false;
+    }
+    for line in pairing_peer_lines(prompt) {
+        println!("{line}");
     }
     for line in replacement_warning_lines(prompt) {
         println!("{line}");
@@ -1745,48 +1770,73 @@ mod tests {
         assert_eq!(corrupt["legacy_v2"], false);
     }
 
+    fn test_pairing_prompt(
+        sas: peergent_crypto::Sas,
+        replacement: Option<peergent::RelationshipReplacement>,
+    ) -> peergent::PairingPrompt {
+        peergent::PairingPrompt {
+            sas,
+            peer: peergent::PairingPeerSummary {
+                agent_id: "prg_peer".to_string(),
+                display_name: "Peer".to_string(),
+                key_generation: 0,
+                ml_dsa_fingerprint: "sha256:peer".to_string(),
+            },
+            replacement,
+        }
+    }
+
     #[test]
     fn replacement_warning_lines_describe_supersession_and_key_change() {
-        use peergent::{PairingPrompt, RelationshipReplacement};
+        use peergent::RelationshipReplacement;
         use peergent_crypto::derive_sas;
 
         let sas = derive_sas(&[1u8; 32]);
-        assert!(
-            replacement_warning_lines(&PairingPrompt {
-                sas: sas.clone(),
-                replacement: None
-            })
-            .is_empty()
-        );
+        assert!(replacement_warning_lines(&test_pairing_prompt(sas.clone(), None)).is_empty());
+        let peer_lines = pairing_peer_lines(&test_pairing_prompt(sas.clone(), None));
+        assert_eq!(peer_lines.len(), 3);
+        assert!(peer_lines[0].contains("Peer") && peer_lines[0].contains("prg_peer"));
+        assert!(peer_lines[1].contains("key generation: 0"));
+        assert!(peer_lines[2].contains("sha256:peer"));
 
-        let unchanged = PairingPrompt {
-            sas: sas.clone(),
-            replacement: Some(RelationshipReplacement {
+        let unchanged = test_pairing_prompt(
+            sas.clone(),
+            Some(RelationshipReplacement {
                 old_rel_id: "rel-old".to_string(),
                 new_rel_id: "rel-new".to_string(),
+                old_key_generation: 0,
+                new_key_generation: 0,
+                keys_rotated: false,
                 pq_keys_changed: false,
                 old_ml_dsa_fingerprint: "sha256:old".to_string(),
                 new_ml_dsa_fingerprint: "sha256:new".to_string(),
             }),
-        };
+        );
         let lines = replacement_warning_lines(&unchanged);
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("rel-old") && lines[0].contains("rel-new"));
+        assert!(lines[0].contains("key generation 0 -> 0"));
+        assert!(lines[0].contains("identity keys unchanged"));
         assert!(lines[1].contains("post-quantum keys unchanged"));
         assert!(lines[1].contains("sha256:old") && lines[1].contains("sha256:new"));
 
-        let changed = PairingPrompt {
+        let changed = test_pairing_prompt(
             sas,
-            replacement: Some(RelationshipReplacement {
+            Some(RelationshipReplacement {
                 old_rel_id: "rel-old".to_string(),
                 new_rel_id: "rel-new".to_string(),
+                old_key_generation: 0,
+                new_key_generation: 1,
+                keys_rotated: true,
                 pq_keys_changed: true,
                 old_ml_dsa_fingerprint: "sha256:old".to_string(),
                 new_ml_dsa_fingerprint: "sha256:new".to_string(),
             }),
-        };
+        );
         let lines = replacement_warning_lines(&changed);
         assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("key generation 0 -> 1"));
+        assert!(lines[0].contains("identity keys rotated"));
         assert!(lines[1].contains("post-quantum keys changed"));
         assert!(lines[1].contains("sha256:old") && lines[1].contains("sha256:new"));
     }

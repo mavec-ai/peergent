@@ -28,7 +28,7 @@ pub use daemon::{
 pub use error::DaemonError;
 pub use identity::{IdentityRotationOutcome, write_backup_file_new};
 pub use identity_lock::IDENTITY_LOCK_WAIT;
-pub use pairing::{PairingHost, PairingPrompt, RelationshipReplacement};
+pub use pairing::{PairingHost, PairingPeerSummary, PairingPrompt, RelationshipReplacement};
 pub use peergent_acp::{
     AcpAgentSpec, AcpConfigError, AcpError, AcpRuntime, DEFAULT_ACP_TIMEOUT, MAX_ACP_TIMEOUT_SECS,
 };

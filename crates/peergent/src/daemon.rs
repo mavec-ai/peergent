@@ -14,8 +14,8 @@ use peergent_core::{
     precheck_parts, validate_verdict,
 };
 use peergent_crypto::{
-    Identity, PeerKeyState, PeerPublicKeys, PublicIdentity, SignatureDomain, classify_peer_pins,
-    verify_hybrid_signature,
+    Identity, PeerKeyState, PeerPublicKeys, PublicIdentity, RootPublicKeys, SignatureDomain,
+    agent_id_for, classify_peer_pins, decode_root_public_keys, verify_hybrid_signature,
 };
 use peergent_llm::{ChatModel, ReviewInput, Reviewer};
 use peergent_postbox::PostboxApi;
@@ -572,10 +572,15 @@ impl Daemon {
             .upsert_relationship_superseding(stored, now)?;
         for old_rel_id in superseded {
             let old = self.lock_store()?.get_relationship(&old_rel_id)?;
-            let pq_keys_changed = old.as_ref().is_some_and(|old| {
-                old.peer_ml_dsa_pub != stored.peer_ml_dsa_pub
-                    || old.peer_ml_kem_pub != stored.peer_ml_kem_pub
-            });
+            let (pq_keys_changed, keys_rotated, old_key_generation) = match &old {
+                Some(old) => (
+                    old.peer_ml_dsa_pub != stored.peer_ml_dsa_pub
+                        || old.peer_ml_kem_pub != stored.peer_ml_kem_pub,
+                    peer_keys_rotated(old, stored),
+                    old.peer_key_generation,
+                ),
+                None => (false, false, 0),
+            };
             self.audit(
                 "relationship_superseded",
                 json!({
@@ -583,6 +588,9 @@ impl Daemon {
                     "new_rel_id": stored.relationship.id,
                     "peer_agent_id": stored.relationship.peer_agent_id,
                     "pq_keys_changed": pq_keys_changed,
+                    "old_key_generation": old_key_generation,
+                    "new_key_generation": stored.peer_key_generation,
+                    "keys_rotated": keys_rotated,
                 }),
                 now,
             )?;
@@ -1982,28 +1990,110 @@ pub(crate) fn peer_keys_for_v3(stored: &StoredRelationship) -> Result<PeerPublic
 }
 
 pub(crate) fn ml_dsa_fingerprint(encoded_b64: &str) -> String {
-    use sha2::{Digest, Sha256};
-    if encoded_b64.is_empty() {
-        return "none".to_string();
+    peergent_crypto::ml_dsa_fingerprint(encoded_b64)
+}
+
+/// Pinned live-peer baseline used to validate pairing transitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrustedPeerBaseline {
+    pub generation: u32,
+    pub root: RootPublicKeys,
+    pub current: PeerPublicKeys,
+}
+
+/// True when any of the four pinned current peer keys differs from the
+/// incoming keys. False only when all four are identical.
+pub(crate) fn peer_keys_rotated(old: &StoredRelationship, incoming: &StoredRelationship) -> bool {
+    old.peer_ed25519_pub != incoming.peer_ed25519_pub
+        || old.peer_x25519_pub != incoming.peer_x25519_pub
+        || old.peer_ml_dsa_pub != incoming.peer_ml_dsa_pub
+        || old.peer_ml_kem_pub != incoming.peer_ml_kem_pub
+}
+
+/// Validate a pairing transition against a trusted pinned baseline. Pure
+/// function using only pinned keys (never keys carried inside the incoming
+/// identity) for certificate verification.
+pub(crate) fn validate_transition_against_baseline(
+    incoming: &PublicIdentity,
+    baseline: &TrustedPeerBaseline,
+) -> Result<(), DaemonError> {
+    let incoming_root = incoming
+        .root_public_keys()
+        .map_err(|e| DaemonError::Protocol(format!("invalid peer root keys: {e}")))?;
+    if incoming_root != baseline.root {
+        return Err(DaemonError::Protocol(
+            "peer identity root keys do not match pinned root keys".to_string(),
+        ));
     }
-    let bytes = peergent_crypto::b64url_decode(encoded_b64)
-        .unwrap_or_else(|_| encoded_b64.as_bytes().to_vec());
-    let digest = Sha256::digest(&bytes);
-    format!("sha256:{}", hex::encode(&digest[..8]))
+    if incoming.key_generation < baseline.generation {
+        return Err(DaemonError::Protocol(format!(
+            "peer identity generation rollback rejected ({} < {})",
+            incoming.key_generation, baseline.generation
+        )));
+    }
+    let incoming_ed = incoming
+        .ed25519_pub_bytes()
+        .map_err(|e| DaemonError::Protocol(format!("invalid peer key: {e}")))?;
+    let incoming_x = incoming
+        .x25519_pub_bytes()
+        .map_err(|e| DaemonError::Protocol(format!("invalid peer key: {e}")))?;
+    let incoming_dsa = incoming
+        .ml_dsa_pub_bytes()
+        .map_err(|e| DaemonError::Protocol(format!("invalid peer key: {e}")))?;
+    let incoming_kem = incoming
+        .ml_kem_pub_bytes()
+        .map_err(|e| DaemonError::Protocol(format!("invalid peer key: {e}")))?;
+    if incoming.key_generation == baseline.generation {
+        let same = incoming_ed == baseline.current.ed25519
+            && incoming_x == baseline.current.x25519
+            && incoming_dsa == *baseline.current.ml_dsa
+            && incoming_kem == *baseline.current.ml_kem;
+        if !same {
+            return Err(DaemonError::Protocol(
+                "same-generation peer key change rejected".to_string(),
+            ));
+        }
+        return Ok(());
+    }
+    let expected_next = baseline.generation.checked_add(1);
+    if Some(incoming.key_generation) != expected_next {
+        return Err(DaemonError::Protocol(
+            "skipped peer identity generation rejected; revoke the old peer link and pair again"
+                .to_string(),
+        ));
+    }
+    incoming
+        .verify_pinned_rotation(
+            &baseline.root,
+            &baseline.current.ed25519,
+            &baseline.current.ml_dsa,
+        )
+        .map_err(|_| {
+            DaemonError::Protocol(
+                "peer rotation certificate rejected for pinned generation".to_string(),
+            )
+        })?;
+    let reuses_previous_key = incoming_ed == baseline.current.ed25519
+        || incoming_x == baseline.current.x25519
+        || incoming_dsa == *baseline.current.ml_dsa
+        || incoming_kem == *baseline.current.ml_kem;
+    if reuses_previous_key {
+        return Err(DaemonError::Protocol(
+            "peer rotation reuses a pinned previous operational key".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 impl Daemon {
-    /// Preview whether pairing with `peer_agent_id` would supersede an existing
-    /// live relationship, and whether the pinned PQ keys change.
-    pub(crate) fn pairing_replacement_preview(
+    /// Return a trusted live baseline for the peer if current pins are complete
+    /// and root pins decode and match the peer agent id.
+    pub(crate) fn trusted_peer_baseline(
         &self,
-        peer_agent_id: &str,
-        new_rel_id: &str,
-        new_ml_dsa_pub: &str,
-        new_ml_kem_pub: &str,
-    ) -> Result<Option<crate::pairing::RelationshipReplacement>, DaemonError> {
+        incoming: &PublicIdentity,
+    ) -> Result<Option<TrustedPeerBaseline>, DaemonError> {
         let store = self.lock_store()?;
-        let Some(old) = store.get_relationship_by_agent(peer_agent_id)? else {
+        let Some(old) = store.get_relationship_by_agent(&incoming.agent_id)? else {
             return Ok(None);
         };
         if matches!(
@@ -2012,13 +2102,73 @@ impl Daemon {
         ) {
             return Ok(None);
         }
+        let PeerKeyState::Complete(current) = classify_peer_pins(
+            &old.peer_ed25519_pub,
+            &old.peer_x25519_pub,
+            &old.peer_ml_dsa_pub,
+            &old.peer_ml_kem_pub,
+        ) else {
+            return Ok(None);
+        };
+        let Ok(root) = decode_root_public_keys(
+            &old.peer_root_ed25519_pub,
+            &old.peer_root_x25519_pub,
+            &old.peer_root_ml_dsa_pub,
+        ) else {
+            return Ok(None);
+        };
+        if agent_id_for(&root.ed25519, &root.x25519) != old.relationship.peer_agent_id {
+            return Ok(None);
+        }
+        Ok(Some(TrustedPeerBaseline {
+            generation: old.peer_key_generation,
+            root,
+            current,
+        }))
+    }
+
+    /// Validate a pairing identity against the pinned live relationship, if any.
+    pub(crate) fn validate_pairing_transition(
+        &self,
+        incoming: &PublicIdentity,
+    ) -> Result<(), DaemonError> {
+        if let Some(baseline) = self.trusted_peer_baseline(incoming)? {
+            validate_transition_against_baseline(incoming, &baseline)?;
+        }
+        Ok(())
+    }
+
+    /// Preview whether pairing with `incoming` would supersede an existing live
+    /// relationship, including generation/rotation classification.
+    pub(crate) fn pairing_replacement_preview(
+        &self,
+        incoming: &PublicIdentity,
+        new_rel_id: &str,
+    ) -> Result<Option<crate::pairing::RelationshipReplacement>, DaemonError> {
+        let store = self.lock_store()?;
+        let Some(old) = store.get_relationship_by_agent(&incoming.agent_id)? else {
+            return Ok(None);
+        };
+        if matches!(
+            old.relationship.state,
+            RelationshipState::Revoked | RelationshipState::Expired
+        ) {
+            return Ok(None);
+        }
+        let keys_rotated = old.peer_ed25519_pub != incoming.ed25519_pub
+            || old.peer_x25519_pub != incoming.x25519_pub
+            || old.peer_ml_dsa_pub != incoming.ml_dsa_pub
+            || old.peer_ml_kem_pub != incoming.ml_kem_pub;
         Ok(Some(crate::pairing::RelationshipReplacement {
             old_rel_id: old.relationship.id.clone(),
             new_rel_id: new_rel_id.to_string(),
-            pq_keys_changed: old.peer_ml_dsa_pub != new_ml_dsa_pub
-                || old.peer_ml_kem_pub != new_ml_kem_pub,
+            old_key_generation: old.peer_key_generation,
+            new_key_generation: incoming.key_generation,
+            keys_rotated,
+            pq_keys_changed: old.peer_ml_dsa_pub != incoming.ml_dsa_pub
+                || old.peer_ml_kem_pub != incoming.ml_kem_pub,
             old_ml_dsa_fingerprint: ml_dsa_fingerprint(&old.peer_ml_dsa_pub),
-            new_ml_dsa_fingerprint: ml_dsa_fingerprint(new_ml_dsa_pub),
+            new_ml_dsa_fingerprint: ml_dsa_fingerprint(&incoming.ml_dsa_pub),
         }))
     }
 }
@@ -2683,5 +2833,199 @@ mod tests {
         let err = verify_inbound_postbox_envelope(bob.agent_id(), &wrong_ml_dsa, &envelope, 2_000)
             .unwrap_err();
         assert_eq!(err.code(), "invalid_signature");
+    }
+
+    fn peer_public_keys(identity: &Identity) -> PeerPublicKeys {
+        PeerPublicKeys {
+            ed25519: identity.ed25519_public(),
+            x25519: identity.x25519_public(),
+            ml_dsa: Box::new(identity.ml_dsa_public()),
+            ml_kem: Box::new(identity.ml_kem_public()),
+        }
+    }
+
+    #[test]
+    fn peer_keys_rotated_is_false_only_when_all_four_keys_are_identical() {
+        let peer = Identity::generate();
+        let old = active_test_relationship("rel-old", &peer, 100);
+        let mut incoming = old.clone();
+        assert!(!peer_keys_rotated(&old, &incoming));
+        for field in 0..4 {
+            incoming = old.clone();
+            match field {
+                0 => incoming.peer_ed25519_pub.push('x'),
+                1 => incoming.peer_x25519_pub.push('x'),
+                2 => incoming.peer_ml_dsa_pub.push('x'),
+                _ => incoming.peer_ml_kem_pub.push('x'),
+            }
+            assert!(peer_keys_rotated(&old, &incoming), "field {field} changed");
+        }
+        // A missing/empty legacy pin differs from a non-empty incoming pin.
+        let mut legacy = old.clone();
+        legacy.peer_ml_dsa_pub.clear();
+        legacy.peer_ml_kem_pub.clear();
+        assert!(peer_keys_rotated(&legacy, &old));
+        legacy.peer_ml_kem_pub = old.peer_ml_kem_pub.clone();
+        assert!(peer_keys_rotated(&legacy, &old));
+    }
+
+    #[test]
+    fn transition_helper_rejects_partial_key_reuse_and_root_mismatch_and_accepts_valid_rotation() {
+        let root =
+            Identity::from_secret_material(&[0x11; 32], &[0x12; 32], &[0x13; 32], &[0x14; 64])
+                .unwrap();
+        let gen1 = root.rotate().unwrap();
+        let gen2 = gen1.rotate().unwrap();
+        let baseline1 = TrustedPeerBaseline {
+            generation: 1,
+            root: root.root_public_keys(),
+            current: peer_public_keys(&gen1),
+        };
+        let incoming_gen2 = gen2.public_identity("Peer", vec![]);
+        incoming_gen2.validate().unwrap();
+        validate_transition_against_baseline(&incoming_gen2, &baseline1).unwrap();
+
+        // Craft a gen2 identity that reuses gen1's operational Ed25519 key while
+        // carrying a valid root certificate and a gen1-signed previous_cert.
+        let fresh_x = [0x91; 32];
+        let fresh_dsa = [0x92; 32];
+        let fresh_kem = [0x93; 64];
+        let reused_ed = gen1.ed25519_secret_bytes();
+        let candidate =
+            Identity::from_secret_material(&reused_ed, &fresh_x, &fresh_dsa, &fresh_kem).unwrap();
+        let root_keys = root.root_public_keys();
+        let bytes = peergent_crypto::identity_rotation_signing_bytes(
+            gen1.agent_id(),
+            2,
+            &root_keys.ed25519,
+            &root_keys.x25519,
+            &root_keys.ml_dsa,
+            &candidate.ed25519_public(),
+            &candidate.x25519_public(),
+            &candidate.ml_dsa_public(),
+            &candidate.ml_kem_public(),
+        );
+        let previous_cert = gen1.sign(SignatureDomain::IdentityRotate, &bytes);
+        let crafted = Identity::from_rotated_material(
+            &reused_ed,
+            &fresh_x,
+            &fresh_dsa,
+            &fresh_kem,
+            2,
+            &root.ed25519_secret_bytes(),
+            &root.ml_dsa_seed_bytes(),
+            &root.x25519_public(),
+            previous_cert,
+            peergent_crypto::PqKeyOrigin::Fresh,
+        )
+        .unwrap();
+        let crafted_pi = crafted.public_identity("Peer", vec![]);
+        crafted_pi.validate().unwrap();
+        let err = validate_transition_against_baseline(&crafted_pi, &baseline1).unwrap_err();
+        assert!(matches!(&err, DaemonError::Protocol(message) if message.contains("reuses")));
+
+        // Root mismatch is rejected even when the incoming identity is valid.
+        let other =
+            Identity::from_secret_material(&[0x71; 32], &[0x72; 32], &[0x73; 32], &[0x74; 64])
+                .unwrap();
+        let mismatch_baseline = TrustedPeerBaseline {
+            generation: 0,
+            root: other.root_public_keys(),
+            current: peer_public_keys(&other),
+        };
+        let gen1_pi = gen1.public_identity("Peer", vec![]);
+        let err = validate_transition_against_baseline(&gen1_pi, &mismatch_baseline).unwrap_err();
+        assert!(matches!(&err, DaemonError::Protocol(message) if message.contains("root keys")));
+
+        // Same-generation different keys and skipped generations are rejected.
+        let swap_baseline = TrustedPeerBaseline {
+            generation: 1,
+            root: root.root_public_keys(),
+            current: peer_public_keys(&root),
+        };
+        let err = validate_transition_against_baseline(&gen1_pi, &swap_baseline).unwrap_err();
+        assert!(
+            matches!(&err, DaemonError::Protocol(message) if message.contains("same-generation"))
+        );
+        let gen3 = gen2.rotate().unwrap();
+        let gen3_pi = gen3.public_identity("Peer", vec![]);
+        let err = validate_transition_against_baseline(&gen3_pi, &baseline1).unwrap_err();
+        assert!(matches!(&err, DaemonError::Protocol(message) if message.contains("skipped")));
+    }
+
+    #[test]
+    fn trusted_baseline_requires_complete_pins_and_valid_pinned_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::init(dir.path(), "Alice", "unit-test-passphrase-12345").unwrap();
+        let peer = Identity::generate();
+        let incoming_pi = peer.public_identity("Peer", vec![]);
+        let stored = StoredRelationship {
+            relationship: Relationship {
+                id: "rel-peer".to_string(),
+                peer_agent_id: peer.agent_id().to_string(),
+                peer_display_name: "Peer".to_string(),
+                preset: TrustPreset::Collaborator,
+                mode: RelationshipMode::Mediated,
+                state: RelationshipState::Active,
+                space_only: false,
+                generation: 1,
+                revision: 1,
+                started_at_ms: 100,
+                created_at_ms: 100,
+                updated_at_ms: 100,
+            },
+            peer_ed25519_pub: incoming_pi.ed25519_pub.clone(),
+            peer_x25519_pub: incoming_pi.x25519_pub.clone(),
+            peer_ml_dsa_pub: incoming_pi.ml_dsa_pub.clone(),
+            peer_ml_kem_pub: incoming_pi.ml_kem_pub.clone(),
+            peer_endpoints: Vec::new(),
+            peer_key_generation: 0,
+            peer_root_ed25519_pub: String::new(),
+            peer_root_x25519_pub: String::new(),
+            peer_root_ml_dsa_pub: String::new(),
+        };
+        daemon
+            .lock_store()
+            .unwrap()
+            .upsert_relationship(&stored)
+            .unwrap();
+        assert!(
+            daemon
+                .trusted_peer_baseline(&incoming_pi)
+                .unwrap()
+                .is_none()
+        );
+        assert!(daemon.validate_pairing_transition(&incoming_pi).is_ok());
+
+        // Corrupt/missing root pins never become a trusted baseline.
+        let mut bad_roots = stored.clone();
+        bad_roots.peer_root_ed25519_pub = "not-a-key".to_string();
+        daemon
+            .lock_store()
+            .unwrap()
+            .upsert_relationship(&bad_roots)
+            .unwrap();
+        assert!(
+            daemon
+                .trusted_peer_baseline(&incoming_pi)
+                .unwrap()
+                .is_none()
+        );
+
+        // Legacy/corrupt current pins also mean no trusted baseline.
+        let mut legacy = stored.clone();
+        legacy.peer_ml_dsa_pub.clear();
+        legacy.peer_ml_kem_pub.clear();
+        daemon
+            .lock_store()
+            .unwrap()
+            .upsert_relationship(&legacy)
+            .unwrap();
+        assert!(
+            daemon
+                .trusted_peer_baseline(&incoming_pi)
+                .unwrap()
+                .is_none()
+        );
     }
 }
