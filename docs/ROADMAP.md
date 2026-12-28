@@ -773,7 +773,7 @@ Shared Spaces and connectors make protocol/UX changes expensive. Ordered tasks:
      golden proposal hashes; store v8 migration/atomic confirm/setup-sibling/trigger-
      claim concurrency/corrupt-column tests; daemon rule/setup/long-edit-chain/
      promotion/cited-approval/deny-drop/job-flow/revoke-rotation tests; CLI sanitizer/
-     card/chat/audit UI tests; full workspace tests debug+release 520 passed/0 failed/
+     card/chat/audit UI tests; full workspace tests debug+release 524 passed/0 failed/
      6 ignored, clippy `-D warnings`, fmt, release CLI/MCP smoke, doc links, old-token
      grep, independent implementation/security review recorded (Task 3 spec §17–§18,
      PROTOCOL §14).

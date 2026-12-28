@@ -7,8 +7,8 @@ use peergent_core::{
     UserMessageKind, canonical_rule_text, draft_hash, user_quote_hash,
 };
 use peergent_store::{
-    CancelOngoingJobOutcome, ClaimOngoingJobOutcome, ConfirmRuleProposalOutcome, Store, StoreError,
-    StoredRelationship,
+    CancelOngoingJobOutcome, ClaimOngoingJobOutcome, ConfirmRuleProposalOutcome,
+    InsertOngoingJobOutcome, Store, StoreError, StoredRelationship,
 };
 
 const NOW: u64 = 1_767_225_600_000;
@@ -828,10 +828,16 @@ fn jobs_lifecycle_claim_bounds_and_payload_sync() {
         .unwrap();
 
     let j1 = job("job_1", REL, PEER, 2, NOW);
-    assert!(store.insert_ongoing_job(&j1).unwrap());
+    assert_eq!(
+        store.insert_ongoing_job(&j1).unwrap(),
+        InsertOngoingJobOutcome::Inserted
+    );
     let mut j_dup = job("job_dup", REL, PEER, 2, NOW);
     j_dup.id = "job_dup".to_string();
-    assert!(!store.insert_ongoing_job(&j_dup).unwrap());
+    assert_eq!(
+        store.insert_ongoing_job(&j_dup).unwrap(),
+        InsertOngoingJobOutcome::ActiveJobExists
+    );
     assert!(store.get_ongoing_job("job_dup").unwrap().is_none());
     assert_eq!(store.active_ongoing_job(REL).unwrap().unwrap(), j1);
     assert_eq!(store.list_ongoing_jobs(REL).unwrap(), vec![j1.clone()]);
@@ -882,7 +888,10 @@ fn jobs_lifecycle_claim_bounds_and_payload_sync() {
 
     // Expiry on claim.
     let j2 = job("job_2", REL, PEER, 3, NOW + 10);
-    assert!(store.insert_ongoing_job(&j2).unwrap());
+    assert_eq!(
+        store.insert_ongoing_job(&j2).unwrap(),
+        InsertOngoingJobOutcome::Inserted
+    );
     assert!(matches!(
         store.claim_ongoing_job_trigger("job_2", REL, NOW + 10 + 60_000).unwrap(),
         ClaimOngoingJobOutcome::Expired(job) if job.status == OngoingJobStatus::Expired
@@ -894,7 +903,10 @@ fn jobs_lifecycle_claim_bounds_and_payload_sync() {
 
     // Expire due updates once and syncs payload/columns.
     let j3 = job("job_3", REL, PEER, 2, NOW + 20);
-    assert!(store.insert_ongoing_job(&j3).unwrap());
+    assert_eq!(
+        store.insert_ongoing_job(&j3).unwrap(),
+        InsertOngoingJobOutcome::Inserted
+    );
     let expired = store
         .expire_due_ongoing_jobs(REL, NOW + 20 + 60_000)
         .unwrap();
@@ -914,7 +926,10 @@ fn jobs_lifecycle_claim_bounds_and_payload_sync() {
 
     // Cancel outcomes.
     let j4 = job("job_4", REL, PEER, 2, NOW + 30);
-    assert!(store.insert_ongoing_job(&j4).unwrap());
+    assert_eq!(
+        store.insert_ongoing_job(&j4).unwrap(),
+        InsertOngoingJobOutcome::Inserted
+    );
     let cancelled = store.cancel_ongoing_job("job_4", NOW + 31).unwrap();
     assert!(matches!(
         cancelled,
@@ -929,16 +944,20 @@ fn jobs_lifecycle_claim_bounds_and_payload_sync() {
         CancelOngoingJobOutcome::NotFound
     );
     let j5 = job("job_5", REL, PEER, 2, NOW + 40);
-    assert!(store.insert_ongoing_job(&j5).unwrap());
+    assert_eq!(
+        store.insert_ongoing_job(&j5).unwrap(),
+        InsertOngoingJobOutcome::Inserted
+    );
     assert!(matches!(
         store.cancel_ongoing_job("job_5", NOW + 40 + 60_000).unwrap(),
         CancelOngoingJobOutcome::Expired(job) if job.status == OngoingJobStatus::Expired
     ));
     // After all terminal, a new active job can be inserted.
-    assert!(
+    assert_eq!(
         store
             .insert_ongoing_job(&job("job_6", REL, PEER, 1, NOW + 50))
-            .unwrap()
+            .unwrap(),
+        InsertOngoingJobOutcome::Inserted
     );
     // get-after-cancel reflects the updated payload, not stale fields.
     assert_eq!(
@@ -970,10 +989,11 @@ fn concurrent_job_claims_never_exceed_max_triggers() {
         store
             .upsert_relationship(&stored_relationship(REL, PEER, true))
             .unwrap();
-        assert!(
+        assert_eq!(
             store
                 .insert_ongoing_job(&job("job_race", REL, PEER, 4, NOW))
-                .unwrap()
+                .unwrap(),
+            InsertOngoingJobOutcome::Inserted
         );
     }
     let threads = 9;
@@ -1015,10 +1035,11 @@ fn job_payload_column_mismatch_is_corrupt() {
         store
             .upsert_relationship(&stored_relationship(REL, PEER, true))
             .unwrap();
-        assert!(
+        assert_eq!(
             store
                 .insert_ongoing_job(&job("job_1", REL, PEER, 2, NOW))
-                .unwrap()
+                .unwrap(),
+            InsertOngoingJobOutcome::Inserted
         );
     }
     {
@@ -1154,15 +1175,17 @@ fn rotation_cancels_active_jobs_atomically() {
     store
         .upsert_relationship(&stored_relationship("rel_b", "prg_b", true))
         .unwrap();
-    assert!(
+    assert_eq!(
         store
             .insert_ongoing_job(&job("job_a", "rel_a", "prg_a", 2, NOW))
-            .unwrap()
+            .unwrap(),
+        InsertOngoingJobOutcome::Inserted
     );
-    assert!(
+    assert_eq!(
         store
             .insert_ongoing_job(&job("job_b", "rel_b", "prg_b", 2, NOW))
-            .unwrap()
+            .unwrap(),
+        InsertOngoingJobOutcome::Inserted
     );
     let mut new_identity = old_identity;
     new_identity.key_generation = 1;
@@ -1212,4 +1235,45 @@ fn legacy_oversized_rule_remains_listable_and_usable() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, "rule_legacy_big");
     assert!(listed[0].covers(Capability::ChatSend, &["message".to_string()], NOW));
+}
+
+#[test]
+fn insert_job_rechecks_active_relationship_and_peer_in_transaction() {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .upsert_relationship(&stored_relationship("rel-1", "prg_bob", true))
+        .unwrap();
+    store.revoke_relationships_for_peer("prg_bob", NOW).unwrap();
+    assert_eq!(
+        store
+            .insert_ongoing_job(&job("job_revoked", "rel-1", "prg_bob", 2, NOW).clone())
+            .unwrap(),
+        InsertOngoingJobOutcome::RelationshipInactive
+    );
+    assert!(store.get_ongoing_job("job_revoked").unwrap().is_none());
+
+    // Active relationship but mismatched peer id is also rejected.
+    store
+        .upsert_relationship(&stored_relationship("rel-2", "prg_bob", true))
+        .unwrap();
+    assert_eq!(
+        store
+            .insert_ongoing_job(&job("job_wrong_peer", "rel-2", "prg_other", 2, NOW))
+            .unwrap(),
+        InsertOngoingJobOutcome::RelationshipInactive
+    );
+    assert!(store.get_ongoing_job("job_wrong_peer").unwrap().is_none());
+
+    assert_eq!(
+        store
+            .insert_ongoing_job(&job("job_ok", "rel-2", "prg_bob", 2, NOW))
+            .unwrap(),
+        InsertOngoingJobOutcome::Inserted
+    );
+    assert_eq!(
+        store
+            .insert_ongoing_job(&job("job_dup", "rel-2", "prg_bob", 2, NOW))
+            .unwrap(),
+        InsertOngoingJobOutcome::ActiveJobExists
+    );
 }

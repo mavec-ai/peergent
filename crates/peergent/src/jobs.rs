@@ -2,7 +2,7 @@ use peergent_core::{
     JobValidationError, ONGOING_JOB_TASK, OngoingJob, OngoingJobKind, OngoingJobStatus,
     RelationshipMode, RelationshipState, validate_job_creation,
 };
-use peergent_store::CancelOngoingJobOutcome;
+use peergent_store::{CancelOngoingJobOutcome, InsertOngoingJobOutcome};
 use serde_json::{Value, json};
 
 use crate::{daemon::Daemon, error::DaemonError, util::now_ms};
@@ -65,10 +65,16 @@ impl Daemon {
             updated_at_ms: now,
         };
         let inserted = self.lock_store()?.insert_ongoing_job(&job)?;
-        if !inserted {
-            return Err(DaemonError::ActiveOngoingJobExists(
-                peer.relationship.id.clone(),
-            ));
+        match inserted {
+            InsertOngoingJobOutcome::Inserted => {}
+            InsertOngoingJobOutcome::ActiveJobExists => {
+                return Err(DaemonError::ActiveOngoingJobExists(
+                    peer.relationship.id.clone(),
+                ));
+            }
+            InsertOngoingJobOutcome::RelationshipInactive => {
+                return Err(DaemonError::RelationshipNotActive);
+            }
         }
         self.audit(
             "ongoing_job_created",

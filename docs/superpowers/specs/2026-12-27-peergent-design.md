@@ -421,7 +421,7 @@ Rules are per relationship. No message-count or task-scoped constraints in M1.
   propose/show/proposals/edit/reject/confirm/setup/suggestions/promote, cited
   `approve --cite`, `deny`/`drop`, `jobs`, and `audit list`. MCP remains six tools.
 - `Approval { id, relationship_id, peer_agent_id, draft_hash, draft, trigger, status:
-  pending|sending|approved|denied, reason, created_at_ms, resolved_at_ms }`; transient
+  pending|sending|approved|denied|dropped, reason, created_at_ms, resolved_at_ms }`; transient
   `claimed_at_ms`/`claim_id` live in the store. Integrity check recomputes the hash.
   `resolve_approval` (human CLI only): missing/non-pending checks + hash check; the
   resolver atomically claims the approval (`pending → sending`) with a random `claim_id`

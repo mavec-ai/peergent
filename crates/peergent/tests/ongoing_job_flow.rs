@@ -305,9 +305,8 @@ async fn job_triggers_are_bounded_held_and_audited() {
     assert_eq!(after1.triggers_used, 1);
     assert_eq!(after1.status, OngoingJobStatus::Active);
 
-    // Duplicate inbound does not trigger or consume budget.
-    let stored = a.messages(b.agent_id()).unwrap();
-    let _ = stored;
+    // Duplicate delivery is covered by the crate-level wire replay test
+    // `duplicate_inbound_envelope_does_not_trigger_job` (same signed envelope).
     // Pending approval suppresses a second inbound without consuming a trigger.
     let pending_id = a.pending_approvals().unwrap()[0].id.clone();
     send_inbound_direct(&b, &a, &guard, "While pending").await;

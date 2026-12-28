@@ -313,6 +313,19 @@ fn parser_rejects_ambiguous_unsupported_and_malformed_requests() {
         parse_code("allow messages until friday", now),
         "unsupported_expiry"
     );
+    // Trailing junk/time after a recognized expiry never gets silently ignored.
+    assert_eq!(
+        parse_code("allow messages until 2026-12-28 23:59", now),
+        "unsupported_expiry"
+    );
+    assert_eq!(
+        parse_code("allow messages until 2026-12-28 please", now),
+        "unsupported_expiry"
+    );
+    assert_eq!(
+        parse_code("allow messages for 2 days please", now),
+        "unsupported_expiry"
+    );
 }
 
 #[test]

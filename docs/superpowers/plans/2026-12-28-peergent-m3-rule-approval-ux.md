@@ -573,3 +573,17 @@ git commit -m "feat(cli): add rule/approval cards, cited approvals, chat, jobs, 
 - Deferred with ledger ruling: dedicated Postbox sealed-record job-trigger integration
   test (Postbox calls the same `maybe_spawn_auto_draft` path; no sealing code changed);
   a fresh independent implementation/security review is dispatched after docs/verification.
+
+## Final review outcome
+
+- Independent implementation/security review #1 (session
+  `ses_d42cf538fffehX4s6sp26nUSFa`, range `647c33b..fadcd29`): **APPROVED — 0 Critical,
+  0 Important, 9 Minor**.
+- Minors M1–M8 fixed and verified (duplicate-envelope job replay test, MCP boundary
+  assertions, doc corrections, unexpired setup rule count + test, `insert_ongoing_job`
+  transactional active-relationship re-check + store test, trailing-expiry parser
+  rejection + tests, confirm inactive/non-pending audit tests, committed docs edit).
+  M9 legacy >500-char defensive truncation end-to-end fixture and the dedicated Postbox
+  sealed-record job-trigger harness remain accepted optional follow-ups (unchanged
+  generic/shared code paths). Final full verification re-run after fixes is recorded in
+  the Task 3 spec §18/ledger.

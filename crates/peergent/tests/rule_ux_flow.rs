@@ -882,3 +882,139 @@ async fn direct_mode_setup_warning_and_promotion_without_suggestion() {
         Err(DaemonError::InvalidRequest(_))
     ));
 }
+
+#[tokio::test]
+async fn setup_counts_only_unexpired_rules_and_tailors_from_live_state() {
+    let (_da, a) = init("Alice");
+    let (_db, b) = init("Bob");
+    let _guard = pair(&a, &b).await;
+    let base = base_time();
+    let canonical = peergent_core::canonical_rule_text(RuleEffect::Allow, &["message".to_string()]);
+    a.set_rule(
+        b.agent_id(),
+        RuleEffect::Allow,
+        vec![Capability::ChatSend],
+        vec!["message".to_string()],
+        &canonical,
+        None,
+        RuleExpiry::Temporary(base + 1_000),
+        base,
+    )
+    .unwrap();
+    // Live rule exists at base+10, expired at base+2_000.
+    let setup_msg = a
+        .record_user_message(
+            b.agent_id(),
+            "setup",
+            UserMessageKind::SetupRequest,
+            None,
+            None,
+            base + 2_000,
+        )
+        .unwrap();
+    let view = a
+        .create_setup_options(b.agent_id(), &setup_msg.id, base + 2_000)
+        .unwrap();
+    assert_eq!(
+        view.existing_rule_count, 0,
+        "expired rule must not be counted"
+    );
+    assert_eq!(view.options.len(), 3);
+    assert!(view.options.iter().all(|option| !option.already_covered));
+    assert!(
+        view.options
+            .iter()
+            .any(|option| option.proposal.effect == RuleEffect::Allow
+                && option.proposal.data_classes == vec!["message"])
+    );
+}
+
+#[tokio::test]
+async fn confirm_rejects_unknown_revoked_and_nonpending_with_audit() {
+    let (_da, a) = init("Alice");
+    let (_db, b) = init("Bob");
+    let _guard = pair(&a, &b).await;
+    let base = base_time();
+
+    // Unknown proposal.
+    assert!(matches!(
+        a.confirm_rule_proposal("rprop_missing", "sha256:missing", "umsg_missing"),
+        Err(DaemonError::RuleProposalNotFound(_))
+    ));
+
+    // Inactive relationship: confirm fails closed with no rule and audit reason.
+    let req = a
+        .record_user_message(
+            b.agent_id(),
+            "allow messages for 1 day",
+            UserMessageKind::RuleRequest,
+            None,
+            None,
+            base,
+        )
+        .unwrap();
+    let proposal = a
+        .propose_rule_from_message(b.agent_id(), &req.id, base + 1)
+        .unwrap();
+    let confirm_msg = a
+        .record_user_message(
+            b.agent_id(),
+            "confirm",
+            UserMessageKind::RuleConfirmation,
+            None,
+            Some(&proposal.id),
+            base + 2,
+        )
+        .unwrap();
+    a.revoke(b.agent_id(), base + 3).unwrap();
+    assert!(matches!(
+        a.confirm_rule_proposal(&proposal.id, &proposal.proposal_hash(), &confirm_msg.id),
+        Err(DaemonError::RelationshipNotActive)
+    ));
+    assert!(a.list_rules(b.agent_id()).unwrap().is_empty());
+    let rejected = audit_details(&a, "rule_confirmation_rejected");
+    let last = rejected.last().unwrap();
+    assert_eq!(last["proposal_id"], proposal.id);
+    assert_eq!(last["rel_id"], proposal.relationship_id);
+    assert_eq!(last["reason"], "relationship_inactive");
+
+    // Non-pending (already confirmed) proposal: second confirm audits
+    // proposal_not_pending and never creates a second rule.
+    let (_dra, ra) = init("SecondAlice");
+    let (_drb, rb) = init("SecondBob");
+    let _rguard = pair(&ra, &rb).await;
+    let rreq = ra
+        .record_user_message(
+            rb.agent_id(),
+            "allow messages for 1 day",
+            UserMessageKind::RuleRequest,
+            None,
+            None,
+            base,
+        )
+        .unwrap();
+    let rproposal = ra
+        .propose_rule_from_message(rb.agent_id(), &rreq.id, base + 1)
+        .unwrap();
+    let rconfirm = ra
+        .record_user_message(
+            rb.agent_id(),
+            "confirm",
+            UserMessageKind::RuleConfirmation,
+            None,
+            Some(&rproposal.id),
+            base + 2,
+        )
+        .unwrap();
+    ra.confirm_rule_proposal(&rproposal.id, &rproposal.proposal_hash(), &rconfirm.id)
+        .unwrap();
+    assert!(matches!(
+        ra.confirm_rule_proposal(&rproposal.id, &rproposal.proposal_hash(), &rconfirm.id),
+        Err(DaemonError::RuleProposalAlreadyResolved(_))
+    ));
+    assert_eq!(ra.list_rules(rb.agent_id()).unwrap().len(), 1);
+    let rejected = audit_details(&ra, "rule_confirmation_rejected");
+    let last = rejected.last().unwrap();
+    assert_eq!(last["proposal_id"], rproposal.id);
+    assert_eq!(last["reason"], "proposal_not_pending");
+}

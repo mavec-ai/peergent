@@ -545,6 +545,7 @@ struct AbsoluteParts {
     minute: u32,
     second: u32,
     has_time: bool,
+    match_end: usize,
 }
 
 fn absolute_matches(raw: &str) -> Vec<AbsoluteParts> {
@@ -567,6 +568,7 @@ fn absolute_matches(raw: &str) -> Vec<AbsoluteParts> {
                 .and_then(|m| m.as_str().parse::<u32>().ok())
                 .unwrap_or(0);
             let has_time = caps.get(5).is_some();
+            let match_end = caps.get(0)?.end();
             Some(AbsoluteParts {
                 year,
                 month,
@@ -575,6 +577,7 @@ fn absolute_matches(raw: &str) -> Vec<AbsoluteParts> {
                 minute,
                 second,
                 has_time,
+                match_end,
             })
         })
         .collect()
@@ -711,12 +714,13 @@ pub fn parse_rule_request(
     let permanent = PERMANENT_CUES
         .iter()
         .any(|cue| contains_phrase(&tokens, cue));
-    let duration_matches: Vec<(u64, &str)> = duration_regex()
+    let duration_matches: Vec<(u64, &str, usize)> = duration_regex()
         .captures_iter(&raw)
         .filter_map(|caps| {
             let n = caps.get(2)?.as_str().parse::<u64>().ok()?;
             let unit = caps.get(3)?.as_str();
-            Some((n, unit))
+            let match_end = caps.get(0)?.end();
+            Some((n, unit, match_end))
         })
         .collect();
     let unit_number_matches = unit_number_regex().find_iter(&raw).count();
@@ -729,10 +733,23 @@ pub fn parse_rule_request(
     if unit_number_matches > duration_matches.len() {
         return Err(RuleAuthoringError::ConflictingExpiry);
     }
+    // Expiry must be the final clause of the deterministic grammar; trailing
+    // time/junk (e.g. "until 2026-12-28 23:59") fails closed rather than being
+    // silently approximated to a shorter phrase.
+    if let Some((_, _, match_end)) = duration_matches.first()
+        && !raw[*match_end..].trim().is_empty()
+    {
+        return Err(RuleAuthoringError::UnsupportedExpiry);
+    }
+    if let Some(parts) = absolute_matches.first()
+        && !raw[parts.match_end..].trim().is_empty()
+    {
+        return Err(RuleAuthoringError::UnsupportedExpiry);
+    }
 
     let (expires_at_ms, expiry_basis) = if permanent {
         (None, ExpiryBasis::Permanent)
-    } else if let Some((count, unit)) = duration_matches.first() {
+    } else if let Some((count, unit, _)) = duration_matches.first() {
         let unit = *unit;
         let count = *count;
         let multiplier = unit_ms(unit).ok_or(RuleAuthoringError::InvalidExpiry)?;

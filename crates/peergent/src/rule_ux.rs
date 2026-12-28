@@ -483,6 +483,15 @@ impl Daemon {
             .rule_proposal(proposal_id)?
             .ok_or_else(|| DaemonError::RuleProposalNotFound(proposal_id.to_string()))?;
         if proposal.status != RuleProposalStatus::Pending {
+            let _ = self.audit(
+                "rule_confirmation_rejected",
+                json!({
+                    "proposal_id": proposal.id,
+                    "rel_id": proposal.relationship_id,
+                    "reason": "proposal_not_pending",
+                }),
+                now,
+            );
             return Err(DaemonError::RuleProposalAlreadyResolved(
                 proposal_id.to_string(),
             ));
@@ -702,7 +711,11 @@ impl Daemon {
         )?;
         let (existing_rules, pending_approval_count, expired_pending_count) = {
             let store = self.lock_store()?;
-            let rules = store.list_rules(&peer.relationship.id)?;
+            let rules: Vec<Rule> = store
+                .list_rules(&peer.relationship.id)?
+                .into_iter()
+                .filter(|rule| !rule.is_expired(now))
+                .collect();
             let approvals = store.list_approvals(None)?;
             let pending = approvals
                 .iter()

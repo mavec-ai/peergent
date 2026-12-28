@@ -1829,11 +1829,30 @@ old-token grep, `git diff --check`, CI).
   80 valid ≤500-char rules.
 - **Verification (pre-implementation-review tree):** `cargo fmt --all -- --check` clean;
   `cargo clippy --workspace --all-targets -- -D warnings` clean; workspace tests debug
-  **520 passed / 0 failed / 6 ignored** and release **520 passed / 0 failed / 6 ignored**;
+  **524 passed / 0 failed / 6 ignored** and release **524 passed / 0 failed / 6 ignored** (post-review minor fixes; review itself ran on the 520-test pre-fix tree);
   `cargo build --release -p peergent-cli` OK (`peergent 0.1.0-alpha.2`); CLI/MCP smoke
   (fresh init, `pending --json` `[]`, human `pending` summary, `audit list`, `audit
-  verify`, `--help`/`--version`, MCP initialize + 6 tools); changed-doc relative links 36
-  checked / 0 broken; tracked legacy pre-rename token grep 0; `git diff --check` clean.
+  verify`, `--help`/`--version`, MCP initialize + 6 tools); all tracked Markdown relative links 45 checked / 0 broken; tracked legacy
+  pre-rename token grep 0; `git diff --check` clean.
   Independent implementation/security review result is recorded below once closed.
-- **Independent implementation/security review:** pending (fresh reviewer on full diff,
-  spec, plan, review focus, ledger rulings).
+- **Independent implementation/security review:** fresh reviewer session
+  `ses_d42cf538fffehX4s6sp26nUSFa` over `git diff 647c33b..fadcd29` returned
+  **APPROVED — 0 Critical, 0 Important, 9 Minor**. All actionable Minors were fixed
+  after the review: M1 real duplicate-envelope replay test for job triggers
+  (`broker.rs::tests::duplicate_inbound_envelope_does_not_trigger_job`, no model call/
+  no second trigger/no budget consumption); M2 MCP forbidden-name list extended with
+  Task 3 mutation names + explicit read-only `peergent_pending` state assertions in
+  `peergent-mcp/tests/mcp_contract.rs`; M3 doc corrections (design-review history in
+  PROTOCOL §14.8, chat scope in README, `dropped` in main design Approval status);
+  M4 `create_setup_options` counts only unexpired rules (`rule_ux_flow` expired-rule
+  test); M5 `Store::insert_ongoing_job` returns `InsertOngoingJobOutcome::{Inserted,
+  ActiveJobExists, RelationshipInactive}` after re-checking Active/same-peer inside the
+  immediate transaction (store test); M6 rule parser rejects trailing time/junk after
+  duration/absolute expiry (`until 2026-12-28 23:59`, `... please`,
+  `for 2 days please` → `unsupported_expiry`); M7 daemon tests cover unknown/revoked/
+  non-pending confirm with `relationship_inactive`/`proposal_not_pending` audit and no
+  rule; M8 docs-only edit was committed before push. M9 (legacy >500-char defensive
+  truncation end-to-end fixture) and the accepted Postbox sealed-record job-trigger
+  harness deferral remain optional follow-ups; reviewer accepted both as non-blocking
+  because the underlying generic truncation/shared `maybe_spawn_auto_draft` code paths
+  are unchanged and covered.

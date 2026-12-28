@@ -1616,6 +1616,195 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn duplicate_inbound_envelope_does_not_trigger_job() {
+        use std::time::Duration;
+
+        use peergent_core::{OngoingJobKind, TrustPreset};
+        use peergent_transport::{Connection, connect_tcp};
+
+        use crate::daemon::{
+            Daemon, DaemonOptions, ResolveOutcome, SubmitOutcome, TransportOptions,
+        };
+        use crate::pairing::PairingHost;
+        use crate::wire::{WireMessage, recv_wire, send_wire};
+
+        const PASS: &str = "duplicate-job-inbound-passphrase";
+        let dir_a = tempfile::tempdir().unwrap();
+        let a = Daemon::init(dir_a.path(), "Alice", PASS).unwrap();
+        let model = Arc::new(SeqModel {
+            responses: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let dir_b = tempfile::tempdir().unwrap();
+        let b = Daemon::init_with_options(
+            dir_b.path(),
+            "Bob",
+            PASS,
+            DaemonOptions::tcp_only()
+                .with_transport(TransportOptions::tcp_only())
+                .with_broker(BrokerOptions::new(model.clone())),
+        )
+        .unwrap();
+        let host = PairingHost::start(&a, "127.0.0.1:0", "Alice", 60_000, now_ms(), false)
+            .await
+            .unwrap();
+        let code = host.invite_code().to_string();
+        let b_listener = b.secure_listener("127.0.0.1:0").await.unwrap();
+        let b_addr = b_listener.tcp_local_addr().unwrap().to_string();
+        let (host_result, join_result) = tokio::join!(
+            host.wait_for_peer(|_| true),
+            b.join_invite(&code, &b_addr, |_| true)
+        );
+        host_result.unwrap();
+        join_result.unwrap();
+        b.set_preset(a.agent_id(), TrustPreset::Collaborator, now_ms())
+            .unwrap();
+        let job = b
+            .create_ongoing_job(
+                a.agent_id(),
+                OngoingJobKind::ReplyWatch,
+                2,
+                3_600_000,
+                now_ms(),
+            )
+            .unwrap();
+        assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // First delivery: the job triggers one strict-pipeline draft.
+        model.responses.lock().unwrap().push_back(
+            r#"{"action":"propose_reply","parts":[{"type":"text","text":"Hello Alice"}]}"#
+                .to_string(),
+        );
+        let approval_id = match a
+            .submit_draft(
+                b.agent_id(),
+                vec![Part::Text {
+                    text: "hi".to_string(),
+                }],
+                "test",
+                now_ms(),
+            )
+            .await
+            .unwrap()
+        {
+            SubmitOutcome::Held { approval_id, .. } => approval_id,
+            other => panic!("expected held, got {other:?}"),
+        };
+        let citation = a
+            .record_user_message(
+                b.agent_id(),
+                "Yes, approve and send it.",
+                peergent_core::UserMessageKind::ApprovalReply,
+                Some(&approval_id),
+                None,
+                now_ms(),
+            )
+            .unwrap();
+        let (resolved, inbound) = tokio::join!(
+            a.resolve_approval(
+                &approval_id,
+                peergent_core::ApprovalDecision::Approve,
+                std::slice::from_ref(&citation.id),
+                Some("ok"),
+                now_ms(),
+            ),
+            b.accept_inbound(&b_listener, Duration::from_secs(10))
+        );
+        assert!(matches!(resolved.unwrap(), ResolveOutcome::Sent { .. }));
+        let first = inbound.unwrap();
+        assert!(!first.duplicate);
+        let envelope = first.envelope;
+        for _ in 0..250 {
+            let events = b.audit_events().unwrap();
+            if events
+                .iter()
+                .any(|entry| entry.event == "ongoing_job_triggered")
+                && events.iter().any(|entry| entry.event == "broker_drafted")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(b.pending_approvals().unwrap().len(), 1);
+        assert_eq!(b.ongoing_job(&job.id).unwrap().unwrap().triggers_used, 1);
+
+        // Re-deliver the exact same signed envelope over a real channel.
+        let alice_keys = a.noise_static_keys();
+        let expected_bob = peergent_transport::ExpectedTcpPeer::new(
+            b.inner.identity.x25519_public(),
+            b.inner.identity.ml_kem_public(),
+        );
+        let bob_ed = b.inner.identity.ed25519_public();
+        let bob_dsa = b.inner.identity.ml_dsa_public();
+        let addr = b_listener.tcp_local_addr().unwrap();
+        let accept = b.accept_inbound(&b_listener, Duration::from_secs(10));
+        let resend = async move {
+            let noise = connect_tcp(addr, &alice_keys, &expected_bob, Duration::from_secs(5))
+                .await
+                .unwrap();
+            let mut conn = Connection::Tcp(noise);
+            crate::wire::initiator_channel_auth(
+                &mut conn,
+                &bob_ed,
+                &bob_dsa,
+                crate::wire::IO_TIMEOUT,
+            )
+            .await
+            .unwrap();
+            send_wire(
+                &mut conn,
+                &WireMessage::Envelope {
+                    envelope: envelope.clone(),
+                },
+            )
+            .await
+            .unwrap();
+            let ack = recv_wire(&mut conn).await.unwrap();
+            match ack {
+                WireMessage::Ack {
+                    message_id,
+                    duplicate,
+                } => {
+                    assert_eq!(message_id, envelope.id);
+                    assert!(duplicate);
+                }
+                other => panic!("unexpected ack: {other:?}"),
+            }
+        };
+        let (accepted, ()) = tokio::join!(accept, resend);
+        assert!(accepted.unwrap().duplicate);
+
+        // Duplicate is acked, but the job must not trigger again nor consume a trigger.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(b.pending_approvals().unwrap().len(), 1);
+        assert_eq!(b.ongoing_job(&job.id).unwrap().unwrap().triggers_used, 1);
+        let events = b.audit_events().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|entry| entry.event == "ongoing_job_triggered")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|entry| entry.event == "broker_drafted")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|entry| entry.event == "message_duplicate")
+                .count(),
+            1
+        );
+    }
+
     struct NoopModel;
 
     impl ChatModel for NoopModel {

@@ -1933,7 +1933,11 @@ unchanged. New state lives only in local SQLite schema v8. Binding design:
   **24 hours** (`default_24h`); temporary rules require `now < expires_at_ms <= now +
   365 days`; `"always"` in an effect phrase is not permanent. Literal capability tokens
   (e.g. `file.share`, `calendar.freebusy.read`) and unsupported scope/workflow/schedule
-  words are rejected; workflow requests direct users to `peergent jobs create`.
+  words are rejected; workflow requests direct users to `peergent jobs create`. Expiry
+  must be the final clause of the deterministic grammar: trailing time/junk after a
+  duration or absolute expiry (e.g. `until 2026-12-28 23:59`, `... please`,
+  `for 2 days please`) is rejected as `unsupported_expiry`, never silently
+  approximated.
 - Stable `RuleAuthoringError` codes: `empty_request`, `request_too_long`,
   `control_character`, `missing_effect`, `ambiguous_effect`, `missing_data_classes`,
   `unsupported_scope`, `unsupported_workflow`, `unsupported_schedule`,
@@ -2192,8 +2196,9 @@ codes, never raw user message/draft/rule text.
   positive-approval tests were migrated to cited test helpers; ACP oversized-rules test
   now seeds 80 valid ≤500-char rules; pre-v8 >500-char rules remain listable/usable
   (store-level fixture).
-- Full tests/evidence: `cargo test --workspace` debug and release 520 passed / 0 failed /
+- Full tests/evidence: `cargo test --workspace` debug and release 524 passed / 0 failed /
   6 ignored (Task 3 final verification; see Task 3 spec §17–§18), clippy `-D warnings`,
   fmt, release CLI/MCP smoke, doc links, old-token grep, diff check, and CI recorded in
-  the Task 3 spec/plan and `.superpowers` ledger. Independent design review #1–#3
-  APPROVED; implementation/security review recorded in §17/§18.
+  the Task 3 spec/plan and `.superpowers` ledger. Independent design review #1 and focused #2 returned CHANGES REQUIRED (all resolved);
+  focused #3 APPROVED; independent implementation/security review APPROVED (0 Critical,
+  0 Important, 9 Minor), recorded in Task 3 spec §17–§18.

@@ -111,6 +111,13 @@ async fn initialize_list_and_protocol_errors() {
         "peergent_delete_rule",
         "peergent_set_mode",
         "peergent_inbox",
+        "peergent_record_user_message",
+        "peergent_confirm_rule",
+        "peergent_confirm_rule_proposal",
+        "peergent_resolve_approval",
+        "peergent_drop",
+        "peergent_create_job",
+        "peergent_cancel_job",
     ] {
         assert!(
             !names.contains(&forbidden),
@@ -195,6 +202,44 @@ async fn send_draft_is_held_and_cannot_be_resolved_via_mcp() {
     let pending_body: Value = serde_json::from_str(&tool_text(&pending)).unwrap();
     assert_eq!(pending_body["approvals"].as_array().unwrap().len(), 1);
     assert_eq!(pending_body["approvals"][0]["approval_id"], approval_id);
+
+    // peergent_pending is strictly read-only: no approval, rule, user message,
+    // or job state changes or is created through it.
+    let rules_before = a.list_rules(b.agent_id()).unwrap();
+    let messages_before = a.user_messages(b.agent_id()).unwrap();
+    let jobs_before = a.list_ongoing_jobs(b.agent_id()).unwrap();
+    let pending_again = call(
+        &server,
+        json!({"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"peergent_pending","arguments":{}}}),
+    )
+    .await;
+    assert_eq!(pending_again["result"]["isError"], false);
+    assert_eq!(
+        a.approval(&approval_id).unwrap().unwrap().status,
+        peergent_core::ApprovalStatus::Pending
+    );
+    assert_eq!(a.pending_approvals().unwrap().len(), 1);
+    assert_eq!(a.list_rules(b.agent_id()).unwrap(), rules_before);
+    assert_eq!(a.user_messages(b.agent_id()).unwrap(), messages_before);
+    assert_eq!(a.list_ongoing_jobs(b.agent_id()).unwrap(), jobs_before);
+
+    // Task 3 mutation names are not exposed as MCP tools.
+    for forbidden_call in [
+        "peergent_record_user_message",
+        "peergent_confirm_rule",
+        "peergent_resolve_approval",
+        "peergent_create_job",
+    ] {
+        let response = call(
+            &server,
+            json!({"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name": forbidden_call, "arguments":{}}}),
+        )
+        .await;
+        assert_eq!(
+            response["error"]["code"], -32602,
+            "{forbidden_call}: {response}"
+        );
+    }
 
     // Unknown tools are protocol errors.
     let unknown_tool = call(

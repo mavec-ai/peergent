@@ -346,6 +346,14 @@ pub enum ConfirmRuleProposalOutcome {
     RelationshipInactive,
 }
 
+/// Atomic result of inserting an ongoing job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertOngoingJobOutcome {
+    Inserted,
+    ActiveJobExists,
+    RelationshipInactive,
+}
+
 /// Atomic result of cancelling an ongoing job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CancelOngoingJobOutcome {
@@ -4261,8 +4269,13 @@ impl Store {
         Ok(cancelled)
     }
 
-    /// Insert an active job if no active job exists for the relationship.
-    pub fn insert_ongoing_job(&mut self, job: &OngoingJob) -> Result<bool, StoreError> {
+    /// Insert an active job after re-checking inside one immediate transaction
+    /// that the relationship is still Active with the matching peer and no other
+    /// active job exists.
+    pub fn insert_ongoing_job(
+        &mut self,
+        job: &OngoingJob,
+    ) -> Result<InsertOngoingJobOutcome, StoreError> {
         if job.status != OngoingJobStatus::Active {
             return Err(StoreError::Corrupt(
                 "new ongoing job must be active".to_string(),
@@ -4273,6 +4286,15 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let relationship = Self::get_relationship_conn(&tx, &job.relationship_id)?;
+        let active_relationship = relationship.as_ref().is_some_and(|stored| {
+            stored.relationship.state == RelationshipState::Active
+                && stored.relationship.peer_agent_id == job.peer_agent_id
+        });
+        if !active_relationship {
+            tx.commit()?;
+            return Ok(InsertOngoingJobOutcome::RelationshipInactive);
+        }
         let active_count: i64 = tx.query_row(
             "SELECT COUNT(*) FROM ongoing_jobs WHERE relationship_id = ?1 AND status = 'active'",
             params![job.relationship_id],
@@ -4280,7 +4302,7 @@ impl Store {
         )?;
         if active_count > 0 {
             tx.commit()?;
-            return Ok(false);
+            return Ok(InsertOngoingJobOutcome::ActiveJobExists);
         }
         let payload = serde_json::to_string(job)?;
         tx.execute(
@@ -4304,7 +4326,7 @@ impl Store {
         )
         .map_err(|e| StoreError::Corrupt(format!("failed to insert ongoing job: {e}")))?;
         tx.commit()?;
-        Ok(true)
+        Ok(InsertOngoingJobOutcome::Inserted)
     }
 
     /// Fetch an ongoing job by id.
