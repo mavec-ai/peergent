@@ -128,6 +128,19 @@ impl Daemon {
             .list_ongoing_jobs(&peer.relationship.id)?)
     }
 
+    /// Read stored jobs for the peer's current relationship without expiring due
+    /// jobs or appending audit entries. Callers compute effective status from
+    /// `OngoingJob::effective_status(now)` for display.
+    pub fn list_ongoing_jobs_readonly(
+        &self,
+        peer_agent_id: &str,
+    ) -> Result<Vec<OngoingJob>, DaemonError> {
+        let peer = self.peer(peer_agent_id)?;
+        Ok(self
+            .lock_store()?
+            .list_ongoing_jobs(&peer.relationship.id)?)
+    }
+
     /// Fetch an ongoing job by id.
     pub fn ongoing_job(&self, job_id: &str) -> Result<Option<OngoingJob>, DaemonError> {
         Ok(self.lock_store()?.get_ongoing_job(job_id)?)

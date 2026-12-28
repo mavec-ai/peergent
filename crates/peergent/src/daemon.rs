@@ -590,6 +590,42 @@ impl Daemon {
         Ok(self.lock_store()?.verify_audit_chain()?)
     }
 
+    /// Latest audit sequence number (O(1) audit-tail read for live UI polling).
+    pub fn latest_audit_seq(&self) -> Result<u64, DaemonError> {
+        Ok(self.lock_store()?.latest_audit_seq()?)
+    }
+
+    /// Sorted distinct audit event names present locally.
+    pub fn audit_event_names(&self) -> Result<Vec<String>, DaemonError> {
+        Ok(self.lock_store()?.distinct_audit_events()?)
+    }
+
+    /// Filtered audit page (last `limit` entries chronological + total matched).
+    pub fn audit_page(
+        &self,
+        event: Option<&str>,
+        job: Option<&str>,
+        peer: Option<(&str, &[String])>,
+        limit: usize,
+    ) -> Result<(Vec<AuditEntry>, usize), DaemonError> {
+        Ok(self
+            .lock_store()?
+            .list_audit_page(event, job, peer, limit)?)
+    }
+
+    /// Recover stale `sending` approval claims using the standard lease and audit
+    /// the recovery count. Safe to call periodically by a long-lived UI server.
+    pub fn recover_stale_approvals(&self, now: u64) -> Result<u64, DaemonError> {
+        let recovered = {
+            self.lock_store()?
+                .recover_stale_approvals(now, APPROVAL_CLAIM_LEASE_MS)?
+        };
+        if recovered > 0 {
+            self.audit("approvals_recovered", json!({"count": recovered}), now)?;
+        }
+        Ok(recovered)
+    }
+
     /// Persist a newly paired relationship, revoking any previous live
     /// relationship with the same peer so exactly one live link exists per peer.
     pub(crate) fn persist_paired_relationship(
@@ -733,6 +769,70 @@ impl Daemon {
             )?;
         }
         newest.ok_or_else(|| DaemonError::RelationshipNotFound(peer_agent_id.to_string()))
+    }
+
+    /// Pause (detach) the newest relationship with a peer. Active ongoing jobs are
+    /// cancelled atomically; inbound/outbound delivery and approval/rule
+    /// authoring are blocked until resumed. Idempotent when already paused.
+    pub fn pause_relationship(
+        &self,
+        peer_agent_id: &str,
+        now: u64,
+    ) -> Result<StoredRelationship, DaemonError> {
+        let outcome = { self.lock_store()?.pause_relationship(peer_agent_id, now)? };
+        match outcome {
+            peergent_store::PauseRelationshipOutcome::Paused {
+                relationship,
+                cancelled_jobs,
+            } => {
+                self.audit_cancelled_jobs(&cancelled_jobs, "relationship_paused", now)?;
+                self.audit(
+                    "relationship_paused",
+                    json!({
+                        "peer_agent_id": peer_agent_id,
+                        "rel_id": relationship.relationship.id,
+                    }),
+                    now,
+                )?;
+                Ok(relationship)
+            }
+            peergent_store::PauseRelationshipOutcome::Unchanged(relationship) => Ok(relationship),
+            peergent_store::PauseRelationshipOutcome::NotFound => {
+                Err(DaemonError::RelationshipNotFound(peer_agent_id.to_string()))
+            }
+            peergent_store::PauseRelationshipOutcome::Inactive(_) => {
+                Err(DaemonError::RelationshipNotActive)
+            }
+        }
+    }
+
+    /// Resume (re-attach) a paused relationship. Idempotent when already active.
+    pub fn resume_relationship(
+        &self,
+        peer_agent_id: &str,
+        now: u64,
+    ) -> Result<StoredRelationship, DaemonError> {
+        let outcome = { self.lock_store()?.resume_relationship(peer_agent_id, now)? };
+        match outcome {
+            peergent_store::ResumeRelationshipOutcome::Resumed(relationship) => {
+                self.audit(
+                    "relationship_resumed",
+                    json!({
+                        "peer_agent_id": peer_agent_id,
+                        "rel_id": relationship.relationship.id,
+                    }),
+                    now,
+                )?;
+                Ok(relationship)
+            }
+            peergent_store::ResumeRelationshipOutcome::Unchanged(relationship) => Ok(relationship),
+            peergent_store::ResumeRelationshipOutcome::NotFound => {
+                Err(DaemonError::RelationshipNotFound(peer_agent_id.to_string()))
+            }
+            peergent_store::ResumeRelationshipOutcome::Inactive(_) => {
+                Err(DaemonError::RelationshipNotActive)
+            }
+        }
     }
 
     /// Audit every active ongoing job cancelled by a lifecycle transition.
@@ -3178,5 +3278,84 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn recover_stale_approvals_recovers_claims_and_audits() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::init(dir.path(), "Alice", "recover-passphrase").unwrap();
+        let draft = Draft::new(
+            vec![Part::Text {
+                text: "hello".to_string(),
+            }],
+            Capability::ChatSend,
+            vec!["message".to_string()],
+        );
+        let approval = Approval {
+            id: "appr_recover".to_string(),
+            relationship_id: "rel_recover".to_string(),
+            peer_agent_id: "prg_peer".to_string(),
+            draft_hash: draft_hash("rel_recover", &draft),
+            draft,
+            trigger: "test".to_string(),
+            status: ApprovalStatus::Pending,
+            reason: None,
+            created_at_ms: 100,
+            resolved_at_ms: None,
+        };
+        {
+            let mut store = daemon.lock_store().unwrap();
+            let mut relationship = Relationship::new(
+                "rel_recover",
+                "prg_peer",
+                "Peer",
+                TrustPreset::Restricted,
+                100,
+            );
+            relationship
+                .transition(RelationshipState::Accepted, 100)
+                .unwrap();
+            relationship
+                .transition(RelationshipState::Connecting, 100)
+                .unwrap();
+            relationship
+                .transition(RelationshipState::Active, 100)
+                .unwrap();
+            store
+                .upsert_relationship(&StoredRelationship {
+                    relationship,
+                    peer_ed25519_pub: "peer-ed".to_string(),
+                    peer_x25519_pub: "peer-x".to_string(),
+                    peer_ml_dsa_pub: "peer-dsa".to_string(),
+                    peer_ml_kem_pub: "peer-kem".to_string(),
+                    peer_endpoints: Vec::new(),
+                    peer_key_generation: 0,
+                    peer_root_ed25519_pub: "peer-ed".to_string(),
+                    peer_root_x25519_pub: "peer-x".to_string(),
+                    peer_root_ml_dsa_pub: "peer-dsa".to_string(),
+                })
+                .unwrap();
+            store.create_approval(&approval).unwrap();
+            let _claim = store
+                .claim_approval("appr_recover", now_ms())
+                .unwrap()
+                .unwrap();
+        }
+        let recovered = daemon.recover_stale_approvals(now_ms() + 1).unwrap();
+        assert_eq!(recovered, 1);
+        assert_eq!(
+            daemon.approval("appr_recover").unwrap().unwrap().status,
+            ApprovalStatus::Pending
+        );
+        let events: Vec<serde_json::Value> = daemon
+            .audit_events()
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.event == "approvals_recovered")
+            .map(|entry| serde_json::from_str(&entry.detail_json).unwrap())
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["count"], 1);
+        assert_eq!(daemon.recover_stale_approvals(now_ms() + 2).unwrap(), 0);
     }
 }

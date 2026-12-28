@@ -172,6 +172,35 @@ pub enum ModeUpdateOutcome {
     },
 }
 
+/// Atomic result of pausing (detaching) a peer relationship.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PauseRelationshipOutcome {
+    /// The active relationship was paused and its active jobs were cancelled.
+    Paused {
+        relationship: StoredRelationship,
+        cancelled_jobs: Vec<OngoingJob>,
+    },
+    /// The newest relationship was already paused.
+    Unchanged(StoredRelationship),
+    /// No relationship exists for this peer agent id.
+    NotFound,
+    /// The relationship is not in a state that can be paused.
+    Inactive(StoredRelationship),
+}
+
+/// Atomic result of resuming (re-attaching) a paused peer relationship.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeRelationshipOutcome {
+    /// The paused relationship was resumed to active.
+    Resumed(StoredRelationship),
+    /// The newest relationship was already active.
+    Unchanged(StoredRelationship),
+    /// No relationship exists for this peer agent id.
+    NotFound,
+    /// The relationship is not in a state that can be resumed.
+    Inactive(StoredRelationship),
+}
+
 /// A stored invite record. `secret_hash` is the SHA-256 hex of the bearer secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredInvite {
@@ -1420,6 +1449,88 @@ impl Store {
         Ok((newest, revoked, cancelled_jobs))
     }
 
+    /// Pause (detach) the newest relationship for `peer_agent_id` in one immediate
+    /// transaction, atomically cancelling its active ongoing jobs.
+    ///
+    /// Only Active -> Paused transitions are allowed; already-Paused is Unchanged,
+    /// and Pending/Accepted/Connecting/Revoked/Expired are Inactive.
+    pub fn pause_relationship(
+        &mut self,
+        peer_agent_id: &str,
+        now_ms: u64,
+    ) -> Result<PauseRelationshipOutcome, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = Self::relationships_for_peer_conn(&tx, peer_agent_id)?;
+        let Some(mut stored) = existing.into_iter().next() else {
+            tx.commit()?;
+            return Ok(PauseRelationshipOutcome::NotFound);
+        };
+        match stored.relationship.state {
+            RelationshipState::Paused => {
+                tx.commit()?;
+                Ok(PauseRelationshipOutcome::Unchanged(stored))
+            }
+            RelationshipState::Active => {
+                stored
+                    .relationship
+                    .transition(RelationshipState::Paused, now_ms)?;
+                Self::upsert_relationship_conn(&tx, &stored)?;
+                let cancelled_jobs = Self::cancel_active_jobs_for_relationship_conn(
+                    &tx,
+                    &stored.relationship.id,
+                    now_ms,
+                )?;
+                tx.commit()?;
+                Ok(PauseRelationshipOutcome::Paused {
+                    relationship: stored,
+                    cancelled_jobs,
+                })
+            }
+            _ => {
+                tx.commit()?;
+                Ok(PauseRelationshipOutcome::Inactive(stored))
+            }
+        }
+    }
+
+    /// Resume (re-attach) the newest relationship for `peer_agent_id` in one
+    /// immediate transaction. Only Paused -> Active transitions are allowed;
+    /// already-Active is Unchanged and all other states are Inactive.
+    pub fn resume_relationship(
+        &mut self,
+        peer_agent_id: &str,
+        now_ms: u64,
+    ) -> Result<ResumeRelationshipOutcome, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = Self::relationships_for_peer_conn(&tx, peer_agent_id)?;
+        let Some(mut stored) = existing.into_iter().next() else {
+            tx.commit()?;
+            return Ok(ResumeRelationshipOutcome::NotFound);
+        };
+        match stored.relationship.state {
+            RelationshipState::Active => {
+                tx.commit()?;
+                Ok(ResumeRelationshipOutcome::Unchanged(stored))
+            }
+            RelationshipState::Paused => {
+                stored
+                    .relationship
+                    .transition(RelationshipState::Active, now_ms)?;
+                Self::upsert_relationship_conn(&tx, &stored)?;
+                tx.commit()?;
+                Ok(ResumeRelationshipOutcome::Resumed(stored))
+            }
+            _ => {
+                tx.commit()?;
+                Ok(ResumeRelationshipOutcome::Inactive(stored))
+            }
+        }
+    }
+
     fn map_relationship_row(row: &rusqlite::Row<'_>) -> Result<RelationshipRow, rusqlite::Error> {
         Ok(RelationshipRow {
             id: row.get(0)?,
@@ -2262,6 +2373,101 @@ impl Store {
             out.push(row?.into_entry()?);
         }
         Ok(out)
+    }
+
+    /// Latest audit log sequence number (0 when empty), without loading rows.
+    pub fn latest_audit_seq(&self) -> Result<u64, StoreError> {
+        let seq: i64 =
+            self.conn
+                .query_row("SELECT COALESCE(MAX(seq), 0) FROM audit_log", [], |row| {
+                    row.get(0)
+                })?;
+        Ok(u64::try_from(seq).unwrap_or(0))
+    }
+
+    /// Sorted distinct audit event names present in the local log.
+    pub fn distinct_audit_events(&self) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT event FROM audit_log ORDER BY event ASC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Read a filtered audit page in one read transaction: returns the last
+    /// `limit` matching entries in chronological order plus the total number of
+    /// matching entries. Never mutates the audit log.
+    ///
+    /// `peer` matches either `detail_json.peer_agent_id == peer` or a
+    /// `detail_json.rel_id` contained in `rel_ids` (a single JSON-array bind
+    /// parameter via `json_each`, avoiding unbounded bind lists).
+    pub fn list_audit_page(
+        &self,
+        event: Option<&str>,
+        job: Option<&str>,
+        peer: Option<(&str, &[String])>,
+        limit: usize,
+    ) -> Result<(Vec<AuditEntry>, usize), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut clauses: Vec<String> = Vec::new();
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(event) = event {
+            values.push(rusqlite::types::Value::Text(event.to_string()));
+            clauses.push(format!("event = ?{}", values.len()));
+        }
+        if let Some(job) = job {
+            values.push(rusqlite::types::Value::Text(job.to_string()));
+            clauses.push(format!(
+                "json_extract(detail_json, '$.job_id') = ?{}",
+                values.len()
+            ));
+        }
+        if let Some((peer, rel_ids)) = peer {
+            let rel_json = serde_json::to_string(rel_ids)?;
+            values.push(rusqlite::types::Value::Text(peer.to_string()));
+            let peer_idx = values.len();
+            values.push(rusqlite::types::Value::Text(rel_json));
+            let rel_idx = values.len();
+            clauses.push(format!(
+                "(json_extract(detail_json, '$.peer_agent_id') = ?{peer_idx} OR EXISTS (SELECT 1 FROM json_each(?{rel_idx}) WHERE json_each.value = json_extract(detail_json, '$.rel_id')))"
+            ));
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+        let total: i64 = tx.query_row(
+            &format!("SELECT COUNT(*) FROM audit_log{where_sql}"),
+            rusqlite::params_from_iter(values.iter()),
+            |row| row.get(0),
+        )?;
+        let mut page_values = values;
+        page_values.push(rusqlite::types::Value::Integer(
+            i64::try_from(limit).unwrap_or(i64::MAX),
+        ));
+        let limit_idx = page_values.len();
+        let sql = format!(
+            "SELECT seq, ts_ms, actor, event, detail_json, prev_hash, hash FROM audit_log{where_sql} ORDER BY seq DESC LIMIT ?{limit_idx}"
+        );
+        let mut entries = Vec::new();
+        {
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(page_values.iter()),
+                Self::map_audit_row,
+            )?;
+            for row in rows {
+                entries.push(row?.into_entry()?);
+            }
+        }
+        tx.commit()?;
+        entries.reverse();
+        Ok((entries, usize::try_from(total).unwrap_or(usize::MAX)))
     }
 
     /// List audit entries whose event name is one of `events`, oldest first.

@@ -214,6 +214,12 @@ impl PairingHost {
         &self.listener
     }
 
+    /// Consume the host and return the owned listener so a caller can keep serving
+    /// inbound messages after pairing completes.
+    pub fn into_listener(self) -> TransportListener {
+        self.listener
+    }
+
     /// Wait for one invitee, run the full mutual pairing protocol, and return
     /// the active relationship.
     ///

@@ -56,10 +56,14 @@ pub struct PostboxDrainReport {
 pub struct PostboxFetchReport {
     pub relationships: usize,
     pub fetched: usize,
-    /// Newly inserted verified messages (`fetched = accepted + duplicates + rejected`).
+    /// Newly inserted verified messages
+    /// (`fetched = accepted + duplicates + rejected + deferred`).
     pub accepted: usize,
     pub duplicates: usize,
     pub rejected: usize,
+    /// Records left unacked/unprocessed because the relationship is paused.
+    #[serde(default)]
+    pub deferred: usize,
     pub acked: usize,
     pub ack_failed: usize,
     pub fetch_failed: usize,
@@ -945,6 +949,15 @@ impl Daemon {
                     )?;
                     report.rejected += 1;
                     // routing_mismatch records are not acked (availability-only residual).
+                    continue;
+                }
+                // Pause racing with fetch(): never ack, audit, or ingest a record
+                // for a paused relationship; leave the deposit for resume/expiry.
+                let fresh_before_open = { self.lock_store()?.get_relationship(&rel_id)? };
+                if fresh_before_open.as_ref().is_some_and(|fresh| {
+                    fresh.relationship.state == peergent_core::RelationshipState::Paused
+                }) {
+                    report.deferred += 1;
                     continue;
                 }
                 let envelope = match open_record(
