@@ -91,9 +91,14 @@ pub struct DecodedInvite {
     pub secret: [u8; 32],
 }
 
+/// SHA-256 hex of a 32-byte bearer secret (invites and device enrollment).
+pub fn secret_hash_hex(secret: &[u8; 32]) -> String {
+    hex::encode(Sha256::digest(secret))
+}
+
 /// SHA-256 hex of an invite bearer secret (what the host stores).
 pub fn invite_secret_hash_hex(secret: &[u8; 32]) -> String {
-    hex::encode(Sha256::digest(secret))
+    secret_hash_hex(secret)
 }
 
 /// Create a signed invite code and its secret hash for storage.
