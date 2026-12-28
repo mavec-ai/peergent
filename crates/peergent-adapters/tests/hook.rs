@@ -415,6 +415,42 @@ fn hook_json_matches_exact_shapes_strings_and_contains_no_content() {
         assert!(!raw.contains("continue"));
     }
 
+    // Antigravity: single nested systemMessage in injectSteps only; no
+    // userMessage/human text/imperative text/decision fields.
+    let raw = hook_json(Agent::Antigravity, "SessionStart", dir.path(), NOW).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let object = value.as_object().unwrap();
+    assert_eq!(object.len(), 1, "{raw}");
+    let steps = object["injectSteps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1, "{raw}");
+    let step = steps[0].as_object().unwrap();
+    assert_eq!(step.len(), 1, "{raw}");
+    let sys = step["systemMessage"].as_object().unwrap();
+    assert_eq!(sys.len(), 1, "{raw}");
+    assert_eq!(sys["systemMessage"], expected_agent_text(summary));
+    for forbidden in [
+        "userMessage",
+        "held draft(s) and",
+        "Run `peergent pending`",
+        "decision",
+        "continue",
+        "terminationBehavior",
+        "stopReason",
+        "permissionDecision",
+        "Peer Display Secret",
+        "SECRET_DRAFT_TEXT",
+        "appr-",
+        "rel-",
+        "prg_",
+        "umsg_",
+    ] {
+        assert!(
+            !raw.contains(forbidden),
+            "Antigravity leaked {forbidden}: {raw}"
+        );
+    }
+    assert!(!raw.contains(&format!("\"systemMessage\":\"{HUMAN}\"")));
+
     // Unknown event/agent combinations are silent.
     for (agent, event) in [
         (Agent::Opencode, "SessionStart"),
@@ -424,6 +460,12 @@ fn hook_json_matches_exact_shapes_strings_and_contains_no_content() {
         (Agent::Gemini, "Stop"),
         (Agent::ClaudeCode, "Nope"),
         (Agent::GenericMcp, "Context"),
+        (Agent::Antigravity, "PreInvocation"),
+        (Agent::Antigravity, "PostInvocation"),
+        (Agent::Antigravity, "Stop"),
+        (Agent::Antigravity, "Notification"),
+        (Agent::Antigravity, "Context"),
+        (Agent::Antigravity, "sessionstart"),
     ] {
         assert_eq!(
             hook_json(agent, event, dir.path(), NOW),
@@ -442,6 +484,7 @@ fn hook_json_matches_exact_shapes_strings_and_contains_no_content() {
         assert_eq!(hook_json(agent, "Context", empty.path(), NOW), None);
         assert_eq!(hook_json(agent, "Idle", empty.path(), NOW), None);
         assert_eq!(hook_json(agent, "Stop", empty.path(), NOW), None);
+        assert_eq!(hook_json(agent, "PreInvocation", empty.path(), NOW), None);
     }
 }
 

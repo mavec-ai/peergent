@@ -175,6 +175,9 @@ fn init_status_audit_doctor_setup_and_errors() {
     let setup_gemini = run(path, PASS, &["setup", "gemini", "--print"]);
     assert!(String::from_utf8_lossy(&setup_gemini.stdout).contains("mcpServers"));
 
+    let setup_antigravity = run(path, PASS, &["setup", "antigravity", "--print"]);
+    assert!(String::from_utf8_lossy(&setup_antigravity.stdout).contains("mcp_config.json"));
+
     let setup_mcp = run(path, PASS, &["setup", "mcp", "--print"]);
     assert!(String::from_utf8_lossy(&setup_mcp.stdout).contains("peergent"));
 }

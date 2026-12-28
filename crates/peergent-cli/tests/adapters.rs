@@ -259,7 +259,7 @@ impl DbFixture {
 
 #[test]
 fn setup_applies_each_adapter_idempotently() {
-    for agent in ["opencode", "claude-code", "codex", "gemini"] {
+    for agent in ["opencode", "claude-code", "codex", "gemini", "antigravity"] {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         let data = dir.path().join("data");
@@ -340,6 +340,33 @@ fn setup_applies_each_adapter_idempotently() {
                 assert_eq!(mode(&managed.join("hook.sh")), 0o755);
                 assert_eq!(mode(&managed.join("mcp-wrapper.sh")), 0o755);
             }
+            "antigravity" => {
+                let managed = home_c.join(".gemini/config/plugins/peergent");
+                assert_eq!(mode(&managed.join("plugin.json")), 0o644);
+                assert_eq!(mode(&managed.join("mcp_config.json")), 0o644);
+                assert_eq!(mode(&managed.join("hooks.json")), 0o644);
+                assert_eq!(mode(&managed.join("scripts/hook.sh")), 0o755);
+                assert_eq!(mode(&managed.join("mcp-wrapper.sh")), 0o755);
+                let manifest: Value =
+                    serde_json::from_slice(&fs::read(managed.join("plugin.json")).unwrap())
+                        .unwrap();
+                assert_eq!(manifest["name"], "peergent");
+                assert_eq!(manifest["displayName"], "Peergent");
+                let hooks: Value =
+                    serde_json::from_slice(&fs::read(managed.join("hooks.json")).unwrap()).unwrap();
+                assert_eq!(
+                    hooks["peergent"]["SessionStart"][0]["command"],
+                    "./scripts/hook.sh SessionStart # peergent-adapter"
+                );
+                assert_eq!(hooks["peergent"]["SessionStart"][0]["timeout"], 5);
+                let mcp: Value =
+                    serde_json::from_slice(&fs::read(managed.join("mcp_config.json")).unwrap())
+                        .unwrap();
+                assert_eq!(
+                    mcp["mcpServers"]["peergent"]["command"].as_str(),
+                    Some(managed.join("mcp-wrapper.sh").to_string_lossy().as_ref())
+                );
+            }
             _ => unreachable!(),
         }
         assert!(
@@ -414,6 +441,7 @@ fn setup_confirmation_dry_run_print_and_errors() {
         ("claude-code", "mcpServers"),
         ("codex", "[mcp_servers.peergent]"),
         ("gemini", "mcpServers"),
+        ("antigravity", "mcp_config.json"),
         ("mcp", "peergent_status"),
     ] {
         let out = run_ok(&["setup", agent, "--print"], &[]);
@@ -588,6 +616,17 @@ fn setup_provenance_and_env_overrides() {
     assert!(codex_home.join("hooks.json").is_file());
     assert!(codex_home.join("config.toml").is_file());
     assert!(!home_c.join(".codex").exists());
+
+    // Antigravity uses the fixed ~/.gemini/config personal plugin path.
+    run_ok(
+        &["setup", "antigravity", "--yes", "--binary", bin()],
+        &[("HOME", &home_c.to_string_lossy())],
+    );
+    assert!(
+        home_c
+            .join(".gemini/config/plugins/peergent/plugin.json")
+            .is_file()
+    );
 
     // Env override outside canonical HOME is refused with zero writes.
     let outside = tempfile::tempdir().unwrap();
@@ -920,6 +959,60 @@ fn hook_emits_counts_only_without_passphrase() {
         assert!(!raw.contains("rel-cli"));
     }
 
+    // Antigravity: SessionStart injects only a single nested systemMessage.
+    let out = run_ok(
+        &[
+            "hook",
+            "--agent",
+            "antigravity",
+            "--event",
+            "SessionStart",
+            "--data-dir",
+            data_s,
+        ],
+        &[],
+    );
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let value = stdout_json(&out);
+    let object = value.as_object().unwrap();
+    assert_eq!(object.len(), 1, "{raw}");
+    let steps = object["injectSteps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1, "{raw}");
+    let step = steps[0].as_object().unwrap();
+    assert_eq!(step.len(), 1, "{raw}");
+    assert_eq!(step["systemMessage"]["systemMessage"], agent_text);
+    for forbidden in [
+        "userMessage",
+        "held draft(s) and",
+        "Run `peergent pending`",
+        "decision",
+        "continue",
+        "terminationBehavior",
+        "SECRET_DRAFT_TEXT",
+        "Peer Secret",
+    ] {
+        assert!(
+            !raw.contains(forbidden),
+            "Antigravity hook leaked {forbidden}: {raw}"
+        );
+    }
+    for event in ["PreInvocation", "PostInvocation", "Stop", "Notification"] {
+        let out = run_ok(
+            &[
+                "hook",
+                "--agent",
+                "antigravity",
+                "--event",
+                event,
+                "--data-dir",
+                data_s,
+            ],
+            &[],
+        );
+        assert!(out.stdout.is_empty(), "Antigravity {event} must be silent");
+        assert!(out.stderr.is_empty());
+    }
+
     // PEERGENT_DATA_DIR works for hook without --data-dir.
     let out = run_ok(
         &["hook", "--agent", "claude-code", "--event", "Notification"],
@@ -1000,8 +1093,8 @@ fn doctor_reports_adapters_and_transitions() {
     assert_eq!(status["protocol_version"], 3);
     assert_eq!(status["data_dir"], data_dir.to_string_lossy().as_ref());
     let adapters = status["adapters"].as_object().unwrap();
-    assert_eq!(adapters.len(), 4);
-    for agent in ["opencode", "claude-code", "codex", "gemini"] {
+    assert_eq!(adapters.len(), 5);
+    for agent in ["opencode", "claude-code", "codex", "gemini", "antigravity"] {
         assert_eq!(adapters[agent]["status"], "not_installed", "{agent}");
         assert_eq!(adapters[agent]["detail"], "not installed");
         assert!(!adapters[agent]["paths"].as_array().unwrap().is_empty());
@@ -1013,8 +1106,8 @@ fn doctor_reports_adapters_and_transitions() {
             .all(|w| !w.as_str().unwrap().contains("adapter "))
     );
 
-    // Install all four with the test binary path; doctor reports installed.
-    for agent in ["opencode", "claude-code", "codex", "gemini"] {
+    // Install all five with the test binary path; doctor reports installed.
+    for agent in ["opencode", "claude-code", "codex", "gemini", "antigravity"] {
         run_ok(
             &["setup", agent, "--home", home_s, "--yes", "--binary", bin()],
             &[],
@@ -1025,7 +1118,7 @@ fn doctor_reports_adapters_and_transitions() {
         &[("PEERGENT_PASSPHRASE", PASS), ("HOME", home_s)],
     );
     let status = stdout_json(&out);
-    for agent in ["opencode", "claude-code", "codex", "gemini"] {
+    for agent in ["opencode", "claude-code", "codex", "gemini", "antigravity"] {
         assert_eq!(status["adapters"][agent]["status"], "installed", "{agent}");
         assert_eq!(status["adapters"][agent]["detail"], "installed");
     }
@@ -1108,6 +1201,26 @@ fn doctor_reports_adapters_and_transitions() {
             detail == "unsafe target path" || detail == "invalid or unreadable configuration file"
         );
     }
+
+    // Tampering the Antigravity plugin makes only antigravity newly stale
+    // (opencode/claude-code/codex/gemini already stale from the mutations above).
+    let anthem = home_c.join(".gemini/config/plugins/peergent/plugin.json");
+    fs::write(&anthem, "{\"name\":\"tampered\"}").unwrap();
+    let out = run_ok(
+        &["doctor", "--home", home_s],
+        &[("PEERGENT_PASSPHRASE", PASS), ("HOME", home_s)],
+    );
+    let status = stdout_json(&out);
+    assert_eq!(status["adapters"]["antigravity"]["status"], "stale");
+    let warnings: Vec<&str> = status["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap())
+        .collect();
+    assert!(warnings.contains(
+        &"adapter antigravity is installed but differs from the current setup; run `peergent setup antigravity` to refresh (backups are kept)."
+    ));
 
     // Missing explicit --home: adapters map is empty, no adapter warnings.
     let missing_home = dir.path().join("missing-home");

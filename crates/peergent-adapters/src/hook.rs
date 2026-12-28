@@ -94,6 +94,26 @@ pub fn hook_json(agent: Agent, event: &str, data_dir: &Path, now_ms: u64) -> Opt
         (Agent::Codex, "Stop") => false,
         (Agent::Gemini, "SessionStart" | "BeforeAgent") => true,
         (Agent::Gemini, "AfterAgent" | "Notification") => false,
+        (Agent::Antigravity, "SessionStart") => {
+            // Native Antigravity SessionStart accepts injectSteps. Emit only a
+            // single nested agent-facing systemMessage (counts + static guidance):
+            // never userMessage (persisted model-visible user turn) or human
+            // reminder/imperative text, and never decision/termination fields.
+            let summary = read_pending_summary(data_dir, now_ms)?;
+            if summary.is_zero() {
+                return None;
+            }
+            let value = serde_json::json!({
+                "injectSteps": [
+                    {
+                        "systemMessage": {
+                            "systemMessage": agent_message(summary),
+                        }
+                    }
+                ]
+            });
+            return serde_json::to_string(&value).ok();
+        }
         _ => return None,
     };
     let summary = read_pending_summary(data_dir, now_ms)?;

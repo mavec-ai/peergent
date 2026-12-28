@@ -503,6 +503,7 @@ enum SetupAgent {
     ClaudeCode,
     Codex,
     Gemini,
+    Antigravity,
     Mcp,
 }
 
@@ -538,6 +539,7 @@ fn setup_agent(agent: SetupAgent) -> Agent {
         SetupAgent::ClaudeCode => Agent::ClaudeCode,
         SetupAgent::Codex => Agent::Codex,
         SetupAgent::Gemini => Agent::Gemini,
+        SetupAgent::Antigravity => Agent::Antigravity,
         SetupAgent::Mcp => Agent::GenericMcp,
     }
 }
@@ -925,7 +927,7 @@ fn doctor_warnings(status: &serde_json::Value) -> Vec<String> {
         );
     }
     if let Some(adapters) = status["adapters"].as_object() {
-        for agent in ["opencode", "claude-code", "codex", "gemini"] {
+        for agent in ["opencode", "claude-code", "codex", "gemini", "antigravity"] {
             if adapters
                 .get(agent)
                 .and_then(|value| value["status"].as_str())
@@ -2057,6 +2059,11 @@ fn print_setup_next_steps(agent: Agent, backup_root: Option<&Path>) {
     if agent == Agent::ClaudeCode {
         println!(
             "  - If Claude Code was open and overwrote .claude.json, re-run setup with it closed."
+        );
+    }
+    if agent == Agent::Antigravity {
+        println!(
+            "  - Antigravity: reload plugins or restart Antigravity, then check /mcp and the session-start notice."
         );
     }
     if let Some(backup) = backup_root {

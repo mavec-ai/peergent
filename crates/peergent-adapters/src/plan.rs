@@ -4,18 +4,17 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use peergent_core::format_utc_ms;
-
-use crate::Agent;
 use crate::error::{AdapterError, MergeError};
 use crate::merge::{
     merge_claude_settings, merge_claude_state, merge_codex_config, merge_codex_hooks,
 };
 use crate::paths::{InstallContext, display_safe_path, resolve_under_home};
 use crate::templates::{
-    gemini_hooks_json, gemini_manifest, hook_launcher_script, mcp_wrapper_script,
-    opencode_plugin_js,
+    antigravity_hooks_json, antigravity_manifest, antigravity_mcp_config, gemini_hooks_json,
+    gemini_manifest, hook_launcher_script, mcp_wrapper_script, opencode_plugin_js,
 };
+use crate::{Agent, HarnessPaths};
+use peergent_core::format_utc_ms;
 
 const STAGE_PREFIX: &str = ".peergent-stage";
 const CODEX_INLINE_HOOKS_WARNING: &str = "Codex loads both inline [hooks] in config.toml and hooks.json; review /hooks and consider removing duplicate user hooks";
@@ -396,7 +395,11 @@ fn plan_merged_target(
     })
 }
 
-fn managed_specs(agent: Agent, ctx: &InstallContext) -> Vec<(PathBuf, FileSpec)> {
+fn managed_specs(
+    agent: Agent,
+    paths: &HarnessPaths,
+    ctx: &InstallContext,
+) -> Vec<(PathBuf, FileSpec)> {
     let binary = &ctx.binary;
     let data_dir = &ctx.data_dir;
     let text = |content: String, mode: u32| FileSpec {
@@ -458,6 +461,37 @@ fn managed_specs(agent: Agent, ctx: &InstallContext) -> Vec<(PathBuf, FileSpec)>
                 text(mcp_wrapper_script(Agent::Gemini, binary, data_dir), 0o755),
             ),
         ],
+        Agent::Antigravity => vec![
+            (
+                PathBuf::from("plugin.json"),
+                text(antigravity_manifest(env!("CARGO_PKG_VERSION")), 0o644),
+            ),
+            (
+                PathBuf::from("mcp_config.json"),
+                text(
+                    antigravity_mcp_config(&paths.managed_dir.join("mcp-wrapper.sh")),
+                    0o644,
+                ),
+            ),
+            (
+                PathBuf::from("hooks.json"),
+                text(antigravity_hooks_json(), 0o644),
+            ),
+            (
+                PathBuf::from("scripts/hook.sh"),
+                text(
+                    hook_launcher_script(Agent::Antigravity, binary, data_dir),
+                    0o755,
+                ),
+            ),
+            (
+                PathBuf::from("mcp-wrapper.sh"),
+                text(
+                    mcp_wrapper_script(Agent::Antigravity, binary, data_dir),
+                    0o755,
+                ),
+            ),
+        ],
         Agent::GenericMcp => Vec::new(),
     }
 }
@@ -477,18 +511,18 @@ pub fn plan_install(
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
     match agent {
-        Agent::Opencode | Agent::Gemini => {
+        Agent::Opencode | Agent::Gemini | Agent::Antigravity => {
             entries.push(plan_tree_target(
                 &ctx.home,
                 &paths.managed_dir,
-                managed_specs(agent, ctx),
+                managed_specs(agent, &paths, ctx),
             )?);
         }
         Agent::ClaudeCode => {
             entries.push(plan_tree_target(
                 &ctx.home,
                 &paths.managed_dir,
-                managed_specs(agent, ctx),
+                managed_specs(agent, &paths, ctx),
             )?);
             let settings = paths
                 .settings_file
@@ -517,7 +551,7 @@ pub fn plan_install(
             entries.push(plan_tree_target(
                 &ctx.home,
                 &paths.managed_dir,
-                managed_specs(agent, ctx),
+                managed_specs(agent, &paths, ctx),
             )?);
             let codex_base = paths
                 .hooks_file

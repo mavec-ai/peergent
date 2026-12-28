@@ -206,3 +206,92 @@ fn print_snippets_cover_all_agents() {
         assert!(!snippet.trim().is_empty());
     }
 }
+
+#[test]
+fn antigravity_manifest_mcp_and_hooks_shapes() {
+    let manifest = templates::antigravity_manifest("9.9.9-test");
+    let parsed: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    assert_eq!(parsed["name"], "peergent");
+    assert_eq!(parsed["displayName"], "Peergent");
+    assert_eq!(parsed["version"], "9.9.9-test");
+    assert!(parsed["description"].as_str().unwrap().contains("Peergent"));
+    assert_eq!(parsed["author"]["name"], "Peergent");
+    assert_eq!(parsed["license"], "Apache-2.0");
+    assert!(parsed["keywords"].as_array().is_some_and(|k| !k.is_empty()));
+    assert!(parsed.get("$schema").is_none());
+    assert!(parsed.get("logo").is_none());
+    assert!(!manifest.contains("http://") && !manifest.contains("https://"));
+    assert!(!manifest.contains("passphrase"));
+
+    let wrapper = Path::new("/home/u/.gemini/config/plugins/peergent/mcp-wrapper.sh");
+    let mcp = templates::antigravity_mcp_config(wrapper);
+    let parsed: serde_json::Value = serde_json::from_str(&mcp).unwrap();
+    assert_eq!(
+        parsed,
+        serde_json::json!({
+            "mcpServers": {
+                "peergent": {
+                    "command": "/home/u/.gemini/config/plugins/peergent/mcp-wrapper.sh",
+                    "args": [],
+                }
+            }
+        })
+    );
+    assert!(mcp.ends_with('\n'));
+    assert!(!mcp.contains("passphrase"));
+
+    let hooks = templates::antigravity_hooks_json();
+    let parsed: serde_json::Value = serde_json::from_str(&hooks).unwrap();
+    let top = parsed.as_object().unwrap();
+    assert_eq!(top.len(), 1);
+    let group = top["peergent"].as_object().unwrap();
+    let mut keys: Vec<&str> = group.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["SessionStart", "enabled"]);
+    assert_eq!(group["enabled"], true);
+    let handlers = group["SessionStart"].as_array().unwrap();
+    assert_eq!(handlers.len(), 1);
+    let handler = handlers[0].as_object().unwrap();
+    assert_eq!(handler.len(), 3);
+    assert_eq!(handler["type"], "command");
+    assert_eq!(
+        handler["command"],
+        "./scripts/hook.sh SessionStart # peergent-adapter"
+    );
+    assert_eq!(handler["timeout"], 5);
+    assert!(handler["timeout"].is_i64());
+    for forbidden in [
+        "PreToolUse",
+        "PostToolUse",
+        "PreInvocation",
+        "PostInvocation",
+        "Stop",
+        "decision",
+        "continue",
+        "userMessage",
+        "terminationBehavior",
+        "passphrase",
+        "http://",
+        "https://",
+    ] {
+        assert!(
+            !hooks.contains(forbidden),
+            "hooks.json contains {forbidden}"
+        );
+    }
+    assert!(hooks.ends_with('\n'));
+}
+
+#[test]
+fn antigravity_hook_launcher_uses_antigravity_agent_and_fail_open_conventions() {
+    let binary = Path::new("/opt/peergent bin/peergent");
+    let data = Path::new("/home/u/.peergent");
+    let launcher = templates::hook_launcher_script(Agent::Antigravity, binary, data);
+    assert!(launcher.contains("--agent 'antigravity'"));
+    assert!(launcher.contains("--event \"${1:-}\""));
+    assert!(launcher.contains("unset PEERGENT_PASSPHRASE"));
+    assert!(launcher.contains("|| exit 0"));
+    assert!(!launcher.contains("set -e"));
+    assert!(!launcher.contains("userMessage"));
+    assert_sh_syntax("scripts-hook.sh", &launcher);
+}

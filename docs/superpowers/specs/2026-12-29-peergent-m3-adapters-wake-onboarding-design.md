@@ -1,7 +1,10 @@
 # Peergent M3 Task 5 — Harness adapters, best-effort wake, and onboarding
 
-**Status:** Draft rev 3 for focused design re-review (2026-12-29; review #1 and #2
-CHANGES REQUIRED — all findings folded in)
+**Status:** Draft rev 4.1 for focused design re-review (2026-12-29; review #1–#3
+CHANGES REQUIRED/APPROVED folded in; rev 4 adds the **Antigravity CLI companion
+adapter** after verifying Google's documented Gemini CLI → Antigravity CLI transition,
+plus keeps the legacy Gemini CLI extension adapter; rev 4.1 fixes C3 — Antigravity
+SessionStart injects only a nested `systemMessage`, never `userMessage`/human text)
 **Baseline:** `main` @ `e9560bd` (M3 Tasks 1–4 delivered; protocol v3, six MCP tools,
 schema v8).
 **Scope owner:** M3 Task 5 (last M3 implementation task; followed by the M3 exit gate).
@@ -12,7 +15,7 @@ Peergent already works as a trust daemon, CLI, web UI, and agent-safe MCP server
 remaining M3 gap is the **last mile on real host agents**: users still copy snippets by
 hand, build their own MCP wrappers, receive no reminders while the harness is idle, and
 have no adapter-aware diagnostics. This task makes the supported harnesses (**OpenCode,
-Claude Code, Codex CLI, Gemini CLI**) first-class local adapters:
+Claude Code, Codex CLI, Gemini CLI, and Antigravity CLI**) first-class local adapters:
 
 1. one-command, reviewable, backed-up, idempotent installation (`peergent setup <agent>`);
 2. native hooks + MCP wiring for each harness, with **no passphrase or other secret
@@ -23,6 +26,19 @@ Claude Code, Codex CLI, Gemini CLI**) first-class local adapters:
 4. **expanded `peergent doctor`** that reports adapter installation drift without ever
    mutating;
 5. quickstart/demo documentation and automated adapter smoke evidence.
+
+Google's official documentation (verified 2026-12-29) states that Gemini CLI was
+replaced for consumer tiers by **Antigravity CLI (`agy`) on 2026-06-18** (enterprise
+and paid Gemini API-key users can still use Gemini CLI), so we install a native
+Antigravity plugin alongside the legacy Gemini extension. `peergent setup antigravity`
+is the recommended Google-harness install for current users; `peergent setup gemini`
+remains for Gemini CLI enterprise / API-key users. `agy` **v1.6.4 is installed locally**
+(alongside latest `opencode v2.6.7`, `claude 2.1.358`, `codex-cli 0.180.0`). The
+proposed plugin schema has been fixture-validated with `agy 1.6.4` (passes; logo note
+only); generated-plugin `agy plugin validate` and generated-hook execution are required
+Task 7b/8 verification to be run and recorded in as-built before claiming delivered; the
+interactive authenticated TUI/`/mcp` demo remains a manual step. Gemini CLI itself is
+absent locally (docs-only residual).
 
 This follows Muse Network's onboarding lesson (reduce setup friction so the agent
 actually reaches the user) without copying its cloud VM, social graph, or account-authority
@@ -47,10 +63,22 @@ model: Peergent stays local-first and BYO-agent.
   merged hook entries in `hooks.json` preserving user hooks, and a merged
   `[mcp_servers.peergent]` table in `config.toml` via `toml_edit` (preserves
   comments/formatting/user fields).
-- **Gemini CLI:** extension directory at `~/.gemini/extensions/peergent/`
+- **Gemini CLI (legacy/enterprise):** extension directory at `~/.gemini/extensions/peergent/`
   (`gemini-extension.json`, `hooks/hooks.json`, wrapper scripts), using documented
   `${extensionPath}` variables; no passphrase setting declared.
-- `peergent hook --agent <opencode|claude-code|codex|gemini> --event <Event>` reads only
+- **Antigravity CLI/App/IDE (successor):** native local plugin at
+  `~/.gemini/config/plugins/peergent/` (`plugin.json` [no remote `$schema` fetch],
+  `mcp_config.json`, `hooks.json`, `scripts/hook.sh`, `mcp-wrapper.sh`), using the
+  documented personal-plugin discovery path (`~/.gemini/config/plugins/<name>/`),
+  native global MCP format (`mcpServers.peergent` with `command`/`args`), and native
+  plugin `hooks.json` named-group format with a single `SessionStart` handler that
+  outputs counts-only `injectSteps` containing **only** `{"systemMessage":
+  {"systemMessage": agentText}}` (no `userMessage`/human text: `userMessage` is a
+  persisted, model-visible fake user turn and our human text says "Run `peergent
+  pending`", which would instruct the agent to act and could pull raw peer content).
+  No `Stop`/`PreInvocation` handlers are installed (Stop requires a `decision` field and
+  PreInvocation would repeat injections every model call).
+- `peergent hook --agent <opencode|claude-code|codex|gemini|antigravity> --event <Event>` reads only
   aggregate pending counts from local SQLite via `Store::open_read_only`; it never
   requires `PEERGENT_PASSPHRASE`, never opens the daemon/keystore, never writes
   application/audit state, ignores stdin, and returns no content/metadata/IDs.
@@ -87,16 +115,19 @@ model: Peergent stays local-first and BYO-agent.
 - **No milestone tag inside implementation:** M3 exit gate is evaluated after review/CI;
   tag/release prep is a separate explicit step.
 - **No reliance on unverified features:** Claude skills-directory plugin loading is
-  documented for newer Claude Code releases but is **not supported by verified installed
-  `claude 2.1.87`**; setup therefore uses universal merged hooks + user MCP config.
-  OpenCode APIs are used only as verified against `opencode 2.4.5`. Gemini live smoke is
-  not available in this environment (documented residual).
+  documented for newer Claude Code releases but was **not supported by verified baseline
+  `claude 2.1.87`**; setup therefore uses universal merged hooks + user MCP config
+  (validated on 2.1.87 and latest 2.1.358). OpenCode APIs are verified against 2.4.5 and
+  re-checked on 2.6.7; Codex against 0.151.0 and 0.180.0. Gemini CLI is absent locally
+  (docs-only residual); Antigravity CLI `agy` 1.6.4 is installed for live validation.
 
 ## 2. Research findings (2026-12-29)
 
 Sources: official docs (Context7-indexed and live pages) for each harness, live probes
-against locally installed `opencode v2.4.5`, `claude 2.1.87`, `codex-cli 0.151.0`; Gemini
-CLI not installed (docs reference only). No peer/brand code copied.
+against locally installed `opencode v2.4.5`, `claude 2.1.87`, `codex-cli 0.151.0`, and
+Antigravity docs + installed `agy 1.6.4`; later live checks also use updated latest
+versions `opencode v2.6.7`, `claude 2.1.358`, `codex-cli 0.180.0` (§4.4). Gemini CLI
+not installed (docs reference only). No peer/brand code copied.
 
 ### 2.1 OpenCode (verified on v2.4.5)
 
@@ -185,7 +216,67 @@ CLI not installed (docs reference only). No peer/brand code copied.
   keychain. On Linux, `secret-tool` may need a D-Bus session/keyring unlocked; document
   failure message/residual.
 
-### 2.5 Alternatives considered
+### 2.5 Antigravity CLI (successor; docs verified 2026-12-29; `agy` v1.6.4 installed locally)
+
+- Google's blog + Antigravity migration docs state Gemini CLI stopped serving consumer
+  (free/Pro/Ultra) users on **2026-06-18** and was replaced by **Antigravity CLI (`agy`)**
+  (Go binary); Gemini CLI remains for enterprise/paid Gemini API-key users. Antigravity
+  App/CLI/IDE share `~/.gemini/config/` personal customizations; `~/.gemini/antigravity*`
+  dirs are app data, not config.
+- **Personal plugin path:** `~/.gemini/config/plugins/<plugin-folder>/` (App, CLI, IDE);
+  workspace plugins `.agents/plugins/`. A plugin requires `plugin.json` at plugin root
+  (or `.antigravity-plugin/plugin.json`), with lowercase kebab `name`, `version`,
+  `description`, optional `author`/`license`/`keywords`; Marketplace extras (`logo`,
+  `suggestedPrompts`) are optional for local folders. `agy plugin validate [--strict]`
+  validates; `agy plugin install` installs into the same personal plugins tree. Our
+  local folder plugin needs no marketplace/CLI install step; docs mention validation.
+- **Native plugin components:** `mcp_config.json` at plugin root uses
+  `{"mcpServers": {"peergent": {"command": "<abs wrapper>", "args": []}}}` (stdio
+  `command`+`args`; global MCP at `~/.gemini/config/mcp_config.json`); `hooks.json` at
+  plugin root uses **named hook groups** mapping to lifecycle events, e.g.
+  `{"peergent": {"enabled": true, "SessionStart": [{"type":"command","command":"./scripts/hook.sh SessionStart # peergent-adapter","timeout":5}]}}`.
+  Native hook `timeout` is **seconds** (default 30); command strings run via `sh` on
+  macOS/Linux with cwd `<plugin-root>`; relative `./scripts/...` paths are recommended
+  by Antigravity's pre-publish checklist. `SessionStart`, `PreInvocation`,
+  `PostInvocation`, `Stop` take flat handler arrays (no matcher); `PreToolUse`/
+  `PostToolUse` use matcher groups.
+- **Native hook I/O:** stdin JSON with `conversationId`, `cwd`, `hookEventName`, etc.;
+  stdout JSON camelCase. `SessionStart`/`PreInvocation` support
+  `injectSteps`: array of `{ "systemMessage": {"systemMessage": "..."} }` (agent-facing
+  out-of-band instruction) and/or `{ "userMessage": "..." }` (message from the user).
+  `PreInvocation` fires before **every** model invocation and injected `systemMessage`
+  **and `userMessage` steps persist in conversation history** (docs warn to inject only
+  when changed), and `Stop` requires a `decision` field (`"continue"` keeps the loop
+  running). **C3 design constraint:** `userMessage` is a model-visible user turn, not a
+  human-only UI notification — our human text ("Run `peergent pending` or open
+  `peergent web`") would act as an imperative from the user and could make the host
+  agent run the non-TTY human CLI, pulling raw peer content into context. There is no
+  safe user-only display field in native SessionStart hooks (`errorMessage` displays
+  without hitting the model but marks the turn errored / non-zero in `-p` mode). Our
+  adapter therefore installs **only `SessionStart`** (flat handler) and emits only
+  `{"injectSteps": [{"systemMessage": {"systemMessage": agentText}}]}` — **never**
+  `userMessage`/human text, no `Stop`, no `PreInvocation`, no
+  `decision`/`terminationBehavior`/blocking/continuation fields. Antigravity gets an
+  agent-facing counts-only notice only; human reminders remain in the other harnesses,
+  CLI, and web. Because injected systemMessage persists, the SessionStart count snapshot
+  can become stale during a long session and refreshes at the next session (M17).
+  Coexistence caveat (M15): Antigravity onboarding / `agy plugin import gemini` converts
+  legacy Gemini CLI extensions into native plugins, which could create a duplicate
+  Peergent plugin/MCP/hooks if `setup gemini` and `setup antigravity` are both installed;
+  docs tell users to skip importing the Peergent Gemini extension (or use only one).
+- **Portable Agent Plugins format:** 1.0.0 works in App+CLI; 1.1.0 portable `hooks.json`
+  (incl. `UserPromptSubmit`) is **App-only** per docs — native plugin format is required
+  for CLI hooks, so we use native format.
+- **Verification status:** `agy` v1.6.4 is installed locally (`~/.local/bin/agy`) and
+  the proposed plugin schema fixture (same manifest/MCP/hooks shapes) passes non-strict
+  `agy plugin validate` (logo note only). Generated plugin JSON/hooks/MCP shapes MUST
+  be validated by unit tests + smoke (`sh -n`, JSON parsing, hook output exact shapes),
+  **live non-strict `agy plugin validate <generated-plugin-dir>`**, and generated
+  launcher execution in Task 7b/8, with results recorded in as-built before claiming
+  delivered; interactive authenticated TUI/`/mcp`/session-start UI demo remains a
+  manual step in docs/evidence (no model turn is made).
+
+### 2.6 Alternatives considered
 
 | Approach | What it would do | Why not chosen |
 |---|---|---|
@@ -212,15 +303,16 @@ exclusion profiles used by hook smoke tests (plus zero-summary dirs). It never t
 the real data dir. No network, daemon handle, or keystore access in the library; the
 example is test-only and never shipped. Modules:
 
-- `agent.rs` — `Agent` enum (`Opencode`, `ClaudeCode`, `Codex`, `Gemini`, `GenericMcp`),
-  CLI names (`opencode`, `claude-code`, `codex`, `gemini`, `mcp`), display names, paths.
+- `agent.rs` — `Agent` enum (`Opencode`, `ClaudeCode`, `Codex`, `Gemini`, `Antigravity`,
+  `GenericMcp`), CLI names (`opencode`, `claude-code`, `codex`, `gemini`, `antigravity`,
+  `mcp`), display names, paths.
 - `paths.rs` — path/home/env resolution, canonicalization/home-escape checks.
 - `plan.rs` — `InstallContext { home, paths, data_dir, binary }`,
   `PlanEntry`/`PlanAction`/`InstallPlan`, `plan_install`, `apply_install` (two-phase
   stage/backup/commit/rollback), `diagnose`.
 - `templates.rs` — pure generators (shell quoting, JS string literals via
   `serde_json::to_string`, MCP wrapper, hook launchers, OpenCode plugin, Claude/Gemini/
-  Codex configs, `--print` snippets).
+  Codex/Antigravity configs, `--print` snippets).
 - `merge.rs` — shape-validated JSON/TOML merges for Codex hooks/config and Claude
   settings/.claude.json; sanitized error mapping; deterministic serialization.
 - `hook.rs` — `PendingSummary`, `read_pending_summary(data_dir, now_ms)`,
@@ -263,7 +355,8 @@ asserting main DB/rows unchanged and no `.locks`/temp/backup files created. No
 - When `--home` is supplied, harness env overrides are **ignored** (hermetic):
   - OpenCode config base = `<home>/.config/opencode`; Claude = `<home>/.claude`
     (settings `<home>/.claude/settings.json`, state `<home>/.claude.json`, managed
-    `<home>/.claude/peergent`); Codex = `<home>/.codex`; Gemini = `<home>/.gemini`.
+    `<home>/.claude/peergent`); Codex = `<home>/.codex`; Gemini = `<home>/.gemini`;
+    Antigravity = `<home>/.gemini/config` (plugins at `<home>/.gemini/config/plugins/peergent`).
   - Data dir for setup/dry-run/doctor = explicit `--data-dir` (if given) else
     `<home>/.peergent`; `PEERGENT_DATA_DIR` is ignored while `--home` is explicit.
 - Without `--home` (`$HOME` effective):
@@ -273,6 +366,7 @@ asserting main DB/rows unchanged and no `.locks`/temp/backup files created. No
     managed dir `<settings-dir>/peergent`.
   - Codex = `${CODEX_HOME:-$HOME/.codex}`.
   - Gemini = `$HOME/.gemini`.
+  - Antigravity = `$HOME/.gemini/config` (no documented env override; personal config dir).
   - Data dir = explicit `--data-dir` flag > `PEERGENT_DATA_DIR` > `$HOME/.peergent`.
 - **Data-dir provenance (implementation requirement):** the existing clap declaration
   `#[arg(long, global = true, env = "PEERGENT_DATA_DIR")]` cannot distinguish flag from
@@ -307,7 +401,8 @@ asserting main DB/rows unchanged and no `.locks`/temp/backup files created. No
 | OpenCode | `<opencode-base>/plugins/peergent/` containing `index.js`, `mcp-wrapper.sh` (0755) |
 | Claude Code | `<claude-managed>/` (`hook.sh`, `mcp-wrapper.sh` 0755); merged `<claude-settings-dir>/settings.json`; merged `<claude-state-file>` |
 | Codex | `<codex-base>/peergent/` (`hook`, `mcp-wrapper.sh` 0755); merged `<codex-base>/hooks.json`; merged `<codex-base>/config.toml` |
-| Gemini | `<home>/.gemini/extensions/peergent/` (`gemini-extension.json`, `hooks/hooks.json`, `hook.sh`, `mcp-wrapper.sh` 0755) |
+| Gemini (legacy) | `<home>/.gemini/extensions/peergent/` (`gemini-extension.json`, `hooks/hooks.json`, `hook.sh`, `mcp-wrapper.sh` 0755) |
+| Antigravity | `<home>/.gemini/config/plugins/peergent/` (`plugin.json`, `mcp_config.json`, `hooks.json`, `scripts/hook.sh`, `mcp-wrapper.sh` 0755) |
 | Generic MCP | no files; `--print` snippets only |
 
 **Containment / symlink policy (normative):** canonicalize `home`. For every target, find
@@ -535,12 +630,30 @@ invoking (tests with stub logging env confirm absence). No `set -e`/`set -u`.
     "peergent-<event>"`, `command: "\"${extensionPath}${/}hook.sh\" <Event> # peergent-adapter"`,
     `timeout: 5000` (ms), for `SessionStart`, `BeforeAgent`, `AfterAgent`, `Notification`.
   - `hook.sh` (`--agent gemini`), `mcp-wrapper.sh`.
+- **Antigravity CLI/App/IDE (native local plugin):** dir `~/.gemini/config/plugins/peergent/`:
+  - `plugin.json`: `name: "peergent"` (kebab, matches dir), `displayName: "Peergent"`,
+    version, description, `author: {"name": "Peergent"}`, `license: "Apache-2.0"`,
+    keywords; **no** remote `$schema` URL/logo/marketplace fields (local folder plugin;
+    generated artifacts make no network requests).
+  - `mcp_config.json`: `{"mcpServers": {"peergent": {"command": "<abs managed_dir>/mcp-wrapper.sh",
+    "args": []}}}` (native Antigravity stdio MCP format; no `type` field required).
+  - `hooks.json`: native named-group format
+    `{"peergent": {"enabled": true, "SessionStart": [{"type": "command", "command":
+    "./scripts/hook.sh SessionStart # peergent-adapter", "timeout": 5}]}}` — flat
+    handler array, timeout in **seconds** (5), relative script path per Antigravity
+    pre-publish checklist, marker `# peergent-adapter`. Only `SessionStart` is installed
+    (no `PreToolUse`/`PostToolUse`/`PreInvocation`/`PostInvocation`/`Stop`; Stop requires
+    a `decision` field and PreInvocation repeats injections every model call).
+  - `scripts/hook.sh` (0755): generated fail-open launcher (`--agent antigravity`,
+    embedded binary/data dir, `unset PEERGENT_PASSPHRASE`, exit 0/empty on any failure);
+    `mcp-wrapper.sh` (0755): generated secret-free MCP wrapper.
 - **Generic MCP / `--print`:** exact copy-ready MCP snippets (existing M1 comment-bearing
-  snippets; `mcp` agent prints generic JSON); no writes, no confirmation, no TTY.
+  snippets for OpenCode/Claude/Codex/Gemini, new Antigravity `mcp_config.json` snippet,
+  and generic JSON for `mcp`); no writes, no confirmation, no TTY.
 
 ### 3.6 Hook output contract and best-effort push/wake
 
-`peergent hook --agent <opencode|claude-code|codex|gemini> --event <Event>`:
+`peergent hook --agent <opencode|claude-code|codex|gemini|antigravity> --event <Event>`:
 
 - Reads **no stdin** (discards/ignores harness payload), never requires passphrase,
   never opens daemon/keystore/network, never writes filesystem (except SQLite WAL/SHM
@@ -576,14 +689,22 @@ invoking (tests with stub logging env confirm absence). No `set -e`/`set -u`.
   - `gemini`: `SessionStart`/`BeforeAgent` → `{ "systemMessage": human,
     "hookSpecificOutput": { "hookEventName": "<Event>", "additionalContext": agentText }
     }`; `AfterAgent`/`Notification` → `{ "systemMessage": human }`.
+  - `antigravity`: `SessionStart` → `{ "injectSteps": [ { "systemMessage": {
+    "systemMessage": agentText } } ] }` (exactly one nested systemMessage item; no
+    `userMessage`/human text, no top-level `systemMessage`, no
+    `decision`/`terminationBehavior`).
   - Unknown event/agent combination → print nothing, exit 0.
-- Never emits `decision`, `continue`, `permissionDecision`, `retry`, `stopReason`, or any
-  blocking/continuation field. No wake loop/automatic turn.
-- Best-effort human reminder surfaces: Claude `SessionStart`/`UserPromptSubmit`/
+- Never emits `decision`, `continue`, `permissionDecision`, `retry`, `stopReason`,
+  `terminationBehavior`, or any blocking/continuation field. No wake loop/automatic turn.
+  (Antigravity `injectSteps` contains only the nested `systemMessage` agent notice at
+  SessionStart, never `userMessage`/human text.)
+- Best-effort reminder surfaces: Claude `SessionStart`/`UserPromptSubmit`/
   `Notification(idle_prompt)`; Codex `SessionStart`/`UserPromptSubmit`/`Stop` (requires
   `/hooks` trust); Gemini `SessionStart`/`BeforeAgent`/`AfterAgent`/`Notification`;
-  OpenCode context injection + `session.idle` push (host push API may use OpenCode's
-  configured relay; counts-only body).
+  Antigravity `SessionStart` (agent-facing counts-only `systemMessage` notice only; no
+  human userMessage); OpenCode context injection +
+  `session.idle` push (host push API may use OpenCode's configured relay; counts-only
+  body).
 
 ### 3.7 CLI contracts
 
@@ -592,7 +713,7 @@ setup <agent>` now installs by default (previously print-only); scripts that onl
 the copy-ready snippet must pass `--print`.
 
 - `peergent setup <agent> [--print] [--dry-run] [--yes] [--home <dir>] [--binary <path>]`
-  - `<agent>`: `opencode | claude-code | codex | gemini | mcp`.
+  - `<agent>`: `opencode | claude-code | codex | gemini | antigravity | mcp`.
   - Path resolution per §3.2; no passphrase/daemon/network. All paths printed via a
     control-character-sanitized display helper.
   - `--print` or `agent = mcp`: print copy-ready MCP snippet only; no writes, no TTY,
@@ -606,22 +727,25 @@ the copy-ready snippet must pass `--print`.
     → nonzero error before any staging/backup/write. Apply two-phase plan; print summary
     (`changed N, unchanged M`, backup root path if any, explicit restore hint), next steps
     (close the harness before setup/restore and restart after; Codex: open `/hooks` and
-    trust/review plus inline `[hooks]` warning if present; passphrase wrapper note;
-    `peergent doctor`; for Claude: if the harness was open and overwrote the entry,
-    re-run setup with it closed). Exit 0 on success; sanitized `error: ...` nonzero on
+    trust/review plus inline `[hooks]` warning if present; Antigravity: reload plugins /
+    restart Antigravity and check `/mcp`; passphrase wrapper note; `peergent doctor`;
+    for Claude: if the harness was open and overwrote the entry, re-run setup with it
+    closed). Exit 0 on success; sanitized `error: ...` nonzero on
     failure. On rollback failure the error includes the backup root and distinguishes
     targets whose originals remain in backup (with backup paths, for manual restore)
     from targets already restored; a backup root with unrestored originals is never
     deleted.
   - `--binary` default/validation per §3.2; `--home` optional override.
-- `peergent hook --agent <opencode|claude-code|codex|gemini> --event <Event>`: global
+- `peergent hook --agent <opencode|claude-code|codex|gemini|antigravity> --event <Event>`: global
   `--data-dir` honored; no TTY/passphrase/stdin; output contract §3.6; errors silent
   exit 0.
 - `peergent doctor [--home <dir>]`: existing JSON fields preserved; adds `"adapters":
   { "<agent>": { "status": "not_installed"|"installed"|"stale", "paths": ["..."],
-  "detail": "..." }, ... }` for the four installable adapters. `diagnose` is **total**
+  "detail": "..." }, ... }` for the five installable adapters (opencode, claude-code,
+  codex, gemini, antigravity). `diagnose` is **total**
   (never returns Err/crashes/writes): all expected targets unchanged → `installed`; no
-  managed target exists → `not_installed` (detail "not installed"); otherwise `stale`
+  managed target exists → `not_installed` (detail "not installed"; plain user configs
+  that exist without Peergent marker/entry do not count as installed); otherwise `stale`
   with sanitized reason ("configuration differs from current setup", "invalid or
   unreadable configuration file", "unsafe target path", etc.) and **no file contents**.
   `paths` lists targets (relative-ish display under home; Codex lists managed dir,
@@ -676,7 +800,12 @@ the copy-ready snippet must pass `--print`.
   unrelated keys/`hooks.state` trust state; idempotent second serialize; sanitized errors
   with secret-marker fixture never echo content in error/stderr/detail.
 - Gemini manifest/hooks fields, ms timeout, `${extensionPath}${/}`, no passphrase
-  setting; Claude static bundle manifest/hooks/MCP JSON valid (no `displayName`), wrapper
+  setting; Antigravity plugin manifest (`name` kebab `peergent`, version, no remote
+  `$schema`/passphrase), `mcp_config.json` (absolute managed wrapper, args []),
+  `hooks.json` named group `peergent` with only `SessionStart` flat handler
+  `./scripts/hook.sh SessionStart # peergent-adapter`, timeout 5 seconds, generated
+  `scripts/hook.sh` `sh -n`/executable/launch behavior via stub, no decision/continue
+  fields; Claude static bundle manifest/hooks/MCP JSON valid (no `displayName`), wrapper
   executable bits committed in git, static `hook.sh` fail-open/buffered/`unset
   PEERGENT_PASSPHRASE`/PATH resolution behavior tested (missing binary, non-executable,
   failing stub, missing arg → exit 0 empty stdout+stderr; pending JSON passes through),
@@ -712,8 +841,10 @@ the copy-ready snippet must pass `--print`.
   paused; old/revoked/expired/superseded excluded); paused held drafts counted; proposal
   expiry boundary `<= now` excluded, future counted; corrupt approval/proposal row →
   silent no output; audit/state/expiry/claim recovery never touched; all agent/event
-  output shapes exact, counts-only/no peer IDs/text/paths; unknown event/agent silent;
-  output bounded length.
+  output shapes exact (including Antigravity `SessionStart` `injectSteps` with exactly
+  one nested `systemMessage` and no `userMessage`/imperative "Run" text/decision fields;
+  Antigravity `Stop`/`PreInvocation`/`Other` silent), counts-only/no peer
+  IDs/text/paths; unknown event/agent silent; output bounded length.
 - Diagnose: not_installed/installed/stale transitions for each agent; malformed/unreadable/
   symlink-escape/FIFO configs → stale sanitized (no panic/content); no writes/backups/dirs
   created; Codex paths array.
@@ -758,20 +889,22 @@ the copy-ready snippet must pass `--print`.
   hook launchers run against it with `PEERGENT_PASSPHRASE` unset. CI builds both
   explicitly: `cargo build -p peergent-cli` and
   `cargo build -p peergent-adapters --example seed_pending`.
-- Run real `peergent setup` for all four agents (real binary, `--yes`, `--home temp`,
+- Run real `peergent setup` for all five agents (real binary, `--yes`, `--home temp`,
   `--data-dir temp/data`), validate JSON (Python 3, `json`), TOML (`tomllib`, require
   Python ≥3.11 and check with clear error), shell scripts (`sh -n`), executable modes,
   `.claude.json` mode 0600; second run reports unchanged/no new backups; tamper one file
   → backup created on refresh; run `peergent doctor --home temp --data-dir temp/data` and
-  assert `installed` for all four.
+  assert `installed` for all five.
 - Run generated hook launchers with sample stdin, no `PEERGENT_PASSPHRASE`, assert exit 0
   and empty stdout when no pending; run `seed_pending --data-dir <hook-fixture-dir>`
   (cargo example, see §3.1; no passphrase/identity) and point launchers at that fixture
   data dir (`PEERGENT_DATA_DIR`/generated `--data-dir`), asserting real `peergent hook`
   launchers return exact counts-only JSON for SessionStart (human+context),
-  Notification/Stop (systemMessage only), BeforeAgent/AfterAgent, exit 0, exported
-  `PEERGENT_PASSPHRASE` unset before binary (stub/env check), and no peer/draft/rule
-  text/IDs.
+  Notification/Stop (systemMessage only), BeforeAgent/AfterAgent, Antigravity
+  `SessionStart` (`injectSteps` with one nested `systemMessage` only), exit 0, exported
+  `PEERGENT_PASSPHRASE` unset before binary (stub/env check), no `userMessage`/imperative
+  text, and no peer/draft/rule text/IDs. Antigravity plugin JSON files parse; Antigravity hook launcher run via stub
+  or real binary with seeded dir produces exact injectSteps JSON.
 - PTY decline test via Python `pty`: run setup without `--yes` in PTY, answer `no`, assert
   nonzero and zero files/backups; confirm with `yes` applies.
 - OpenCode plugin runtime smoke (Bun, no npm network): in a **separate** temp home/data
@@ -786,6 +919,9 @@ the copy-ready snippet must pass `--print`.
   `push.send` with counts-only human body and `attention: true`, missing/sync-throwing/
   rejecting-promise push API is caught, clear path called on empty, cleanup aborts
   subscription; missing ctx APIs don't throw. Uses Bun built-ins only.
+- Conditional non-strict `agy plugin validate <generated-plugin-dir>` (tolerates optional
+  local logo/notes; M16) when `agy` is installed; explicit `peergent setup antigravity
+  --print` assertion.
 - Conditional `claude plugin validate <integrations/claude-code/peergent-plugin>` when
   `claude` is installed (passes; local/manual evidence); static bundle `hook.sh` smoke
   (PATH stub, exit 0/empty on failure, pending JSON passthrough).
@@ -797,9 +933,10 @@ the copy-ready snippet must pass `--print`.
 
 ### 4.4 Real local harness load checks (evidence, recorded in spec as-built)
 
-Environment has `opencode 2.4.5`, `claude 2.1.87`, `codex-cli 0.151.0`; Gemini CLI is not
-installed (documented residual). Before claiming delivered, run and record actual
-commands/results:
+Environment now has latest `opencode 2.6.7` (was 2.4.5), `claude 2.1.358` (was 2.1.87),
+`codex-cli 0.180.0` (was 0.151.0), and `agy 1.6.4`; Gemini CLI is not installed
+(documented residual). Before claiming delivered, run and record actual commands/results
+on these installed versions (and keep 2.1.87 compatibility documented):
 - **OpenCode:** install adapter in temp `HOME`/`XDG_CONFIG_HOME`; start a standalone
   OpenCode server/session (`opencode --standalone ...` / appropriate debug command) and
   verify the generated plugin loads without error and registers MCP/context hooks; verify
@@ -808,35 +945,58 @@ commands/results:
   load plugin via `claude --plugin-dir ... --debug-file` and verify debug log shows
   inline plugin loaded with our hooks registered; verify merged `settings.json`/`.claude.json`
   via `claude mcp list` (temp HOME) and settings hook validation. Record actual results
-  (skills-dir plugins unsupported by 2.1.87; not used).
+  on both 2.1.87 (baseline; skills-dir plugins unsupported, not used) and latest
+  2.1.358.
 - **Codex:** run `codex mcp list` with temp `CODEX_HOME` config to confirm
   `mcp_servers.peergent` is read; load hooks config and verify Codex recognizes hooks
   (debug/doctor or `--dangerously-bypass-hook-trust` on an offline command if feasible;
   otherwise record config acceptance and trust-review requirement). Record results.
-- **Gemini:** documentation validation only; explicitly mark live smoke not performed
-  (binary absent) and note Gemini CLI/Antigravity transition + Linux keyring/D-Bus
-  residual in docs/THREAT_MODEL. Manual demo steps included for users.
+- **Gemini CLI:** documentation validation only; explicitly mark live smoke not
+  performed (binary absent; Google replaced Gemini CLI for consumer tiers on 2026-06-18
+  while enterprise/API-key Gemini CLI remains). Note Linux keyring/D-Bus residual.
+- **Antigravity (`agy 1.6.4`):** run live non-strict `agy plugin validate
+  <generated-plugin-dir>` on the generated plugin (expect validation passed; logo note
+  tolerated), run generated `scripts/hook.sh SessionStart` with seeded fixture and
+  assert exact single nested `systemMessage` JSON, and record results. Interactive
+  authenticated TUI `/mcp`/session-start UI demo is not automated and remains a manual
+  step/residual; note local-plugin layout (`~/.gemini/config/plugins/peergent/`,
+  SessionStart-only agent-facing hooks) and M15/M17 caveats in docs/THREAT_MODEL.
 
 ### 4.5 Docs + manual demos
 
-- `docs/ADAPTERS.md`: matrix, generated files/logical config, setup flags/precedence/
+- `docs/ADAPTERS.md`: matrix (incl. Antigravity as current Google harness + Gemini
+  legacy/enterprise; Google Gemini CLI → Antigravity CLI transition on 2026-06-18 and
+  why both are supported), generated files/logical config, setup flags/precedence/
   env-override containment limitation, backups/restore (incl. close-harness-first,
   `.claude.json` restore hazards/0600 mode, backup restore commands)/idempotence, breaking
   change note (`setup` now installs; use `--print`), Codex `/hooks` trust & inline hooks
   conflict, passphrase wrapper/env/keychain, hook events and exact counts-only output
-  examples, security rules, quickstart per harness, manual demo steps (including static
-  Claude plugin `--plugin-dir` with warning not to combine with setup, and Gemini manual
-  steps), harness version matrix (OpenCode v2 required; Claude ≥2.1.87 verified; Codex
-  hooks GA; Gemini docs-only in our test env), crash/rollback recovery from backups.
-- README: status Task 5, quickstart adapters, CLI reference rows (`setup`, `hook`,
-  `doctor [--home]`), workspace layout (`peergent-adapters`), dev checks (adapter smoke),
-  upgrade note.
+  examples (incl. Antigravity `SessionStart` single nested `systemMessage` in
+  `injectSteps`, no userMessage/human text, no Stop/PreInvocation; stale counts snapshot
+  note; Gemini-extension import duplicate warning),
+  security rules, quickstart per harness, manual demo steps (including static Claude
+  plugin `--plugin-dir` with warning not to combine with setup, Gemini manual steps, and
+  Antigravity manual steps `agy plugin validate`/`agy plugin list`/`/mcp`/session-start
+  notice; must not run both adapters or must skip importing Peergent legacy extension),
+  harness version matrix (OpenCode v2.4.5 + latest v2.6.7 verified; Claude 2.1.87 +
+  latest 2.1.358 verified; Codex 0.151.0 + latest 0.180.0 verified; Antigravity
+  `agy 1.6.4` live `agy plugin validate` + hook launcher verified, interactive TUI
+  manual; Gemini CLI docs-only because binary absent), crash/rollback recovery from
+  backups.
+- README: status Task 5, quickstart adapters (incl. `peergent setup antigravity` for
+  current Antigravity CLI/App users and `gemini` legacy note), CLI reference rows
+  (`setup`, `hook`, `doctor [--home]`), workspace layout (`peergent-adapters`), dev
+  checks (adapter smoke), upgrade note.
 - `THREAT_MODEL.md`: "Harness adapters, hooks, and onboarding (M3 Task 5)" — assets,
   defenses, residuals (hook/plugin run with user perms; harness env inheritance and
   launcher/plugin env scrub; MCP wrapper sole passphrase reader; backups may contain user
   secrets 0700; read-only counts; Codex trust hash covers hook definition not launcher
   bytes; inline hooks; OpenCode experimental host push counts-only relay exception; no
-  autonomous wake; Gemini env sanitization/keyring/D-Bus; no npm deps).
+  autonomous wake; Gemini env sanitization/keyring/D-Bus; Antigravity native plugin
+  SessionStart-only `injectSteps` with only nested `systemMessage` (no userMessage/
+  human text/decision/continuation fields), local plugin dir user-writable, `agy 1.6.4`
+  validation live-tested but interactive `/mcp`/TUI demo manual, Gemini-extension import
+  duplicate caveat; no npm deps).
 - ROADMAP Task 5 delivered + M3 exit gate evidence; CHANGELOG Task 5 entry incl. breaking
   setup behavior; main design status; this spec as-built/evidence/review record; plan
   checked; ledger; `web/THIRD_PARTY_NOTICES.md` unchanged (no new bundled deps).
@@ -851,7 +1011,10 @@ commands/results:
    not used by hook code.
 2. Hook output and plugin-injected context contain counts and static guidance only; no
    peer names, IDs, message/draft/rule text, hashes, paths, or timestamps. No raw peer
-   message ever enters host-agent context in Mediated mode.
+   message ever enters host-agent context in Mediated mode. Antigravity `SessionStart`
+   output may contain only a single nested `injectSteps[].systemMessage` with the
+   counts-only agent guidance; **never** `userMessage`, human reminder text, or
+   imperative "Run ..." text (human reminders remain in other harnesses/CLI/web).
 3. Hooks are read-only: `Store::open_read_only` (`PRAGMA query_only=ON`, schema-version
    check, no migrate/configure/load-lock); no daemon open, audit/expiry/recovery writes,
    or filesystem writes (SQLite WAL/SHM sidecar maintenance fallback documented).
@@ -894,9 +1057,22 @@ commands/results:
   user-cleanable once no setup is running.
 - Gemini extension env sanitization can hide shell env from MCP; wrapper relies on OS
   keychain (`security`/`secret-tool`); Linux keyring may need D-Bus/session; live Gemini
-  smoke not available locally (docs-only validation; Gemini CLI/Antigravity transition
-  noted). OpenCode APIs (`experimental.push`, context/event hooks) are feature-detected;
-  older/incompatible OpenCode may skip reminders/MCP registration.
+  smoke not available locally (docs-only validation). Antigravity CLI `agy 1.6.4` is
+  installed locally: the proposed plugin schema fixture passes non-strict `agy plugin
+  validate` (logo note only); generated-plugin validation + generated `SessionStart`
+  launcher output MUST be verified and recorded in Task 7b/8 as-built; interactive
+  authenticated TUI/`/mcp`/session-start UI demo remains a manual step (no live model
+  turn performed).
+  Antigravity hooks are SessionStart-only and agent-facing-only by design
+  (Stop requires a `decision` field; PreInvocation repeats injections every model call;
+  `userMessage` is a persisted model-visible user turn so human reminder text would be an
+  imperative to the model); the injected counts snapshot persists in history and can go
+  stale until the next session; local plugin dir
+  under `~/.gemini/config/plugins/peergent/` may interact with App/CLI plugin management
+  or future `agy` updates; docs require reload/restart and `doctor` detects drift. No
+  marketplace packaging/logo in this task. OpenCode APIs (`experimental.push`,
+  context/event hooks) are feature-detected; older/incompatible OpenCode may skip
+  reminders/MCP registration.
 - POSIX shell + HOME/XDG/CLAUDE_CONFIG_DIR/CODEX_HOME path resolution only; Windows
   unsupported. Existing manual M1 MCP entries in project configs/settings are untouched;
   duplicate server names follow harness precedence (docs explain).
@@ -978,3 +1154,32 @@ commands/results:
     `backups/` parent, preserving pre-existing `backups/`; directory state asserted.
   - M14 static `mcp-wrapper.sh` tests add success paths (env passphrase +
     `PEERGENT_DATA_DIR` forwarding to PATH stub; mocked `security`/`secret-tool`).
+- **Design delta review #4 (Antigravity)** (`ses_d4148f592ffemXsQY0CDdEKOgW`): CHANGES
+  REQUIRED — 1 Critical, 3 Minor. All addressed in rev 4.1:
+  - C3 `userMessage` is model-visible/persisted and human text is imperative ("Run
+    `peergent pending`") → Antigravity `SessionStart` now emits only
+    `injectSteps: [{"systemMessage": {"systemMessage": agentText}}]`; no userMessage, no
+    human text, no imperative; docs/tests/invariants/residuals updated (human reminders
+    stay in other harnesses/CLI/web).
+  - M15 Gemini-extension import coexistence documented (skip importing Peergent legacy
+    extension / don't install both; duplicate MCP/hook risk); M16 conditional
+    `agy plugin validate` in smoke when `agy` exists + explicit `setup antigravity
+    --print` test; M17 persistent SessionStart counts snapshot may go stale until next
+    session — documented.
+- **Focused design delta re-review #5** (`ses_d4148f592ffemXsQY0CDdEKOgW`): CHANGES
+  REQUIRED — plan still carried forbidden Antigravity userMessage text (P1), stale
+  four-adapter smoke/doctor instructions (P2), missing §5.2 normative Antigravity rule
+  (P3), minor P4–P6. All fixed.
+- **Focused design delta re-review #6**: verified P1–P6 fixed; one Important S1 remained:
+  spec still claimed `agy` absent/docs-only while it is installed (`agy 1.6.4`). Fixed in
+  rev 4.1 by updating §1/§2/§4.4/§4.5/§6 environment + verification claims to the
+  installed latest CLIs and live `agy plugin validate`; interactive authenticated TUI
+  `/mcp` demo remains manual residual.
+- **Focused delta re-review #7** (`ses_d4148f592ffemXsQY0CDdEKOgW`): CHANGES REQUIRED —
+  S1 verified fixed; R1 plan Task 8/9 still pre-Antigravity/old versions and R2 spec
+  completed-tense live claims before generated plugin exists. Both fixed in rev 4.1
+  (plan Task 8/9 updated to five agents/latest versions/live agy checks; spec §1/§2.5/§6
+  reworded to fixture-validated vs required Task 7b/8 generated-plugin verification).
+- **Final delta re-review #8** (`ses_d4148f592ffemXsQY0CDdEKOgW`): **APPROVED** — 0
+  Critical/Important; only optional plan bookkeeping (review history line). Rev 4.1
+  Antigravity delta approved; prior rev 3.1 approvals intact.

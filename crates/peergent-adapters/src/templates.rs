@@ -345,6 +345,57 @@ pub fn gemini_hooks_json() -> String {
     text
 }
 
+/// Antigravity native local plugin manifest (no remote `$schema`/logo fields).
+pub fn antigravity_manifest(version: &str) -> String {
+    let value = serde_json::json!({
+        "name": "peergent",
+        "displayName": "Peergent",
+        "version": version,
+        "description": "Peergent local trust adapter: registers the agent-safe Peergent MCP server and best-effort counts-only review reminders.",
+        "author": { "name": "Peergent" },
+        "license": "Apache-2.0",
+        "keywords": ["peergent", "mcp", "trust", "approvals"],
+    });
+    let mut text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string());
+    text.push('\n');
+    text
+}
+
+/// Antigravity native plugin `mcp_config.json` with stdio MCP server entry.
+pub fn antigravity_mcp_config(wrapper: &Path) -> String {
+    let value = serde_json::json!({
+        "mcpServers": {
+            "peergent": {
+                "command": wrapper.to_string_lossy(),
+                "args": [],
+            }
+        }
+    });
+    let mut text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string());
+    text.push('\n');
+    text
+}
+
+/// Antigravity native plugin `hooks.json`: named group, flat SessionStart handler
+/// only (timeout in seconds; relative script path resolved from the plugin root).
+pub fn antigravity_hooks_json() -> String {
+    let value = serde_json::json!({
+        "peergent": {
+            "enabled": true,
+            "SessionStart": [
+                {
+                    "type": "command",
+                    "command": "./scripts/hook.sh SessionStart # peergent-adapter",
+                    "timeout": 5,
+                }
+            ]
+        }
+    });
+    let mut text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string());
+    text.push('\n');
+    text
+}
+
 /// Copy-ready MCP snippet printed by `peergent setup <agent> --print` / `mcp`.
 pub fn print_snippet(agent: Agent) -> String {
     match agent {
@@ -401,6 +452,21 @@ args = ["mcp"]
 }
 
 # Restart Gemini CLI. The agent gets agent-safe tools only.
+"#
+        .to_string(),
+        Agent::Antigravity => r#"# Antigravity CLI/App (~/.gemini/config/mcp_config.json)
+{
+  "mcpServers": {
+    "peergent": {
+      "command": "peergent",
+      "args": ["mcp"]
+    }
+  }
+}
+
+# Or install the full local plugin (hooks + MCP wrapper) with:
+peergent setup antigravity
+# Then reload/restart Antigravity and check /mcp. The agent gets agent-safe tools only.
 "#
         .to_string(),
         Agent::GenericMcp => r#"# Generic MCP client (stdio)

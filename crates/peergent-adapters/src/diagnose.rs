@@ -60,7 +60,7 @@ fn peergent_installed(paths: &HarnessPaths) -> bool {
         return true;
     }
     match paths.agent {
-        Agent::Opencode | Agent::Gemini => false,
+        Agent::Opencode | Agent::Gemini | Agent::Antigravity => false,
         Agent::ClaudeCode => {
             paths
                 .settings_file
@@ -106,6 +106,7 @@ fn fallback_paths(agent: Agent) -> Vec<&'static str> {
         Agent::ClaudeCode => vec![".claude/peergent", ".claude/settings.json", ".claude.json"],
         Agent::Codex => vec![".codex/peergent", ".codex/hooks.json", ".codex/config.toml"],
         Agent::Gemini => vec![".gemini/extensions/peergent"],
+        Agent::Antigravity => vec![".gemini/config/plugins/peergent"],
         Agent::GenericMcp => vec![],
     }
 }

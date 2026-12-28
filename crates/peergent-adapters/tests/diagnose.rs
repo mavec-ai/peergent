@@ -86,6 +86,12 @@ fn existing_user_configs_without_peergent_are_not_installed() {
     )
     .unwrap();
     fs::write(fx.home.join(".codex/hooks.json"), "{\"hooks\":{}}\n").unwrap();
+    fs::create_dir_all(fx.home.join(".gemini/config")).unwrap();
+    fs::write(
+        fx.home.join(".gemini/config/mcp_config.json"),
+        "{\"mcpServers\":{\"other\":{\"command\":\"x\"}}}\n",
+    )
+    .unwrap();
     for agent in Agent::ALL_INSTALLABLE {
         let diag = diagnose(agent, &ctx, NOW);
         assert_eq!(diag.status, AdapterStatusKind::NotInstalled, "{agent:?}");
@@ -125,6 +131,10 @@ fn status_transitions_not_installed_installed_stale() {
             ".claude/settings.json".to_string(),
             ".claude.json".to_string()
         ]
+    );
+    assert_eq!(
+        diagnose(Agent::Antigravity, &ctx, NOW).paths,
+        vec![".gemini/config/plugins/peergent".to_string()]
     );
 
     install_all(&ctx);

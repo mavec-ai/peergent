@@ -206,6 +206,42 @@ fn first_install_layouts_modes_and_no_empty_backup_dirs() {
                 assert_eq!(manifest["name"], "peergent");
                 assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
             }
+            Agent::Antigravity => {
+                let dir = paths.managed_dir;
+                assert_eq!(mode(&dir.join("plugin.json")), 0o644);
+                assert_eq!(mode(&dir.join("mcp_config.json")), 0o644);
+                assert_eq!(mode(&dir.join("hooks.json")), 0o644);
+                assert_eq!(mode(&dir.join("scripts/hook.sh")), 0o755);
+                assert_eq!(mode(&dir.join("mcp-wrapper.sh")), 0o755);
+                let manifest: serde_json::Value =
+                    serde_json::from_slice(&fs::read(dir.join("plugin.json")).unwrap()).unwrap();
+                assert_eq!(manifest["name"], "peergent");
+                assert_eq!(manifest["displayName"], "Peergent");
+                assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
+                let mcp: serde_json::Value =
+                    serde_json::from_slice(&fs::read(dir.join("mcp_config.json")).unwrap())
+                        .unwrap();
+                assert_eq!(
+                    mcp["mcpServers"]["peergent"]["command"].as_str(),
+                    Some(dir.join("mcp-wrapper.sh").to_string_lossy().as_ref())
+                );
+                assert_eq!(mcp["mcpServers"]["peergent"]["args"], serde_json::json!([]));
+                let hooks: serde_json::Value =
+                    serde_json::from_slice(&fs::read(dir.join("hooks.json")).unwrap()).unwrap();
+                let handler = &hooks["peergent"]["SessionStart"][0];
+                assert_eq!(handler["type"], "command");
+                assert_eq!(
+                    handler["command"],
+                    "./scripts/hook.sh SessionStart # peergent-adapter"
+                );
+                assert_eq!(handler["timeout"], 5);
+                let launcher = fs::read_to_string(dir.join("scripts/hook.sh")).unwrap();
+                assert!(launcher.contains("--agent 'antigravity'"));
+                assert!(launcher.contains("unset PEERGENT_PASSPHRASE"));
+                let wrapper = fs::read_to_string(dir.join("mcp-wrapper.sh")).unwrap();
+                assert!(wrapper.contains("peergent setup antigravity"));
+                assert!(!dir.join("gemini-extension.json").exists());
+            }
             Agent::GenericMcp => unreachable!(),
         }
         assert!(

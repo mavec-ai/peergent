@@ -181,6 +181,27 @@ impl InstallContext {
                     config_toml: None,
                 })
             }
+            Agent::Antigravity => {
+                let config_dir = resolve_under_home(
+                    &self.home,
+                    &self.home.join(".gemini/config"),
+                    "antigravity config directory",
+                )?;
+                let plugins = resolve_under_home(
+                    &self.home,
+                    &config_dir.join("plugins"),
+                    "antigravity plugins directory",
+                )?;
+                Ok(HarnessPaths {
+                    home: self.home.clone(),
+                    agent,
+                    managed_dir: plugins.join("peergent"),
+                    settings_file: None,
+                    state_file: None,
+                    hooks_file: None,
+                    config_toml: None,
+                })
+            }
         }
     }
 }

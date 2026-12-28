@@ -33,16 +33,18 @@ fn context(home: &Path, explicit: bool, env: PathOverrides) -> InstallContext {
 
 #[test]
 fn agent_cli_names_and_parsing() {
-    assert_eq!(Agent::ALL_INSTALLABLE.len(), 4);
+    assert_eq!(Agent::ALL_INSTALLABLE.len(), 5);
     assert_eq!(Agent::ALL_INSTALLABLE[0], Agent::Opencode);
     assert_eq!(Agent::ALL_INSTALLABLE[1], Agent::ClaudeCode);
     assert_eq!(Agent::ALL_INSTALLABLE[2], Agent::Codex);
     assert_eq!(Agent::ALL_INSTALLABLE[3], Agent::Gemini);
+    assert_eq!(Agent::ALL_INSTALLABLE[4], Agent::Antigravity);
     let table = [
         (Agent::Opencode, "opencode", "OpenCode"),
         (Agent::ClaudeCode, "claude-code", "Claude Code"),
         (Agent::Codex, "codex", "Codex CLI"),
         (Agent::Gemini, "gemini", "Gemini CLI"),
+        (Agent::Antigravity, "antigravity", "Antigravity CLI"),
         (Agent::GenericMcp, "mcp", "Generic MCP"),
     ];
     for (agent, cli, display) in table {
@@ -201,6 +203,20 @@ fn harness_paths_explicit_home_layouts_and_ignores_overrides() {
         canonical_home.join(".gemini/extensions/peergent")
     );
     assert_eq!(gemini.target_paths(), vec![gemini.managed_dir.clone()]);
+
+    let antigravity = ctx.harness_paths(Agent::Antigravity).unwrap();
+    assert_eq!(
+        antigravity.managed_dir,
+        canonical_home.join(".gemini/config/plugins/peergent")
+    );
+    assert_eq!(
+        antigravity.target_paths(),
+        vec![antigravity.managed_dir.clone()]
+    );
+    assert!(antigravity.settings_file.is_none());
+    assert!(antigravity.state_file.is_none());
+    assert!(antigravity.hooks_file.is_none());
+    assert!(antigravity.config_toml.is_none());
 
     assert!(matches!(
         ctx.harness_paths(Agent::GenericMcp),
