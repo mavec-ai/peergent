@@ -9,6 +9,7 @@ pub const PROTOCOL_VERSION: u32 = 3;
 
 pub mod approval;
 pub mod capability;
+pub mod device;
 pub mod endpoint;
 pub mod envelope;
 pub mod error;
@@ -21,6 +22,7 @@ pub mod verdict;
 
 pub use approval::{Approval, ApprovalStatus, Draft, draft_hash};
 pub use capability::Capability;
+pub use device::{MAX_DEVICE_NAME_CHARS, new_device_id, validate_device_id, validate_device_name};
 pub use endpoint::{
     EndpointDescriptor, MAX_ENDPOINTS, is_wildcard_addr, resolve_advertised_addr,
     validate_endpoint_set, validate_reachable_addr,
