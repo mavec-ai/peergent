@@ -16,6 +16,24 @@ use peergent_llm::{ChatModel, ChatRequest, LlmError};
 use tempfile::TempDir;
 
 const PASS: &str = "acp-daemon-test-passphrase";
+
+fn approve_citation(daemon: &Daemon, approval_id: &str, now: u64) -> &'static [String] {
+    let approval = daemon
+        .approval(approval_id)
+        .unwrap()
+        .expect("approval must exist for test citation");
+    let message = daemon
+        .record_user_message(
+            &approval.peer_agent_id,
+            "Yes, approve and send it.",
+            peergent_core::UserMessageKind::ApprovalReply,
+            Some(approval_id),
+            None,
+            now,
+        )
+        .unwrap();
+    Box::leak(vec![message.id].into_boxed_slice())
+}
 const OUTER: Duration = Duration::from_secs(30);
 
 fn mock_bin() -> &'static str {
@@ -133,7 +151,13 @@ async fn deliver_text(
         other => panic!("expected held, got {other:?}"),
     };
     let (resolved, inbound) = tokio::join!(
-        from.resolve_approval(&approval_id, true, Some("ok"), now()),
+        from.resolve_approval(
+            &approval_id,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(from, &approval_id, now()),
+            Some("ok"),
+            now()
+        ),
         to.accept_inbound(to_listener, Duration::from_secs(10))
     );
     assert!(matches!(resolved.unwrap(), ResolveOutcome::Sent { .. }));
@@ -290,7 +314,13 @@ async fn ask_acp_holds_approves_and_delivers_with_latest_context_and_rules() {
 
     let approval_id = pending[0].id.clone();
     let (resolved, inbound) = tokio::join!(
-        bob.resolve_approval(&approval_id, true, Some("ok"), now()),
+        bob.resolve_approval(
+            &approval_id,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(&bob, &approval_id, now()),
+            Some("ok"),
+            now()
+        ),
         alice.accept_inbound(host.listener(), Duration::from_secs(10))
     );
     assert!(matches!(resolved.unwrap(), ResolveOutcome::Sent { .. }));

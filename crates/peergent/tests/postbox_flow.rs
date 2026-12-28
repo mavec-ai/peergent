@@ -26,6 +26,24 @@ use tokio::net::{TcpListener, TcpStream};
 
 const PASS: &str = "postbox-flow-test-passphrase";
 
+fn approve_citation(daemon: &Daemon, approval_id: &str, now: u64) -> &'static [String] {
+    let approval = daemon
+        .approval(approval_id)
+        .unwrap()
+        .expect("approval must exist for test citation");
+    let message = daemon
+        .record_user_message(
+            &approval.peer_agent_id,
+            "Yes, approve and send it.",
+            peergent_core::UserMessageKind::ApprovalReply,
+            Some(approval_id),
+            None,
+            now,
+        )
+        .unwrap();
+    Box::leak(vec![message.id].into_boxed_slice())
+}
+
 fn text(body: &str) -> Part {
     Part::Text {
         text: body.to_string(),
@@ -1451,7 +1469,13 @@ async fn approval_resolution_queues_and_finishes_atomically_with_retryable_failu
         other => panic!("expected Held, got {other:?}"),
     };
     let resolved = a
-        .resolve_approval(&approval_id, true, None, now + 100)
+        .resolve_approval(
+            &approval_id,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(&a, &approval_id, now + 100),
+            None,
+            now + 100,
+        )
         .await
         .unwrap();
     let (message_id, expires_at_ms) = match resolved {
@@ -1538,7 +1562,13 @@ async fn approval_permanent_rejection_rolls_back_to_pending_then_retries() {
         other => panic!("expected Held, got {other:?}"),
     };
     let err = a
-        .resolve_approval(&approval_id, true, None, now + 100)
+        .resolve_approval(
+            &approval_id,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(&a, &approval_id, now + 100),
+            None,
+            now + 100,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -1573,7 +1603,13 @@ async fn approval_permanent_rejection_rolls_back_to_pending_then_retries() {
     // Fix the relay; the approval is pending again and can be approved once.
     fake.clear_hooks();
     let resolved = a
-        .resolve_approval(&approval_id, true, None, now + 200)
+        .resolve_approval(
+            &approval_id,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(&a, &approval_id, now + 200),
+            None,
+            now + 200,
+        )
         .await
         .unwrap();
     let message_id = match resolved {

@@ -22,6 +22,24 @@ use tempfile::TempDir;
 
 const PASS: &str = "broker-flow-test-passphrase";
 
+fn approve_citation(daemon: &Daemon, approval_id: &str, now: u64) -> &'static [String] {
+    let approval = daemon
+        .approval(approval_id)
+        .unwrap()
+        .expect("approval must exist for test citation");
+    let message = daemon
+        .record_user_message(
+            &approval.peer_agent_id,
+            "Yes, approve and send it.",
+            peergent_core::UserMessageKind::ApprovalReply,
+            Some(approval_id),
+            None,
+            now,
+        )
+        .unwrap();
+    Box::leak(vec![message.id].into_boxed_slice())
+}
+
 #[derive(Default)]
 struct QueueModel {
     responses: Mutex<VecDeque<Result<String, LlmError>>>,
@@ -153,7 +171,13 @@ async fn deliver_text(
         other => panic!("expected held, got {other:?}"),
     };
     let (resolved, inbound) = tokio::join!(
-        from.resolve_approval(&approval_id, true, Some("ok"), now()),
+        from.resolve_approval(
+            &approval_id,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(from, &approval_id, now()),
+            Some("ok"),
+            now()
+        ),
         to.accept_inbound(to_listener, Duration::from_secs(10))
     );
     assert!(matches!(resolved.unwrap(), ResolveOutcome::Sent { .. }));
@@ -356,7 +380,13 @@ async fn broker_auto_draft_requires_calendar_capability_and_holds_reply() {
     // Human approval delivers the broker draft to Alice.
     let approval_id = pending[0].id.clone();
     let (resolved, inbound) = tokio::join!(
-        b.resolve_approval(&approval_id, true, Some("ok"), now()),
+        b.resolve_approval(
+            &approval_id,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(&b, &approval_id, now()),
+            Some("ok"),
+            now()
+        ),
         a.accept_inbound(host.listener(), Duration::from_secs(10))
     );
     assert!(matches!(resolved.unwrap(), ResolveOutcome::Sent { .. }));
@@ -412,7 +442,13 @@ async fn broker_ask_uses_latest_inbound_context_and_holds_reply() {
     assert_eq!(drafted[0]["outcome"], "held");
 
     let (resolved, inbound) = tokio::join!(
-        b.resolve_approval(&approval_id, true, Some("ok"), now()),
+        b.resolve_approval(
+            &approval_id,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(&b, &approval_id, now()),
+            Some("ok"),
+            now()
+        ),
         a.accept_inbound(host.listener(), Duration::from_secs(10))
     );
     assert!(matches!(resolved.unwrap(), ResolveOutcome::Sent { .. }));
@@ -656,7 +692,13 @@ async fn auto_draft_is_suppressed_while_an_approval_is_sending() {
         SubmitOutcome::Held { approval_id, .. } => approval_id,
         other => panic!("expected held, got {other:?}"),
     };
-    let resolved = b.resolve_approval(&approval_id, true, Some("ok"), now());
+    let resolved = b.resolve_approval(
+        &approval_id,
+        peergent::ApprovalDecision::Approve,
+        approve_citation(&b, &approval_id, now()),
+        Some("ok"),
+        now(),
+    );
     let drive = async {
         wait_until(&b, "approval claimed to sending", || {
             b.pending_approvals().unwrap().is_empty()
@@ -968,7 +1010,13 @@ async fn revocation_during_broker_run_prevents_draft() {
         SubmitOutcome::Held { approval_id, .. } => approval_id,
         other => panic!("expected held, got {other:?}"),
     };
-    let deliver = a.resolve_approval(&approval_id, true, Some("ok"), now());
+    let deliver = a.resolve_approval(
+        &approval_id,
+        peergent::ApprovalDecision::Approve,
+        approve_citation(&a, &approval_id, now()),
+        Some("ok"),
+        now(),
+    );
     let accept = b.accept_inbound(&b_listener, Duration::from_secs(10));
     let revoke = async {
         rx.recv().await.expect("broker model started");
@@ -1022,7 +1070,13 @@ async fn revocation_during_reviewer_prevents_broker_draft() {
         SubmitOutcome::Held { approval_id, .. } => approval_id,
         other => panic!("expected held, got {other:?}"),
     };
-    let deliver = a.resolve_approval(&approval_id, true, Some("ok"), now());
+    let deliver = a.resolve_approval(
+        &approval_id,
+        peergent::ApprovalDecision::Approve,
+        approve_citation(&a, &approval_id, now()),
+        Some("ok"),
+        now(),
+    );
     let accept = b.accept_inbound(&b_listener, Duration::from_secs(10));
     let revoke = async {
         rx.recv().await.expect("reviewer model started");
@@ -1082,7 +1136,13 @@ async fn revocation_during_failing_reviewer_does_not_hold_draft() {
         SubmitOutcome::Held { approval_id, .. } => approval_id,
         other => panic!("expected held, got {other:?}"),
     };
-    let deliver = a.resolve_approval(&approval_id, true, Some("ok"), now());
+    let deliver = a.resolve_approval(
+        &approval_id,
+        peergent::ApprovalDecision::Approve,
+        approve_citation(&a, &approval_id, now()),
+        Some("ok"),
+        now(),
+    );
     let accept = b.accept_inbound(&b_listener, Duration::from_secs(10));
     let revoke = async {
         rx.recv().await.expect("reviewer model started");
@@ -1162,7 +1222,13 @@ async fn revoke_and_repair_during_broker_run_prevents_old_context_draft() {
         SubmitOutcome::Held { approval_id, .. } => approval_id,
         other => panic!("expected held, got {other:?}"),
     };
-    let deliver = a.resolve_approval(&approval_id, true, Some("ok"), now());
+    let deliver = a.resolve_approval(
+        &approval_id,
+        peergent::ApprovalDecision::Approve,
+        approve_citation(&a, &approval_id, now()),
+        Some("ok"),
+        now(),
+    );
     let accept = b.accept_inbound(&b_listener, Duration::from_secs(10));
     let repair = async {
         rx.recv().await.expect("broker model started");
@@ -1234,7 +1300,13 @@ async fn revoke_and_repair_during_reviewer_prevents_old_context_draft() {
         SubmitOutcome::Held { approval_id, .. } => approval_id,
         other => panic!("expected held, got {other:?}"),
     };
-    let deliver = a.resolve_approval(&approval_id, true, Some("ok"), now());
+    let deliver = a.resolve_approval(
+        &approval_id,
+        peergent::ApprovalDecision::Approve,
+        approve_citation(&a, &approval_id, now()),
+        Some("ok"),
+        now(),
+    );
     let accept = b.accept_inbound(&b_listener, Duration::from_secs(10));
     let repair = async {
         rx.recv().await.expect("reviewer model started");

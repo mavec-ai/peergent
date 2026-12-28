@@ -1307,8 +1307,24 @@ mod tests {
             SubmitOutcome::Held { approval_id, .. } => approval_id,
             other => panic!("expected held, got {other:?}"),
         };
+        let citation = a
+            .record_user_message(
+                b.agent_id(),
+                "Yes, approve and send it.",
+                peergent_core::UserMessageKind::ApprovalReply,
+                Some(&approval_id),
+                None,
+                now_ms(),
+            )
+            .unwrap();
         let (resolved, inbound) = tokio::join!(
-            a.resolve_approval(&approval_id, true, Some("ok"), now_ms()),
+            a.resolve_approval(
+                &approval_id,
+                peergent_core::ApprovalDecision::Approve,
+                std::slice::from_ref(&citation.id),
+                Some("ok"),
+                now_ms(),
+            ),
             b.accept_inbound(&b_listener, Duration::from_secs(10))
         );
         assert!(matches!(resolved.unwrap(), ResolveOutcome::Sent { .. }));

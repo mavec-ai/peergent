@@ -18,6 +18,24 @@ use tempfile::TempDir;
 
 const PASS: &str = "correct horse battery staple";
 
+fn approve_citation(daemon: &Daemon, approval_id: &str, now: u64) -> &'static [String] {
+    let approval = daemon
+        .approval(approval_id)
+        .unwrap()
+        .expect("approval must exist for test citation");
+    let message = daemon
+        .record_user_message(
+            &approval.peer_agent_id,
+            "Yes, approve and send it.",
+            peergent_core::UserMessageKind::ApprovalReply,
+            Some(approval_id),
+            None,
+            now,
+        )
+        .unwrap();
+    Box::leak(vec![message.id].into_boxed_slice())
+}
+
 #[derive(Default)]
 struct QueueModel {
     responses: Mutex<VecDeque<Result<String, LlmError>>>,
@@ -137,7 +155,13 @@ async fn pair_hold_approve_deliver_flow() {
     assert!(b.messages(a.agent_id()).unwrap().is_empty());
 
     let (resolved, inbound) = tokio::join!(
-        a.resolve_approval(&approval_id, true, Some("approved by Alice"), 11_000),
+        a.resolve_approval(
+            &approval_id,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(&a, &approval_id, 11_000),
+            Some("approved by Alice"),
+            11_000
+        ),
         b.accept_inbound(&b_listener, Duration::from_secs(3))
     );
     let resolved = resolved.unwrap();
@@ -407,7 +431,13 @@ async fn revocation_blocks_pending_approval_delivery_and_outbound() {
     ));
 
     let (resolved, inbound) = tokio::join!(
-        a.resolve_approval(&approval_id, true, Some("ok"), 3_000),
+        a.resolve_approval(
+            &approval_id,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(&a, &approval_id, 3_000),
+            Some("ok"),
+            3_000
+        ),
         b.accept_inbound(&b_listener, Duration::from_secs(3))
     );
     assert!(resolved.is_err(), "delivery to a revoked peer must fail");
@@ -432,14 +462,27 @@ async fn deny_approval_marks_denied_and_sends_nothing() {
         other => panic!("expected Held, got {other:?}"),
     };
     let resolved = a
-        .resolve_approval(&approval_id, false, Some("not comfortable"), 2_500)
+        .resolve_approval(
+            &approval_id,
+            peergent::ApprovalDecision::Deny,
+            &[],
+            Some("not comfortable"),
+            2_500,
+        )
         .await
         .unwrap();
     assert_eq!(resolved, ResolveOutcome::Denied);
     assert!(a.pending_approvals().unwrap().is_empty());
     assert!(b.messages(a.agent_id()).unwrap().is_empty());
     assert!(matches!(
-        a.resolve_approval(&approval_id, true, None, 2_600).await,
+        a.resolve_approval(
+            &approval_id,
+            peergent::ApprovalDecision::Approve,
+            &[],
+            None,
+            2_600
+        )
+        .await,
         Err(DaemonError::ApprovalAlreadyResolved(_))
     ));
     // Nothing was dialed; the listener is still idle.
@@ -702,8 +745,20 @@ async fn concurrent_approval_resolution_delivers_once() {
         other => panic!("expected Held, got {other:?}"),
     };
     let (r1, r2, inbound) = tokio::join!(
-        a.resolve_approval(&approval_id, true, Some("first"), 2_100),
-        a.resolve_approval(&approval_id, true, Some("second"), 2_101),
+        a.resolve_approval(
+            &approval_id,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(&a, &approval_id, 2_100),
+            Some("first"),
+            2_100
+        ),
+        a.resolve_approval(
+            &approval_id,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(&a, &approval_id, 2_101),
+            Some("second"),
+            2_101
+        ),
         b.accept_inbound(&b_listener, Duration::from_secs(3))
     );
     let results = [&r1, &r2];
@@ -881,7 +936,13 @@ async fn live_claim_lock_blocks_recovery_even_past_lease_and_blocks_others() {
         "a live in-flight claim must not be listed as pending"
     );
     let err = second
-        .resolve_approval(&approval_id, true, Some("second"), peergent::util::now_ms())
+        .resolve_approval(
+            &approval_id,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(&second, &approval_id, peergent::util::now_ms()),
+            Some("second"),
+            peergent::util::now_ms(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -1173,7 +1234,13 @@ async fn approval_retry_reuses_deterministic_message_id() {
     };
 
     let err = a
-        .resolve_approval(&approval_id, true, Some("first"), 2_100)
+        .resolve_approval(
+            &approval_id,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(&a, &approval_id, 2_100),
+            Some("first"),
+            2_100,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -1188,7 +1255,13 @@ async fn approval_retry_reuses_deterministic_message_id() {
 
     let b_listener = b.secure_listener(&b_addr.to_string()).await.unwrap();
     let (resolved, inbound) = tokio::join!(
-        a.resolve_approval(&approval_id, true, Some("retry"), 2_200),
+        a.resolve_approval(
+            &approval_id,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(&a, &approval_id, 2_200),
+            Some("retry"),
+            2_200
+        ),
         b.accept_inbound(&b_listener, Duration::from_secs(3))
     );
     assert!(matches!(resolved.unwrap(), ResolveOutcome::Sent { .. }));

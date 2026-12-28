@@ -23,6 +23,24 @@ use tokio::{
 
 const PASS: &str = "iroh-flow-test-passphrase";
 
+fn approve_citation(daemon: &Daemon, approval_id: &str, now: u64) -> &'static [String] {
+    let approval = daemon
+        .approval(approval_id)
+        .unwrap()
+        .expect("approval must exist for test citation");
+    let message = daemon
+        .record_user_message(
+            &approval.peer_agent_id,
+            "Yes, approve and send it.",
+            peergent_core::UserMessageKind::ApprovalReply,
+            Some(approval_id),
+            None,
+            now,
+        )
+        .unwrap();
+    Box::leak(vec![message.id].into_boxed_slice())
+}
+
 fn text(body: &str) -> Part {
     Part::Text {
         text: body.to_string(),
@@ -178,7 +196,13 @@ async fn pair_and_deliver_over_iroh_relay_only_simulated_nat() {
         other => panic!("expected held, got {other:?}"),
     };
     let (resolved, inbound) = tokio::join!(
-        a.resolve_approval(&approval_id, true, Some("ok"), 2_100),
+        a.resolve_approval(
+            &approval_id,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(&a, &approval_id, 2_100),
+            Some("ok"),
+            2_100
+        ),
         b.accept_inbound(&b_listener, Duration::from_secs(10))
     );
     assert!(matches!(resolved.unwrap(), ResolveOutcome::Sent { .. }));
@@ -202,7 +226,13 @@ async fn pair_and_deliver_over_iroh_relay_only_simulated_nat() {
         other => panic!("expected held, got {other:?}"),
     };
     let (resolved, inbound) = tokio::join!(
-        b.resolve_approval(&reply_id, true, Some("ok"), 3_100),
+        b.resolve_approval(
+            &reply_id,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(&b, &reply_id, 3_100),
+            Some("ok"),
+            3_100
+        ),
         a.accept_inbound(host.listener(), Duration::from_secs(10))
     );
     assert!(matches!(resolved.unwrap(), ResolveOutcome::Sent { .. }));
@@ -283,7 +313,13 @@ async fn dual_transport_invite_falls_back_to_iroh_and_delivers() {
         other => panic!("expected held, got {other:?}"),
     };
     let (resolved, inbound) = tokio::join!(
-        b.resolve_approval(&reply_id, true, Some("ok"), 4_100),
+        b.resolve_approval(
+            &reply_id,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(&b, &reply_id, 4_100),
+            Some("ok"),
+            4_100
+        ),
         a.accept_inbound(host.listener(), Duration::from_secs(10))
     );
     assert!(matches!(resolved.unwrap(), ResolveOutcome::Sent { .. }));
@@ -405,7 +441,13 @@ async fn relay_proxy_sees_only_ciphertext_during_full_iroh_flow() {
         other => panic!("expected held, got {other:?}"),
     };
     let (resolved, inbound) = tokio::join!(
-        a.resolve_approval(&approval_id, true, Some("ok"), 5_100),
+        a.resolve_approval(
+            &approval_id,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(&a, &approval_id, 5_100),
+            Some("ok"),
+            5_100
+        ),
         b.accept_inbound(&b_listener, Duration::from_secs(10))
     );
     assert!(matches!(resolved.unwrap(), ResolveOutcome::Sent { .. }));
@@ -600,8 +642,20 @@ async fn concurrent_inbound_deliveries_are_both_accepted_over_iroh() {
         Ok::<_, peergent::DaemonError>((first, second))
     };
     let (res_b, res_c, accepted) = tokio::join!(
-        b.resolve_approval(&id_b, true, Some("ok"), 6_100),
-        c.resolve_approval(&id_c, true, Some("ok"), 6_100),
+        b.resolve_approval(
+            &id_b,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(&b, &id_b, 6_100),
+            Some("ok"),
+            6_100
+        ),
+        c.resolve_approval(
+            &id_c,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(&c, &id_c, 6_100),
+            Some("ok"),
+            6_100
+        ),
         accept_two
     );
     assert!(matches!(res_b.unwrap(), ResolveOutcome::Sent { .. }));

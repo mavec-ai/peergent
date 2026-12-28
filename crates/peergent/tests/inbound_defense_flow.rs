@@ -18,6 +18,24 @@ use tempfile::TempDir;
 
 const PASS: &str = "inbound-defense-test-passphrase";
 
+fn approve_citation(daemon: &Daemon, approval_id: &str, now: u64) -> &'static [String] {
+    let approval = daemon
+        .approval(approval_id)
+        .unwrap()
+        .expect("approval must exist for test citation");
+    let message = daemon
+        .record_user_message(
+            &approval.peer_agent_id,
+            "Yes, approve and send it.",
+            peergent_core::UserMessageKind::ApprovalReply,
+            Some(approval_id),
+            None,
+            now,
+        )
+        .unwrap();
+    Box::leak(vec![message.id].into_boxed_slice())
+}
+
 #[derive(Default)]
 struct QueueModel {
     responses: Mutex<VecDeque<Result<String, LlmError>>>,
@@ -357,7 +375,13 @@ async fn flagged_inbound_manual_broker_ask_forces_hold_despite_reviewer_allow() 
         }
     });
     let resolved = b
-        .resolve_approval(&approval_id, true, Some("ok"), now())
+        .resolve_approval(
+            &approval_id,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(&b, &approval_id, now()),
+            Some("ok"),
+            now(),
+        )
         .await
         .unwrap();
     assert!(matches!(resolved, ResolveOutcome::Sent { .. }));
@@ -451,7 +475,13 @@ async fn flagged_inbound_direct_manual_ask_holds_instead_of_direct_send() {
         }
     });
     let resolved = b
-        .resolve_approval(&approval_id, true, None, now())
+        .resolve_approval(
+            &approval_id,
+            peergent::ApprovalDecision::Approve,
+            approve_citation(&b, &approval_id, now()),
+            None,
+            now(),
+        )
         .await
         .unwrap();
     assert!(matches!(resolved, ResolveOutcome::Sent { .. }));

@@ -7,11 +7,12 @@ use std::{
 
 use peergent_acp::AcpRuntime;
 use peergent_core::{
-    Approval, ApprovalStatus, Capability, CoreError, DeterministicInboundDetector, Draft,
-    DraftContext, EndpointDescriptor, InboundAssessment, InboundDetector, InboundFlag,
-    MessageEnvelope, MessageKind, OngoingJob, Part, PrecheckConfig, Relationship, RelationshipMode,
-    RelationshipState, Rule, RuleConstraints, RuleEffect, TrustPreset, VerdictDecision, draft_hash,
-    precheck_parts, validate_rule_fields, validate_verdict,
+    Approval, ApprovalDecision, ApprovalStatus, Capability, CitationError, CoreError,
+    DeterministicInboundDetector, Draft, DraftContext, EndpointDescriptor, InboundAssessment,
+    InboundDetector, InboundFlag, MessageEnvelope, MessageKind, OngoingJob, Part, PrecheckConfig,
+    Relationship, RelationshipMode, RelationshipState, Rule, RuleConstraints, RuleEffect,
+    TrustPreset, VerdictDecision, draft_hash, precheck_parts, validate_rule_fields,
+    validate_verdict, verify_approval_citations,
 };
 use peergent_crypto::{
     Identity, PeerKeyState, PeerPublicKeys, PublicIdentity, RootPublicKeys, SignatureDomain,
@@ -80,6 +81,8 @@ pub enum ResolveOutcome {
     },
     /// The human declined the draft.
     Denied,
+    /// The human explicitly discarded the held draft without delivery.
+    Dropped,
 }
 
 /// Explicit expiry choice for structured rule writes (no silent permanent default).
@@ -1466,7 +1469,8 @@ impl Daemon {
     pub async fn resolve_approval(
         &self,
         approval_id: &str,
-        approve: bool,
+        decision: ApprovalDecision,
+        citations: &[String],
         reason: Option<&str>,
         now: u64,
     ) -> Result<ResolveOutcome, DaemonError> {
@@ -1486,32 +1490,115 @@ impl Daemon {
             approval
         };
 
+        let reject_citations = |code: &str| {
+            let _ = self.audit(
+                "approval_citation_rejected",
+                json!({
+                    "approval_id": approval.id,
+                    "rel_id": approval.relationship_id,
+                    "reason": code,
+                    "citation_ids": citations,
+                }),
+                now,
+            );
+        };
+
+        let mut citation_details: Vec<serde_json::Value> = Vec::new();
+        match decision {
+            ApprovalDecision::Approve => {
+                if citations.is_empty() {
+                    reject_citations(CitationError::MissingCitations.code());
+                    return Err(DaemonError::ApprovalCitation(
+                        CitationError::MissingCitations,
+                    ));
+                }
+                let mut messages = Vec::with_capacity(citations.len());
+                for citation_id in citations {
+                    let message = { self.lock_store()?.get_user_message(citation_id)? };
+                    match message {
+                        Some(message) => messages.push(message),
+                        None => {
+                            reject_citations(CitationError::UnknownCitation.code());
+                            return Err(DaemonError::ApprovalCitation(
+                                CitationError::UnknownCitation,
+                            ));
+                        }
+                    }
+                }
+                match verify_approval_citations(
+                    &messages,
+                    &approval.relationship_id,
+                    &approval.id,
+                    now,
+                ) {
+                    Ok(verified) => {
+                        citation_details = verified
+                            .iter()
+                            .map(|citation| {
+                                json!({
+                                    "message_id": citation.message_id,
+                                    "quote_hash": citation.quote_hash,
+                                })
+                            })
+                            .collect();
+                    }
+                    Err(err) => {
+                        reject_citations(err.code());
+                        return Err(DaemonError::ApprovalCitation(err));
+                    }
+                }
+            }
+            ApprovalDecision::Deny | ApprovalDecision::Drop => {
+                if !citations.is_empty() {
+                    reject_citations(CitationError::UnexpectedCitations.code());
+                    return Err(DaemonError::ApprovalCitation(
+                        CitationError::UnexpectedCitations,
+                    ));
+                }
+            }
+        }
+
         // The lease timestamp is always real wall-clock time, independent of
         // the caller-supplied logical `now` used for envelope/audit timestamps.
         let lease_now = now_ms();
 
-        if !approve {
+        if decision != ApprovalDecision::Approve {
             let claim = self
                 .lock_store()?
                 .claim_approval(approval_id, lease_now)?
                 .ok_or_else(|| DaemonError::ApprovalAlreadyResolved(approval_id.to_string()))?;
+            let (finish_status, audit_event, outcome, op) = match decision {
+                ApprovalDecision::Deny => (
+                    ApprovalStatus::Denied,
+                    "approval_denied",
+                    ResolveOutcome::Denied,
+                    "deny",
+                ),
+                ApprovalDecision::Drop => (
+                    ApprovalStatus::Dropped,
+                    "approval_dropped",
+                    ResolveOutcome::Dropped,
+                    "drop",
+                ),
+                ApprovalDecision::Approve => unreachable!("handled above"),
+            };
             let finished = self.lock_store()?.finish_approval(
                 approval_id,
                 claim.claim_id(),
-                ApprovalStatus::Denied,
+                finish_status,
                 reason,
                 now,
             )?;
             if !finished {
                 self.audit(
                     "approval_claim_lost",
-                    json!({"approval_id": approval.id, "op": "deny"}),
+                    json!({"approval_id": approval.id, "op": op}),
                     now,
                 )?;
                 return Err(DaemonError::ApprovalClaimLost(approval_id.to_string()));
             }
             self.audit(
-                "approval_denied",
+                audit_event,
                 json!({
                     "approval_id": approval.id,
                     "rel_id": approval.relationship_id,
@@ -1519,7 +1606,7 @@ impl Daemon {
                 }),
                 now,
             )?;
-            return Ok(ResolveOutcome::Denied);
+            return Ok(outcome);
         }
 
         // Claim before delivering so concurrent or repeated resolutions can
@@ -1605,6 +1692,7 @@ impl Daemon {
                         "approval_id": approval.id,
                         "rel_id": approval.relationship_id,
                         "draft_hash": approval.draft_hash,
+                        "citations": citation_details.clone(),
                     }),
                     now,
                 )?;
@@ -1659,6 +1747,7 @@ impl Daemon {
                         Some(ApprovalStatus::Pending)
                             | Some(ApprovalStatus::Approved)
                             | Some(ApprovalStatus::Denied)
+                            | Some(ApprovalStatus::Dropped)
                     ) {
                         let _ = self.audit(
                             "approval_claim_lost",
@@ -1709,6 +1798,7 @@ impl Daemon {
                 "approval_id": approval.id,
                 "rel_id": approval.relationship_id,
                 "draft_hash": approval.draft_hash,
+                "citations": citation_details,
             }),
             now,
         )?;

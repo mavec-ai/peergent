@@ -23,7 +23,8 @@ use peergent::{
     TransportOptions, util::now_ms, write_backup_file_new,
 };
 use peergent_core::{
-    Capability, Part, RelationshipMode, RelationshipState, RuleEffect, TrustPreset,
+    ApprovalDecision, Capability, Part, RelationshipMode, RelationshipState, RuleEffect,
+    TrustPreset, UserMessageKind,
 };
 use peergent_crypto::{
     DEVICE_ENROLL_SCHEME_PREFIX, DEVICE_ENROLL_TTL_MS, MAX_BACKUP_FILE_BYTES,
@@ -1562,8 +1563,26 @@ async fn run(cli: Cli) -> CliResult<()> {
         } => {
             confirm_human(&format!("Approve and deliver held draft {approval_id}"))?;
             let daemon = open_daemon(&dir, no_iroh)?;
+            let approval = daemon
+                .approval(&approval_id)?
+                .ok_or_else(|| CliError(format!("approval not found: {approval_id}")))?;
+            let now = now_ms();
+            let citation = daemon.record_user_message(
+                &approval.peer_agent_id,
+                "yes",
+                UserMessageKind::ApprovalReply,
+                Some(&approval_id),
+                None,
+                now,
+            )?;
             let outcome = daemon
-                .resolve_approval(&approval_id, true, reason.as_deref(), now_ms())
+                .resolve_approval(
+                    &approval_id,
+                    ApprovalDecision::Approve,
+                    std::slice::from_ref(&citation.id),
+                    reason.as_deref(),
+                    now,
+                )
                 .await?;
             let value = match outcome {
                 ResolveOutcome::Sent { message_id } => {
@@ -1578,6 +1597,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                     "expires_at_ms": expires_at_ms,
                 }),
                 ResolveOutcome::Denied => serde_json::json!({"status": "denied"}),
+                ResolveOutcome::Dropped => serde_json::json!({"status": "dropped"}),
             };
             println!("{}", serde_json::to_string_pretty(&value)?);
         }
@@ -1588,7 +1608,13 @@ async fn run(cli: Cli) -> CliResult<()> {
             confirm_human(&format!("Deny held draft {approval_id}"))?;
             let daemon = open_daemon(&dir, no_iroh)?;
             daemon
-                .resolve_approval(&approval_id, false, reason.as_deref(), now_ms())
+                .resolve_approval(
+                    &approval_id,
+                    ApprovalDecision::Deny,
+                    &[],
+                    reason.as_deref(),
+                    now_ms(),
+                )
                 .await?;
             println!(
                 "{}",
