@@ -58,6 +58,8 @@ function installBackend(initialPeer: PeerView, options: { failPause?: boolean } 
     }
     if (path === "/api/peers" && method === "GET") return jsonResponse(200, { peers: [peer] });
     if (path === "/api/pairing/sessions") return jsonResponse(200, { sessions: [] });
+    if (path === `/api/peers/${peer.agentId}/messages`) return jsonResponse(200, { messages: [] });
+    if (path.startsWith("/api/approvals")) return jsonResponse(200, { approvals: [] });
     if (path === `/api/peers/${peer.agentId}` && method === "GET") {
       if (peer.displayName === "Missing") return errorResponse(404, "relationship_not_found", "Relationship not found.");
       return jsonResponse(200, { peer });
@@ -108,7 +110,7 @@ describe("Connection page", () => {
     expect(within(main).getByText("Collaborator preset")).toBeInTheDocument();
     expect(within(main).getByText("Inbound listener active")).toBeInTheDocument();
     expect(within(main).getByText("1 pending approval(s)")).toBeInTheDocument();
-    expect(within(main).getByRole("heading", { name: "Conversation" })).toBeInTheDocument();
+    expect(within(main).getByRole("heading", { name: "Transcript" })).toBeInTheDocument();
     expect(within(main).queryByText("Direct mode is on — lower security tier")).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("tab", { name: "Settings" }));

@@ -3,6 +3,7 @@ import { ArrowLeft, BellRing, Link2, Power, RotateCcw, ShieldAlert, Unplug } fro
 import { useEffect, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { InboundListenerBadge, ModeBadge, PeerStateBadge, PresetBadge } from "@/components/ConnectionBadges";
+import { ConversationTab } from "@/components/ConversationTab";
 import { CopyButton } from "@/components/CopyButton";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
@@ -306,13 +307,7 @@ export function ConnectionPage() {
           <TabsTrigger value="settings">Settings</TabsTrigger>
         </TabsList>
         <TabsContent value="conversation">
-          <section className="rounded-[12px] border border-border bg-panel p-5">
-            <h2 className="font-serif text-[22px] text-ink">Conversation</h2>
-            <p className="mt-1 text-[13px] text-muted">
-              The full transcript, untrusted peer labels, and “Ask your agent about this” handoff are connected in the
-              next slice.
-            </p>
-          </section>
+          <ConversationTab peer={peer} />
         </TabsContent>
         <TabsContent value="settings" className="space-y-5">
           <ConnectionDetails peer={peer} />
