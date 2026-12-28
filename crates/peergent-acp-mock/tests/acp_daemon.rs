@@ -243,7 +243,7 @@ async fn ask_acp_holds_approves_and_delivers_with_latest_context_and_rules() {
             vec!["message".to_string()],
             "Allow dinner coordination",
             None,
-            None,
+            peergent::RuleExpiry::Permanent,
             now(),
         )
         .unwrap();
@@ -443,7 +443,7 @@ async fn ask_acp_reviewer_sees_origin_and_allows_cited_rule() {
             vec!["message".to_string()],
             "Allow scheduling replies.",
             None,
-            None,
+            peergent::RuleExpiry::Permanent,
             now(),
         )
         .unwrap();
@@ -503,18 +503,24 @@ async fn ask_acp_truncates_oversized_rules_without_failing() {
     let (_dir_a, alice) = init_plain("Alice");
     let (_host, b_listener) = pair(&alice, &bob).await;
 
-    let big_rule_text = format!("Rule-{}", "r".repeat(24_000));
-    bob.set_rule(
-        alice.agent_id(),
-        RuleEffect::Allow,
-        vec![Capability::ChatSend],
-        vec!["message".to_string()],
-        &big_rule_text,
-        None,
-        None,
-        now(),
-    )
-    .unwrap();
+    // Seed the oversized-rules context with many valid (<=500-char) rules; the
+    // defensive ACP prompt truncation for legacy >500-char rules stays tested in
+    // peergent-acp unit tests / legacy store fixtures.
+    for index in 0..80 {
+        let rule_text = format!("Rule-rrrr-{index:04}-{}", "r".repeat(470));
+        assert!(rule_text.chars().count() <= 500);
+        bob.set_rule(
+            alice.agent_id(),
+            RuleEffect::Allow,
+            vec![Capability::ChatSend],
+            vec!["message".to_string()],
+            &rule_text,
+            None,
+            peergent::RuleExpiry::Permanent,
+            now(),
+        )
+        .unwrap();
+    }
     // Outbound drafts are capped at 8,000 chars by precheck, so the peer message stays
     // below that; the oversized rules context exercises prompt-budget truncation here
     // (oversized peer text is covered by the runtime prompt-builder unit tests).
@@ -774,7 +780,7 @@ async fn ask_acp_flagged_inbound_forces_hold_despite_reviewer_allow() {
             vec!["message".to_string()],
             "Allow replies in this conversation.",
             None,
-            None,
+            peergent::RuleExpiry::Permanent,
             now(),
         )
         .unwrap();

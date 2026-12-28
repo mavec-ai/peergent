@@ -270,7 +270,7 @@ async fn reviewer_allow_requires_covering_rule_and_delivers() {
             vec!["message".to_string()],
             "Allow coordinating dinner availability.",
             Some("sha256:quote".to_string()),
-            None,
+            peergent::RuleExpiry::Permanent,
             1_000,
         )
         .unwrap();
@@ -1115,7 +1115,7 @@ async fn rule_expiring_during_delayed_review_cannot_auto_send() {
             vec!["message".to_string()],
             "Short-lived allow rule",
             None,
-            Some(now + 250),
+            peergent::RuleExpiry::Temporary(now + 250),
             now,
         )
         .unwrap();

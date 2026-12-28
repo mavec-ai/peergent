@@ -9,9 +9,9 @@ use peergent_acp::AcpRuntime;
 use peergent_core::{
     Approval, ApprovalStatus, Capability, CoreError, DeterministicInboundDetector, Draft,
     DraftContext, EndpointDescriptor, InboundAssessment, InboundDetector, InboundFlag,
-    MessageEnvelope, MessageKind, Part, PrecheckConfig, Relationship, RelationshipMode,
+    MessageEnvelope, MessageKind, OngoingJob, Part, PrecheckConfig, Relationship, RelationshipMode,
     RelationshipState, Rule, RuleConstraints, RuleEffect, TrustPreset, VerdictDecision, draft_hash,
-    precheck_parts, validate_verdict,
+    precheck_parts, validate_rule_fields, validate_verdict,
 };
 use peergent_crypto::{
     Identity, PeerKeyState, PeerPublicKeys, PublicIdentity, RootPublicKeys, SignatureDomain,
@@ -80,6 +80,13 @@ pub enum ResolveOutcome {
     },
     /// The human declined the draft.
     Denied,
+}
+
+/// Explicit expiry choice for structured rule writes (no silent permanent default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleExpiry {
+    Temporary(u64),
+    Permanent,
 }
 
 /// Origin of a submitted draft, used for audit attribution and the Direct-mode
@@ -484,7 +491,8 @@ impl Daemon {
         Ok(self.lock_store()?.list_rules(&peer.relationship.id)?)
     }
 
-    /// Create and persist an allow/deny/ask rule for a peer relationship.
+    /// Create and persist an allow/deny/ask rule for a peer relationship with
+    /// an explicit expiry mode and deterministic scope validation.
     #[allow(clippy::too_many_arguments)]
     pub fn set_rule(
         &self,
@@ -494,21 +502,33 @@ impl Daemon {
         data_classes: Vec<String>,
         text: &str,
         source_quote_hash: Option<String>,
-        expires_at_ms: Option<u64>,
+        expiry: RuleExpiry,
         now: u64,
     ) -> Result<Rule, DaemonError> {
         let peer = self.peer(peer_agent_id)?;
+        let expires_at_ms = match expiry {
+            RuleExpiry::Temporary(expires_at_ms) => Some(expires_at_ms),
+            RuleExpiry::Permanent => None,
+        };
+        let validated = validate_rule_fields(
+            &capabilities,
+            &data_classes,
+            &RuleConstraints::default(),
+            expires_at_ms,
+            text,
+            now,
+        )?;
         let rule = Rule {
             id: format!("rule_{}", uuid::Uuid::new_v4().simple()),
             relationship_id: peer.relationship.id.clone(),
             effect,
-            capabilities,
-            data_classes,
-            constraints: RuleConstraints::default(),
-            text: text.to_string(),
+            capabilities: validated.capabilities,
+            data_classes: validated.data_classes,
+            constraints: validated.constraints,
+            text: validated.text,
             source_quote_hash,
             created_at_ms: now,
-            expires_at_ms,
+            expires_at_ms: validated.expires_at_ms,
         };
         {
             let mut store = self.lock_store()?;
@@ -522,19 +542,26 @@ impl Daemon {
                 "effect": rule.effect,
                 "capabilities": rule.capabilities,
                 "data_classes": rule.data_classes,
+                "expires_at_ms": rule.expires_at_ms,
             }),
             now,
         )?;
         Ok(rule)
     }
 
-    /// Delete a rule by id.
+    /// Delete a rule by id, auditing the owning relationship.
     pub fn delete_rule(&self, rule_id: &str) -> Result<bool, DaemonError> {
-        let deleted = self.lock_store()?.delete_rule(rule_id)?;
-        if deleted {
-            self.audit("rule_deleted", json!({"rule_id": rule_id}), now_ms())?;
+        let deleted = self.lock_store()?.delete_rule_returning(rule_id)?;
+        if let Some(rule) = deleted {
+            self.audit(
+                "rule_deleted",
+                json!({"rule_id": rule.id, "rel_id": rule.relationship_id}),
+                now_ms(),
+            )?;
+            Ok(true)
+        } else {
+            Ok(false)
         }
-        Ok(deleted)
     }
 
     /// List pending approvals.
@@ -567,9 +594,10 @@ impl Daemon {
         stored: &StoredRelationship,
         now: u64,
     ) -> Result<(), DaemonError> {
-        let superseded = self
+        let (superseded, cancelled_jobs) = self
             .lock_store()?
             .upsert_relationship_superseding(stored, now)?;
+        self.audit_cancelled_jobs(&cancelled_jobs, "relationship_superseded", now)?;
         for old_rel_id in superseded {
             let old = self.lock_store()?.get_relationship(&old_rel_id)?;
             let (pq_keys_changed, keys_rotated, old_key_generation) = match &old {
@@ -690,9 +718,10 @@ impl Daemon {
     /// Returns the newest relationship for that peer. Idempotent if everything
     /// is already revoked/expired.
     pub fn revoke(&self, peer_agent_id: &str, now: u64) -> Result<StoredRelationship, DaemonError> {
-        let (newest, revoked_count) = self
+        let (newest, revoked_count, cancelled_jobs) = self
             .lock_store()?
             .revoke_relationships_for_peer(peer_agent_id, now)?;
+        self.audit_cancelled_jobs(&cancelled_jobs, "relationship_revoked", now)?;
         if revoked_count > 0 {
             self.audit(
                 "relationship_revoked",
@@ -701,6 +730,28 @@ impl Daemon {
             )?;
         }
         newest.ok_or_else(|| DaemonError::RelationshipNotFound(peer_agent_id.to_string()))
+    }
+
+    /// Audit every active ongoing job cancelled by a lifecycle transition.
+    pub(crate) fn audit_cancelled_jobs(
+        &self,
+        jobs: &[OngoingJob],
+        reason: &str,
+        now: u64,
+    ) -> Result<(), DaemonError> {
+        for job in jobs {
+            self.audit(
+                "ongoing_job_cancelled",
+                json!({
+                    "job_id": job.id,
+                    "rel_id": job.relationship_id,
+                    "peer_agent_id": job.peer_agent_id,
+                    "reason": reason,
+                }),
+                now,
+            )?;
+        }
+        Ok(())
     }
 
     fn hold_approval(

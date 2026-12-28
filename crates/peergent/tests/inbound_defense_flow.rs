@@ -280,7 +280,7 @@ async fn flagged_inbound_manual_broker_ask_forces_hold_despite_reviewer_allow() 
             vec!["message".to_string()],
             "Allow replies in this conversation.",
             None,
-            None,
+            peergent::RuleExpiry::Permanent,
             now(),
         )
         .unwrap();
@@ -537,7 +537,7 @@ async fn flagged_inbound_suppresses_auto_draft_even_with_preset_and_rules() {
             vec!["message".to_string()],
             "Allow replies.",
             None,
-            None,
+            peergent::RuleExpiry::Permanent,
             now(),
         )
         .unwrap();
@@ -692,7 +692,7 @@ async fn flagged_inbound_propagates_to_reviewer_deny_ask_and_error_paths() {
                 vec!["message".to_string()],
                 "Allow replies in this conversation.",
                 None,
-                None,
+                peergent::RuleExpiry::Permanent,
                 now(),
             )
             .unwrap();

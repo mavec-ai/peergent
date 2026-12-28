@@ -667,6 +667,7 @@ impl Daemon {
         }
         fsync_parent(&keystore_path)?;
 
+        self.audit_cancelled_jobs(&store_outcome.cancelled_jobs, "identity_rotated", now)?;
         let inner = Arc::get_mut(&mut self.inner).ok_or_else(|| {
             DaemonError::InvalidRequest(
                 "drop all daemon clones before rotating identity".to_string(),

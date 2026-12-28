@@ -19,7 +19,7 @@ use peergent::{
     DaemonError, DaemonOptions, DeviceEnrollPrompt, DeviceJoinHost, DeviceJoinOptions,
     DeviceJoinPrompt, EndpointDescriptor, IdentityRotationOutcome, IrohConfig,
     MAX_ACP_TIMEOUT_SECS, MessageDirection, PairingHost, PostboxApi, PostboxClientConfig,
-    PostboxEndpoint, ResolveOutcome, StoredMessage, SubmitOutcome, TcpPostboxClient,
+    PostboxEndpoint, ResolveOutcome, RuleExpiry, StoredMessage, SubmitOutcome, TcpPostboxClient,
     TransportOptions, util::now_ms, write_backup_file_new,
 };
 use peergent_core::{
@@ -1458,6 +1458,10 @@ async fn run(cli: Cli) -> CliResult<()> {
                 };
                 confirm_human("Create sharing rule")?;
                 let daemon = open_daemon(&dir, no_iroh)?;
+                let expiry = match expires_at_ms {
+                    Some(expires_at_ms) => RuleExpiry::Temporary(expires_at_ms),
+                    None => RuleExpiry::Permanent,
+                };
                 let rule = daemon.set_rule(
                     &peer,
                     effect,
@@ -1465,7 +1469,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                     data_classes,
                     &text,
                     None,
-                    expires_at_ms,
+                    expiry,
                     now,
                 )?;
                 println!("{}", serde_json::to_string_pretty(&rule)?);

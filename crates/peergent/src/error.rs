@@ -1,4 +1,6 @@
-use peergent_core::CoreError;
+use peergent_core::{
+    CitationError, CoreError, JobValidationError, RuleAuthoringError, RuleValidationError,
+};
 use peergent_crypto::CryptoError;
 use peergent_llm::LlmError;
 use peergent_postbox::PostboxError;
@@ -81,6 +83,28 @@ pub enum DaemonError {
     Timeout,
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    #[error("rule authoring error: {0}")]
+    RuleAuthoring(#[from] RuleAuthoringError),
+    #[error("rule validation error: {0}")]
+    RuleValidation(#[from] RuleValidationError),
+    #[error("rule proposal not found: {0}")]
+    RuleProposalNotFound(String),
+    #[error("rule proposal is already resolved: {0}")]
+    RuleProposalAlreadyResolved(String),
+    #[error("rule proposal hash mismatch: expected {expected}, actual {actual}")]
+    RuleProposalHashMismatch { expected: String, actual: String },
+    #[error("rule confirmation citation rejected: {0}")]
+    RuleConfirmationCitation(CitationError),
+    #[error("approval citation rejected: {0}")]
+    ApprovalCitation(CitationError),
+    #[error("standing-rule suggestion not found: {0}")]
+    SuggestionNotFound(String),
+    #[error("ongoing job not found: {0}")]
+    OngoingJobNotFound(String),
+    #[error("an active ongoing job already exists for relationship: {0}")]
+    ActiveOngoingJobExists(String),
+    #[error("ongoing job validation error: {0}")]
+    JobValidation(#[from] JobValidationError),
     #[error("daemon lock poisoned")]
     LockPoisoned,
 }

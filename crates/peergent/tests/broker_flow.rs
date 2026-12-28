@@ -707,7 +707,7 @@ async fn reviewer_sees_untrusted_peer_message_and_broker_origin_allows_reply() {
             vec!["message".to_string()],
             "Allow replies in this conversation.",
             None,
-            None,
+            peergent::RuleExpiry::Permanent,
             now(),
         )
         .unwrap();
@@ -866,7 +866,7 @@ async fn broker_auto_replies_are_not_chained_endlessly() {
                 vec!["message".to_string()],
                 "Allow replies.",
                 None,
-                None,
+                peergent::RuleExpiry::Permanent,
                 now(),
             )
             .unwrap();
@@ -1441,7 +1441,7 @@ async fn broker_and_reviewer_end_to_end_over_openai_compatible_http() {
             vec!["message".to_string()],
             "Allow scheduling replies.",
             None,
-            None,
+            peergent::RuleExpiry::Permanent,
             now(),
         )
         .unwrap();

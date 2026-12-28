@@ -11,6 +11,7 @@ pub mod identity;
 pub mod identity_lock;
 pub mod pairing;
 pub mod postbox;
+pub mod rule_ux;
 pub mod util;
 pub mod wire;
 
@@ -22,9 +23,9 @@ pub use broker::{
     StubFreeBusyProvider,
 };
 pub use daemon::{
-    APPROVAL_CLAIM_LEASE_MS, Daemon, DaemonOptions, InboundMessage, ResolveOutcome, SubmitOutcome,
-    TransportOptions, approval_message_id, derive_data_classes, relationship_key_state,
-    verify_inbound_envelope,
+    APPROVAL_CLAIM_LEASE_MS, Daemon, DaemonOptions, InboundMessage, ResolveOutcome, RuleExpiry,
+    SubmitOutcome, TransportOptions, approval_message_id, derive_data_classes,
+    relationship_key_state, verify_inbound_envelope,
 };
 pub use enrollment::{
     DeviceEnrollPrompt, DeviceEnrollmentOutcome, DeviceJoinHost, DeviceJoinOptions,
@@ -38,8 +39,8 @@ pub use peergent_acp::{
     AcpAgentSpec, AcpConfigError, AcpError, AcpRuntime, DEFAULT_ACP_TIMEOUT, MAX_ACP_TIMEOUT_SECS,
 };
 pub use peergent_core::{
-    DeterministicInboundDetector, EndpointDescriptor, InboundAssessment, InboundDetector,
-    InboundFlag, PROTOCOL_VERSION, RelationshipMode,
+    ApprovalDecision, DeterministicInboundDetector, EndpointDescriptor, InboundAssessment,
+    InboundDetector, InboundFlag, PROTOCOL_VERSION, RelationshipMode, UserMessage, UserMessageKind,
 };
 pub use peergent_postbox::{
     DepositResult, POSTBOX_CLOCK_SKEW_MS, POSTBOX_MAX_ACK_DEPOSIT_IDS, POSTBOX_MAX_FETCH_RECORDS,
@@ -62,6 +63,7 @@ pub use postbox::{
     PostboxDrainReport, PostboxFetchReport, PostboxPollReport, is_postbox_queueable_delivery_error,
     postbox_backoff_ms,
 };
+pub use rule_ux::{SetupOptionView, SetupOptionsView};
 pub use util::{
     is_wildcard_addr, resolve_advertised_addr, validate_reachable_addr, write_private_file_atomic,
 };
