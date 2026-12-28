@@ -43,3 +43,31 @@ path = "fuzz_targets/noise_handshake_frames.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "decode_enrollment_code"
+path = "fuzz_targets/decode_enrollment_code.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_recovery_code"
+path = "fuzz_targets/parse_recovery_code.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_backup_header"
+path = "fuzz_targets/parse_backup_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "import_secret_bundle"
+path = "fuzz_targets/import_secret_bundle.rs"
+test = false
+doc = false
+bench = false

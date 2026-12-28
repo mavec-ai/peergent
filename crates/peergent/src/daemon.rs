@@ -2093,15 +2093,9 @@ impl Daemon {
         incoming: &PublicIdentity,
     ) -> Result<Option<TrustedPeerBaseline>, DaemonError> {
         let store = self.lock_store()?;
-        let Some(old) = store.get_relationship_by_agent(&incoming.agent_id)? else {
+        let Some(old) = store.get_live_relationship_by_agent(&incoming.agent_id)? else {
             return Ok(None);
         };
-        if matches!(
-            old.relationship.state,
-            RelationshipState::Revoked | RelationshipState::Expired
-        ) {
-            return Ok(None);
-        }
         let PeerKeyState::Complete(current) = classify_peer_pins(
             &old.peer_ed25519_pub,
             &old.peer_x25519_pub,
@@ -2146,15 +2140,9 @@ impl Daemon {
         new_rel_id: &str,
     ) -> Result<Option<crate::pairing::RelationshipReplacement>, DaemonError> {
         let store = self.lock_store()?;
-        let Some(old) = store.get_relationship_by_agent(&incoming.agent_id)? else {
+        let Some(old) = store.get_live_relationship_by_agent(&incoming.agent_id)? else {
             return Ok(None);
         };
-        if matches!(
-            old.relationship.state,
-            RelationshipState::Revoked | RelationshipState::Expired
-        ) {
-            return Ok(None);
-        }
         let keys_rotated = old.peer_ed25519_pub != incoming.ed25519_pub
             || old.peer_x25519_pub != incoming.x25519_pub
             || old.peer_ml_dsa_pub != incoming.ml_dsa_pub
@@ -2685,9 +2673,11 @@ mod tests {
                     .await
                     .unwrap(),
             );
-            let hello = recv_wire_timeout(&mut conn, Duration::from_secs(2))
-                .await
-                .unwrap();
+            let Ok(hello) = recv_wire_timeout(&mut conn, Duration::from_secs(2)).await else {
+                // The dial race may have won via the legitimate endpoint and
+                // closed this impostor attempt before any hello arrived.
+                return false;
+            };
             assert!(matches!(hello, WireMessage::ChannelHello {}));
             let transcript = channel_auth_responder_bytes(&conn.channel_binding());
             let mut sig = b_for_fake

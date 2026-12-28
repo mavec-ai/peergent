@@ -400,6 +400,17 @@ fn public_identity_validation_rejects_tampering_and_root_reuse() {
     let parsed: PublicIdentity = serde_json::from_value(wrong_agent).unwrap();
     assert!(parsed.validate().is_err());
 
+    // Operational key equal to the root key is rejected by PublicIdentity::validate itself.
+    let mut root_reuse_json = value.clone();
+    root_reuse_json["ed25519_pub"] = serde_json::json!(pi1.root_ed25519_pub.clone().unwrap());
+    let parsed: PublicIdentity = serde_json::from_value(root_reuse_json).unwrap();
+    match parsed.validate() {
+        Err(peergent_crypto::CryptoError::InvalidKey(message)) => {
+            assert!(message.contains("must differ from root"), "{message}");
+        }
+        other => panic!("expected root-key reuse rejection, got {other:?}"),
+    }
+
     // Gen1 previous_cert must equal rotation_cert.
     let mut wrong_prev = value.clone();
     let other_sig = alice0.sign(SignatureDomain::IdentityRotate, b"other");
@@ -457,7 +468,7 @@ fn public_identity_validation_rejects_tampering_and_root_reuse() {
         &candidate.ml_kem_public(),
     );
     let root_sig = alice0.sign(SignatureDomain::IdentityRotate, &bytes);
-    let reused = Identity::from_rotated_material(
+    let reused_err = Identity::from_rotated_material(
         &alice0.ed25519_secret_bytes(),
         &x,
         &dsa,
@@ -469,13 +480,11 @@ fn public_identity_validation_rejects_tampering_and_root_reuse() {
         root_sig,
         PqKeyOrigin::Fresh,
     )
-    .unwrap();
-    let reused_pi = reused.public_identity("Alice", vec![]);
-    assert_eq!(
-        reused_pi.ed25519_pub,
-        reused_pi.root_ed25519_pub.clone().unwrap()
-    );
-    assert!(reused_pi.validate().is_err());
+    .unwrap_err();
+    assert!(matches!(
+        reused_err,
+        peergent_crypto::CryptoError::InvalidKey(_)
+    ));
 }
 
 #[test]
@@ -568,3 +577,36 @@ fn signature_domains_and_device_validation_helpers() {
 }
 
 use sha2::Digest as _;
+
+#[test]
+fn rotated_invite_and_enrollment_code_sizes_are_bounded() {
+    use peergent_crypto::{
+        MAX_DEVICE_ENROLL_CODE_BYTES, MAX_INVITE_CODE_BYTES, create_device_enrollment_code,
+        create_invite,
+    };
+    let alice0 = fixed_identity();
+    let alice1 = alice0.rotate().unwrap();
+    let (invite, _) = create_invite(
+        &alice1,
+        "Alice",
+        &[EndpointDescriptor::tcp("127.0.0.1:7777")],
+        "rel-size",
+        60_000,
+        1_000_000,
+        false,
+    )
+    .unwrap();
+    let (enrollment, _) = create_device_enrollment_code(
+        &alice0,
+        "0123456789abcdef0123456789abcdef",
+        "New Laptop",
+        &[EndpointDescriptor::tcp("127.0.0.1:7777")],
+        600_000,
+        1_000_000,
+    )
+    .unwrap();
+    assert_eq!(invite.len(), 28_084);
+    assert_eq!(enrollment.len(), 12_331);
+    assert!(invite.len() <= MAX_INVITE_CODE_BYTES);
+    assert!(enrollment.len() <= MAX_DEVICE_ENROLL_CODE_BYTES);
+}

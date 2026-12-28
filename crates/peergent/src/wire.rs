@@ -60,7 +60,7 @@ impl<'de> Deserialize<'de> for SecretBundleWire {
 }
 
 /// Messages exchanged over a Peergent connection.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WireMessage {
     /// First dialer frame; wakes the iroh bidirectional stream and triggers the
@@ -125,6 +125,96 @@ pub enum WireMessage {
     Error {
         message: String,
     },
+}
+
+impl fmt::Debug for WireMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Redact bearer secrets carried in wire frames (invite/enrollment secrets
+        // and the secret bundle); other fields are safe metadata/signatures/envelopes.
+        match self {
+            Self::ChannelHello {} => f.write_str("ChannelHello"),
+            Self::ChannelAuth { signature } => f
+                .debug_struct("ChannelAuth")
+                .field("signature", signature)
+                .finish(),
+            Self::InviteOpen {
+                secret_b64: _,
+                identity,
+                transcript_sig,
+            } => f
+                .debug_struct("InviteOpen")
+                .field("secret_b64", &"<redacted>")
+                .field("identity", identity)
+                .field("transcript_sig", transcript_sig)
+                .finish(),
+            Self::InviteAccepted { rel_id } => f
+                .debug_struct("InviteAccepted")
+                .field("rel_id", rel_id)
+                .finish(),
+            Self::PairingConfirm {
+                rel_id,
+                binding_b64,
+                signature,
+            } => f
+                .debug_struct("PairingConfirm")
+                .field("rel_id", rel_id)
+                .field("binding_b64", binding_b64)
+                .field("signature", signature)
+                .finish(),
+            Self::PairingFinal { rel_id } => f
+                .debug_struct("PairingFinal")
+                .field("rel_id", rel_id)
+                .finish(),
+            Self::PairingComplete { rel_id } => f
+                .debug_struct("PairingComplete")
+                .field("rel_id", rel_id)
+                .finish(),
+            Self::PairingReject { reason } => f
+                .debug_struct("PairingReject")
+                .field("reason", reason)
+                .finish(),
+            Self::DeviceEnrollOpen {
+                secret_b64: _,
+                identity,
+                device_id,
+                device_name,
+                transcript_sig,
+            } => f
+                .debug_struct("DeviceEnrollOpen")
+                .field("secret_b64", &"<redacted>")
+                .field("identity", identity)
+                .field("device_id", device_id)
+                .field("device_name", device_name)
+                .field("transcript_sig", transcript_sig)
+                .finish(),
+            Self::DeviceEnrollConfirm { signature } => f
+                .debug_struct("DeviceEnrollConfirm")
+                .field("signature", signature)
+                .finish(),
+            Self::DeviceEnrollBundle { bundle } => f
+                .debug_struct("DeviceEnrollBundle")
+                .field("bundle", bundle)
+                .finish(),
+            Self::DeviceEnrollComplete { signature } => f
+                .debug_struct("DeviceEnrollComplete")
+                .field("signature", signature)
+                .finish(),
+            Self::DeviceEnrollAck {} => f.write_str("DeviceEnrollAck"),
+            Self::Envelope { envelope } => f
+                .debug_struct("Envelope")
+                .field("envelope", envelope)
+                .finish(),
+            Self::Ack {
+                message_id,
+                duplicate,
+            } => f
+                .debug_struct("Ack")
+                .field("message_id", message_id)
+                .field("duplicate", duplicate)
+                .finish(),
+            Self::Error { message } => f.debug_struct("Error").field("message", message).finish(),
+        }
+    }
 }
 
 /// Strict versioned wire frame (`{"v":3,"message":{...}}`).
@@ -760,9 +850,29 @@ mod tests {
             other => panic!("unexpected wire message: {other:?}"),
         }
 
-        // All new variants roundtrip in strict v3 frames.
+        // Bearer secrets in invite/enrollment opens are redacted from Debug too.
         let identity = bob_identity();
         let sig = HybridSignature::default();
+        let secret_open = WireMessage::DeviceEnrollOpen {
+            secret_b64: "SHOULD_NOT_APPEAR_SECRET".to_string(),
+            identity: identity.clone(),
+            device_id: "0123456789abcdef0123456789abcdef".to_string(),
+            device_name: "Laptop".to_string(),
+            transcript_sig: sig.clone(),
+        };
+        let debug = format!("{secret_open:?}");
+        assert!(!debug.contains("SHOULD_NOT_APPEAR_SECRET"));
+        assert!(debug.contains("<redacted>"));
+        let invite_open = WireMessage::InviteOpen {
+            secret_b64: "INVITE_SECRET_SHOULD_NOT_APPEAR".to_string(),
+            identity: identity.clone(),
+            transcript_sig: sig.clone(),
+        };
+        let debug = format!("{invite_open:?}");
+        assert!(!debug.contains("INVITE_SECRET_SHOULD_NOT_APPEAR"));
+        assert!(debug.contains("<redacted>"));
+
+        // All new variants roundtrip in strict v3 frames.
         let variants = [
             WireMessage::DeviceEnrollOpen {
                 secret_b64: "AAAA".to_string(),

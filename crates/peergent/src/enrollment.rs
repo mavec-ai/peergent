@@ -592,8 +592,8 @@ impl Daemon {
         let decoded = decode_device_enrollment_code(code).map_err(|err| {
             DaemonError::InvalidRequest(format!("invalid enrollment code: {err}"))
         })?;
-        let payload = decoded.payload;
-        let secret = decoded.secret;
+        let payload = decoded.payload.clone();
+        let secret = Zeroizing::new(decoded.secret);
         if now_ms() >= payload.expires_at_ms {
             return Err(DaemonError::DeviceEnrollmentExpired);
         }
@@ -635,7 +635,7 @@ impl Daemon {
         send_wire(
             &mut conn,
             &WireMessage::DeviceEnrollOpen {
-                secret_b64: b64url_encode(secret),
+                secret_b64: b64url_encode(&secret[..]),
                 identity: own_public.clone(),
                 device_id: current_device.device_id.clone(),
                 device_name: current_device.display_name.clone(),
@@ -827,7 +827,7 @@ mod tests {
         identity: &Identity,
     ) -> (Connection, [u8; 32], String) {
         let decoded = decode_device_enrollment_code(host_code).unwrap();
-        let payload = decoded.payload;
+        let payload = decoded.payload.clone();
         let addr = match &payload.endpoints[0] {
             peergent_core::EndpointDescriptor::Tcp { addr } => addr.clone(),
             other => panic!("unexpected endpoint {other:?}"),
@@ -1181,6 +1181,25 @@ mod tests {
         assert!(!new_dir.path().join("identity.json.next").exists());
         let existing = Daemon::open(&existing_path, "existing-timeout-pass").unwrap();
         assert_eq!(existing.list_devices().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn join_options_debug_redacts_passphrase() {
+        let dir = std::path::PathBuf::from("/tmp/redacted-example");
+        let options = DeviceJoinOptions {
+            data_dir: dir,
+            passphrase: "super-secret-local-pass".to_string(),
+            device_name: "Laptop".to_string(),
+            device_id: None,
+            listen_addr: "127.0.0.1:0".to_string(),
+            advertise: None,
+            ttl_ms: 600_000,
+            now_ms: 1,
+            expected_agent_id: None,
+        };
+        let debug = format!("{options:?}");
+        assert!(!debug.contains("super-secret-local-pass"));
+        assert!(debug.contains("<redacted>"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

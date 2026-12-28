@@ -70,63 +70,91 @@ impl IdentitySecretsV3 {
             self.root_x25519_pub_hex.is_some(),
             self.previous_cert.is_some(),
         ];
-        if self.key_generation == 0 {
+        let identity = if self.key_generation == 0 {
             if root_fields.iter().any(|present| *present) {
                 return Err(CryptoError::InvalidSecretBundle(
                     "generation 0 payload must not contain root or previous fields".to_string(),
                 ));
             }
-            let ed = decode_secret_hex::<32>(&self.ed25519_secret_hex, "ed25519_secret_hex")?;
-            let x = decode_secret_hex::<32>(&self.x25519_secret_hex, "x25519_secret_hex")?;
-            let dsa = decode_secret_hex::<32>(&self.ml_dsa_seed_hex, "ml_dsa_seed_hex")?;
-            let kem = decode_secret_hex::<64>(&self.ml_kem_seed_hex, "ml_kem_seed_hex")?;
-            return Identity::from_secret_material_with_origins(
+            let ed = Zeroizing::new(decode_secret_hex::<32>(
+                &self.ed25519_secret_hex,
+                "ed25519_secret_hex",
+            )?);
+            let x = Zeroizing::new(decode_secret_hex::<32>(
+                &self.x25519_secret_hex,
+                "x25519_secret_hex",
+            )?);
+            let dsa = Zeroizing::new(decode_secret_hex::<32>(
+                &self.ml_dsa_seed_hex,
+                "ml_dsa_seed_hex",
+            )?);
+            let kem = Zeroizing::new(decode_secret_hex::<64>(
+                &self.ml_kem_seed_hex,
+                "ml_kem_seed_hex",
+            )?);
+            Identity::from_secret_material_with_origins(
                 &ed,
                 &x,
                 &dsa,
                 &kem,
                 self.pq_key_origin,
                 self.root_pq_origin,
-            );
-        }
-        if !root_fields.iter().all(|present| *present) {
-            return Err(CryptoError::InvalidSecretBundle(
-                "rotated payload requires root seeds, root X25519 public key, and previous_cert"
-                    .to_string(),
-            ));
-        }
-        let ed = decode_secret_hex::<32>(&self.ed25519_secret_hex, "ed25519_secret_hex")?;
-        let x = decode_secret_hex::<32>(&self.x25519_secret_hex, "x25519_secret_hex")?;
-        let dsa = decode_secret_hex::<32>(&self.ml_dsa_seed_hex, "ml_dsa_seed_hex")?;
-        let kem = decode_secret_hex::<64>(&self.ml_kem_seed_hex, "ml_kem_seed_hex")?;
-        let root_ed = decode_secret_hex::<32>(
-            self.root_ed25519_seed_hex.as_deref().unwrap_or_default(),
-            "root_ed25519_seed_hex",
-        )?;
-        let root_dsa = decode_secret_hex::<32>(
-            self.root_ml_dsa_seed_hex.as_deref().unwrap_or_default(),
-            "root_ml_dsa_seed_hex",
-        )?;
-        let root_x = decode_secret_hex::<32>(
-            self.root_x25519_pub_hex.as_deref().unwrap_or_default(),
-            "root_x25519_pub_hex",
-        )?;
-        let previous_cert = self
-            .previous_cert
-            .clone()
-            .ok_or_else(|| CryptoError::InvalidSecretBundle("missing previous_cert".to_string()))?;
-        Identity::from_rotated_material(
-            &ed,
-            &x,
-            &dsa,
-            &kem,
-            self.key_generation,
-            &root_ed,
-            &root_dsa,
-            &root_x,
-            previous_cert,
-            self.root_pq_origin,
-        )
+            )?
+        } else {
+            if !root_fields.iter().all(|present| *present) {
+                return Err(CryptoError::InvalidSecretBundle(
+                    "rotated payload requires root seeds, root X25519 public key, and previous_cert"
+                        .to_string(),
+                ));
+            }
+            let ed = Zeroizing::new(decode_secret_hex::<32>(
+                &self.ed25519_secret_hex,
+                "ed25519_secret_hex",
+            )?);
+            let x = Zeroizing::new(decode_secret_hex::<32>(
+                &self.x25519_secret_hex,
+                "x25519_secret_hex",
+            )?);
+            let dsa = Zeroizing::new(decode_secret_hex::<32>(
+                &self.ml_dsa_seed_hex,
+                "ml_dsa_seed_hex",
+            )?);
+            let kem = Zeroizing::new(decode_secret_hex::<64>(
+                &self.ml_kem_seed_hex,
+                "ml_kem_seed_hex",
+            )?);
+            let root_ed = Zeroizing::new(decode_secret_hex::<32>(
+                self.root_ed25519_seed_hex.as_deref().unwrap_or_default(),
+                "root_ed25519_seed_hex",
+            )?);
+            let root_dsa = Zeroizing::new(decode_secret_hex::<32>(
+                self.root_ml_dsa_seed_hex.as_deref().unwrap_or_default(),
+                "root_ml_dsa_seed_hex",
+            )?);
+            let root_x = Zeroizing::new(decode_secret_hex::<32>(
+                self.root_x25519_pub_hex.as_deref().unwrap_or_default(),
+                "root_x25519_pub_hex",
+            )?);
+            let previous_cert = self.previous_cert.clone().ok_or_else(|| {
+                CryptoError::InvalidSecretBundle("missing previous_cert".to_string())
+            })?;
+            Identity::from_rotated_material(
+                &ed,
+                &x,
+                &dsa,
+                &kem,
+                self.key_generation,
+                &root_ed,
+                &root_dsa,
+                &root_x,
+                previous_cert,
+                self.root_pq_origin,
+            )?
+        };
+        identity
+            .public_identity("secrets-validation", Vec::new())
+            .validate()?;
+        Ok(identity)
     }
 }
 

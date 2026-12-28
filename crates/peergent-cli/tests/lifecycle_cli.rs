@@ -203,3 +203,113 @@ fn headless_status_devices_list_and_doctor_expose_identity_generation_fields() {
     assert_eq!(doctor_json["key_generation"], 0);
     assert_eq!(doctor_json["warnings"].as_array().unwrap().len(), 0);
 }
+
+fn legacy_v1_keystore(ed_seed: &[u8; 32], x_secret: &[u8; 32], passphrase: &str) -> String {
+    use argon2::{Algorithm, Argon2, Params, Version as Argon2Version};
+    use chacha20poly1305::{
+        KeyInit as _, XChaCha20Poly1305, XNonce,
+        aead::{Aead, Payload},
+    };
+    use peergent_crypto::b64url_encode;
+    let salt = [0x31u8; 16];
+    let nonce = [0x32u8; 24];
+    let (m_cost, t_cost, p_cost) = (8192u32, 1u32, 1u32);
+    let params = Params::new(m_cost, t_cost, p_cost, Some(32)).unwrap();
+    let argon2 = Argon2::new(Algorithm::Argon2id, Argon2Version::V0x13, params);
+    let mut key = [0u8; 32];
+    argon2
+        .hash_password_into(passphrase.as_bytes(), &salt, &mut key)
+        .unwrap();
+    let cipher = XChaCha20Poly1305::new_from_slice(&key).unwrap();
+    let plaintext = serde_json::to_vec(&serde_json::json!({
+        "ed25519_secret_hex": hex::encode(ed_seed),
+        "x25519_secret_hex": hex::encode(x_secret),
+    }))
+    .unwrap();
+    let aad = format!("peergent-keystore-v1|argon2id|{m_cost}|{t_cost}|{p_cost}");
+    let ciphertext = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: &plaintext,
+                aad: aad.as_bytes(),
+            },
+        )
+        .unwrap();
+    serde_json::to_string(&serde_json::json!({
+        "version": 1,
+        "kdf": "argon2id",
+        "m_cost_kib": m_cost,
+        "t_cost": t_cost,
+        "p_cost": p_cost,
+        "salt": b64url_encode(salt),
+        "nonce": b64url_encode(nonce),
+        "ciphertext": b64url_encode(ciphertext),
+    }))
+    .unwrap()
+}
+
+#[test]
+fn v1_legacy_daemon_status_and_doctor_warn_end_to_end() {
+    use peergent_crypto::{Identity, b64url_encode};
+    use peergent_store::{Store, StoredIdentity};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ed = [0x51u8; 32];
+    let x = [0x52u8; 32];
+    let legacy = Identity::from_legacy_secret_bytes(&ed, &x).unwrap();
+    let mut store = Store::open(&dir.path().join("peergent.sqlite")).unwrap();
+    store
+        .set_identity(&StoredIdentity {
+            agent_id: legacy.agent_id().to_string(),
+            display_name: "Legacy Alice".to_string(),
+            ed25519_pub: b64url_encode(legacy.ed25519_public()),
+            x25519_pub: b64url_encode(legacy.x25519_public()),
+            ml_dsa_pub: b64url_encode(legacy.ml_dsa_public()),
+            ml_kem_pub: b64url_encode(legacy.ml_kem_public()),
+            created_at_ms: 10,
+            key_generation: 0,
+        })
+        .unwrap();
+    drop(store);
+    fs::write(
+        dir.path().join("identity.json"),
+        legacy_v1_keystore(&ed, &x, "cli-lifecycle-local-pass"),
+    )
+    .unwrap();
+
+    let status = run(dir.path(), &["status"]);
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let status_json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status_json["key_generation"], 0);
+    assert_eq!(status_json["keystore_version"], 1);
+    assert_eq!(status_json["legacy_keystore"], true);
+    assert_eq!(status_json["pq_key_origin"], "legacy_v1_derived");
+    assert_eq!(status_json["legacy_pq_keys"], true);
+    assert_eq!(status_json["root_pq_origin"], "legacy_v1_derived");
+    assert_eq!(status_json["legacy_root_keys"], true);
+    assert_eq!(status_json["devices_active"], 1);
+    assert_eq!(status_json["device_name"], "Primary device");
+
+    let doctor = run(dir.path(), &["doctor"]);
+    assert!(
+        doctor.status.success(),
+        "{}",
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+    let doctor_json: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let warnings = doctor_json["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2);
+    let text = warnings
+        .iter()
+        .map(|w| w.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_lowercase();
+    assert!(text.contains("rotate") && text.contains("pq"));
+    assert!(text.contains("root") && text.contains("fresh identity"));
+}

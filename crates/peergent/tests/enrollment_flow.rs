@@ -388,3 +388,56 @@ async fn expired_enrollment_code_is_rejected_before_dial_and_host_expires() {
     assert!(!new_dir.path().join("identity.json").exists());
     assert_eq!(existing.list_devices().unwrap().len(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_v1_origin_identity_enrollment_preserves_provenance() {
+    use peergent_crypto::{Identity, b64url_encode, encrypt_keystore};
+    use peergent_store::{Store, StoredIdentity};
+
+    let existing_dir = tempfile::tempdir().unwrap();
+    let new_dir = tempfile::tempdir().unwrap();
+    let legacy = Identity::from_legacy_secret_bytes(&[0x31; 32], &[0x32; 32]).unwrap();
+    let mut store = Store::open(&existing_dir.path().join("peergent.sqlite")).unwrap();
+    store
+        .set_identity(&StoredIdentity {
+            agent_id: legacy.agent_id().to_string(),
+            display_name: "Legacy Alice".to_string(),
+            ed25519_pub: b64url_encode(legacy.ed25519_public()),
+            x25519_pub: b64url_encode(legacy.x25519_public()),
+            ml_dsa_pub: b64url_encode(legacy.ml_dsa_public()),
+            ml_kem_pub: b64url_encode(legacy.ml_kem_public()),
+            created_at_ms: 10,
+            key_generation: 0,
+        })
+        .unwrap();
+    drop(store);
+    std::fs::write(
+        existing_dir.path().join("identity.json"),
+        encrypt_keystore(&legacy, PASS).unwrap(),
+    )
+    .unwrap();
+
+    let existing = Daemon::open(existing_dir.path(), PASS).unwrap();
+    assert_eq!(existing.keystore_version(), 3);
+    assert_eq!(existing.pq_key_origin(), "legacy_v1_derived");
+    assert_eq!(existing.root_pq_origin(), "legacy_v1_derived");
+    let existing_pub = existing.public_identity();
+
+    let result = enroll_happy(join_options(new_dir.path(), "New Laptop"), &existing).await;
+    assert_eq!(result.join.pq_key_origin, "legacy_v1_derived");
+    assert_eq!(result.join.root_pq_origin, "legacy_v1_derived");
+    assert_eq!(result.enroll.pq_key_origin, "legacy_v1_derived");
+    assert_eq!(result.enroll.root_pq_origin, "legacy_v1_derived");
+
+    let new_daemon = Daemon::open(new_dir.path(), NEW_PASS).unwrap();
+    assert_eq!(new_daemon.keystore_version(), 3);
+    assert_eq!(new_daemon.pq_key_origin(), "legacy_v1_derived");
+    assert_eq!(new_daemon.root_pq_origin(), "legacy_v1_derived");
+    assert_eq!(new_daemon.public_identity(), existing_pub);
+    let invitee_audit = role_details(&new_daemon, "invitee");
+    assert_eq!(invitee_audit[0]["pq_key_origin"], "legacy_v1_derived");
+    assert_eq!(invitee_audit[0]["root_pq_origin"], "legacy_v1_derived");
+    let host_audit = role_details(&existing, "host");
+    assert_eq!(host_audit[0]["pq_key_origin"], "legacy_v1_derived");
+    assert_eq!(host_audit[0]["root_pq_origin"], "legacy_v1_derived");
+}

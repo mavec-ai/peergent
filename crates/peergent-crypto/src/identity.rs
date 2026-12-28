@@ -327,9 +327,14 @@ impl Identity {
         let mut root_dsa_pub = Box::new([0u8; ML_DSA_65_PUBLIC_KEY_LEN]);
         root_dsa_pub.copy_from_slice(root_dsa_signing.verifying_key().to_bytes().as_slice());
 
-        let agent_id = agent_id_for(&root_ed_pub, root_x25519_pub);
         let ed_pub = signing.verifying_key().to_bytes();
         let x_pub = X25519PublicKey::from(&x25519).to_bytes();
+        if ed_pub == root_ed_pub || x_pub == *root_x25519_pub || *ml_dsa_pub == *root_dsa_pub {
+            return Err(CryptoError::InvalidKey(
+                "operational identity keys must differ from root keys".to_string(),
+            ));
+        }
+        let agent_id = agent_id_for(&root_ed_pub, root_x25519_pub);
         let bytes = identity_rotation_signing_bytes(
             &agent_id,
             generation,

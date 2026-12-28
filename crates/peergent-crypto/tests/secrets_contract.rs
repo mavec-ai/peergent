@@ -444,6 +444,45 @@ fn secret_bundle_rejects_caps_tampering_and_unknown_fields() {
 }
 
 #[test]
+fn v3_keystore_rejects_rotated_identity_reusing_root_key() {
+    use peergent_crypto::{SignatureDomain, identity_rotation_signing_bytes};
+    let alice0 = fixed_identity();
+    let fresh_x = [0x91u8; 32];
+    let fresh_dsa = [0x92u8; 32];
+    let fresh_kem = [0x93u8; 64];
+    let reused_ed_seed = alice0.ed25519_secret_bytes();
+    let candidate =
+        Identity::from_secret_material(&reused_ed_seed, &fresh_x, &fresh_dsa, &fresh_kem).unwrap();
+    let root = alice0.root_public_keys();
+    let bytes = identity_rotation_signing_bytes(
+        alice0.agent_id(),
+        1,
+        &root.ed25519,
+        &root.x25519,
+        &root.ml_dsa,
+        &candidate.ed25519_public(),
+        &candidate.x25519_public(),
+        &candidate.ml_dsa_public(),
+        &candidate.ml_kem_public(),
+    );
+    let previous_cert = alice0.sign(SignatureDomain::IdentityRotate, &bytes);
+    let payload = serde_json::json!({
+        "key_generation": 1,
+        "pq_key_origin": "fresh",
+        "root_pq_origin": "fresh",
+        "ed25519_secret_hex": hex::encode(*reused_ed_seed),
+        "x25519_secret_hex": hex::encode(fresh_x),
+        "ml_dsa_seed_hex": hex::encode(fresh_dsa),
+        "ml_kem_seed_hex": hex::encode(fresh_kem),
+        "root_ed25519_seed_hex": hex::encode(*alice0.ed25519_secret_bytes()),
+        "root_ml_dsa_seed_hex": hex::encode(*alice0.ml_dsa_seed_bytes()),
+        "root_x25519_pub_hex": hex::encode(alice0.x25519_public()),
+        "previous_cert": previous_cert,
+    });
+    assert!(decrypt_keystore(&seal_keystore_v3(&payload, PASS), PASS).is_err());
+}
+
+#[test]
 fn seeded_malformed_keystore_payloads_never_panic() {
     let alice = fixed_identity();
     let json = encrypt_keystore(&alice, PASS).unwrap();

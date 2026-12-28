@@ -25,7 +25,11 @@ tokio.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+argon2.workspace = true
 async-trait.workspace = true
+chacha20poly1305.workspace = true
+hex.workspace = true
+peergent-store.workspace = true
 tempfile.workspace = true
 
 [lints]

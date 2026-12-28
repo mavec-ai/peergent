@@ -871,3 +871,42 @@ fn has_any_state_detects_each_kind_of_state() {
         .unwrap();
     assert!(with_rel.has_any_state().unwrap());
 }
+
+#[test]
+fn live_relationship_lookup_ignores_newer_revoked_history() {
+    let mut store = Store::open_in_memory().unwrap();
+    let live = active_relationship("rel-live", "prg_peer");
+    store.upsert_relationship(&live).unwrap();
+    let mut revoked = active_relationship("rel-revoked", "prg_peer");
+    revoked
+        .relationship
+        .transition(RelationshipState::Revoked, 1_900_000_000_000)
+        .unwrap();
+    store.upsert_relationship(&revoked).unwrap();
+    // Existing newest-row helper intentionally returns the revoked row...
+    assert_eq!(
+        store
+            .get_relationship_by_agent("prg_peer")
+            .unwrap()
+            .unwrap()
+            .relationship
+            .id,
+        "rel-revoked"
+    );
+    // ...but live-baseline lookup must still find the live relationship.
+    let found = store
+        .get_live_relationship_by_agent("prg_peer")
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.relationship.id, "rel-live");
+    assert_eq!(found.relationship.state, RelationshipState::Active);
+    // No live rows -> None.
+    let mut store2 = Store::open_in_memory().unwrap();
+    store2.upsert_relationship(&revoked).unwrap();
+    assert!(
+        store2
+            .get_live_relationship_by_agent("prg_peer")
+            .unwrap()
+            .is_none()
+    );
+}

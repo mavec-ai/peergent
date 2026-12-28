@@ -338,3 +338,107 @@ async fn stale_invitees_are_rejected_before_dialing_and_old_backup_reaches_new_p
     assert_eq!(on_stale0.peer_key_generation, 0);
     assert_eq!(host_prompt.peer.display_name, "Dana");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn newer_revoked_row_does_not_bypass_baseline_checks_or_hide_replacement_warning() {
+    let a_dir = tempfile::tempdir().unwrap();
+    let b_dir = tempfile::tempdir().unwrap();
+    let a = Daemon::init_with_device_name(a_dir.path(), "Alice", "A Laptop", PASS).unwrap();
+    let b = Daemon::init_with_device_name(b_dir.path(), "Bob", "B Laptop", PASS).unwrap();
+    pair(&a, &b).await;
+
+    // B revokes its link at a caller-supplied future timestamp (clock skew/manual time).
+    // A still has a live relationship; B re-pairs at real time, so B's historical revoked
+    // row has a newer updated_at_ms than the newly live row.
+    let future = peergent::util::now_ms().saturating_add(86_400_000);
+    b.revoke(a.agent_id(), future).unwrap();
+    let (on_b_live0, _, _, _) = pair(&b, &a).await;
+    assert_eq!(on_b_live0.relationship.state.as_str(), "active");
+
+    let backup = a.create_backup_with_passphrase(BACKUP_PASS, 1_000).unwrap();
+    let (a1, _) = a.rotate_identity(PASS, 2_000).unwrap();
+
+    // B's host transition/preview must use its live gen0 row (not the newer revoked one).
+    let (on_b1, _, host_prompt, _) = pair(&b, &a1).await;
+    assert_eq!(on_b1.peer_key_generation, 1);
+    let replacement = host_prompt
+        .replacement
+        .as_ref()
+        .expect("live baseline must still produce a replacement warning");
+    assert_eq!(replacement.old_rel_id, on_b_live0.relationship.id);
+    assert_eq!(replacement.old_key_generation, 0);
+    assert_eq!(replacement.new_key_generation, 1);
+    assert!(replacement.keys_rotated);
+
+    // Stale/competing identities from the old backup are still rejected using the live gen1 baseline.
+    let c0_dir = tempfile::tempdir().unwrap();
+    let c0 = Daemon::restore_from_backup(
+        c0_dir.path(),
+        "stale-pass-0",
+        &backup,
+        BACKUP_PASS,
+        "Old Alice",
+        DaemonOptions::default(),
+    )
+    .unwrap();
+    let host = PairingHost::start(
+        &c0,
+        "127.0.0.1:0",
+        "Alice",
+        60_000,
+        peergent::util::now_ms(),
+        false,
+    )
+    .await
+    .unwrap();
+    let code = host.invite_code().to_string();
+    let rollback = b
+        .join_invite(&code, "127.0.0.1:7300", |_| panic!("SAS must not run"))
+        .await;
+    assert!(
+        matches!(&rollback, Err(DaemonError::Protocol(message)) if message.contains("rollback")),
+        "expected rollback rejection, got {rollback:?}"
+    );
+    assert!(matches!(
+        host.listener()
+            .accept_timeout(Duration::from_millis(250))
+            .await,
+        Err(TransportError::Timeout)
+    ));
+
+    let c1_dir = tempfile::tempdir().unwrap();
+    let c0_for_swap = Daemon::restore_from_backup(
+        c1_dir.path(),
+        "stale-pass-1",
+        &backup,
+        BACKUP_PASS,
+        "Old Alice",
+        DaemonOptions::default(),
+    )
+    .unwrap();
+    let (c1, _) = c0_for_swap.rotate_identity("stale-pass-1", 3_000).unwrap();
+    let host = PairingHost::start(
+        &c1,
+        "127.0.0.1:0",
+        "Alice",
+        60_000,
+        peergent::util::now_ms(),
+        false,
+    )
+    .await
+    .unwrap();
+    let code = host.invite_code().to_string();
+    let swap = b
+        .join_invite(&code, "127.0.0.1:7301", |_| panic!("SAS must not run"))
+        .await;
+    assert!(
+        matches!(&swap, Err(DaemonError::Protocol(message)) if message.contains("same-generation")),
+        "expected same-generation rejection, got {swap:?}"
+    );
+    assert!(matches!(
+        host.listener()
+            .accept_timeout(Duration::from_millis(250))
+            .await,
+        Err(TransportError::Timeout)
+    ));
+}

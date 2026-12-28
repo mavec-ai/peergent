@@ -6,6 +6,7 @@ use peergent_core::{
 };
 use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::{
     encoding::{b64url_decode, b64url_encode},
@@ -126,6 +127,12 @@ impl fmt::Debug for DecodedDeviceEnrollment {
             .field("payload", &self.payload)
             .field("secret", &"<redacted>")
             .finish()
+    }
+}
+
+impl Drop for DecodedDeviceEnrollment {
+    fn drop(&mut self) {
+        self.secret.zeroize();
     }
 }
 

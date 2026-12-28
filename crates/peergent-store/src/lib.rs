@@ -1316,6 +1316,25 @@ impl Store {
         row.map(RelationshipRow::into_stored).transpose()
     }
 
+    /// Get the most recently updated **live** relationship (not revoked/expired)
+    /// for a peer agent id, ignoring newer revoked/expired historical rows.
+    pub fn get_live_relationship_by_agent(
+        &self,
+        peer_agent_id: &str,
+    ) -> Result<Option<StoredRelationship>, StoreError> {
+        let sql = format!(
+            "SELECT {} FROM relationships WHERE peer_agent_id = ?1
+             AND state NOT IN ('revoked', 'expired')
+             ORDER BY updated_at_ms DESC, rowid DESC LIMIT 1",
+            Self::RELATIONSHIP_COLUMNS
+        );
+        let row = self
+            .conn
+            .query_row(&sql, params![peer_agent_id], Self::map_relationship_row)
+            .optional()?;
+        row.map(RelationshipRow::into_stored).transpose()
+    }
+
     /// List all relationships ordered by creation time.
     pub fn list_relationships(&self) -> Result<Vec<StoredRelationship>, StoreError> {
         let sql = format!(
