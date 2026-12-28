@@ -1,5 +1,5 @@
 import { Bot, Copy, Info } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { copyText } from "@/components/CopyButton";
 import { showToast } from "@/components/Toast";
 import { Button } from "@/components/ui/button";
@@ -36,6 +36,8 @@ export function AskAgentSheet({
   const [question, setQuestion] = useState("");
   const [selectedIds, setSelectedIds] = useState<string[]>(initialSelectedIds);
   const [copied, setCopied] = useState(false);
+  const resetTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(resetTimer.current), []);
 
   useEffect(() => {
     if (open) {
@@ -167,7 +169,8 @@ export function AskAgentSheet({
               if (ok) {
                 setCopied(true);
                 showToast("Prompt copied");
-                window.setTimeout(() => setCopied(false), 1500);
+                window.clearTimeout(resetTimer.current);
+                resetTimer.current = window.setTimeout(() => setCopied(false), 1500);
               } else {
                 showToast("Copy failed; select the preview text manually.");
               }

@@ -242,6 +242,11 @@ export interface AuditResponse {
   eventOptions: string[];
 }
 
+export interface AuditVerifyResponse {
+  ok: boolean;
+  entries: number;
+}
+
 export interface InboundListenerView {
   listenerId: string;
   peerAgentId: string;

@@ -4,6 +4,9 @@ import { useEffect, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { InboundListenerBadge, ModeBadge, PeerStateBadge, PresetBadge } from "@/components/ConnectionBadges";
 import { ConversationTab } from "@/components/ConversationTab";
+import { JobsSection } from "@/components/JobsSection";
+import { ModeTrustSection } from "@/components/ModeTrustSection";
+import { RulesSection } from "@/components/RulesSection";
 import { CopyButton } from "@/components/CopyButton";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
@@ -336,13 +339,9 @@ export function ConnectionPage() {
               {isInactive ? <span className="self-center text-[12px] text-muted">No lifecycle actions available.</span> : null}
             </div>
           </section>
-          <section className="rounded-[12px] border border-border bg-panel p-5">
-            <h2 className="text-[14px] font-medium text-ink">Mode, trust, rules &amp; jobs</h2>
-            <p className="mt-1 text-[13px] text-muted">
-              Mode and trust controls, rule previews, setup options, history, and jobs are connected in the next
-              slice.
-            </p>
-          </section>
+          <ModeTrustSection peer={peer} />
+          <RulesSection peer={peer} />
+          <JobsSection peer={peer} />
         </TabsContent>
       </Tabs>
 

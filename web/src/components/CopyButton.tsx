@@ -1,5 +1,5 @@
 import { Check, Copy } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { showToast } from "@/components/Toast";
 import { cn } from "@/lib/utils";
@@ -41,6 +41,8 @@ export function CopyButton({
   className?: string;
 }) {
   const [copied, setCopied] = useState(false);
+  const resetTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(resetTimer.current), []);
   return (
     <Button
       type="button"
@@ -54,7 +56,8 @@ export function CopyButton({
         if (ok) {
           setCopied(true);
           showToast(toast);
-          window.setTimeout(() => setCopied(false), 1500);
+          window.clearTimeout(resetTimer.current);
+          resetTimer.current = window.setTimeout(() => setCopied(false), 1500);
         } else {
           showToast("Copy failed; select the text manually.");
         }
