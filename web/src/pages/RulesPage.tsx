@@ -11,6 +11,7 @@ import { apiFetch, errorMessage } from "@/lib/api";
 import { displaySafeLine, displaySafeText } from "@/lib/display";
 import type { PeersResponse, RulesResponse } from "@/lib/types";
 import { formatRelative, formatUtc, originLabel } from "@/lib/utils";
+import { LoadingState } from "@/components/ui/loading";
 
 export function RulesPage() {
   const peersQuery = useQuery({
@@ -25,7 +26,10 @@ export function RulesPage() {
     })),
   });
 
-  const totalRules = rulesQueries.reduce((sum, query) => sum + (query.data?.rules.length ?? 0), 0);
+  const totalActiveRules = rulesQueries.reduce(
+    (sum, query) => sum + (query.data?.rules.filter((rule) => !rule.expired).length ?? 0),
+    0,
+  );
   const totalPending = rulesQueries.reduce(
     (sum, query) => sum + (query.data?.proposals.filter((proposal) => proposal.status === "pending").length ?? 0),
     0,
@@ -60,10 +64,10 @@ export function RulesPage() {
           </div>
         </Notice>
       ) : anyLoading ? (
-        <div className="space-y-3" aria-label="Loading rules">
+        <LoadingState label="Loading rules" className="space-y-3">
           <div className="h-40 animate-pulse rounded-[12px] border border-border bg-panel" />
           <div className="h-40 animate-pulse rounded-[12px] border border-border bg-panel" />
-        </div>
+        </LoadingState>
       ) : peers.length === 0 ? (
         <section className="flex flex-col items-center justify-center rounded-[12px] border border-dashed border-border-strong bg-panel px-6 py-14 text-center">
           <span className="mb-4 flex h-11 w-11 items-center justify-center rounded-full border border-border bg-surface">
@@ -82,7 +86,7 @@ export function RulesPage() {
         <>
           {!anyLoading && peers.length > 0 ? (
             <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-muted">
-              <span>{`${peers.length} connection(s) · ${totalRules} active rule(s) · ${totalPending} pending preview(s)`}</span>
+              <span>{`${peers.length} connection(s) · ${totalActiveRules} active rule(s) · ${totalPending} pending preview(s)`}</span>
             </div>
           ) : null}
           <div className="space-y-4">
@@ -90,6 +94,8 @@ export function RulesPage() {
               const query = rulesQueries[index];
               const data = query?.data;
               const rules = data?.rules ?? [];
+              const activeRules = rules.filter((rule) => !rule.expired);
+              const expiredRules = rules.filter((rule) => rule.expired);
               const pending = (data?.proposals ?? []).filter((proposal) => proposal.status === "pending");
               const suggestions = data?.suggestions ?? [];
               const settingsPath = `/connections/${encodeURIComponent(peer.agentId)}?tab=settings`;
@@ -112,8 +118,13 @@ export function RulesPage() {
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
                       <Badge tone="outline" className="font-mono">
-                        {rules.length} active
+                        {activeRules.length} active
                       </Badge>
+                      {expiredRules.length > 0 ? (
+                        <Badge tone="neutral" className="font-mono">
+                          {expiredRules.length} expired
+                        </Badge>
+                      ) : null}
                       <Badge tone={pending.length > 0 ? "warning" : "outline"} className="font-mono">
                         {pending.length} pending
                       </Badge>
@@ -178,20 +189,31 @@ export function RulesPage() {
                           </div>
                         ) : null}
                         <div>
-                          <h3 className="mb-2 text-[13px] font-medium text-ink">Rules ({rules.length})</h3>
-                          {rules.length === 0 ? (
+                          <h3 className="mb-2 text-[13px] font-medium text-ink">
+                            Rules ({activeRules.length} active{expiredRules.length > 0 ? `, ${expiredRules.length} expired` : ""})
+                          </h3>
+                          {activeRules.length === 0 ? (
                             <p className="rounded-[10px] border border-dashed border-border px-3.5 py-3 text-[12px] leading-5 text-muted">
-                              {peer.mode === "direct"
-                                ? "No standing rules. Direct mode is on: benign outbound drafts bypass the reviewer and human hold/approval."
-                                : "No standing rules. Strict hold-all applies: every non-Direct draft is held for human approval."}
+                              {expiredRules.length > 0
+                                ? "No active standing rules for this connection; expired rules are kept for history below."
+                                : peer.mode === "direct"
+                                  ? "No standing rules. Direct mode is on: benign outbound drafts bypass the reviewer and human hold/approval."
+                                  : "No standing rules. Strict hold-all applies: every non-Direct draft is held for human approval."}
                             </p>
                           ) : (
                             <div className="space-y-2">
-                              {rules.map((rule) => (
+                              {activeRules.map((rule) => (
                                 <RuleCard key={rule.id} rule={rule} />
                               ))}
                             </div>
                           )}
+                          {expiredRules.length > 0 ? (
+                            <div className="mt-3 space-y-2">
+                              {expiredRules.map((rule) => (
+                                <RuleCard key={rule.id} rule={rule} />
+                              ))}
+                            </div>
+                          ) : null}
                         </div>
                       </>
                     )}

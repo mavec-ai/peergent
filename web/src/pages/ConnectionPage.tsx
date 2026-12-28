@@ -16,9 +16,11 @@ import { Input, Label } from "@/components/ui/input";
 import { Notice } from "@/components/ui/notice";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { apiFetch, errorMessage } from "@/lib/api";
+import { displaySafeLine, displaySafeText } from "@/lib/display";
 import type { EndpointDto, PeerResponse, PeerView } from "@/lib/types";
 import { formatRelative, formatUtc, shortAgentId } from "@/lib/utils";
 import { useAuthenticatedSession } from "@/providers/SessionProvider";
+import { LoadingState } from "@/components/ui/loading";
 
 function endpointText(endpoint: EndpointDto): string {
   if (endpoint.type === "tcp") return `tcp://${endpoint.addr}`;
@@ -39,7 +41,7 @@ function ConnectionDetails({ peer }: { peer: PeerView }) {
       <dl className="grid gap-x-5 gap-y-3 px-4 py-4 text-[13px] sm:grid-cols-[170px_1fr] sm:px-5">
         <dt className="text-muted">Peer agent ID</dt>
         <dd className="flex min-w-0 items-center gap-1.5 font-mono text-[12px] text-ink">
-          <span className="break-all">{peer.agentId}</span>
+          <span className="break-all">{displaySafeLine(peer.agentId, 128)}</span>
           <CopyButton value={peer.agentId} label="Copy peer agent ID" />
         </dd>
         <dt className="text-muted">Relationship ID</dt>
@@ -74,7 +76,7 @@ function ConnectionDetails({ peer }: { peer: PeerView }) {
             peer.endpoints.map((endpoint, index) => (
               <div key={index} className="flex items-start gap-1.5 font-mono text-[11px] leading-5 break-all text-ink">
                 <Link2 className="mt-1 h-3 w-3 shrink-0 text-muted" />
-                <span>{endpointText(endpoint)}</span>
+                <span>{displaySafeText(endpointText(endpoint))}</span>
               </div>
             ))
           )}
@@ -164,10 +166,10 @@ export function ConnectionPage() {
 
   if (peerQuery.isLoading) {
     return (
-      <div className="space-y-4" aria-label="Loading connection">
+      <LoadingState label="Loading connection" className="space-y-4">
         <div className="h-8 w-48 animate-pulse rounded-[8px] bg-surface" />
         <div className="h-40 animate-pulse rounded-[12px] border border-border bg-panel" />
-      </div>
+      </LoadingState>
     );
   }
   if (peerQuery.error || !peer) {
@@ -203,10 +205,10 @@ export function ConnectionPage() {
       <header className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
         <div className="min-w-0">
           <div className="mb-1.5 font-mono text-[10px] tracking-[0.14em] text-muted uppercase">
-            Connection · {shortAgentId(peer.agentId)}
+            Connection · {displaySafeLine(shortAgentId(peer.agentId), 24)}
           </div>
           <h1 className="font-serif text-[30px] leading-[1.15] font-normal tracking-[-0.02em] break-words text-ink">
-            {peer.displayName}
+            {displaySafeLine(peer.displayName, 80)}
           </h1>
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <PeerStateBadge state={peer.state} />
@@ -218,7 +220,7 @@ export function ConnectionPage() {
             ) : null}
           </div>
           <div className="mt-2 flex min-w-0 items-center gap-1.5 font-mono text-[11px] text-muted">
-            <span className="break-all">{peer.agentId}</span>
+            <span className="break-all">{displaySafeLine(peer.agentId, 128)}</span>
             <CopyButton value={peer.agentId} label="Copy peer agent ID" />
           </div>
         </div>
@@ -348,7 +350,7 @@ export function ConnectionPage() {
       <AlertDialog open={detachOpen} onOpenChange={setDetachOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Detach {peer.displayName}?</AlertDialogTitle>
+            <AlertDialogTitle>Detach {displaySafeLine(peer.displayName, 80)}?</AlertDialogTitle>
             <AlertDialogDescription>
               This pauses the relationship locally. Inbound/outbound delivery, approving drafts, and rule
               authoring/confirmation stop until you re-attach. Active Reply-watch jobs are cancelled and audited;
@@ -380,7 +382,7 @@ export function ConnectionPage() {
       <AlertDialog open={resumeOpen} onOpenChange={setResumeOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Re-attach {peer.displayName}?</AlertDialogTitle>
+            <AlertDialogTitle>Re-attach {displaySafeLine(peer.displayName, 80)}?</AlertDialogTitle>
             <AlertDialogDescription>
               This resumes the paused relationship locally and re-enables delivery, approvals, and rule workflows.
               Pending approvals/rules remain subject to their own expiry and daemon checks.
@@ -412,7 +414,7 @@ export function ConnectionPage() {
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <ShieldAlert className="h-4 w-4 text-danger" />
-              Revoke {peer.displayName} permanently?
+              Revoke {displaySafeLine(peer.displayName, 80)} permanently?
             </DialogTitle>
             <DialogDescription>
               Revocation is permanent and immediately blocks inbound/outbound delivery, cancels active jobs, and hides

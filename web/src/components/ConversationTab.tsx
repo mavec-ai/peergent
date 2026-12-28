@@ -7,9 +7,11 @@ import { TranscriptMessage } from "@/components/TranscriptMessage";
 import { Button } from "@/components/ui/button";
 import { Notice } from "@/components/ui/notice";
 import { apiFetch, errorMessage } from "@/lib/api";
+import { displaySafeLine } from "@/lib/display";
 import { PROMPT_MAX_MESSAGES } from "@/lib/prompt";
 import type { ApprovalsResponse, MessagesResponse, MessageView, PeerView } from "@/lib/types";
 import { formatUtc } from "@/lib/utils";
+import { LoadingState } from "@/components/ui/loading";
 
 export function ConversationTab({ peer }: { peer: PeerView }) {
   const [askState, setAskState] = useState<{
@@ -83,10 +85,10 @@ export function ConversationTab({ peer }: { peer: PeerView }) {
         </div>
         <div className="p-4 sm:p-5">
           {messagesQuery.isLoading ? (
-            <div className="space-y-3" aria-label="Loading transcript">
+            <LoadingState label="Loading transcript" className="space-y-3">
               <div className="h-24 animate-pulse rounded-[10px] bg-surface" />
               <div className="h-24 animate-pulse rounded-[10px] bg-surface" />
-            </div>
+            </LoadingState>
           ) : messagesQuery.error ? (
             <Notice tone="danger" title="Could not load transcript">
               <div className="space-y-2">
@@ -103,7 +105,7 @@ export function ConversationTab({ peer }: { peer: PeerView }) {
               </span>
               <h3 className="font-serif text-[20px] text-ink">No messages yet</h3>
               <p className="mt-1 max-w-md text-[13px] leading-5 text-muted">
-                Messages sent or received with {peer.displayName} will appear here in real time while this web server
+                Messages sent or received with {displaySafeLine(peer.displayName, 80)} will appear here in real time while this web server
                 has an active inbound listener or when you refresh after delivery.
               </p>
             </div>

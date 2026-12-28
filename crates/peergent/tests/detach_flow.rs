@@ -555,8 +555,9 @@ impl PostboxApi for PauseFetchPostbox {
 
 #[tokio::test]
 async fn paused_postbox_fetch_race_defers_without_ack_or_audit_and_resume_ingests() {
-    // Receiver has a fetch client that pauses the relationship during fetch() to
-    // reproduce the race between initial Active filtering and record verification.
+    // Receiver has a fetch client that pauses the relationship during fetch(); the
+    // post-open, pre-verification state re-read must defer the already-fetched record
+    // without acking, auditing rejection, or ingesting it.
     let fetch_client = Arc::new(PauseFetchPostbox {
         record: Mutex::new(None),
         target: Mutex::new(None),

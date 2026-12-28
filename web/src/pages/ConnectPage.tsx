@@ -11,6 +11,7 @@ import { Input, Label, Textarea } from "@/components/ui/input";
 import { Notice } from "@/components/ui/notice";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { apiFetch, errorMessage } from "@/lib/api";
+import { displaySafeLine, displaySafeText } from "@/lib/display";
 import type {
   PairingSessionResponse,
   PairingSessionView,
@@ -53,7 +54,7 @@ function stateLabel(state: PairingSessionView["state"]): string {
 
 function sessionLabel(session: PairingSessionView): string {
   const peerName = session.prompt?.peer.displayName ?? session.peer?.displayName;
-  if (peerName) return peerName;
+  if (peerName) return displaySafeLine(peerName, 80);
   return session.role === "host" ? "Waiting for invitee" : "Invite link";
 }
 
@@ -525,7 +526,11 @@ function SessionDetail({
       ) : null}
 
       {session.state === "paired" ? (
-        <Notice tone="success" title={session.peer ? `Paired with ${session.peer.displayName}` : "Pairing complete"}>
+        <Notice tone="success" title={
+            session.peer
+              ? `Paired with ${displaySafeLine(session.peer.displayName, 80)}`
+              : "Pairing complete"
+          }>
           <div className="space-y-2">
             <p>
               The relationship is active. Its inbound listener stays available while this web server process runs.
@@ -559,8 +564,9 @@ function SessionDetail({
         >
           <div className="space-y-2">
             <p>
-              {session.error?.message ??
-                (session.state === "cancelled"
+              {session.error?.message
+                ? displaySafeText(session.error.message)
+                : (session.state === "cancelled"
                   ? "No relationship was created."
                   : "No relationship was created. Start a fresh session to try again.")}
               {session.error ? (

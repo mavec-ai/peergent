@@ -1156,7 +1156,7 @@ preset dialogs literals; audit filters/verify; system doctor; QR chunk/CRC/actua
   injection; full UI surface per §7.2 (Connections, Connect/pairing + multi-frame QR +
   SAS cards, Connection Conversation/Settings, Approvals, Rules overview, Activity,
   System, Welcome/logout, shortcuts/theme/mobile drawer); copy-only Ask-agent prompt
-  builder; 83 Vitest tests across 18 files including axe serious/critical smoke.
+  builder; 92 Vitest tests across 19 files including axe serious/critical smoke.
 - **Evidence/tooling/docs:** Playwright Chromium e2e (`web/e2e/web.spec.ts`,
   `web/e2e/pty_spawn.py`) driving two real `peergent web` daemons over PTY through the
   full pairing → rule → held draft → cited reply approval → live SSE transcripts → audit
@@ -1170,29 +1170,71 @@ preset dialogs literals; audit filters/verify; system doctor; QR chunk/CRC/actua
   job; macOS workflow builds the web bundle before Rust; PROTOCOL §15 (+ §14.7),
   THREAT_MODEL web section, README, ROADMAP, main design, CHANGELOG and this spec synced.
 
-### 13.2 Verification evidence (initial pre-review run; final re-run in plan/ledger)
+### 13.2 Verification evidence (final)
 
-- `cd web && bun run typecheck` clean; `bun run test`: 18 files, **83 passed / 0
-  failed**; `bun run build` clean (no chunk-size warning; largest chunk ~466 kB).
-- `cargo test --workspace`: **562 passed / 0 failed / 6 ignored** (debug; includes
-  `peergent-web` security 8, read_api 2, events 1, pairing 5, mutations 2, authority 3,
-  assets_real 1, assets_fallback 1, plus new store detach_contract 3, daemon detach_flow,
-  CLI web unit 3 + integration 4). Release run, clippy/fmt, fallback target, release
-  build, release web smoke, link checker, and old-token grep are re-run in the final
-  verification step and recorded in the plan/ledger.
-- `PEERGENT_BIN=target/debug/peergent bun run e2e`: 1/1 passed against real servers with
-  embedded production assets; screenshots in `docs/assets/` (`web-connections-light.png`,
-  `web-connection-transcript-light.png`, `web-approvals-light.png`,
-  `web-rule-settings-light.png`, `web-audit-light.png`, `web-transcript-dark.png`,
-  `web-connections-mobile.png`).
+- `cd web && bun run typecheck` clean; `bun run test`: **19 files, 92 passed / 0 failed**
+  (configured `maxWorkers: 2` + 20 s test/hook timeouts after review exposed CPU-starved
+  parallel timeouts; three consecutive runs passed during fixes and the final run
+  passed); `bun run build` clean with no chunk-size warning (largest chunk ~467 kB).
+- `cargo test --workspace` debug and release: **566 passed / 0 failed / 6 ignored** each.
+  `peergent-web` suites: security 9, read_api 2, events 2, pairing 7, mutations 2,
+  authority 3, assets_real 1, assets_fallback 1; store `detach_contract` 3; daemon
+  `detach_flow` 4; CLI web unit 3 + integration 4. `cargo fmt --all -- --check` and
+  `cargo clippy --workspace --all-targets -- -D warnings` clean. Fallback asset test run
+  in `target/fallback` with `PEERGENT_WEB_FORCE_FALLBACK=1 PEERGENT_REQUIRE_FALLBACK=1`
+  passes; `assets_real` passes with `PEERGENT_REQUIRE_REAL=1`; `cargo build --release -p
+  peergent-cli` succeeds; release `scripts/web-smoke.sh` passes
+  (401/CSP/headers/bootstrap/status/verify/CSRF fail-closed/reissue old-token
+  invalidation/no token leakage outside printed TTY lines/Ctrl-C exit 0);
+  `python3 scripts/check_links.py` reports 38 tracked Markdown files, 0 broken local
+  links; old-token grep 0; `git diff --check 8d4f6ee` clean.
+- `PEERGENT_BIN=target/debug/peergent bun run e2e`: 1/1 passed against two real
+  `peergent web` processes with embedded production assets; CSP violations are forwarded
+  to the Node side via `exposeFunction` so they accumulate across all navigations (not
+  reset per page load), SSE is proven by asserting `/api/events` 200 for both origins and
+  the sidebar `Live` indicator before/at delivery (fallback polling only runs while
+  `Reconnecting`), and axe runs on Approvals, Activity, Rule settings, Connections
+  light/dark, and 390×844 mobile. Screenshots in `docs/assets/`:
+  `web-connections-light.png`, `web-connection-transcript-light.png`,
+  `web-approvals-light.png`, `web-rule-settings-light.png`, `web-audit-light.png`,
+  `web-transcript-dark.png`, `web-connections-mobile.png`.
 
 ### 13.3 Review record
 
-- Design review #1 (CHANGES REQUIRED 0 Critical / 12 Important / 12 Minor) → revision 2;
-  focused design re-review #2 APPROVED (0/0/7) folded into revision 3.
-- Independent implementation/security review: recorded in the ledger and final update to
-  this section after the reviewer completes the full diff/spec/threat-model pass. No
-  milestone tag created.
+- Design review #1 (`ses_d426eabadffeJEabr5MjBoDMhI`): CHANGES REQUIRED — 0 Critical, 12
+  Important, 12 Minor → revision 2. Focused design re-review #2: APPROVED — 0 Critical,
+  0 Important, 7 Minor folded into revision 3.
+- **Independent implementation/security review #1**
+  (`ses_d41e357f4ffex2eCLS9ulTAvQP`): CHANGES REQUIRED — 1 Critical, 6 Important, 8
+  Minor. All fixed: **C1** Postbox pause race after `open_record` now defers before
+  verify/ack/audit/ingest (test pauses in fetch, record opens, post-open check defers,
+  resume ingests); **I1** server-wide shutdown watch closes open SSE streams so graceful
+  shutdown cannot hang (new events shutdown test); **I2** Vitest workers/timeouts
+  stabilized + loading-placeholder axe fix (three consecutive 92/92 runs); **I3** e2e CSP
+  violations accumulated Node-side across navigations and SSE proven via `/api/events`
+  200 + `Live` indicator before/at delivery; **I4** peer names/endpoints display-escaped
+  across shell/pages/dialogs with new untrusted-names tests; **I5** cookie `Max-Age`
+  set from absolute session lifetime (default 86400, clamped); **I6** public URL rejects
+  loopback hosts incl. IPv4-mapped IPv6 forms; **M1** JSON `405 method_not_allowed`
+  envelope via `method_not_allowed_fallback`; **M2** join expired/unavailable invite maps
+  to `failed` (host keeps `expired`); **M3** doctor adds legacy keystore, legacy v2
+  peer, and ACP checks/warnings; **M4** SSE poller calls pairing `housekeep()` on audit
+  revision changes (external revoke reconciles before slow housekeeping); **M5**
+  `displaySafeLine` caps by Unicode scalars; **M6** shared `LoadingState` (`role=status`)
+  replaces role-less `aria-label` placeholders + axe test; **M7** citation message ID +
+  copy, stricter unbound-`chat_message` eligibility, stored job status shown alongside
+  effective status, active vs expired rule counts/sections; **M8** removed debug print,
+  fixed sleeps, trailing blank line, diff-check clean. Proactive spec fixes in the same
+  pass: delivery failure shows “Draft remains pending” + refresh, 409/refetch disables
+  stale resolution buttons, inactive/superseded approvals are read-only, and session
+  eviction ties break by issue order instead of hash key (fixing a flaky 9th-session
+  test).
+- **Focused re-review #2** (same reviewer): **APPROVED** — 0 Critical, 0 Important, 4
+  Minor non-blocking. All four Minors were also fixed: `send_replace(true)` for the
+  shutdown watch (zero-receiver race), doctor legacy-v2 count limited to current
+  relationship per peer, IPv4-mapped IPv6 loopback rejection in `validate_public_url`,
+  and final evidence counts updated here/README/PROTOCOL.
+- No milestone tag created (`v0.1.0-alpha.3` waits M3 Task 5 + exit gate).
 
 ### 13.4 Residuals
 

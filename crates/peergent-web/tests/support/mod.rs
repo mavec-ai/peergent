@@ -17,7 +17,7 @@ pub const PASS: &str = "web-test-passphrase";
 pub struct TestApp {
     pub dir: TempDir,
     pub daemon: Daemon,
-    pub server: RunningWebServer,
+    server: Option<RunningWebServer>,
     pub addr: SocketAddr,
     pub origin: String,
     pub host: String,
@@ -71,12 +71,23 @@ impl TestApp {
         Self {
             dir,
             daemon,
-            server,
+            server: Some(server),
             addr,
             origin,
             host,
             public_mode: bootstrap_url.starts_with("https://"),
             token,
+        }
+    }
+
+    pub fn server(&self) -> &RunningWebServer {
+        self.server.as_ref().expect("web server still running")
+    }
+
+    /// Consume the app and gracefully stop its web server (used by shutdown tests).
+    pub async fn shutdown(mut self) {
+        if let Some(server) = self.server.take() {
+            server.shutdown().await;
         }
     }
 
@@ -140,7 +151,7 @@ impl TestApp {
     }
 
     pub fn fresh_token(&self) -> String {
-        let url = self.server.reissue_bootstrap_link();
+        let url = self.server().reissue_bootstrap_link();
         split_bootstrap_url(&url).1
     }
 }

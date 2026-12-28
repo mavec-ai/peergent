@@ -64,6 +64,7 @@ pub fn spawn_audit_poller(
     daemon: Daemon,
     events: Arc<RevisionBus>,
     poll_ms: u64,
+    pairing: Arc<crate::pairing::PairingManager>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut last_seq = daemon.latest_audit_seq().unwrap_or(0);
@@ -80,6 +81,9 @@ pub fn spawn_audit_poller(
                 && seq != last_seq
             {
                 last_seq = seq;
+                // External CLI/serve revocations/supersessions must reconcile web
+                // listener records promptly, not only on the slower housekeeping tick.
+                pairing.housekeep();
                 events.notify();
             }
         }
@@ -101,6 +105,7 @@ pub async fn events(
         return ApiError::unauthenticated().into_response();
     };
     let mut receiver = state.events.subscribe();
+    let mut shutdown = state.shutdown.subscribe();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(32);
     let state_clone = state.clone();
     let keepalive_ms = state.options.sse_keepalive_ms.max(10);
@@ -114,6 +119,9 @@ pub async fn events(
             return;
         }
         loop {
+            if *shutdown.borrow() {
+                break;
+            }
             let now = now_ms();
             if now >= ctx.expires_at_ms
                 || state_clone
@@ -127,6 +135,7 @@ pub async fn events(
             let sleep = tokio::time::sleep(Duration::from_millis(wake_at.saturating_sub(now)));
             tokio::pin!(sleep);
             tokio::select! {
+                _ = shutdown.changed() => break,
                 received = receiver.recv() => match received {
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
                         let payload = serde_json::json!({

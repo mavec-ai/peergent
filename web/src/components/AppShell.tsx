@@ -25,6 +25,7 @@ import {
 } from "@/components/ui/dialog";
 import { SimpleTooltip } from "@/components/ui/tooltip";
 import { apiFetch } from "@/lib/api";
+import { displaySafeLine } from "@/lib/display";
 import type { PeersResponse, StatusView } from "@/lib/types";
 import { cn, shortAgentId } from "@/lib/utils";
 import { useLiveStatus } from "@/providers/EventStreamProvider";
@@ -160,7 +161,7 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
                   )}
                   aria-hidden
                 />
-                <span className="min-w-0 flex-1 truncate">{peer.displayName}</span>
+                <span className="min-w-0 flex-1 truncate">{displaySafeLine(peer.displayName, 80)}</span>
                 {peer.mode === "direct" ? (
                   <span className="font-mono text-[9px] tracking-[0.06em] text-warning uppercase">Direct</span>
                 ) : null}
@@ -172,7 +173,9 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
       <div className="rounded-[10px] border border-border bg-panel/70 p-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0">
-            <div className="truncate text-[12px] font-medium text-ink">{session?.displayName}</div>
+            <div className="truncate text-[12px] font-medium text-ink">
+              {session ? displaySafeLine(session.displayName, 80) : ""}
+            </div>
             <div className="truncate font-mono text-[10px] text-muted">
               {session ? shortAgentId(session.agentId) : ""}
             </div>

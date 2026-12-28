@@ -5,6 +5,7 @@ import { EventStreamProvider } from "@/providers/EventStreamProvider";
 import { consumeReturnTo, useSession } from "@/providers/SessionProvider";
 import { ConnectionsPage } from "@/pages/ConnectionsPage";
 import { WelcomePage } from "@/pages/WelcomePage";
+import { LoadingState } from "@/components/ui/loading";
 
 // Route-level code splitting keeps the initial bundle small without fragile
 // manualChunks heuristics (which can reorder React module initialization).
@@ -46,10 +47,10 @@ function AuthenticatedApp() {
       <AppShell>
         <Suspense
           fallback={
-            <div className="space-y-3" aria-label="Loading page">
+            <LoadingState label="Loading page" className="space-y-3">
               <div className="h-9 w-48 animate-pulse rounded-[8px] bg-surface" />
               <div className="h-48 animate-pulse rounded-[12px] border border-border bg-panel" />
-            </div>
+            </LoadingState>
           }
         >
           <Routes>

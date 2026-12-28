@@ -194,10 +194,7 @@ async fn web_pairing_requires_both_confirmations_and_serves_inbound() {
     assert!(join["inviteLink"].is_null());
     let join_id = join["sessionId"].as_str().unwrap().to_string();
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    eprintln!("JOIN DEBUG {:?}", get_session(&bob, &sb, &join_id).await);
     // Joiner sees the SAS prompt first; host stays waiting until joiner confirms.
-    tokio::time::sleep(Duration::from_millis(150)).await;
     let join_prompt_view =
         wait_session_state(&bob, &sb, &join_id, &["awaiting_confirmation"], 5_000).await;
     let host_waiting = get_session(&alice, &sa, &host_id).await;
@@ -852,4 +849,62 @@ async fn pairing_self_and_invalid_invites_fail_with_fixed_codes() {
     let failed = wait_session_state(&app, &session, &join_id, &["failed"], 5_000).await;
     assert_eq!(failed["error"]["code"], "invalid_invite");
     assert_eq!(failed["peer"], Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn join_expired_invite_fails_with_fixed_code_instead_of_expired_state() {
+    let alice = TestApp::start().await;
+    let bob = TestApp::start_named("Bob").await;
+    let sb = bob.bootstrap().await;
+
+    // Create an invite that expires almost immediately, then let it expire before join.
+    let host =
+        peergent::PairingHost::start(&alice.daemon, "127.0.0.1:0", "Host", 150, now_ms(), false)
+            .await
+            .unwrap();
+    let invite = format!("peergent://pair#{}", host.invite_code());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let (status, joined) = start_join(&bob, &sb, &invite).await;
+    assert_eq!(status, 201, "join start: {joined}");
+    let join_id = joined["session"]["sessionId"].as_str().unwrap().to_string();
+    let failed = wait_session_state(&bob, &sb, &join_id, &["failed"], 5_000).await;
+    let code = failed["error"]["code"].as_str().unwrap();
+    assert!(
+        matches!(code, "invite_expired" | "invite_unavailable"),
+        "unexpected join expiry error: {failed}"
+    );
+    assert_eq!(failed["peer"], Value::Null);
+    assert!(failed["inviteLink"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_revoke_reconciles_listener_via_sse_poller_before_slow_housekeeping() {
+    let paired = pair_apps_with(|options| {
+        options.pairing_housekeeping_ms = 60_000;
+        options.event_poll_ms = 30;
+    })
+    .await;
+    let PairedApps {
+        alice,
+        alice_session,
+        alice_peer_id,
+        ..
+    } = paired;
+    wait_until("paired listener registered", 3_000, || async {
+        let status = get_json(&alice, &alice_session, "/api/status").await;
+        status["inboundListeners"].as_array().unwrap().len() == 1
+    })
+    .await;
+
+    // Simulate an external CLI/serve revoke: no web mutation notify/housekeep call.
+    alice.daemon.revoke(&alice_peer_id, now_ms()).unwrap();
+    wait_until("poller reconciles revoked listener", 2_000, || async {
+        let status = get_json(&alice, &alice_session, "/api/status").await;
+        status["inboundListeners"].as_array().unwrap().is_empty()
+    })
+    .await;
+    let peers = get_json(&alice, &alice_session, "/api/peers").await;
+    assert_eq!(peers["peers"][0]["state"], "revoked");
+    assert_eq!(peers["peers"][0]["inboundListenerActive"], false);
 }

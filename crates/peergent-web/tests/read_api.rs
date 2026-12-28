@@ -256,9 +256,12 @@ async fn read_api_exposes_exact_views_and_never_mutates() {
     for expected in [
         "audit_chain",
         "keystore",
+        "legacy_keystore",
         "legacy_pq_keys",
         "legacy_root_keys",
+        "legacy_v2_peers",
         "review_mode",
+        "acp_runtime",
         "direct_peers",
         "broker",
         "postbox",

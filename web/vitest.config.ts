@@ -16,5 +16,10 @@ export default defineConfig({
     setupFiles: ["./src/test/setup.ts"],
     include: ["src/**/*.test.{ts,tsx}"],
     css: false,
+    // jsdom + Radix interaction tests are CPU-heavy when run across every core;
+    // capping workers keeps assertions deterministic in local runs and CI.
+    maxWorkers: 2,
+    testTimeout: 20_000,
+    hookTimeout: 20_000,
   },
 });

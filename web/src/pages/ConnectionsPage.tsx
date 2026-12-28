@@ -8,8 +8,10 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Notice } from "@/components/ui/notice";
 import { apiFetch, errorMessage } from "@/lib/api";
+import { displaySafeLine } from "@/lib/display";
 import type { PeersResponse, PeerView, StatusView } from "@/lib/types";
 import { cn, formatRelative, formatUtc, shortAgentId } from "@/lib/utils";
+import { LoadingState } from "@/components/ui/loading";
 
 function SummaryCell({
   label,
@@ -39,7 +41,8 @@ function SummaryCell({
 }
 
 function PeerRow({ peer }: { peer: PeerView }) {
-  const initial = peer.displayName.trim().charAt(0).toUpperCase() || "?";
+  const safeName = displaySafeLine(peer.displayName, 80);
+  const initial = Array.from(safeName)[0]?.toUpperCase() ?? "?";
   return (
     <Link
       to={`/connections/${encodeURIComponent(peer.agentId)}`}
@@ -53,13 +56,13 @@ function PeerRow({ peer }: { peer: PeerView }) {
       </span>
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="truncate text-[14px] font-medium text-ink">{peer.displayName}</span>
+          <span className="truncate text-[14px] font-medium text-ink">{safeName}</span>
           <PeerStateBadge state={peer.state} />
           <ModeBadge mode={peer.mode} />
           <PresetBadge preset={peer.preset} />
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-muted">
-          <span title={peer.agentId}>{shortAgentId(peer.agentId)}</span>
+          <span title={displaySafeLine(peer.agentId, 128)}>{displaySafeLine(shortAgentId(peer.agentId), 24)}</span>
           <span>key gen {peer.peerKeyGeneration}</span>
           <span>updated {formatRelative(peer.updatedAtMs)}</span>
           {peer.legacyV2 ? <Badge tone="warning">Legacy v2 · display only</Badge> : null}
@@ -172,10 +175,10 @@ export function ConnectionsPage() {
       </div>
 
       {peersQuery.isLoading ? (
-        <div className="space-y-3" aria-label="Loading connections">
+        <LoadingState label="Loading connections" className="space-y-3">
           <div className="h-24 animate-pulse rounded-[12px] border border-border bg-panel" />
           <div className="h-24 animate-pulse rounded-[12px] border border-border bg-panel" />
-        </div>
+        </LoadingState>
       ) : peers.length === 0 ? (
         <section className="flex flex-col items-center justify-center rounded-[12px] border border-dashed border-border-strong bg-panel px-6 py-14 text-center">
           <span className="mb-4 flex h-11 w-11 items-center justify-center rounded-full border border-border bg-surface">

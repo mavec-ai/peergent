@@ -656,7 +656,7 @@ cargo test --workspace
 cd web
 bun install --frozen-lockfile
 bun run typecheck
-bun run test          # Vitest: 83 tests across 18 files
+bun run test          # Vitest: 92 tests across 19 files
 bun run build         # tsc --noEmit && vite build; chunks below Vite's 500 kB warning
 cd ..
 
@@ -678,9 +678,9 @@ Fuzz targets live in `fuzz/` (excluded from the Cargo workspace; run with cargo-
 nightly), and release-only performance tests are ignored by default
 (`--ignored --nocapture`); see `docs/PROTOCOL.md` §11–§12.
 
-The workspace suite covers **562 passing tests plus 6 ignored release-only performance
-measurements** (568 total; 83 additional Vitest tests + 1 Playwright Chromium e2e flow
-cover the local web UI): core validation (including endpoint
+The workspace suite covers **566 passing tests plus 6 ignored release-only performance
+measurements** (572 total; 92 additional Vitest tests across 19 files + 1 Playwright
+Chromium e2e flow cover the local web UI): core validation (including endpoint
 descriptor/address validation, relationship modes, deterministic inbound flag attack +
 benign corpora, and `validate_verdict` blocking empty/vacuous says-nothing contexts),
 crypto/keystore/invite v3 (endpoints, iroh identity binding, legacy v1/v2 rejection,

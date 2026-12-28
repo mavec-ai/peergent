@@ -252,4 +252,3 @@ export function installSettingsBackend(options: BackendOptions = {}) {
   vi.stubGlobal("fetch", fetchMock);
   return { fetchMock, requests };
 }
-

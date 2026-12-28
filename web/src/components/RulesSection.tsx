@@ -174,6 +174,8 @@ export function RulesSection({ peer }: { peer: PeerView }) {
 
   const data = rulesQuery.data;
   const rules = data?.rules ?? [];
+  const activeRules = rules.filter((rule) => !rule.expired);
+  const expiredRules = rules.filter((rule) => rule.expired);
   const proposals = data?.proposals ?? [];
   const suggestions = data?.suggestions ?? [];
   const pending = proposals.filter((proposal) => proposal.status === "pending");
@@ -383,15 +385,22 @@ export function RulesSection({ peer }: { peer: PeerView }) {
         </div>
 
         <div>
-          <h3 className="mb-2 text-[13px] font-medium text-ink">Active rules ({rules.length})</h3>
-          {rules.length === 0 ? (
+          <h3 className="mb-2 text-[13px] font-medium text-ink">
+            Active rules ({activeRules.length})
+            {expiredRules.length > 0 ? (
+              <span className="ml-2 font-mono text-[10px] font-normal text-muted">
+                {expiredRules.length} expired
+              </span>
+            ) : null}
+          </h3>
+          {activeRules.length === 0 ? (
             <p className="rounded-[10px] border border-dashed border-border px-3.5 py-3 text-[12px] text-muted">
               No active rules for this connection. Strict hold-all stays in effect: every non-Direct draft is held for
               approval.
             </p>
           ) : (
             <div className="space-y-2">
-              {rules.map((rule) => (
+              {activeRules.map((rule) => (
                 <RuleCard
                   key={rule.id}
                   rule={rule}
@@ -403,6 +412,23 @@ export function RulesSection({ peer }: { peer: PeerView }) {
               ))}
             </div>
           )}
+          {expiredRules.length > 0 ? (
+            <div className="mt-3">
+              <h4 className="mb-2 text-[12px] font-medium text-muted">Expired rules ({expiredRules.length})</h4>
+              <div className="space-y-2">
+                {expiredRules.map((rule) => (
+                  <RuleCard
+                    key={rule.id}
+                    rule={rule}
+                    onDelete={() => {
+                      deleteMutation.reset();
+                      setDeleteTarget(rule);
+                    }}
+                  />
+                ))}
+              </div>
+            </div>
+          ) : null}
           {deleteMutation.error ? (
             <Notice tone="danger" className="mt-2">
               {errorMessage(deleteMutation.error)}

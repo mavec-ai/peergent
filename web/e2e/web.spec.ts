@@ -110,6 +110,7 @@ interface PageGuard {
   pageErrors: string[];
   externalRequests: string[];
   cspViolations: string[];
+  sseStreams: string[];
 }
 
 async function guardPage(page: Page, guard: PageGuard, allowedHosts: Set<string>) {
@@ -127,19 +128,33 @@ async function guardPage(page: Page, guard: PageGuard, allowedHosts: Set<string>
       guard.externalRequests.push(url);
     }
   });
+  page.on("response", (response) => {
+    try {
+      const url = new URL(response.url());
+      if (url.pathname === "/api/events" && response.status() === 200) {
+        guard.sseStreams.push(response.url());
+      }
+    } catch {
+      // Ignore non-URL responses.
+    }
+  });
+  // Forward CSP violations to Node so they survive page navigations (an in-page
+  // array would be reset by every reload).
+  await page
+    .exposeFunction("__peergentReportCspViolation", (entry: string) => {
+      guard.cspViolations.push(`${page.url()} :: ${entry}`);
+    })
+    .catch(() => undefined);
   await page.addInitScript(() => {
-    const violations: string[] = [];
-    (window as unknown as { __peergentCspViolations: string[] }).__peergentCspViolations = violations;
     window.addEventListener("securitypolicyviolation", (event) => {
-      violations.push(`${event.violatedDirective} ${event.blockedURI}`.trim());
+      const report = (
+        window as unknown as { __peergentReportCspViolation?: (entry: string) => void }
+      ).__peergentReportCspViolation;
+      if (typeof report === "function") {
+        report(`${event.violatedDirective} ${event.blockedURI}`.trim());
+      }
     });
   });
-}
-
-async function readCspViolations(page: Page): Promise<string[]> {
-  return page.evaluate(
-    () => (window as unknown as { __peergentCspViolations?: string[] }).__peergentCspViolations ?? [],
-  );
 }
 
 async function bootstrapPage(context: BrowserContext, guard: PageGuard, bootstrapUrl: string): Promise<Page> {
@@ -189,6 +204,7 @@ test("pair, confirm a rule, approve a held draft, verify transcript/audit, scree
     pageErrors: [],
     externalRequests: [],
     cspViolations: [],
+    sseStreams: [],
   };
   try {
     browser = await chromium.launch({ headless: true });
@@ -268,12 +284,16 @@ test("pair, confirm a rule, approve a held draft, verify transcript/audit, scree
     await expect(alicePage.getByText("Rule confirmed and active.")).toBeVisible({ timeout: 15_000 });
     await expect(alicePage.getByText("Active rules (1)")).toBeVisible();
     await expect(alicePage.getByText("Rule history")).toBeVisible();
+    await assertAxeClean(alicePage, "Rule settings light");
     await alicePage.screenshot({ path: path.join(assetsDir, "web-rule-settings-light.png"), fullPage: true });
 
     // 4. Alice stays on the Conversation tab (no reload). Bob sends a draft via CLI (WAL) -> held locally on Bob.
     await alicePage.getByRole("tab", { name: "Conversation" }).click();
     await expect(alicePage.getByRole("heading", { name: "Transcript", exact: true })).toBeVisible();
     await expect(alicePage.getByText("No messages yet")).toBeVisible();
+    // Both open pages are truly Live over SSE (not the 10 s fallback polling path).
+    await expect(alicePage.getByText("Live", { exact: true }).first()).toBeVisible();
+    await expect(bobPage.getByText("Live", { exact: true }).first()).toBeVisible();
 
     // Bob keeps his conversation open in the same context; a second Bob tab handles Approvals.
     await expect(bobPage.getByRole("heading", { name: "Transcript", exact: true })).toBeVisible();
@@ -313,6 +333,8 @@ test("pair, confirm a rule, approve a held draft, verify transcript/audit, scree
     await expect(aliceInbound.getByText("UNTRUSTED · PEER")).toBeVisible();
     await expect(aliceInbound.getByText(outboundText)).toBeVisible();
     await expect(alicePage.getByText("No messages yet")).toHaveCount(0);
+    // Still Live at delivery time: the fallback polling timer only runs while Reconnecting.
+    await expect(alicePage.getByText("Live", { exact: true }).first()).toBeVisible();
     await alicePage.screenshot({ path: path.join(assetsDir, "web-connection-transcript-light.png"), fullPage: true });
 
     // Bob's open Conversation tab also updates live with the SENT outbound message.
@@ -320,6 +342,7 @@ test("pair, confirm a rule, approve a held draft, verify transcript/audit, scree
     await expect(bobOutbound).toBeVisible({ timeout: 20_000 });
     await expect(bobOutbound.getByText("SENT")).toBeVisible();
     await expect(bobOutbound.getByText(outboundText)).toBeVisible();
+    await expect(bobPage.getByText("Live", { exact: true }).first()).toBeVisible();
 
     // 5. Audit page shows humanized events and verifies the hash chain.
     await bobApprovalsPage.goto(`${bobWeb.origin}/audit`);
@@ -371,11 +394,10 @@ test("pair, confirm a rule, approve a held draft, verify transcript/audit, scree
     await assertAxeClean(alicePage, "Connections mobile dark");
     await alicePage.screenshot({ path: path.join(assetsDir, "web-connections-mobile.png"), fullPage: true });
 
-    // 7. No CSP violations, no console/page errors, no external requests.
-    const allPages = [alicePage, bobPage, bobApprovalsPage];
-    for (const page of allPages) {
-      guard.cspViolations.push(...(await readCspViolations(page)).map((entry) => `${page.url()} :: ${entry}`));
-    }
+    // 7. No CSP violations across every navigation, no console/page errors, no
+    // external requests, and real SSE streams were opened for both origins.
+    expect(guard.sseStreams.some((url) => url.startsWith(aliceWeb.origin))).toBe(true);
+    expect(guard.sseStreams.some((url) => url.startsWith(bobWeb.origin))).toBe(true);
     expect(guard.cspViolations).toEqual([]);
     expect(guard.pageErrors).toEqual([]);
     expect(guard.consoleErrors).toEqual([]);

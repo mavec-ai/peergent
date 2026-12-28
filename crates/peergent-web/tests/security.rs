@@ -24,6 +24,14 @@ async fn bind_must_be_loopback_and_public_url_must_be_clean_https() {
         "https://peergent.example/?q=1",
         "https://peergent.example/#frag",
         "https://peergent.example.",
+        "https://localhost",
+        "https://localhost:8443",
+        "https://foo.localhost",
+        "https://127.0.0.1",
+        "https://127.0.0.1:8443",
+        "https://[::1]:8443",
+        "https://[::ffff:127.0.0.1]",
+        "https://[::ffff:7f00:1]:8443",
     ] {
         let mut options = WebOptions::new("127.0.0.1:0".parse().unwrap());
         options.public_url = Some(url::Url::parse(bad).unwrap());
@@ -310,7 +318,7 @@ async fn bootstrap_token_origin_json_cookie_and_reissue() {
     assert!(cookie.contains("HttpOnly"));
     assert!(cookie.contains("SameSite=Strict"));
     assert!(cookie.contains("Path=/"));
-    assert!(cookie.contains("Max-Age="));
+    assert!(cookie.contains("Max-Age=86400"));
     assert!(!cookie.contains("Secure"));
     assert!(!cookie.contains("Domain="));
 
@@ -327,7 +335,7 @@ async fn bootstrap_token_origin_json_cookie_and_reissue() {
     assert!(replay.headers_all("set-cookie").is_empty());
 
     // Reissue invalidates the old token and works once.
-    let token2 = app.server.reissue_bootstrap_link();
+    let token2 = app.server().reissue_bootstrap_link();
     let (origin2, token2) = support::split_bootstrap_url(&token2);
     assert_eq!(origin2, app.origin);
     let replay_old = app
@@ -347,7 +355,7 @@ async fn bootstrap_token_origin_json_cookie_and_reissue() {
     let public = TestApp::start_public("https://peergent.example").await;
     assert!(
         public
-            .server
+            .server()
             .bootstrap_url()
             .starts_with("https://peergent.example/#bootstrap=")
     );
@@ -363,6 +371,7 @@ async fn bootstrap_token_origin_json_cookie_and_reissue() {
     let cookie = boot.header("set-cookie").unwrap();
     assert!(cookie.starts_with("__Host-peergent_session="));
     assert!(cookie.contains("Secure"));
+    assert!(cookie.contains("Max-Age=86400"));
     assert_eq!(
         boot.header("strict-transport-security"),
         Some("max-age=31536000")
@@ -614,4 +623,48 @@ async fn json_body_limit_enforced() {
     assert_eq!(response.status, 413);
     assert_eq!(response.error_code(), "payload_too_large");
     assert!(response.header("content-security-policy").is_some());
+}
+
+#[tokio::test]
+async fn wrong_method_on_defined_routes_returns_json_envelope_with_security_headers() {
+    let app = TestApp::start().await;
+    let session = app.bootstrap().await;
+
+    // Authenticated wrong method on a GET route.
+    let response = app
+        .send(
+            app.authed_req(&session, "POST", "/api/status")
+                .body_json(&json!({})),
+        )
+        .await;
+    assert_eq!(response.status, 405);
+    assert_eq!(response.error_code(), "method_not_allowed");
+    assert!(
+        response
+            .header("content-security-policy")
+            .unwrap()
+            .contains("default-src 'none'")
+    );
+    assert_eq!(response.header("cache-control"), Some("no-store"));
+
+    // Wrong method on the bootstrap route (unauthenticated route).
+    let response = app
+        .send(
+            app.base_req("GET", "/api/auth/bootstrap")
+                .content_type(None),
+        )
+        .await;
+    assert_eq!(response.status, 405);
+    assert_eq!(response.error_code(), "method_not_allowed");
+    assert!(response.header("x-content-type-options").is_some());
+
+    // Wrong method on a mutation route (authenticated with valid CSRF).
+    let response = app
+        .send(
+            app.authed_req(&session, "GET", "/api/peers/prg_missing/pause")
+                .body_json(&json!({})),
+        )
+        .await;
+    assert_eq!(response.status, 405);
+    assert_eq!(response.error_code(), "method_not_allowed");
 }

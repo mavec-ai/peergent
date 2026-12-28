@@ -146,6 +146,16 @@ impl AccessPolicy {
                 "host is not a valid authority".to_string(),
             ));
         }
+        let is_loopback_host = host == "localhost"
+            || host.ends_with(".localhost")
+            || matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+            || matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback()
+                || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()));
+        if is_loopback_host {
+            return Err(WebError::InvalidPublicUrl(
+                "loopback hosts are not allowed in --public-url".to_string(),
+            ));
+        }
         let Some(port) = url.port_or_known_default() else {
             return Err(WebError::InvalidPublicUrl(
                 "could not determine port".to_string(),

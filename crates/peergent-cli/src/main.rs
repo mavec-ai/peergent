@@ -4366,6 +4366,16 @@ mod tests {
             "not a url",
             "https://peergent.example.",
             "https://peergent.example:0",
+            "https://localhost",
+            "https://localhost:8443",
+            "https://foo.localhost",
+            "https://127.0.0.1",
+            "https://127.0.0.1:8443",
+            "https://127.1",
+            "https://[::1]",
+            "https://[::1]:8443",
+            "https://[::ffff:127.0.0.1]",
+            "https://[::ffff:7f00:1]:8443",
         ] {
             assert!(
                 peergent_web::validate_public_url(bad).is_err(),

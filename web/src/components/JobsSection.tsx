@@ -225,6 +225,7 @@ export function JobsSection({ peer }: { peer: PeerView }) {
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
                       <Badge tone={jobStatusTone(job.effectiveStatus)}>{job.effectiveStatus}</Badge>
+                      <span className="font-mono text-[10px] text-muted">stored {job.status}</span>
                       <Badge tone="outline">Reply-watch</Badge>
                       <span className="font-mono text-[11px] text-text tabular">
                         triggers {job.triggersUsed}/{job.maxTriggers}

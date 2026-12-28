@@ -2221,7 +2221,9 @@ authority store.
   `127.0.0.1` or `::1` (port 0 allowed for tests); any other IP is rejected before any
   listener bind or token print. `--public-url` must be an absolute `https://` origin with
   no userinfo/query/fragment and path empty or `/`; port 0 is rejected; the normalized
-  origin is retained. No TLS termination or plaintext LAN binding exists in Peergent.
+  origin is retained; loopback hosts (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`,
+  and IPv4-mapped IPv6 loopback forms) are rejected. No TLS termination or plaintext LAN
+  binding exists in Peergent.
 - Requires an interactive stdin TTY before opening the daemon or binding; non-TTY exits
   non-zero with a clear stderr error and prints no token. Env-based daemon options match
   other commands (`open_daemon(&dir, no_iroh)`).
@@ -2255,7 +2257,7 @@ authority store.
   `Retry-After: 60`; wrong/expired/consumed → `401 invalid_bootstrap` without cookie.
 - **Sessions:** cookie token 32 random bytes base64url; memory stores only its SHA-256
   hex key plus CSRF token/timestamps. Max 8 concurrent sessions (9th evicts oldest by
-  `last_seen`). Idle expiry 12 hours; absolute expiry 24 hours. Cookie `peergent_session`
+  `last_seen`, ties broken by issue order). Idle expiry 12 hours; absolute expiry 24 hours. Cookie `peergent_session`
   (loopback) or `__Host-peergent_session` (public); attributes `HttpOnly; SameSite=Strict;
   Path=/; Max-Age=86400` plus `Secure` in public mode; no `Domain`. Invalid/expired →
   `401 unauthenticated` and a matching clearing cookie (`Max-Age=0`). Logout removes the
@@ -2270,8 +2272,9 @@ authority store.
   SSE GET requires session and allowed `Origin`/`Sec-Fetch-Site` when present. No CORS
   headers are emitted; `OPTIONS` → `405` JSON. Body limits: 64 KiB JSON, 128 KiB pairing
   join; unknown JSON fields/malformed JSON → `400 invalid_request`/`invalid_json`;
-  oversize → `413 payload_too_large`. Unknown `/api/*` → JSON `404 not_found`; unknown
-  non-API GET → SPA `index.html`.
+  oversize → `413 payload_too_large`. Unknown `/api/*` → JSON `404 not_found`; defined
+  routes called with the wrong HTTP method → `405 method_not_allowed` JSON envelope with
+  security headers; unknown non-API GET → SPA `index.html`.
 - **Headers (all responses):** `Content-Security-Policy: default-src 'none'; script-src
   'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self'; font-src
   'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none';
@@ -2447,5 +2450,7 @@ authority store.
   against real two-daemon `peergent web` over PTY (pair → rule → held approval → cited
   reply approve → live SSE transcripts → audit verify; light/dark/mobile screenshots;
   zero serious/critical axe violations, zero CSP/console violations, zero external
-  requests), release web smoke, link checker, fmt/clippy/debug+release workspace tests,
-  old-token grep, and independent implementation/security review.
+  requests), release web smoke, link checker, fmt/clippy/debug+release workspace tests
+  (566 passed / 0 failed / 6 ignored each), 92 Vitest tests across 19 files, old-token
+  grep, and independent implementation/security review (review #1 CHANGES REQUIRED → all
+  findings fixed → focused re-review #2 APPROVED).

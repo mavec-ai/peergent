@@ -41,7 +41,11 @@ use axum::{
     routing::{delete, get, post},
 };
 use peergent::Daemon;
-use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    sync::{oneshot, watch},
+    task::JoinHandle,
+};
 use url::Url;
 
 use crate::{auth::AuthState, pairing::PairingManager, security::AccessPolicy};
@@ -99,6 +103,9 @@ pub(crate) struct WebState {
     pub auth: AuthState,
     pub events: Arc<events::RevisionBus>,
     pub pairing: Arc<PairingManager>,
+    /// Broadcast shutdown to long-lived handlers (SSE streams) so graceful
+    /// server shutdown cannot hang on an open EventSource.
+    pub shutdown: watch::Sender<bool>,
 }
 
 /// Running loopback web server. Dropping it aborts the server task.
@@ -131,6 +138,7 @@ impl RunningWebServer {
 
     /// Stop the HTTP server gracefully.
     pub async fn shutdown(mut self) {
+        self.state.shutdown.send_replace(true);
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
@@ -149,6 +157,7 @@ impl RunningWebServer {
 
 impl Drop for RunningWebServer {
     fn drop(&mut self) {
+        self.state.shutdown.send_replace(true);
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
@@ -206,6 +215,7 @@ impl WebServer {
             options.pairing_max_active,
             options.pairing_session_retention_ms,
         ));
+        let (shutdown_watch, _) = watch::channel(false);
         let state = Arc::new(WebState {
             daemon: daemon.clone(),
             options: options.clone(),
@@ -213,9 +223,14 @@ impl WebServer {
             auth,
             events,
             pairing,
+            shutdown: shutdown_watch,
         });
-        let poller =
-            events::spawn_audit_poller(daemon, state.events.clone(), options.event_poll_ms);
+        let poller = events::spawn_audit_poller(
+            daemon,
+            state.events.clone(),
+            options.event_poll_ms,
+            state.pairing.clone(),
+        );
         let housekeeping = {
             let pairing = state.pairing.clone();
             let interval_ms = options.pairing_housekeeping_ms.clamp(10, 60_000);
@@ -312,6 +327,7 @@ fn build_router(state: Arc<WebState>) -> Router {
         .route("/api/peers/{peer}/preset", post(mutate::peer_preset))
         .route("/api/peers/{peer}/mode", post(mutate::peer_mode))
         .route("/api/peers/{peer}/revoke", post(mutate::peer_revoke))
+        .method_not_allowed_fallback(api::method_not_allowed)
         .fallback(assets::fallback_handler)
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(

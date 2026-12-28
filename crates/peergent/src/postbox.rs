@@ -951,15 +951,6 @@ impl Daemon {
                     // routing_mismatch records are not acked (availability-only residual).
                     continue;
                 }
-                // Pause racing with fetch(): never ack, audit, or ingest a record
-                // for a paused relationship; leave the deposit for resume/expiry.
-                let fresh_before_open = { self.lock_store()?.get_relationship(&rel_id)? };
-                if fresh_before_open.as_ref().is_some_and(|fresh| {
-                    fresh.relationship.state == peergent_core::RelationshipState::Paused
-                }) {
-                    report.deferred += 1;
-                    continue;
-                }
                 let envelope = match open_record(
                     &self.inner.identity,
                     &peer.relationship.peer_agent_id,
@@ -992,7 +983,16 @@ impl Daemon {
                     }
                 };
 
+                // Pause racing with fetch()/open_record(): re-read state after opening and
+                // before verification. A paused relationship must defer without acking,
+                // auditing rejection, or ingesting; leave the deposit for resume/expiry.
                 let fresh = { self.lock_store()?.get_relationship(&rel_id)? };
+                if fresh.as_ref().is_some_and(|fresh| {
+                    fresh.relationship.state == peergent_core::RelationshipState::Paused
+                }) {
+                    report.deferred += 1;
+                    continue;
+                }
                 let verified = match fresh.as_ref() {
                     Some(fresh) => match verify_inbound_postbox_envelope(
                         self.agent_id(),

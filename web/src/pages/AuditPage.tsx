@@ -12,6 +12,7 @@ import { apiFetch, errorMessage } from "@/lib/api";
 import { displaySafeLine, displaySafeText } from "@/lib/display";
 import type { AuditResponse, AuditVerifyResponse, PeersResponse } from "@/lib/types";
 import { formatRelative, formatUtc } from "@/lib/utils";
+import { LoadingState } from "@/components/ui/loading";
 
 const LIMITS = [50, 100, 200, 500] as const;
 
@@ -212,11 +213,11 @@ export function AuditPage() {
           </div>
         </Notice>
       ) : auditQuery.isLoading ? (
-        <div className="space-y-2" aria-label="Loading audit entries">
+        <LoadingState label="Loading audit entries" className="space-y-2">
           <div className="h-14 animate-pulse rounded-[10px] border border-border bg-panel" />
           <div className="h-14 animate-pulse rounded-[10px] border border-border bg-panel" />
           <div className="h-14 animate-pulse rounded-[10px] border border-border bg-panel" />
-        </div>
+        </LoadingState>
       ) : entries.length === 0 ? (
         <section className="rounded-[12px] border border-dashed border-border-strong bg-panel px-6 py-12 text-center">
           <h2 className="font-serif text-[22px] text-ink">No audit entries match</h2>

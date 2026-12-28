@@ -39,8 +39,8 @@ describe("Connection Settings — Jobs", () => {
         makeJob(),
         makeJob({
           id: "job_2",
-          status: "cancelled",
-          effectiveStatus: "cancelled",
+          status: "active",
+          effectiveStatus: "expired",
           triggersUsed: 2,
           maxTriggers: 5,
         }),
@@ -53,6 +53,9 @@ describe("Connection Settings — Jobs", () => {
     expect(await screen.findByText("Jobs (2)")).toBeInTheDocument();
     expect(screen.getByText("triggers 1/3")).toBeInTheDocument();
     expect(screen.getByText("triggers 2/5")).toBeInTheDocument();
+    // Stored status and computed effectiveStatus are both shown when they differ.
+    expect(screen.getAllByText("stored active")).toHaveLength(2);
+    expect(screen.getByText("expired")).toBeInTheDocument();
     expect(screen.getAllByText(FIXED_TASK).length).toBeGreaterThan(0);
     expect(screen.getByText(/broker: off/)).toBeInTheDocument();
     expect(screen.getByText("Broker model is not configured")).toBeInTheDocument();

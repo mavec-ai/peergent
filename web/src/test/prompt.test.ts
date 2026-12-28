@@ -3,6 +3,14 @@ import { displaySafeText } from "@/lib/display";
 import { buildAgentPrompt, PROMPT_CONTEXT_CAP } from "@/lib/prompt";
 import type { MessageView } from "@/lib/types";
 
+function hasNoLoneSurrogates(value: string): boolean {
+  for (const ch of Array.from(value)) {
+    const cp = ch.codePointAt(0)!;
+    if (cp >= 0xd800 && cp <= 0xdfff) return false;
+  }
+  return true;
+}
+
 const PEER = { displayName: "Bob\n\u202E", agentId: "prg_bob" };
 
 function msg(overrides: Partial<MessageView> & { text?: string }): MessageView {
@@ -157,5 +165,24 @@ describe("buildAgentPrompt", () => {
     const block = blockOf(prompt);
     expect(block).toContain("[file: secret\\u{202E}.pdf (application/pdf, 42 bytes, sha256 ");
     expect(block).toContain("hidden SENSITIVE_TAIL");
+  });
+});
+
+
+describe("buildAgentPrompt astral peer label caps", () => {
+  it("caps peer display name and agent id by Unicode scalars without splitting surrogates", () => {
+    const prompt = buildAgentPrompt(
+      { displayName: "😀".repeat(90), agentId: "😀".repeat(140) },
+      [msg({ text: "hello" })],
+      "Summarize",
+    );
+    const firstLine = prompt.split("\n")[0]!;
+    const name = firstLine.slice(firstLine.indexOf("conversation with ") + "conversation with ".length, firstLine.lastIndexOf(" ("));
+    const id = firstLine.slice(firstLine.lastIndexOf(" (") + 2, -2);
+    expect(Array.from(name)).toHaveLength(80);
+    expect(name.endsWith("…")).toBe(true);
+    expect(Array.from(id)).toHaveLength(128);
+    expect(id.endsWith("…")).toBe(true);
+    expect(hasNoLoneSurrogates(prompt)).toBe(true);
   });
 });

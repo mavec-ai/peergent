@@ -46,8 +46,10 @@ export function displaySafeText(value: string): string {
 /** Single-line sanitized label for prompt headers and compact UI labels. */
 export function displaySafeLine(value: string, maxChars?: number): string {
   const safe = displaySafeText(value).replace(/\s+/g, " ").trim();
-  if (maxChars && safe.length > maxChars) {
-    return `${safe.slice(0, maxChars - 1)}…`;
+  if (!maxChars) return safe;
+  const scalars = Array.from(safe);
+  if (scalars.length > maxChars) {
+    return `${scalars.slice(0, Math.max(0, maxChars - 1)).join("")}…`;
   }
   return safe;
 }

@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useIsFetching, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, FileText, ShieldCheck } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { CopyButton } from "@/components/CopyButton";
@@ -51,6 +51,7 @@ function statusTone(status: ApprovalView["status"]): "warning" | "info" | "succe
 export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
   const { csrf } = useAuthenticatedSession();
   const queryClient = useQueryClient();
+  const approvalsRefetching = useIsFetching({ queryKey: ["approvals"] }) > 0;
   const [mode, setMode] = useState<"reply" | "cite">("reply");
   const [replyText, setReplyText] = useState("");
   const [selectedCitations, setSelectedCitations] = useState<string[]>([]);
@@ -110,7 +111,9 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
       invalidateAll();
     },
     onError: (error) => {
-      if (error instanceof ApiError && error.status === 409) invalidateAll();
+      if (error instanceof ApiError && (error.status === 409 || error.code === "delivery_failed")) {
+        invalidateAll();
+      }
     },
   });
 
@@ -144,7 +147,9 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
       (userMessagesQuery.data?.messages ?? [])
         .filter(
           (message) =>
-            message.kind === "chat_message" ||
+            (message.kind === "chat_message" &&
+              message.replyToApprovalId === null &&
+              message.replyToProposalId === null) ||
             (message.kind === "approval_reply" && message.replyToApprovalId === approval.approvalId),
         )
         .sort((left, right) => right.createdAtMs - left.createdAtMs),
@@ -154,7 +159,12 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
   const isPending = approval.status === "pending";
   const blocked = approval.blockedReason !== null;
   const integrityBlocked = !approval.integrityOk;
-  const approveDisabled = !isPending || blocked || integrityBlocked || approveMutation.isPending;
+  const inactiveReadOnly =
+    approval.blockedReason === "relationship_inactive" ||
+    approval.blockedReason === "relationship_superseded";
+  const approveDisabled =
+    !isPending || blocked || integrityBlocked || approveMutation.isPending || approvalsRefetching;
+  const terminalDisabled = terminalMutation.isPending || approvalsRefetching;
   const trimmedReply = replyText.trim();
   const canSubmitApprove =
     !approveDisabled && ((mode === "reply" && trimmedReply.length > 0) || (mode === "cite" && selectedCitations.length > 0));
@@ -162,6 +172,14 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
   const staleError =
     approveError instanceof ApiError &&
     (approveError.code === "approval_stale" || approveError.code === "approval_resolved");
+  const deliveryFailed =
+    approveError instanceof ApiError &&
+    (approveError.code === "delivery_failed" || approveError.status === 503);
+  const approveErrorTitle = staleError
+    ? "This approval changed; refreshed."
+    : deliveryFailed
+      ? "Draft remains pending"
+      : "Approval was not sent";
   const denialError = terminalMutation.error;
 
   const toggleCitation = (messageId: string) => {
@@ -184,13 +202,13 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
         return {
           tone: "danger" as const,
           title: "Relationship is inactive",
-          text: "This approval belongs to a revoked, expired, or inactive relationship and cannot be approved. Deny and Drop remain available.",
+          text: "This approval belongs to a revoked, expired, or inactive relationship. It is read-only: no delivery or resolution action is available.",
         };
       case "relationship_superseded":
         return {
           tone: "danger" as const,
           title: "Approval belongs to a superseded relationship",
-          text: "Re-pairing replaced this relationship. This draft cannot be approved. Deny and Drop remain available.",
+          text: "Re-pairing replaced this relationship. This approval is read-only: no delivery or resolution action is available.",
         };
       default:
         return null;
@@ -296,7 +314,12 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
         </div>
       </section>
 
-      {isPending ? (
+      {isPending && inactiveReadOnly ? (
+        <Notice tone="info" title="Read-only approval record">
+          This held draft belongs to an inactive or superseded relationship, so approve, deny, and drop are disabled in
+          the web UI. Existing history and audit records are preserved.
+        </Notice>
+      ) : isPending ? (
         <section className="rounded-[12px] border border-border bg-panel">
           <div className="border-b border-border px-4 py-3 sm:px-5">
             <h3 className="text-[14px] font-medium text-ink">Resolve this draft</h3>
@@ -308,11 +331,13 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
           </div>
           <div className="space-y-4 px-4 py-4 sm:px-5">
             {approveError ? (
-              <Notice
-                tone="danger"
-                title={staleError ? "This approval changed; refreshed." : "Approval was not sent"}
-              >
-                {errorMessage(approveError)}
+              <Notice tone="danger" title={approveErrorTitle}>
+                <div className="space-y-1">
+                  <p>{errorMessage(approveError)}</p>
+                  {deliveryFailed ? (
+                    <p>The draft remains pending. Refresh and retry when the peer is reachable.</p>
+                  ) : null}
+                </div>
               </Notice>
             ) : null}
             <Tabs
@@ -398,6 +423,10 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
                               {displaySafeText(message.text)}
                             </span>
                             <span className="mt-1 flex items-center gap-1 font-mono text-[10px] break-all text-muted">
+                              id {displaySafeLine(message.id, 64)}
+                              <CopyButton value={message.id} label="Copy message ID" />
+                            </span>
+                            <span className="flex items-center gap-1 font-mono text-[10px] break-all text-muted">
                               {displaySafeLine(message.quoteHash, 90)}
                               <CopyButton value={message.quoteHash} label="Copy quote hash" />
                             </span>
@@ -414,7 +443,7 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
               <div className="flex flex-wrap gap-2">
                 <Button
                   variant="secondary"
-                  disabled={terminalMutation.isPending}
+                  disabled={terminalDisabled}
                   onClick={() => {
                     terminalMutation.reset();
                     setDenyReason("");
@@ -425,7 +454,7 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
                 </Button>
                 <Button
                   variant="secondary"
-                  disabled={terminalMutation.isPending}
+                  disabled={terminalDisabled}
                   onClick={() => {
                     terminalMutation.reset();
                     setDropReason("");
@@ -502,8 +531,13 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
               </div>
             )}
             {approveError ? (
-              <Notice tone="danger" title={staleError ? "This approval changed; refreshed." : "Approval was not sent"}>
-                {errorMessage(approveError)}
+              <Notice tone="danger" title={approveErrorTitle}>
+                <div className="space-y-1">
+                  <p>{errorMessage(approveError)}</p>
+                  {deliveryFailed ? (
+                    <p>The draft remains pending. Refresh and retry when the peer is reachable.</p>
+                  ) : null}
+                </div>
               </Notice>
             ) : null}
           </div>
@@ -552,7 +586,7 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
             </Button>
             <Button
               variant="danger"
-              disabled={terminalMutation.isPending}
+              disabled={terminalDisabled}
               onClick={() => terminalMutation.mutate({ decision: "deny", reason: denyReason })}
             >
               {terminalMutation.isPending ? "Denying…" : "Deny draft"}
@@ -587,7 +621,7 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
             </Button>
             <Button
               variant="danger"
-              disabled={terminalMutation.isPending}
+              disabled={terminalDisabled}
               onClick={() => terminalMutation.mutate({ decision: "drop", reason: dropReason })}
             >
               {terminalMutation.isPending ? "Dropping…" : "Drop draft"}

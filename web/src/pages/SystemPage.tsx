@@ -21,6 +21,7 @@ import { apiFetch, errorMessage } from "@/lib/api";
 import { displaySafeLine, displaySafeText } from "@/lib/display";
 import type { AuditVerifyResponse, DoctorCheck, DoctorView, EndpointDto } from "@/lib/types";
 import { formatRelative, formatUtc } from "@/lib/utils";
+import { LoadingState } from "@/components/ui/loading";
 
 function endpointText(endpoint: EndpointDto): string {
   if (endpoint.type === "tcp") return `tcp://${endpoint.addr}`;
@@ -108,10 +109,10 @@ export function SystemPage() {
       ) : null}
       {!doctor || !status ? (
         doctorQuery.isLoading ? (
-          <div className="space-y-3" aria-label="Loading system status">
+          <LoadingState label="Loading system status" className="space-y-3">
             <div className="h-48 animate-pulse rounded-[12px] border border-border bg-panel" />
             <div className="h-48 animate-pulse rounded-[12px] border border-border bg-panel" />
-          </div>
+          </LoadingState>
         ) : null
       ) : (
         <>
@@ -164,7 +165,7 @@ export function SystemPage() {
                 </dd>
                 <dt className="text-muted">Version</dt>
                 <dd className="font-mono text-[12px] text-ink">
-                  Peergent {status.version} · protocol v{status.protocolVersion}
+                  Peergent {displaySafeLine(status.version, 40)} · protocol v{status.protocolVersion}
                 </dd>
               </dl>
             </section>
@@ -178,18 +179,20 @@ export function SystemPage() {
               <dl className="grid gap-x-5 gap-y-3 px-4 py-4 text-[13px] sm:grid-cols-[170px_1fr] sm:px-5">
                 <dt className="text-muted">Review mode</dt>
                 <dd>
-                  <Badge tone={status.reviewMode === "strict" ? "warning" : "info"}>{status.reviewMode}</Badge>
+                  <Badge tone={status.reviewMode === "strict" ? "warning" : "info"}>
+                    {displaySafeLine(status.reviewMode, 32)}
+                  </Badge>
                   <p className="mt-1.5 text-[12px] leading-5 text-muted">{reviewModeMeaning(status.reviewMode)}</p>
                 </dd>
                 <dt className="text-muted">Broker model</dt>
                 <dd className="flex flex-wrap items-center gap-2">
                   <Badge tone={status.brokerMode === "off" ? "neutral" : "success"}>{modeLabel(status.brokerMode)}</Badge>
-                  <span className="font-mono text-[11px] text-muted">{status.brokerMode}</span>
+                  <span className="font-mono text-[11px] text-muted">{displaySafeLine(status.brokerMode, 32)}</span>
                 </dd>
                 <dt className="text-muted">ACP mode</dt>
                 <dd className="flex flex-wrap items-center gap-2">
                   <Badge tone={status.acpMode === "off" ? "neutral" : "success"}>{modeLabel(status.acpMode)}</Badge>
-                  <span className="font-mono text-[11px] text-muted">{status.acpMode}</span>
+                  <span className="font-mono text-[11px] text-muted">{displaySafeLine(status.acpMode, 32)}</span>
                 </dd>
                 <dt className="text-muted">Postbox</dt>
                 <dd className="flex flex-wrap items-center gap-2">
@@ -258,7 +261,9 @@ export function SystemPage() {
                         {listener.endpoints.length === 0 ? (
                           <span>No bound endpoint reported.</span>
                         ) : (
-                          listener.endpoints.map((endpoint, index) => <div key={index}>{endpointText(endpoint)}</div>)
+                          listener.endpoints.map((endpoint, index) => (
+                            <div key={index}>{displaySafeText(endpointText(endpoint))}</div>
+                          ))
                         )}
                       </div>
                     </li>

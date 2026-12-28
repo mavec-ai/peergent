@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { displaySafeLine, displaySafeText } from "@/lib/display";
 
+function hasNoLoneSurrogates(value: string): boolean {
+  for (const ch of Array.from(value)) {
+    const cp = ch.codePointAt(0)!;
+    if (cp >= 0xd800 && cp <= 0xdfff) return false;
+  }
+  return true;
+}
+
 describe("displaySafeText", () => {
   it("preserves newlines/tabs and normalizes CRLF/CR", () => {
     expect(displaySafeText("a\r\nb\rc\td\ne")).toBe("a\nb\nc\td\ne");
@@ -22,5 +30,16 @@ describe("displaySafeText", () => {
     const line = displaySafeLine("  Bob\n\u202E  Smith  ", 20);
     expect(line).toBe("Bob \\u{202E} Smith");
     expect(displaySafeLine("abcdefghij", 5)).toBe("abcd…");
+  });
+
+  it("displaySafeLine caps by Unicode scalar values without splitting surrogate pairs", () => {
+    const emoji = "😀".repeat(90);
+    const capped = displaySafeLine(emoji, 80);
+    const scalars = Array.from(capped);
+    expect(scalars).toHaveLength(80);
+    expect(scalars.slice(0, 79).join("")).toBe("😀".repeat(79));
+    expect(scalars[79]).toBe("…");
+    expect(hasNoLoneSurrogates(capped)).toBe(true);
+    expect(displaySafeLine(emoji, 80)).not.toContain("\uFFFD");
   });
 });

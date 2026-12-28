@@ -289,3 +289,22 @@ async fn sse_auth_ready_change_keepalive_and_expiry() {
     expiring.read_until("event: ready", 3_000).await;
     expiring.read_to_eof(2_000).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_closes_open_sse_stream_and_returns_promptly() {
+    let app = TestApp::start_with(|options| {
+        options.sse_keepalive_ms = 5_000;
+    })
+    .await;
+    let session = app.bootstrap().await;
+    let mut stream = SseConn::connect(&app, &sse_req(&app, &session)).await;
+    assert_eq!(stream.status(), 200);
+    stream.read_until("event: ready", 3_000).await;
+
+    // With an SSE stream still open, graceful shutdown must not hang on the
+    // long-lived response: the stream closes and the server task joins quickly.
+    tokio::time::timeout(Duration::from_secs(3), app.shutdown())
+        .await
+        .expect("server shutdown must not hang while an SSE stream is open");
+    stream.read_to_eof(2_000).await;
+}

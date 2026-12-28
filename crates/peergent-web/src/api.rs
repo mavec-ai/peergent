@@ -68,6 +68,15 @@ fn rate_limited_response() -> Response {
     response
 }
 
+/// JSON-enveloped 405 for defined routes called with the wrong HTTP method.
+pub async fn method_not_allowed() -> ApiError {
+    ApiError::new(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        "Method not allowed for this route.",
+    )
+}
+
 pub async fn bootstrap(
     State(state): State<Arc<WebState>>,
     payload: Result<Json<BootstrapRequest>, axum::extract::rejection::JsonRejection>,
@@ -80,9 +89,12 @@ pub async fn bootstrap(
     match state.auth.consume_bootstrap(&request.token, now) {
         Ok(()) => {
             let session = state.auth.create_session(now);
-            let max_age_secs = session
-                .expires_at_ms
-                .saturating_sub(now)
+            // The cookie lives for the session's absolute lifetime cap (default 24h),
+            // not the shorter sliding idle window; server-side idle/absolute expiry
+            // remains authoritative.
+            let max_age_secs = state
+                .options
+                .session_absolute_ms
                 .div_ceil(1000)
                 .clamp(1, 86_400);
             let cookie =

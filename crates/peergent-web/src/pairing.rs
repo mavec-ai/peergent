@@ -206,10 +206,11 @@ impl PairingSession {
 
     fn finish_wait_error(&self, err: &DaemonError) {
         let (code, message) = pairing_error_for(err);
-        let state = if matches!(
+        let invite_wait_error = matches!(
             err,
             DaemonError::InviteExpired | DaemonError::InviteUnavailable
-        ) {
+        );
+        let state = if invite_wait_error && self.role == SessionRole::Host {
             SessionState::Expired
         } else if code == "pairing_rejected" {
             SessionState::Rejected

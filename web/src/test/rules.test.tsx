@@ -233,6 +233,22 @@ describe("Connection Settings — Permissions & rules", () => {
     await user.click(screen.getByRole("button", { name: "Delete" }));
     expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
   });
+  it("counts active rules separately from expired rules in Settings", async () => {
+    installSettingsBackend({
+      rules: makeRulesResponse({
+        rules: [
+          makeRule(),
+          makeRule({ id: "rule_old", text: "Old expired rule", expired: true }),
+        ],
+        proposals: [],
+      }),
+    });
+    renderAppAt("/connections/prg_bob?tab=settings");
+    expect(await screen.findByRole("heading", { name: /Active rules \(1\)/ })).toBeInTheDocument();
+    expect(screen.getByText("1 expired")).toBeInTheDocument();
+    expect(screen.getByText("Expired rules (1)")).toBeInTheDocument();
+    expect(screen.getByText("Old expired rule")).toBeInTheDocument();
+  });
 });
 
 describe("Rules overview", () => {
@@ -250,7 +266,10 @@ describe("Rules overview", () => {
       rulesByAgent: {
         prg_bob: makeRulesResponse(),
         prg_carol: makeRulesResponse({
-          rules: [makeRule({ id: "rule_carol", text: "Deny files", effect: "deny", capabilities: ["file.share"], dataClasses: ["file"] })],
+          rules: [
+            makeRule({ id: "rule_carol", text: "Deny files", effect: "deny", capabilities: ["file.share"], dataClasses: ["file"] }),
+            makeRule({ id: "rule_carol_expired", text: "Old expired rule", effect: "allow", expired: true }),
+          ],
           proposals: [
             makeProposal({ proposalId: "prop_carol_pending", ruleText: "Allow chat for 1 hour", peerAgentId: "prg_carol" }),
             makeProposal({ proposalId: "prop_carol_hist", status: "rejected", peerAgentId: "prg_carol" }),
@@ -270,6 +289,9 @@ describe("Rules overview", () => {
     expect(screen.getByText("Allow chat for 1 hour")).toBeInTheDocument();
     expect(screen.getByText("Deny files")).toBeInTheDocument();
     expect(screen.getByText("Pending previews (1) — nothing active yet")).toBeInTheDocument();
+    expect(screen.getByText("1 expired")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Rules (1 active, 1 expired)" })).toBeInTheDocument();
+    expect(screen.getByText("Old expired rule")).toBeInTheDocument();
     // Settings links for each connection.
     const links = screen.getAllByRole("link", { name: /Open Settings/ });
     expect(links.map((link) => link.getAttribute("href"))).toEqual([

@@ -671,6 +671,16 @@ pub fn doctor_view(daemon: &Daemon, status: StatusView, now: u64) -> DoctorView 
         ),
     };
     let keystore_exists = daemon.data_dir().join("identity.json").exists();
+    // Count only the current (newest) relationship per peer: a re-paired v3 peer
+    // whose old superseded row was legacy v2 is no longer a legacy v2 peer.
+    let legacy_v2_peers = current_relationships(daemon)
+        .map(|current| {
+            current
+                .values()
+                .filter(|peer| peergent::relationship_key_state(peer) == "legacy_v2")
+                .count()
+        })
+        .unwrap_or(0);
     let mut checks = Vec::new();
     checks.push(DoctorCheck {
         id: "audit_chain".to_string(),
@@ -690,6 +700,21 @@ pub fn doctor_view(daemon: &Daemon, status: StatusView, now: u64) -> DoctorView 
             "identity.json is present.".to_string()
         } else {
             "identity.json is missing.".to_string()
+        },
+    });
+    checks.push(DoctorCheck {
+        id: "legacy_keystore".to_string(),
+        label: "Keystore format".to_string(),
+        status: if status.legacy_keystore {
+            "warn"
+        } else {
+            "ok"
+        }
+        .to_string(),
+        detail: if status.legacy_keystore {
+            "Legacy v1 keystore format detected; rotate identity or recreate the identity to upgrade to keystore v3.".to_string()
+        } else {
+            "Keystore v3 (current format).".to_string()
         },
     });
     checks.push(DoctorCheck {
@@ -719,6 +744,18 @@ pub fn doctor_view(daemon: &Daemon, status: StatusView, now: u64) -> DoctorView 
         },
     });
     checks.push(DoctorCheck {
+        id: "legacy_v2_peers".to_string(),
+        label: "Legacy v2 peers".to_string(),
+        status: if legacy_v2_peers > 0 { "warn" } else { "ok" }.to_string(),
+        detail: if legacy_v2_peers > 0 {
+            format!(
+                "{legacy_v2_peers} legacy v2 peer(s) present; legacy history is display-only and re-pairing is required for protocol v3."
+            )
+        } else {
+            "No legacy v2 peers.".to_string()
+        },
+    });
+    checks.push(DoctorCheck {
         id: "review_mode".to_string(),
         label: "Outbound review".to_string(),
         status: "ok".to_string(),
@@ -739,6 +776,19 @@ pub fn doctor_view(daemon: &Daemon, status: StatusView, now: u64) -> DoctorView 
             )
         } else {
             "No active Direct-mode peers.".to_string()
+        },
+    });
+    checks.push(DoctorCheck {
+        id: "acp_runtime".to_string(),
+        label: "ACP runtime".to_string(),
+        status: "ok".to_string(),
+        detail: if status.acp_mode == "off" {
+            "ACP runtime is off (external harness opt-in via CLI environment).".to_string()
+        } else {
+            format!(
+                "ACP runtime configured: {} (explicit CLI `ask --runtime acp` only).",
+                status.acp_mode
+            )
         },
     });
     checks.push(DoctorCheck {
@@ -794,6 +844,18 @@ pub fn doctor_view(daemon: &Daemon, status: StatusView, now: u64) -> DoctorView 
             "Root ML-DSA key is legacy-derived and remains legacy root authority until you create a fresh identity."
                 .to_string(),
         );
+    }
+    if status.legacy_keystore {
+        warnings.push(
+            "Legacy v1 keystore format detected; operational/root PQ provenance warnings continue to apply until identity rotation or a fresh identity."
+                .to_string(),
+        );
+    }
+    if legacy_v2_peers > 0 {
+        warnings.push(format!(
+            "{} legacy v2 peer(s) present; legacy history is display-only and re-pairing is required for protocol v3.",
+            legacy_v2_peers
+        ));
     }
     if status.direct_peers > 0 {
         warnings.push(format!(

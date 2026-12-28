@@ -11,6 +11,7 @@ import { apiFetch, errorMessage } from "@/lib/api";
 import { displaySafeLine, displaySafeText } from "@/lib/display";
 import type { ApprovalView, ApprovalsResponse } from "@/lib/types";
 import { cn, formatRelative, formatUtc } from "@/lib/utils";
+import { LoadingState } from "@/components/ui/loading";
 
 function previewText(approval: ApprovalView): string {
   const text = approval.parts
@@ -66,10 +67,10 @@ export function ApprovalsPage() {
           </div>
         </Notice>
       ) : approvalsQuery.isLoading ? (
-        <div className="grid gap-4 lg:grid-cols-[320px_minmax(0,1fr)]" aria-label="Loading approvals">
+        <LoadingState label="Loading approvals" className="grid gap-4 lg:grid-cols-[320px_minmax(0,1fr)]">
           <div className="h-56 animate-pulse rounded-[12px] border border-border bg-panel" />
           <div className="h-96 animate-pulse rounded-[12px] border border-border bg-panel" />
-        </div>
+        </LoadingState>
       ) : approvals.length === 0 ? (
         <section className="flex flex-col items-center justify-center rounded-[12px] border border-dashed border-border-strong bg-panel px-6 py-16 text-center">
           <span className="mb-4 flex h-11 w-11 items-center justify-center rounded-full border border-border bg-surface">

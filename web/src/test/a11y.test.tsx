@@ -1,6 +1,7 @@
 import axe from "axe-core";
-import { screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { LoadingState } from "@/components/ui/loading";
 import { EMPTY_STATUS, errorResponse, installFakeEventSource, jsonResponse, renderAppAt } from "./helpers";
 import { installSettingsBackend } from "./webFixtures";
 
@@ -129,6 +130,16 @@ describe("Accessibility smoke (axe, serious/critical)", () => {
     await waitFor(() => expect(screen.getAllByText("Allow messages for 1 day").length).toBeGreaterThan(0));
     await expectNoSeriousViolations();
     rules.unmount();
+  });
+
+  it("Loading placeholders announce status and have no serious or critical violations", async () => {
+    const { container } = render(
+      <LoadingState label="Loading page" className="space-y-3">
+        <div className="h-9 w-48 animate-pulse rounded-[8px] bg-surface" />
+      </LoadingState>,
+    );
+    expect(screen.getByRole("status")).toHaveTextContent("Loading page");
+    await expectNoSeriousViolations(container);
   });
 
   it("Audit, System, and Connect pages have no serious or critical violations", async () => {

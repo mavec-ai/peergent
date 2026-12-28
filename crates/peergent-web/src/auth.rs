@@ -29,6 +29,8 @@ struct Session {
     csrf_token: String,
     created_at_ms: u64,
     last_seen_ms: u64,
+    /// Monotonic issue order; breaks same-millisecond ties during eviction.
+    issued_seq: u64,
 }
 
 #[derive(Debug, Default)]
@@ -37,6 +39,7 @@ struct AuthInner {
     rate_window_start_ms: u64,
     rate_failures: usize,
     sessions: HashMap<String, Session>,
+    next_session_seq: u64,
 }
 
 /// Server-side bootstrap/session/CSRF state.
@@ -149,7 +152,7 @@ impl AuthState {
             let oldest = inner
                 .sessions
                 .iter()
-                .min_by_key(|(key, session)| (session.last_seen_ms, (*key).clone()))
+                .min_by_key(|(_, session)| (session.last_seen_ms, session.issued_seq))
                 .map(|(key, _)| key.clone());
             match oldest {
                 Some(key) => {
@@ -161,12 +164,15 @@ impl AuthState {
         let raw_token = random_token();
         let csrf_token = random_token();
         let key = hash_token(&raw_token);
+        let issued_seq = inner.next_session_seq;
+        inner.next_session_seq = inner.next_session_seq.wrapping_add(1);
         inner.sessions.insert(
             key,
             Session {
                 csrf_token: csrf_token.clone(),
                 created_at_ms: now,
                 last_seen_ms: now,
+                issued_seq,
             },
         );
         SessionIssue {

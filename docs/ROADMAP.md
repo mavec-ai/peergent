@@ -820,7 +820,7 @@ Shared Spaces and connectors make protocol/UX changes expensive. Ordered tasks:
      mobile screenshots in `docs/assets/`); release web smoke (401/CSP/bootstrap/status/
      verify/reissue/no-leak/Ctrl-C); fallback asset test; link checker; fmt/clippy/
      workspace tests debug+release; old-token grep; docs + THIRD_PARTY_NOTICES. Final
-     counts and review record are in the Task 4 spec §12–§13 and `.superpowers` ledger.
+     counts and review record are in the Task 4 spec §13 and `.superpowers` ledger.
    - Explicit residuals/non-goals: loopback only (no TLS termination/plaintext LAN);
      `--public-url` trusts the user's TLS tunnel/proxy; cookie is host-scoped not
      port-scoped; same-user processes/PTY can act as human (TTY gate is not a sandbox);
