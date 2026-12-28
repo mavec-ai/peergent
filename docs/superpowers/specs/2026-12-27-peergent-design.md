@@ -1,6 +1,6 @@
 # Peergent — Design Document
 
-- **Status:** Peergent `v0.1.0-alpha.2` release (M1 + M2 Tasks 1–6 delivered; M2 exit gate met and tagged) plus **M3 Tasks 1–2 on `main`**: Task 1 protocol v3 hybrid post-quantum cryptography (see `2026-12-28-peergent-m3-crypto-v3-design.md`) and Task 2 identity/trust lifecycle (root-anchored generations with dual rotation certificates, pinned peer root keys, keystore v3/v1-v2 read, encrypted backups/recovery codes, authenticated device enrollment, local device revocation, schema v7; see `2026-12-28-peergent-m3-identity-lifecycle-design.md`). M3 Tasks 3–5 and M3–M7 are in progress/planned; the M3 milestone tag `v0.1.0-alpha.3` is pending.
+- **Status:** Peergent `v0.1.0-alpha.2` release (M1 + M2 Tasks 1–6 delivered; M2 exit gate met and tagged) plus **M3 Tasks 1–3 on `main`**: Task 1 protocol v3 hybrid post-quantum cryptography (see `2026-12-28-peergent-m3-crypto-v3-design.md`), Task 2 identity/trust lifecycle (root-anchored generations with dual rotation certificates, pinned peer root keys, keystore v3/v1-v2 read, encrypted backups/recovery codes, authenticated device enrollment, local device revocation, schema v7; see `2026-12-28-peergent-m3-identity-lifecycle-design.md`), and Task 3 rule & approval UX with deterministic core (bounded EN/ID NL rule previews + exact hash-pinned confirmation cards, tailored 2–3 option setup with at most one confirmed, closed-context cited approvals with full escaped cards + `Draft hash` + deny/drop, bounded standing-rule promotion, explicit Reply-watch jobs, human-visible `audit list`, schema v8; see `2026-12-28-peergent-m3-rule-approval-ux-design.md`). M3 Tasks 4–5 and M3–M7 are in progress/planned; the M3 milestone tag `v0.1.0-alpha.3` is pending.
 - **Project:** Peergent (Peer + Agent; independent open-source project, Apache-2.0)
 - **Org:** `mavec-ai`
 - **Tagline:** *Connect your AI. Get things done together.*
@@ -140,7 +140,7 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
   in-memory `PostboxQueue` + `PostboxServer` reference relay (quotas, tombstones,
   expiry, DoS bounds, injectable clock). No keys/crypto in the relay; durable/TLS/QUIC/
   admission-controlled Concierge is M6 on the same protocol.
-- **peergent-store** — SQLite (WAL, foreign keys, 5 s busy timeout; **schema v7** adds
+- **peergent-store** — SQLite (WAL, foreign keys, 5 s busy timeout; **schema v8** adds local `user_messages`, `rule_proposals`, and bounded `ongoing_jobs` with atomic setup/confirm/claim/cancellation state in M3 Task 3, after schema v7 added
   identity/relationship key generations, pinned peer root keys (v6→v7 backfill only for
   rows with both PQ pins non-empty), and local `devices` rows in M3 Task 2, after schema
   v6 added PQ pins in Task 1, schema v5 added `postbox_outbox`, schema v4 added
@@ -409,6 +409,17 @@ Rules are per relationship. No message-count or task-scoped constraints in M1.
   (overriding reviewer allow in Mediated and direct send in Direct); human/MCP drafts
   without peer context are unaffected; see
   `2026-12-27-peergent-m2-inbound-defense-design.md`.
+- M3 Task 3 adds pure `rule_authoring` (bounded EN/ID parser, canonical text, validation,
+  365-day cap, CLI class normalization), `citation` (closed consent kinds, quote hashes,
+  affirmative/negative cues, rule-confirmation verifier), `rule_proposal` (pinned
+  canonical hash vectors, scope-limit anti-widening, setup groups/origins), `setup`
+  (tailored 2–3 candidates, read-only suggestions), and `job` (bounded Reply-watch
+  model). `peergent` adds `rule_ux` (user messages, proposals, wall-clock confirm, setup,
+  suggestions, promotion), `jobs` (bounded trigger lifecycle/cancellation audits), and
+  `chat` (pure parser + seen-card hash session); `peergent-cli` adds full escaped cards
+  (complete draft + `Draft hash`), `pending` cards/`--json`, `chat`, `rules`
+  propose/show/proposals/edit/reject/confirm/setup/suggestions/promote, cited
+  `approve --cite`, `deny`/`drop`, `jobs`, and `audit list`. MCP remains six tools.
 - `Approval { id, relationship_id, peer_agent_id, draft_hash, draft, trigger, status:
   pending|sending|approved|denied, reason, created_at_ms, resolved_at_ms }`; transient
   `claimed_at_ms`/`claim_id` live in the store. Integrity check recomputes the hash.
@@ -571,7 +582,7 @@ competitive bar, and versioning policy; competitive research lives in
   `2026-12-28-peergent-m3-crypto-v3-design.md`; Task 2 identity/trust lifecycle: root
   generations/dual certs, pinned peer roots, keystore v3 + persistent v1 provenance,
   passphrase/recovery-code backups, authenticated `dev1` multi-device enrollment, local
-  rotation/device revocation, schema v7, `identity.lock`/`.next` crash-safe commits,
+  rotation/device revocation, schema v7, `identity.lock`/`.next` crash-safe commits; M3 Task 3 adds schema v8 rule/approval UX state and CLI/chat surfaces,
   CLI/MCP generation fields; see `2026-12-28-peergent-m3-identity-lifecycle-design.md`;
   no milestone tag until M3 exit gate). Remaining M3 tasks:
   natural-language rule authoring → validated structured rule preview + confirmation;

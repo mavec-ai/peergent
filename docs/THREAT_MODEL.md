@@ -1,8 +1,8 @@
-# Peergent Threat Model (M1 + M2 + M3 Tasks 1–2)
+# Peergent Threat Model (M1 + M2 + M3 Tasks 1–3)
 
-This document describes what Peergent (`v0.1.0-alpha.2` release plus **M3 Tasks 1–2** on
-`main`: protocol v3 hybrid post-quantum cryptography and the identity/trust lifecycle;
-M1 with M2 Tasks 1–6 — iroh transport, broker wiring, ACP runtime, Direct mode,
+This document describes what Peergent (`v0.1.0-alpha.2` release plus **M3 Tasks 1–3** on
+`main`: protocol v3 hybrid post-quantum cryptography, the identity/trust lifecycle, and
+rule/approval UX with a deterministic core; M1 with M2 Tasks 1–6 — iroh transport, broker wiring, ACP runtime, Direct mode,
 deterministic inbound prompt-injection defenses, Postbox) defends against, how, and what
 it does **not** defend against. It is meant to be read alongside
 [docs/PROTOCOL.md](PROTOCOL.md) and [SECURITY.md](../SECURITY.md). The M3 milestone tag
@@ -879,7 +879,7 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   `PEERGENT_BACKUP_SECRET` and `PEERGENT_PASSPHRASE`) remains a local residual. Six MCP
   tools expose no identity lifecycle operation.
 
-## Out of scope / explicit non-promises (M1 + M2 Tasks 1–6 + M3 Tasks 1–2)
+## Out of scope / explicit non-promises (M1 + M2 Tasks 1–6 + M3 Tasks 1–3)
 
 - **Prompt injection is not solved.** Defence in depth reduces impact; the reviewer can
   be wrong. The broker treats peer content as untrusted and cannot grant capabilities,
@@ -901,8 +901,8 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   pooling are not implemented yet. Without a reachable iroh relay/direct path or a
   configured Postbox relay, a peer still needs a reachable TCP listen address (LAN,
   Tailscale, port-forward, or public host).
-- **M3 Task 1 hybrid PQ and M3 Task 2 identity lifecycle are implemented with explicit
-  residuals above.** TCP PQNoise, iroh `X25519MLKEM768` enforcement, mandatory hybrid
+- **M3 Tasks 1–3 hybrid PQ, identity lifecycle, and rule/approval UX are implemented
+  with explicit residuals above.** TCP PQNoise, iroh `X25519MLKEM768` enforcement, mandatory hybrid
   channel auth, hybrid Ed25519+ML-DSA-65 signatures, root-anchored rotations, encrypted
   backups/recovery codes, local device revocation, and authenticated multi-device
   enrollment exist. Not yet included are hybrid PQ Postbox sealing (still classical
@@ -933,3 +933,118 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   deposit IDs, expiry, polling cadence and epoch linkability) is visible to observers,
   relay operators, and — for Postbox over plain TCP — the network path, and is not hidden.
 - **No secure enclave / confidential VM**; local OS compromise is outside the model.
+
+
+## Rule, approval, citation, and bounded-job UX (M3 Task 3)
+
+**Assets added:** the local human-message journal (`user_messages`), pending rule
+proposals and their scope limits/hashes, standing-rule suggestions, bounded ongoing-job
+definitions/trigger budgets, and the integrity of human confirmation cards.
+
+**What is defended.**
+
+- **Model cannot author, approve, or widen policy by itself.** `peergent chat` reads only
+  typed human lines; card/draft/peer/model text is data, never a command. Natural-language
+  rule requests are parsed by the pure bounded `parse_rule_request` grammar; ambiguous,
+  conflicting, unsupported-scope/workflow/schedule, and invalid-expiry requests fail
+  closed with stable codes. Every result is a pending `RuleProposal` (nothing active).
+  `scope_limit` includes effect, capabilities, data classes, maximum expiry, and whether
+  permanent is allowed; confirming checks effect equality, capability/class subsets,
+  exhaustive expiry bounds, canonical text, origin/setup-group invariants, and a
+  temporary 365-day cap. `RuleScopeLimit` tampering (ask→allow, added class/capability,
+  far-future expiry, finite expiry under a permanent-only limit) is rejected. The store
+  confirm transaction re-checks the live relationship Active/same peer and asserts the
+  inserted `Rule` exactly matches the stored proposal before commit; mismatch rolls back
+  as `Corrupt`. Proposal hashes are pinned domain-separated SHA-256 over authority fields
+  (status/resolution excluded); stale card hashes fail. Editing creates a new revision
+  and atomically supersedes the old pending proposal; direct store insertion of an edit
+  proposal is rejected. Setup options (2–3) are tailored by active rules/pending
+  approvals; confirming one option (or an edit chain of it, `setup_group` copied verbatim,
+  no depth limit) atomically supersedes siblings, so at most one setup-derived rule can
+  be confirmed. Promotion from repeated approvals is read-only suggestion first, then a
+  bounded 7-day preview requiring a separate reply-bound confirmation; approvals never
+  create or widen rules.
+- **Human-only boundary.** MCP still exposes only the six read/draft tools; there is no
+  MCP tool to record user messages, propose/confirm/reject rules, approve/deny/drop
+  drafts, create/cancel jobs, or read raw peer history. Human mutations are CLI-only;
+  approve/deny/drop, `rules confirm`/`rules set`, `jobs create`/`cancel`, and `chat`
+  require an interactive terminal (same PTY residual as M1–M2; an agent with the same OS
+  account/PTY can still act, so keep the passphrase scoped to the MCP child and use OS
+  isolation for strong separation).
+- **Cited approvals with closed consent contexts.** Approving requires 1–3 citations
+  from `user_messages`. Only `approval_reply` (bound to that exact approval; missing
+  binding → `missing_approval_binding`, other approval → `reply_mismatch`) or unbound
+  `chat_message` are accepted; rule/setup/promotion/confirmation kinds, proposal-bound
+  messages, bound `chat_message`, duplicate/too many citations, wrong relationship,
+  future/stale (>14 days), negative-intent, and cue-less messages are rejected before any
+  claim/state change and audited as `approval_citation_rejected` with IDs + reason code
+  only. `record_user_message` enforces the same closed target table, so an unbound
+  `approval_reply` cannot be created through the daemon. Peer envelope IDs are not in the
+  journal and yield `unknown_citation`. `approval_approved` audits citation IDs +
+  quote hashes on direct-sent and Postbox-queued branches. Deny/Drop are citation-free,
+  terminal, never deliver; Drop has its own `dropped` status/audit; Deny/Drop with
+  citations fail `unexpected_citations`. A generic `chat_message` may be cited for more
+  than one approval in the relationship within 14 days (explicit recent-message policy);
+  an `approval_reply` is bound to one approval. Chat requires the live approval card
+  (matching `draft_hash`) to have been displayed in-session before approve/deny/drop, and
+  the live proposal card/hash before confirm; unseen/stale commands record nothing and
+  change nothing. Rule confirmations require a reply-bound `rule_confirmation` message
+  created after the proposal, within 5 minutes, with a confirmation cue and no negation;
+  public confirm uses the daemon wall clock; CLI/chat re-sample time after human input and
+  record confirmation only after live hash checks. Approve does not create rules; repeated
+  approvals only yield read-only suggestions, excluding `flagged_inbound`/`reviewer_error`
+  safety holds and scopes covered by active deny rules.
+- **Cards tell the truth to humans.** Approval cards render **every** draft text line and
+  full file metadata escaped, never truncated (precheck already bounds drafts at 8,000
+  chars), plus `Draft hash`, connection IDs, capability/classes, trigger/reason, and
+  approve/deny/drop/reject guidance; no "always allow" one-click action. Rule/structured
+  cards show exact request, effect, capability, data classes, exact UTC/unix expiry +
+  basis (default 24h warning, permanent, explicit), canonical rule text, source
+  message/quote/hash, warnings (Direct mode, existing coverage, Ask semantics), and
+  proposal hash. Setup view states no option is enabled and at most one may be confirmed.
+  `escape_card_text` escapes C0/C1/DEL/ESC, bidi controls/isolates, zero-width/format
+  characters, soft hyphen, CGJ, Mongolian FVS, variation selectors, tag characters, and
+  U+2028/U+2029 as visible `\u{xxxx}`; only non-authoritative metadata is bounded with
+  `[truncated]`. `peergent pending` defaults to cards (`--peer`, `--json` legacy);
+  `audit list` renders sanitized bounded metadata for human job/approval history.
+- **Bounded Reply-watch jobs.** Free-form NL parsing rejects workflow/schedule language.
+  Jobs are human CLI TTY-created only, require an active mediated relationship + broker,
+  max 1–10 triggers, lifetime 1 minute–7 days, one active job per relationship, fixed
+  `ONGOING_JOB_TASK`, and trigger only on a newly inserted non-duplicate inbound through
+  the shared direct/Postbox auto-draft path. Direct mode and flagged inbound suppress
+  before spawn without consuming a trigger; pending-approval/in-flight/auto-chain/rate
+  limit suppression happens before claim without consuming; claims are atomic conditional
+  transactions (columns + payload updated together, read-validated; mismatches are
+  `Corrupt`), last trigger sets `exhausted`; every run still passes precheck, reviewer,
+  rules, and hold/approval pipeline with origin `broker_auto` (never direct-sent). Job
+  outbound/attempt budgets count in the same per-relationship 10-minute auto-draft rate
+  guard and auto-chain guard. Revoke, re-pair supersession, and identity rotation cancel
+  active jobs in the same store transaction and audit each cancellation with peer/rel/job
+  IDs; every job audit detail carries `peer_agent_id` so `audit list --peer` shows old
+  history after re-pair. Expiry/list transitions are audited once.
+
+**Residuals and explicit limits.**
+
+- Citation verification proves a cited message is a locally recorded human message in an
+  allowed consent kind, same relationship, within the recency window, with affirmative
+  lexical wording without negatives; it cannot prove the human was not socially
+  engineered or deceived, and lexical cue lists reject valid paraphrases without a cue
+  (fail-closed annoyance, not bypass). The local SQLite database is trusted local state;
+  an attacker who can write it directly is outside the threat model (same as rules and
+  approvals since M1).
+- A generic `chat_message` (e.g. "ok, send it") can be explicitly cited for multiple
+  approvals in the same relationship within 14 days; reply-bound `approval_reply` cannot.
+  A human with a PTY/CLI access can still approve/confirm; the TTY gate is an
+  accidental/automation guard, not proof of humanness.
+- Natural-language authoring is a bounded deterministic English/Indonesian phrase grammar,
+  not general language understanding; unsupported/ambiguous phrasing fails closed, and
+  rules cannot express time windows or capabilities beyond `chat.send` + derived
+  `message/link/file`. Ongoing jobs are limited to the fixed Reply-watch workflow (no
+  cron, arbitrary prompt, external connector, or scheduled actions).
+- Pre-v8 rules longer than 500 characters remain readable/listable/usable (defensive
+  ACP/reviewer truncation still applies); new writes are capped. Schema v8 adds local
+  tables for user messages/proposals/jobs; identity backup/restore/enrollment does not
+  sync them (multi-device state sync is still a non-goal).
+- Terminal escaping protects cards against control/bidi/format spoofing; it does not
+  protect against a compromised terminal/emulator. Chat state (seen cards) is per
+  process/session; a restarted chat must display cards again before acting.

@@ -1786,3 +1786,54 @@ old-token grep, `git diff --check`, CI).
   expiry limits, mismatched-rule store rollback, old-peer audit filter/rule_deleted
   rel_id, >8-edit chain; R3-M5 §4 sanitizer summary now lists U+034F/U+180B–U+180F.
 - **Design gate:** APPROVED; implementation may start from revision 4.
+
+## 18. As-built and verification (M3 Task 3)
+
+**Implementation (on `main`, after `v0.1.0-alpha.2`):**
+- Core modules: `crates/peergent-core/src/{rule_authoring,citation,rule_proposal,setup,job}.rs`
+  + re-exports; `ApprovalDecision`, `UserMessage`/`UserMessageKind`, closed-context
+  citation verifiers, pinned golden proposal hash vectors (match independent canonical
+  Python computation), anti-widening/365-day validation, tailored setup candidates,
+  read-only suggestions, bounded job model.
+- Store schema v8 (`SCHEMA_VERSION = 8`): `user_messages`, `rule_proposals`,
+  `ongoing_jobs`; v1–v7 migration chain; atomic confirm/edit/setup-replace/sibling
+  supersede/claim/expire/cancel; column↔payload validation; `ApprovalStatus::Dropped`;
+  job cancellation returned from revoke/supersede/rotation; `list_relationships_for_peer`,
+  `get_rule`, `delete_rule_returning`.
+- Daemon: `rule_ux.rs`, `jobs.rs`, `chat.rs`; explicit `RuleExpiry`; wall-clock
+  `confirm_rule_proposal` + crate seam; cited `resolve_approval(decision, citations,
+  note, now)` with audit citations in direct and queued branches; broker `source: "job"`
+  fixed-task attribution and shared direct/Postbox trigger path; job cancellation audits
+  on revoke/re-pair/rotation; chat parser/session.
+- CLI: full escaped cards (`escape_card_text`/`sanitize_card_text`), all approval draft
+  parts untruncated with `Draft hash`, rule/structured/setup/job/citation/audit
+  renderers, `pending` cards/`--json`, `rules` propose/show/proposals/edit/reject/
+  confirm/setup/suggestions/promote, `rules set` explicit expiry + structured card,
+  `approve --cite` pre-display validation + typed citation fallback, `deny`, `drop`,
+  `jobs list/create/cancel` (`--dry-run`), `audit list` filters, TTY `chat --peer` with
+  seen-card hash gates; six MCP tools unchanged; protocol v3 unchanged; no new deps.
+- Deviations/rulings from plan (all documented in ledger): `ParsedRuleRequest::scope_limit`
+  and `NonCanonicalDataClasses` landed with Task 1/Task 3 boundaries; `ExpiryBasis` uses
+  explicit serde renames so `default_24h` hashes match the pinned spec payload;
+  `RuleEffect::as_str`/`Display`, `JobPreview::new`, `origin_label`,
+  `RuleProposal::validate` helpers added; store confirm outcome carries
+  `#[allow(clippy::large_enum_variant)]`; daemon revoke/supersede/rotation tuple/outcome
+  extensions return cancelled jobs; CLI unit tests live in `src/ux_tests.rs`; chat
+  parser/session in `peergent::chat`; `render_job_confirmation` takes explicit `dry_run`
+  because `JobPreview` has no such field; `rules confirm` CLI passes typed TTY `yes` as
+  reply-bound `rule_confirmation`; `rules set` keeps `--expires-in-hours 0` error before
+  TTY gate to preserve existing zero-duration test; unresolved Postbox sealed-record
+  job-trigger integration test deferred (Postbox calls the shared `maybe_spawn_auto_draft`
+  path covered by direct-accept/inbound tests; no sealing code changed); legacy >500-char
+  rule readability covered by a direct store fixture; ACP oversized-rules fixture seeds
+  80 valid ≤500-char rules.
+- **Verification (pre-implementation-review tree):** `cargo fmt --all -- --check` clean;
+  `cargo clippy --workspace --all-targets -- -D warnings` clean; workspace tests debug
+  **520 passed / 0 failed / 6 ignored** and release **520 passed / 0 failed / 6 ignored**;
+  `cargo build --release -p peergent-cli` OK (`peergent 0.1.0-alpha.2`); CLI/MCP smoke
+  (fresh init, `pending --json` `[]`, human `pending` summary, `audit list`, `audit
+  verify`, `--help`/`--version`, MCP initialize + 6 tools); changed-doc relative links 36
+  checked / 0 broken; tracked legacy pre-rename token grep 0; `git diff --check` clean.
+  Independent implementation/security review result is recorded below once closed.
+- **Independent implementation/security review:** pending (fresh reviewer on full diff,
+  spec, plan, review focus, ledger rulings).

@@ -7,8 +7,9 @@ personal AI agent collaborate with the agents of people you trust — for work a
 Every relationship is 1:1, end-to-end encrypted, governed by explicit sharing rules, and
 mediated so that a compromised or confused agent cannot leak data on its own.
 
-> **Status: `v0.1.0-alpha.2` release + M3 Tasks 1–2 (protocol v3 hybrid post-quantum +
-> identity/trust lifecycle) on `main`; M1 + M2 exit gates met.**
+> **Status: `v0.1.0-alpha.2` release + M3 Tasks 1–3 (protocol v3 hybrid post-quantum +
+> identity/trust lifecycle; rule & approval UX with deterministic core) on `main`; M1 + M2
+> exit gates met.**
 > Core pairing, encrypted messaging, mediated outbound review/approval, inbound
 > verification, MCP server, CLI, the iroh QUIC transport backend (NAT traversal, relay
 > fallback, multi-endpoint invites), broker wiring (`peergent ask`, optional auto-draft,
@@ -31,13 +32,19 @@ mediated so that a compromised or confused agent cannot leak data on its own.
 > lifecycle** — root-anchored key generations with dual rotation certificates, peer root
 > pinning and rollback/same-gen/skip/partial-reuse rejection, keystore v3 with persistent
 > v1 provenance, passphrase/recovery-code encrypted backups, authenticated multi-device
-> enrollment, local device revocation/rotation, and schema v7 — are implemented and
-> tested; TCP remains available via `--no-iroh`. The M3 milestone tag
-> `v0.1.0-alpha.3` waits for the rest of M3 (rule/approval UX, local web UI, adapters). The
+> enrollment, local device revocation/rotation, and schema v7), and **M3 Task 3
+> rule & approval UX with deterministic core** — NL rule previews with exact
+> confirmation cards, tailored 2–3 option per-connection setup (at most one confirmed),
+> chat-native cited approvals with deny/drop paths, read-only standing-rule suggestions
+> requiring explicit 7-day preview+confirmation, and explicit bounded Reply-watch jobs
+> with human-visible `audit list` — are implemented and tested; TCP remains available via
+> `--no-iroh`. The M3 milestone tag `v0.1.0-alpha.3` waits for the rest of M3 (local web
+> UI, adapters). The
 > reference Postbox relay is an in-memory plain-TCP service for local/private testing; the
 > deployable durable/TLS/QUIC/admission-controlled **Concierge** service is M6 (same
 > protocol). Not yet included: kernel-sandboxed harness execution, real calendar
-> connectors, native harness plugins/hooks, web UI, shared Spaces, ML classifier model,
+> connectors, native harness plugins/hooks, web UI (rule/approval UX here is CLI/chat
+> only), shared Spaces, ML classifier model,
 > hybrid PQ Postbox record sealing, multi-device message/roster sync or cloud escrow/
 > remote wipe, or audited crypto dependencies. See [docs/ROADMAP.md](docs/ROADMAP.md).
 > Do not treat this alpha as production security software.
@@ -116,6 +123,26 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
   reviewer model with strict, deterministically validated rule citations → allow, deny,
   or hold for human approval. With **no reviewer configured, every mediated draft is
   held** (Strict mode).
+- **Rule & approval UX with a deterministic core (M3 Task 3)**: natural-language rule
+  requests (bounded English/Indonesian phrase grammar, no LLM) parse to a pending exact
+  preview card showing request, effect, `chat.send`, canonical data classes
+  (`message/link/file`), canonical rule text, exact UTC expiry + basis (24h default when
+  omitted, explicit permanent, 365-day temporary cap), source message/quote hash, and a
+  pinned proposal hash; nothing is active until a separate reply-bound confirmation
+  message plus exact card hash/TTY yes. `rules setup` offers 2–3 tailored narrow opt-in
+  options (filtered by active rules, ask-first when approvals are pending; confirming one
+  or any edit chain supersedes siblings). `peergent pending` shows full escaped approval
+  cards (entire draft, `Draft hash`, reject/drop guidance); approving requires 1–3
+  daemon-verified citations to the human's own `user_messages` (closed consent kinds:
+  reply-bound `approval_reply` or unbound recent/original `chat_message`; rule/setup/
+  promotion/confirmation messages never approve), `drop` discards without delivery, and
+  repeated approvals only suggest bounded 7-day standing rules that still need a preview +
+  explicit confirmation. `peergent chat --peer` is the human control surface with
+  shown-card hash gates; free text never auto-approves. Ongoing work is only the explicit
+  bounded Reply-watch job (`jobs create`, 1–10 triggers, ≤7 days, fixed broker task,
+  normal reviewer/hold pipeline, Atomic trigger budget, cancellation on revoke/re-pair/
+  rotation) with history in `audit list`. Six MCP tools remain unchanged; schema v8 adds
+  local user messages, rule proposals, and jobs.
 - **Direct mode (explicit human opt-in, lower security tier)**: per relationship,
   `mediated` (default) or `direct`. A human enables Direct with `peergent peers set-mode
   --peer <peer> --mode direct` (interactive-terminal confirmation with a warning;
@@ -496,7 +523,7 @@ outbound delivery.
 
 | Command | Who | Description |
 |---|---|---|
-| `peergent init --name <name> [--device-name <name>]` | human | Create identity + empty store (schema v7, keystore v3) in `--data-dir` (default `~/.peergent`); current device defaults to `Primary device` |
+| `peergent init --name <name> [--device-name <name>]` | human | Create identity + empty store (schema v8, keystore v3) in `--data-dir` (default `~/.peergent`); current device defaults to `Primary device` |
 | `peergent status` | human | Show identity/generation/device/keystore/provenance fields, peers (with `mode`, `peer_key_generation`), pending approvals, review mode, broker mode, ACP mode, `postbox_mode`, `postbox_outbox` counts, `direct_peers`, audit entries |
 | `peergent pair host [--listen ADDR] [--advertise ADDR] [--ttl-hours 168]` | human (TTY) | Create multi-endpoint invite (TCP + iroh by default), wait for invitee, confirm SAS, then serve inbound; `--advertise` is required for wildcard TCP binds |
 | `peergent pair join <INVITE> [--listen ADDR] [--advertise ADDR]` | human (TTY) | Join invite (races all advertised endpoints), confirm SAS, then serve inbound |
@@ -505,14 +532,24 @@ outbound delivery.
 | `peergent peers list` | human | List relationships (including `state`, `preset`, `mode`, `lower_security_tier`, `endpoints`, legacy `listen_addr`) |
 | `peergent peers set-preset --peer <peer> --preset <restricted\|collaborator\|trusted>` | human (TTY) | Change trust preset (grants capabilities such as `calendar.freebusy.read`); audited |
 | `peergent peers set-mode --peer <peer> --mode <mediated\|direct>` | human (TTY) | Change outbound mode for one relationship; Direct is an explicit lower-security tier (bypasses reviewer/hold for benign turns only; flagged-inbound model-origin drafts still hold as `flagged_inbound`; warning + audit `relationship_mode_changed`; MCP/agents cannot change it) |
-| `peergent rules list --peer <peer>` | human | List rules |
-| `peergent rules set ...` | human (TTY) | Create a rule (`--effect allow\|deny\|ask`, `--capability`, `--data-class`, `--text`, optional `--expires-in-hours > 0`) |
-| `peergent rules delete <rule_id>` | human (TTY) | Delete a rule |
+| `peergent rules list --peer <peer>` | human | List active rules JSON |
+| `peergent rules set ...` | human (TTY) | Structured rule with exact card: `--effect allow\|deny\|ask`, `--capability chat.send`, canonicalized `--data-class`, `--text`, exactly one of `--expires-in-hours 1..=8760` or `--permanent`; expired/invalid/over-365d rejected |
+| `peergent rules propose --peer <peer> --text <request>` | human | Parse a bounded NL rule request (EN/ID) to a pending exact preview card; no rule is active; parser errors show stable code + examples |
+| `peergent rules show <proposal-id>` / `proposals --peer` | human | Show one exact card / list proposals JSON (newest first) |
+| `peergent rules edit <proposal-id> --text <request>` | human | New preview revision superseding the old pending one (old hash/card cannot confirm) |
+| `peergent rules confirm <proposal-id> [--hash <hash>]` | human (TTY) | Print live exact card, reject stale hash/expired/invalid preview, type `yes` (recorded as reply-bound `rule_confirmation`), then wall-clock daemon confirmation creates rule atomically |
+| `peergent rules reject <proposal-id>` | human | Discard a pending preview (no authority created) |
+| `peergent rules setup --peer <peer>` | human | Show 2–3 tailored narrow opt-in options (existing rules filtered, ask-first when approvals pending); nothing active until confirm; confirming one (or an edit chain) closes siblings; Direct-mode warning |
+| `peergent rules suggestions --peer <peer>` / `promote --peer --suggestion <id>` | human | Read-only repeated-approval suggestions JSON / pending bounded 7-day promotion preview (still needs confirm) |
+| `peergent rules delete <rule_id>` | human (TTY) | Delete a rule (audited with `rel_id`) |
 | `peergent send --peer <peer> --text <text> [--request <why>]` | human/agent via CLI | Submit a draft: precheck always; Mediated peers go through reviewer/hold, Direct peers send directly; when Postbox is configured and direct delivery is unreachable, returns `{"status":"queued","message_id":...,"expires_at_ms":...}` |
 | `peergent ask --peer <peer> --request <task> [--runtime broker\|acp]` | human/agent via CLI | Ask the built-in broker model (default) or the configured ACP harness to draft a reply (latest inbound message is context; prints JSON with `status` + `runtime`, plus `steps` or ACP `agent`/`tool_calls`/`permissions_denied`; holds/reviews in Mediated, sends directly after precheck in Direct; flagged inbound turns force `flagged_inbound` human review and disable broker calendar tools; automatic auto-draft never runs in Direct or on flagged turns) |
-| `peergent pending` | human/agent (via MCP `peergent_pending`) | List held approvals (held outbound drafts, same scope as MCP) |
-| `peergent approve <approval_id> [--reason <why>]` | human (TTY) | Deliver the exact held draft and mark approved after peer ack; with Postbox configured and unreachable peer, finishes the approval atomically with a durably queued outbox row and prints queued JSON |
-| `peergent deny <approval_id> [--reason <why>]` | human (TTY) | Deny a held draft |
+| `peergent pending [--peer <peer>] [--json]` | human (via CLI; MCP keeps `peergent_pending` JSON) | Default: sanitized full-draft approval cards + summary (`--peer` filters); `--json` preserves legacy JSON array; no approval/deny action |
+| `peergent approve <approval_id> [--cite <user-message-id>] [--reason <why>]` | human (TTY) | Cited approval: prints card; optional `--cite` is validated (relationship/consent kind/affirmative cue) before its text is shown; after `yes`, either uses supplied citation or records typed yes as reply-bound `approval_reply`; daemon rejects missing/unknown/peer/rule/setup/negative/stale citations; delivers/queues exact draft, audits citation IDs+quote hashes, prints outcome + suggestion hint |
+| `peergent deny <approval_id> [--reason <why>]` | human (TTY) | Card + confirm; terminal `denied` (citation-free, no delivery) |
+| `peergent drop <approval_id> [--reason <why>]` | human (TTY) | Card + confirm; terminal `dropped` (citation-free, no delivery/message/rule, audit `approval_dropped`) |
+| `peergent chat --peer <peer>` | human (TTY) | Human control surface for approvals/rules/setup/jobs: startup/pending/show cards populate seen-card hashes; `approve\|deny\|drop <id>` requires the live approval card shown (else prints card and refuses without recording); `rule`, `edit`, `show`, `confirm` (shown card + hash, refuses unseen/stale without recording), `reject`, `setup`, `pending`, `suggest`, `promote`, `rules`, `help`, `quit`; free text is saved as `chat_message` only and never auto-approves/confirms |
+| `peergent jobs list --peer <peer>` / `create --peer <peer> --kind reply-watch --max-triggers 1..=10 --expires-in-hours 1..=168 [--dry-run]` / `cancel <job-id>` | human (TTY; `--dry-run` no TTY/mutation) | Explicit bounded ongoing workflow: fixed broker task, only new inbound triggers, one active job per mediated connection, broker required, 1–10 triggers, ≤7 days, normal reviewer/rules/hold pipeline, Direct/flagged/pending/rate/chain suppression without consuming, audited triggers/exhaustion/expiry/cancel, cancellation on revoke/re-pair/rotation; `--dry-run` prints card + no-job footer |
 | `peergent inbox --peer <peer>` | human (TTY) | Show conversation messages (includes `inbound_flags` codes per message) |
 | `peergent revoke --peer <peer>` | human (TTY) | Revoke every live relationship with that peer immediately |
 | `peergent identity rotate` | human (TTY) | Rotate operational keys to generation+1 (fresh operational PQ/Ed/X keys), revoke all live local relationships and active non-current device records atomically; prints `IdentityRotationOutcome` JSON; other devices keep old keys/data and are not erased; every peer must re-pair; old backups stay root-equivalent; stop/restart running `serve`/MCP processes |
@@ -523,6 +560,7 @@ outbound delivery.
 | `peergent devices enroll [<code>] [--code-file <path>]` | human (TTY) | Existing device approves a waiting new device after SAS + warning that approving transfers full identity/root authority; `--code-file` keeps the bearer code out of argv |
 | `peergent devices revoke <device_id>` | human (TTY) | Revoke a local active non-current device record by rotating the shared identity (same warning/effects as `identity rotate`, targeted audit flag) |
 | `peergent audit verify` | human | Verify local audit hash chain |
+| `peergent audit list [--peer <peer>] [--event <name>] [--job <job-id>] [--limit 1..=500] [--json]` | human | Sanitized bounded human audit history (default last 50, ascending); `--peer` matches peer_agent_id or any relationship ID (all states, incl. revoked/re-paired), `--job` shows job lifecycle/trigger/suppression/cancel history; `--json` structured entries |
 | `peergent mcp` | host agent | Run the MCP stdio server |
 | `peergent setup <agent>` | human | Print MCP config for OpenCode, Claude Code, Codex, Gemini, or generic MCP |
 | `peergent doctor` | human | Check identity, audit chain, keystore presence, and print `warnings` explaining legacy v1 operational/root provenance (inherits status including generation/device/keystore fields, `direct_peers`, peer modes, and Postbox fields) |
@@ -552,7 +590,7 @@ crates/
   peergent-core/      pure domain logic, rules, verdict validation, prechecks
   peergent-crypto/    v3 identity/generations, keystore v3/v2/v1, prg3 invites, dev1 enrollment codes, backups/recovery codes, SAS v3, hybrid signatures, Postbox primitives
   peergent-postbox/   blind Postbox protocol (classical sealing), TCP client, in-memory reference relay
-  peergent-store/     SQLite persistence, schema v7 (generations, root pins, devices, legacy history), audit chain, Postbox outbox
+  peergent-store/     SQLite persistence, schema v8 (rule proposals, user messages, ongoing jobs + generations/root pins/devices/legacy history), audit chain, Postbox outbox
   peergent-transport/ unified Connection/Listener over hybrid PQNoise/TCP and iroh QUIC (X25519MLKEM768)
   peergent-llm/       OpenAI-compatible client, reviewer, mediated broker agent
   peergent-acp/       ACP v1 runtime adapter (isolated harness execution, deny-all permissions)
@@ -704,6 +742,14 @@ Postbox legacy/corrupt fetch/drain/cancel/withdraw behavior); CLI/MCP
 `protocol_version: 3` and `key_state`/`legacy_v2` peer fields; CLI `legacy_v2` inbox,
 `legacy_skipped` poll, and replacement-warning tests; and cargo-fuzz targets + release performance measurements documented in
 `docs/PROTOCOL.md` §11–§12 and the M3 design spec §15.
+
+**M3 Task 3 rule/approval UX tests** add: parser grammar/rejection table, Unicode
+control/bidi sanitizer and confirmation-card unit tests, pinned proposal hash vectors,
+proposal anti-widening/effect/expiry-limit and setup-tailoring tests, schema v8
+migration/atomic transitions/job-claim concurrency tests, daemon rule/setup/promotion,
+cited approval/deny/drop/suggestion flows, bounded job trigger/suppression/expiry/
+revoke/rotation audit flows, chat parser/seen-card gates, `pending` cards/`audit list`
+CLI tests, and MCP six-tool boundary regressions.
 
 **Protocol v3 / M3 Task 2 identity lifecycle tests** add: deterministic generation/rotation
 vectors (gen0 JSON unchanged, root-cert/previous-cert chaining, gen1 equality, gen2

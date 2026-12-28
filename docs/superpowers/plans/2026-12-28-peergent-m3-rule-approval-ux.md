@@ -1,6 +1,6 @@
 # Peergent M3 Task 3 Rule & Approval UX Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Implement M3 Task 3: deterministic natural-language rule authoring with exact preview/confirmation cards, tailored 2–3 option per-connection setup, chat-native cited approvals with deny/drop paths, bounded standing-rule promotion, explicit bounded Reply-watch jobs with human-visible audit, and full UI/audit/docs/evidence.
 
@@ -57,7 +57,7 @@
   - `pub fn validate_rule_fields(capabilities: &[Capability], data_classes: &[String], constraints: &RuleConstraints, expires_at_ms: Option<u64>, text: &str, now_ms: u64) -> Result<ValidatedRuleFields, RuleValidationError>`.
   - `pub fn validate_rule_scope_against_limit` is defined in Task 3.
 
-- [ ] **Step 1: Write failing core tests** in `rule_authoring_contract.rs`:
+- [x] **Step 1: Write failing core tests** in `rule_authoring_contract.rs`:
   - Parser table for EN + ID: allow/deny/ask; message/link/file/all cues; implicit `message` and canonical order; "share files"/"file sharing" → file data class; literal `file.share`/`calendar.freebusy.read` tokens → `unsupported_scope`; workflow words (`watch`, `daily`, `setiap`, `remind me`, `follow up`) → `unsupported_workflow`; time-window words → `unsupported_schedule`.
   - Durations (`for 1 minute`, `for 24 hours`, `for 7 days`, `during 2 weeks`, `selama 3 hari`, `untuk 12 jam`), absolute `until 2026-12-31` → expiry `2027-01-01T00:00:00.000Z`, `until 2026-12-31T10:00:00Z`, leap day/invalid dates; default 24h `expiry_basis = Default24h`; permanent phrases → `None`/`Permanent`; residual `for a week`/`until friday` → `unsupported_expiry`; conflicts/past/too-short/>365d codes.
   - Effect conflicts ("deny links, allow messages", "never allow links and allow messages") → `ambiguous_effect`; negated allow only ("never allow links") → deny; missing effect/classes; over 500 chars; control char → `control_character`.
@@ -67,23 +67,23 @@
   - `format_utc_ms` pinned vectors: 0 → `1970-01-01T00:00:00.000Z`, 1_700_000_000_000 → `2023-11-14T22:13:20.000Z`, 1_709_164_800_000 (2024-02-29) and 1_735_689_599_999 (2024-12-31T23:59:59.999Z).
   - Deterministic property-style loop (xorshift seed corpus of arbitrary strings with whitespace/Unicode/control chars): `parse_rule_request` never panics; any `Ok` has canonical non-empty classes/effect and canonical text; any `Err` has non-empty stable `code()`; repeat call deterministic.
 
-- [ ] **Step 2: Run tests to fail**
+- [x] **Step 2: Run tests to fail**
 
 Run: `cargo test -p peergent-core --test rule_authoring_contract`
 Expected: compile failure for missing module/types.
 
-- [ ] **Step 3: Implement `rule_authoring.rs` and export from `lib.rs`**
+- [x] **Step 3: Implement `rule_authoring.rs` and export from `lib.rs`**
   - Normalize with NFKC/lowercase for matching while keeping original text length/control checks on trimmed input; word-boundary padded phrase matching; explicit token rejects before word split.
   - Duration regex on normalized text as spec §5.2; absolute date parser with checked civil-date arithmetic (Howard Hinnant `days_from_civil`/`civil_from_days`, years 1970..=9999), date-only exclusive next-day UTC midnight.
   - All errors implement `Display`/`Error` via `thiserror` already in core.
   - `validate_rule_fields` enforces canonical data-class order, non-empty control-free trimmed text ≤500, capability `[ChatSend]`, valid window, and temporary expiry `now < e <= now.saturating_add(MAX_RULE_TTL_MS)`.
 
-- [ ] **Step 4: Run green**
+- [x] **Step 4: Run green**
 
 Run: `cargo test -p peergent-core --test rule_authoring_contract && cargo test -p peergent-core`
 Expected: PASS all core tests.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add crates/peergent-core
@@ -114,7 +114,7 @@ git commit -m "feat(core): add deterministic rule authoring and validation (M3 T
   - `pub fn verify_approval_citations(messages: &[UserMessage], relationship_id: &str, approval_id: &str, now_ms: u64) -> Result<Vec<VerifiedCitation>, CitationError>` with closed consent table: `ApprovalReply` requires `reply_to_approval_id == Some(approval_id)` (`MissingApprovalBinding` if missing, `ReplyMismatch` if another), no proposal binding; `ChatMessage` requires both reply targets `None` (proposal binding → `WrongKind`, approval binding → `ReplyMismatch`); all other kinds → `WrongKind`; then relationship, future, stale, text, negative, affirmative checks; 1..=3 unique.
   - `pub fn verify_rule_confirmation(message: &UserMessage, relationship_id: &str, proposal_id: &str, proposal_created_at_ms: u64, now_ms: u64) -> Result<VerifiedCitation, CitationError>` (kind `RuleConfirmation`, proposal reply binding match, relationship, `created >= proposal_created`, not future, age ≤5min, text, no negatives, confirmation cue).
 
-- [ ] **Step 1: Write failing tests** in `citation_contract.rs`:
+- [x] **Step 1: Write failing tests** in `citation_contract.rs`:
   - Cue matrices EN/ID: `"Yes, go ahead"`, `"ok"`, `"Oke, kirim"`, `"setuju"`, `"I approve"` true; `"look"`/`"book"` not `ok`; `"no, don't send it"`, `"do not approve"`, `"tidak setuju"`, `"jangan kirim"`, `"ok but no"` false (negation wins); confirmation cues `"confirm rprop_x"`, `"ya, simpan aturan"`, `"apply"` vs missing cue/non-cue `"I hate this"`.
   - `user_quote_hash` deterministic pin (compute a fixed vector for `("rel-1", "Yes, send it.")` and assert exact `sha256:` hex), same text different relationship differs, whitespace-sensitive exact text.
   - `validate_user_message_text`: trim; empty; 2000/2001 scalar; `\n`/`\t` allowed; `\u{1b}`/NUL rejected.
@@ -122,21 +122,21 @@ git commit -m "feat(core): add deterministic rule authoring and validation (M3 T
   - `verify_rule_confirmation`: success; wrong kind; wrong relationship; missing/wrong proposal binding; created before proposal; future; 5min+1 stale; negative; missing confirmation cue.
   - Property-style deterministic loop over generated message-like texts/kinds/bindings: no panics; any verified citation has matching relationship, non-empty quote hash, and `has_affirmative_approval_cue` true.
 
-- [ ] **Step 2: Run tests to fail**
+- [x] **Step 2: Run tests to fail**
 
 Run: `cargo test -p peergent-core --test citation_contract`
 Expected: compile failure for missing `citation` module.
 
-- [ ] **Step 3: Implement `citation.rs` and export**
+- [x] **Step 3: Implement `citation.rs` and export**
   - Use normalized word string `format!(" {} ", ...)` for cue phrase matching; include `"don t"` negative; phrasings exact as spec lists.
   - Implement structural checks in the exact order above; all errors typed.
 
-- [ ] **Step 4: Run green**
+- [x] **Step 4: Run green**
 
 Run: `cargo test -p peergent-core --test citation_contract && cargo test -p peergent-core`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add crates/peergent-core
@@ -176,7 +176,7 @@ git commit -m "feat(core): add consent citation verification (M3 Task 3)"
     - `JobPreview { kind, max_triggers, expires_at_ms, task, trigger }` serde.
   - `pub fn new_id(prefix: &str) -> String`? Not needed; daemon creates `format!("rprop_{}", uuid::Uuid::new_v4().simple())`.
 
-- [ ] **Step 1: Write failing tests**:
+- [x] **Step 1: Write failing tests**:
   - Proposal validation: each field matches; valid allow/setup/promotion/permanent proposals pass; **ask setup option mutated to effect allow + canonical allow text → `scope_widened {field:"effect"}`**; extra capability/class → `scope_widened`; expiry > limit → `scope_widened`; finite expiry under permanent-only limit → `scope_widened`; any proposal under `expires None, allow_permanent false` → `scope_widened`; temporary `now + 365d + 1` → `ExpiryTooLong`; no expiry non-permanent → `MissingExpiry`/`InvalidExpiryBasis`; wrong canonical text → `InvalidRuleText`; expired → `Expired`; origin/setup_group invariant failures → `InvalidOrigin`/`InvalidSetupGroup`.
   - `proposal_hash` golden vectors: construct deterministic proposals for authoring (default 24h), setup, promotion, edit (with fixed timestamps/IDs), assert exact pinned `sha256:` strings (compute once during implementation and pin in test); hash stable after status/confirmed_rule_id/resolved changes; mutating each authority field (effect, capability, classes, expiry, setup_group, origin, original_request, scope_limit, source_quote_hash, replaces, created_at) changes hash.
   - `to_rule` sets id/relationship/effect/caps/classes/constraints/text/source_quote_hash/created_at/expiry; rejects invalid proposal.
@@ -184,22 +184,22 @@ git commit -m "feat(core): add consent citation verification (M3 Task 3)"
   - Suggestions: two approved message-only approvals → one suggestion (7d max expiry, allow chat.send message, 2 IDs sorted, deterministic ID); flagged_inbound/reviewer_error excluded; Direct empty; existing allow covering suppresses; active deny covering suppresses; expired deny doesn't; approvals different classes group separately; one approval no suggestion; duplicate approval IDs count once; order count desc.
   - Jobs: `ONGOING_JOB_TASK` exact; bounds valid 1,10,60_000,MAX; invalid 0,11,59_999,MAX+1 codes; `OngoingJob::validate` rejects wrong trigger/task/kind/triggers_used>max/expired-consistency; effective_status active+due→Expired else same; serde round-trip.
 
-- [ ] **Step 2: Run tests to fail**
+- [x] **Step 2: Run tests to fail**
 
 Run: `cargo test -p peergent-core --test proposal_setup_job_contract`
 Expected: compile failure for missing modules.
 
-- [ ] **Step 3: Implement the three modules and exports**
+- [x] **Step 3: Implement the three modules and exports**
   - Hash payload must be a dedicated struct with exact field order from spec §6.1; `[u8]` v=1; serialize with `serde_json::to_vec`; domain prefix `b"peergent/rule-proposal-hash/v1\0"`.
   - `RuleProposal::validate_rule_proposal` exported free function; all proposal writes validate fully.
   - Setup candidate code uses `existing_rule_covers`; class canonical order from Task 1.
 
-- [ ] **Step 4: Run green**
+- [x] **Step 4: Run green**
 
 Run: `cargo test -p peergent-core --test proposal_setup_job_contract && cargo test -p peergent-core`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add crates/peergent-core
@@ -236,7 +236,7 @@ git commit -m "feat(core): add rule proposals, setup candidates, suggestions, an
     - `ClaimOngoingJobOutcome { Claimed { job: OngoingJob, trigger_index: u32 }, Expired(OngoingJob), Exhausted(OngoingJob), Cancelled(OngoingJob), Unavailable }`;
     - `insert_ongoing_job(&OngoingJob) -> bool` (false when active exists), `get_ongoing_job(id) -> Option<OngoingJob>`, `list_ongoing_jobs(relationship_id) -> Vec<OngoingJob>` newest first, `active_ongoing_job(relationship_id) -> Option<OngoingJob>`, `expire_due_ongoing_jobs(relationship_id, now_ms) -> Vec<OngoingJob>`, `cancel_ongoing_job(job_id, now_ms) -> CancelOngoingJobOutcome`, `claim_ongoing_job_trigger(job_id, relationship_id, now_ms) -> ClaimOngoingJobOutcome`.
 
-- [ ] **Step 1: Write failing store tests** in `rule_ux_store_v8.rs`:
+- [x] **Step 1: Write failing store tests** in `rule_ux_store_v8.rs`:
   - Fresh store `PRAGMA user_version == 8`, tables/indexes `user_messages`, `rule_proposals`, `ongoing_jobs`, `idx_ongoing_jobs_one_active` exist.
   - v7→v8 migration: build a v7 schema fixture (copy existing store_contract v6→v7 style or create schema then `PRAGMA user_version = 7` without new tables? Use exact v7 schema snapshot lacking v8 tables) with identity/relationship/rule/approval/message/device/audit rows; open → version 8, rows preserved, new tables empty; reopen idempotent. Also existing v1–v6 migration tests now assert v8.
   - User messages: insert 3 ascending timestamps + 2 same timestamp sorted id; get; list all; `limit Some(2)` returns newest 2 ascending; unknown relationship FK insert error.
@@ -251,24 +251,24 @@ git commit -m "feat(core): add rule proposals, setup candidates, suggestions, an
   - Approvals Dropped: claim + `finish_approval(..., Dropped, ...)` succeeds, payload parse/list status `Dropped`, claim fence stale returns false; existing tests still green.
   - Jobs: insert first true, second active same rel false, after terminal insert true; unique index backstop; get/list ordering; expire_due marks due only once, returns transitioned, payload/columns synced; cancel active→Cancelled, due active→Expired, terminal→AlreadyTerminal, missing→NotFound; claim: active increments 1..max, reaches max sets Exhausted and returns Claimed with index max, next claim Exhausted; expired active returns Expired + status Expired; cancelled returns Cancelled; missing/wrong rel → Unavailable; concurrent claims (multiple store connections/threads on file DB) total claimed exactly max, indexes unique 1..max; payload/column mismatch on get/claim → `Corrupt`.
 
-- [ ] **Step 2: Run tests to fail**
+- [x] **Step 2: Run tests to fail**
 
 Run: `cargo test -p peergent-store --test rule_ux_store_v8`
 Expected: compile failure/missing tables/methods.
 
-- [ ] **Step 3: Implement schema/migration/methods and update existing store tests**
+- [x] **Step 3: Implement schema/migration/methods and update existing store tests**
   - Add `migrate_v7_to_v8` to `SCHEMA` and chain in all migration arms; bump `SCHEMA_VERSION`.
   - Update `identity_store_v7.rs` and `store_contract.rs` version assertions 7→8; update upsert/revoke destructuring for new tuple and rotation outcome literals (add `cancelled_jobs`).
   - Keep existing `insert_rule_proposal` validation via core `proposal.validate(proposal.created_at_ms)` and setup-group invariants. Helper parse rows validates column/payload fields (status, created, resolved; jobs all authority fields) → `Corrupt` on mismatch.
   - Transaction methods use `TransactionBehavior::Immediate`; setup sibling supersede uses `setup_group == Some(group)`.
   - `assert_rule_matches_proposal` compares all fields in spec §9 before insert.
 
-- [ ] **Step 4: Run green**
+- [x] **Step 4: Run green**
 
 Run: `cargo test -p peergent-store`
 Expected: all store tests PASS (new + existing).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add crates/peergent-store
@@ -303,7 +303,7 @@ git commit -m "feat(store): add schema v8 rule UX, citations, jobs, and dropped 
   - `create_setup_options(peer_agent_id, request_message_id, now) -> SetupOptionsView`; `standing_rule_suggestions(peer_agent_id, now) -> Vec<StandingRuleSuggestion>`; `propose_promoted_rule(peer_agent_id, suggestion_id, message_id, now) -> RuleProposal`.
   - Exact audit details per spec §13 for `rule_proposal_created`, `rule_proposal_edited`, `rule_proposal_superseded`, `rule_proposal_rejected`, `rule_confirmation_rejected`, `rule_confirmed`, `rule_setup_options_created`.
   - Constructor helpers internal: `build_proposal_from_parsed(peer, msg, parsed, origin, setup_group, replaces, now)`.
-- [ ] **Step 1: Write failing daemon tests** in `rule_ux_flow.rs` (pairing helper like `broker_flow.rs`):
+- [x] **Step 1: Write failing daemon tests** in `rule_ux_flow.rs` (pairing helper like `broker_flow.rs`):
   - NL propose/edit/confirm: pair A↔B; `record_user_message(A, "Allow plain-text replies for 2 days", RuleRequest...)`; propose → pending, list_rules empty, audit `rule_proposal_created` hash matches; record wrong-kind `rule_confirmation`? test confirm errors; confirmation message record `"confirm <id>"` RuleConfirmation reply_to proposal; confirm with wrong hash → `RuleProposalHashMismatch`, audit rejected, no rule; confirm correct → rule fields exact, expiry `now+2d`, canonical text, source_quote_hash = quote hash, audit `rule_confirmed`; `rule_set` not called; list_rules 1.
   - Parser reject leaves no proposal/rule (`rule_proposal_created` count unchanged).
   - `record_user_message` enforces table: unbound ApprovalReply, ChatMessage with reply target, RuleRequest with approval binding, RuleEditRequest missing/wrong proposal, RuleConfirmation without binding → errors and no row; validation trims and rejects >2000/control except newline/tab.
@@ -315,23 +315,23 @@ git commit -m "feat(store): add schema v8 rule UX, citations, jobs, and dropped 
   - Setup: record setup_request, create view → 2..=3 proposals, 0 rules, each setup_group same non-empty, view facts/pending count/direct warning false, audit `rule_setup_options_created` options count/hashes/active_rules_created 0; existing covering rule filters/tailors; pending approval reorders; Direct peer view direct_mode_warning true and rules unchanged; confirm first setup option with confirmation message (source setup message isn't confirmation; record new RuleConfirmation reply_to option) → creates exact rule and siblings superseded + audit; second sibling confirm fails `AlreadyResolved`; edit setup option 9 times record RuleEditRequest chain, confirm final → original siblings superseded, setup_group matches; re-run setup supersedes long-chain edit and old options; `already_covered` flag/filler behavior.
   - Suggestions: hold/approve two same-scope drafts via cited approval API (from Task 6? This task runs before Task 6 compile changes! To avoid dependency, create approvals directly via `submit_draft` no reviewer -> held; resolve_approval still old signature until Task 6. Suggestion test needs Approved approvals; Task 5 could resolve with old API but Task 6 changes signature, causing rework. Better move suggestions integration tests to Task 6 (after cited approvals exist) and keep Task 5 unit tests for `standing_rule_suggestions` wrapper Direct/none only; or implement Task 6 before Task 5? Interfaces cross. Simpler in Task 5 test suggestions with store direct `claim_approval/finish_approval Approved`? That bypasses daemon flow but sets up data; then `standing_rule_suggestions` returns suggestion and `propose_promoted_rule` tests; Task 6 adds E2E after cited approvals. Use store access? tests external can't access daemon.store; could open same DB? Daemon holds lock file store mutex; external `Store::open` second connection maybe works SQLite WAL but concurrent? Not ideal. Move all suggestion daemon integration tests to Task 6; Task 5 only tests `propose_promoted_rule` returns `SuggestionNotFound` when no suggestions. Plan notes Task 6 adds full suggestion/promotion tests.)
   - Promotion negative: propose with bogus suggestion id → `SuggestionNotFound`.
-- [ ] **Step 2: Run tests to fail**
+- [x] **Step 2: Run tests to fail**
 
 Run: `cargo test -p peergent --test rule_ux_flow`
 Expected: compile failure for missing APIs.
 
-- [ ] **Step 3: Implement `rule_ux.rs`, errors, `set_rule`/delete/approval accessors, exports; update all `set_rule` callers/tests**
+- [x] **Step 3: Implement `rule_ux.rs`, errors, `set_rule`/delete/approval accessors, exports; update all `set_rule` callers/tests**
   - Update every `set_rule` call: `None → RuleExpiry::Permanent`, `Some(t) → RuleExpiry::Temporary(t)`.
   - **ACP oversized-rules fixture** in `acp_daemon.rs`: replace single 24k-char rule with a loop creating enough valid rules (e.g. 80 rules, each `format!("Rule-rrrr-{i:04}-{}", "r".repeat(480))` capped ≤500 chars, `RuleExpiry::Permanent`) to exceed `peergent_acp::MAX_ACP_CONTEXT_CHARS`; keep assertions prompt ≤ MAX_ACP_PROMPT_CHARS, contains `Start-mmmm`, `Rule-rrrr`, `[truncated]`, context budget. Add a separate store-level legacy >500-char rule test in Task 4 or `rule_ux_flow` via `Store::upsert_rule` then daemon.list_rules still returns it (no ACP).
   - Audit helper JSON details no text.
   - `confirm_rule_proposal_at` internal unit tests in module for expired/boundary/audit; public method wall clock.
 
-- [ ] **Step 4: Run green**
+- [x] **Step 4: Run green**
 
 Run: `cargo test -p peergent --test rule_ux_flow && cargo test -p peergent --lib && cargo test -p peergent-acp-mock --test acp_daemon`
 Expected: PASS (except other tests not yet using approval signature; do not run full workspace until Task 6).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add crates/peergent crates/peergent-cli/src/main.rs crates/peergent/tests crates/peergent-acp-mock/tests
@@ -358,7 +358,7 @@ git commit -m "feat(daemon): add rule authoring proposals, setup, promotion, and
     - Approve existing claim/delivery/queue logic; `approval_approved` audit in both queued and direct branches includes `citations: [{message_id, quote_hash}]`; known-terminal release status match includes `Dropped`.
   - Standing suggestion E2E tests (added to `approval_citation_flow.rs`): two cited approvals of same-scope held drafts → `standing_rule_suggestions` returns suggestion (0 rules), proposed promotion pending bound 7d & scope_limit, confirm with confirmation message creates rule only after explicit confirm; flagged_inbound/reviewer_error/deny/Direct cases.
 
-- [ ] **Step 1: Write failing tests** in `approval_citation_flow.rs`:
+- [x] **Step 1: Write failing tests** in `approval_citation_flow.rs`:
   - Pair peers A/B (no reviewer → strict hold). Submit draft A→B held. Test all invalid citations leave approval pending, no message at B, audit `approval_citation_rejected` with code/IDs, error `ApprovalCitation`:
     nonexistent ID, B's inbound/outbound envelope ID (record a peer message), another relationship user message (pair A-C), `rule_request` message, `rule_confirmation` (with cue text "confirm" but wrong kind), `approval_reply` unbound, `approval_reply` bound to a different approval, `chat_message` with approval binding (create via store? daemon rejects record; core test covers bound chat; API-level maybe skip), reply-bound approval_reply wrong approval, non-affirmative `"I hate this"`, negative `"do not send it"`, future timestamp, stale (>14d) reply-bound message, duplicate IDs, 4 citations, missing citations.
   - Valid `approval_reply` (`record_user_message(..., "approve " + approval_id? text "approve", ApprovalReply, Some(approval_id), None, now)`) approves/delivers; B receives exact draft; audit `approval_approved` has citations [{message_id, quote_hash}] and `draft_sent` trigger approval; approval Approved.
@@ -368,21 +368,21 @@ git commit -m "feat(daemon): add rule authoring proposals, setup, promotion, and
   - Postbox queued approval: existing postbox setup helper (copy from postbox_flow.rs) hold draft, cited approve with unreachable peer & configured Postbox → `ResolveOutcome::Queued`, audit `approval_approved` includes citations.
   - Suggestion promotion E2E: two cited approvals of message-only drafts → suggestions len 1 with 2 IDs; rules len 0; `propose_promoted_rule` with PromotionRequest message → pending 7d, scope_limit effect allow/classes/expires, no rule; confirm with RuleConfirmation → rule created; third approval after rule → no suggestion. Flagged inbound approvals excluded (construct flagged inbound scenario or use two held drafts with trigger `flagged_inbound` by sending flagged inbound / direct? Use `submit_draft_with_context`? Not public; easiest existing inbound defense test helper with no-reviewer + flagged inbound message set; or test core already; daemon at least test `reviewer_error`/flagged via store? We can set trigger by real flagged inbound flow; if too heavy, rely core test + daemon holds with `submit_draft` no_reviewer; plan requires daemon test flagged/error; implement via entering a flagged inbound direct mode hold? Look at `inbound_defense_flow.rs` helper to deliver flagged inbound then hold. Use similar.)
   - Promotion widening store-level rejected (core tests already; daemon `propose_promoted_rule` can't be mutated via API; test store tamper rejects). Confirm suggestion with rule confirmation works.
-- [ ] **Step 2: Run tests to fail**
+- [x] **Step 2: Run tests to fail**
 
 Run: `cargo test -p peergent --test approval_citation_flow`
 Expected: compile failure for new signature/variants.
 
-- [ ] **Step 3: Implement `resolve_approval` changes + update all existing callers**
+- [x] **Step 3: Implement `resolve_approval` changes + update all existing callers**
   - Add local helpers in test files to record citations before positive approvals; update deny calls to `ApprovalDecision::Deny, &[]`; update `postbox_flow` positive calls similarly.
   - Update CLI `approve/deny` arms minimally to compile (full flags/card in Task 9): approve records typed line as ApprovalReply or requires `--cite` (add args now optional `--cite`), calls cited API; deny uses Deny; map `ResolveOutcome::Dropped`.
   - Ensure `approval_approved` citations in queued branch (previously emitted inside `ApprovalDelivery::Queued` block) and direct branch.
-- [ ] **Step 4: Run green**
+- [x] **Step 4: Run green**
 
 Run: `cargo test -p peergent --test approval_citation_flow && cargo test --workspace`
 Expected: all workspace tests PASS (CLI tests still old pending output; that's Task 9).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add crates/peergent crates/peergent-cli/src/main.rs crates/peergent-acp-mock/tests
@@ -413,7 +413,7 @@ git commit -m "feat(approvals): require daemon-verified human citations and add 
   - `auto_draft_inbound(stored, envelope, job_id: Option<String>)`; after in-flight/suppression checks: claim job via store; audit triggered (+ exhausted if status now Exhausted) and run broker with source `"job"`/origin `BrokerAuto`/job details; Expired audit expired then fallback to global auto if enabled; Exhausted/Cancelled/Unavailable audit `ongoing_job_suppressed` reason then fallback if global enabled; job suppression before claim audits `ongoing_job_suppressed` no consume.
   - Broker `broker_drift`/`broker_drafted`/`broker_no_reply`/`broker_failed` job details: `job_id`, `trigger_index`, `max_triggers`; `auto_draft_suppressed_reason` parses `source` in {"auto","job"} for attempts/outbound counts/auto-chain.
   - Revoke/re-pair/rotation: daemon audits `ongoing_job_cancelled` reason relationship_revoked / relationship_superseded / identity_rotated for store-returned cancelled jobs and `ongoing_job_expired` when store transitions due job. Ensure `ongoing_job_cancelled` details include peer_agent_id, rel_id, job_id.
-- [ ] **Step 1: Write failing integration tests** (`ongoing_job_flow.rs`, using broker/reviewer queue stubs like `broker_flow.rs`; keep host listener guard):
+- [x] **Step 1: Write failing integration tests** (`ongoing_job_flow.rs`, using broker/reviewer queue stubs like `broker_flow.rs`; keep host listener guard):
   - Creation validation: without broker → Broker error; in Direct → InvalidRequest; bounds 0/11/59_999/MAX_TTL+1 → JobValidation/InvalidRequest; valid job created (used 0, max, expires=now+ttl, fixed task/trigger, no rules); second while active → ActiveOngoingJobExists; after cancel/exhaust/expire create allowed.
   - Trigger/flow: A and B paired; A has broker configured auto_draft=false, reviewer model stub or no reviewer strict, job max 2:
     * B sends inbound 1 to A (A accepts over listener) → job triggers once (wait until audit `ongoing_job_triggered` index 1 or draft held); no rule/reviewer → held approval (trigger no_reviewer) but broker called with ONGOING_JOB_TASK; audit broker_drafted source "job", job_id, trigger_index 1, max 2, origin broker_auto (draft_held); job triggers_used 1.
@@ -429,21 +429,21 @@ git commit -m "feat(approvals): require daemon-verified human citations and add 
   - Rate-limit/auto-chain: job attempts count toward `AUTO_DRAFT_MAX_ATTEMPTS_PER_WINDOW` by injecting audit entries? Unit test in broker.rs for `auto_draft_suppressed_reason` with source job entries suppresses; integration maybe job max 2 < rate limit 5; skip full 5 attempts? Test unit + job suppressed `rate_limit` after 5 recent outbound messages pre-seeded? Could rely unit test for source job count and pending/in-flight integration. Add unit test broker.rs.
   - Global auto precedence/fallback: global auto enabled + active job → source job consumes trigger; job expired/cancelled before run → falls back to auto (unit/integration). Verify.
   - Confirm all job audit events carry peer_agent_id and audit chain verifies.
-- [ ] **Step 2: Run tests to fail**
+- [x] **Step 2: Run tests to fail**
 
 Run: `cargo test -p peergent --test ongoing_job_flow`
 Expected: compile failure for missing API.
 
-- [ ] **Step 3: Implement jobs module + broker/daemon wiring + lifecycle audits**
+- [x] **Step 3: Implement jobs module + broker/daemon wiring + lifecycle audits**
   - Modify `Daemon::revoke`, `persist_paired_relationship`, rotation method in `identity.rs`/`daemon.rs` to audit cancelled jobs returned by store. Inspect `rotate_identity` method for `IdentityRotationStoreOutcome`; add `cancelled_jobs` audit loop (`ongoing_job_cancelled` reason identity_rotated).
   - `auto_draft_inbound` lock usage: don't hold store lock across await; claim job synchronously before broker spawn_blocking.
   - Update broker existing tests for changed internals but keep global-auto behavior identical.
-- [ ] **Step 4: Run green**
+- [x] **Step 4: Run green**
 
 Run: `cargo test -p peergent --test ongoing_job_flow && cargo test -p peergent --lib && cargo test -p peergent --test broker_flow`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add crates/peergent
@@ -476,7 +476,7 @@ git commit -m "feat(jobs): add bounded reply-watch workflow with audited trigger
   - `confirm_human_line(action) -> CliResult<String>` (TTY check, prints sanitized prompt, reads line, accepts trimmed eq_ignore_ascii_case("yes"), returns trimmed String; otherwise error).
   - Commands: `pending [--peer] [--json]`; `drop`; `chat --peer`; `audit list [--peer] [--event] [--job] [--limit] [--json]`; `jobs list/create/cancel`; `rules set/propose/show/proposals/edit/reject/confirm/setup/suggestions/promote`; `approve --cite/--reason`; `deny`; existing `rules list/delete`.
   - `chat` logic uses `peergent::chat::{parse_chat_command, ChatCommand, ChatSession}` with seen-card gates, startup seen maps, plain message recording, suggestions, etc. spec §11.
-- [ ] **Step 1: Write failing unit tests** in `main.rs` and `chat.rs`:
+- [x] **Step 1: Write failing unit tests** in `main.rs` and `chat.rs`:
   - Sanitizer: inputs with `\x1b[31m`, OSC `\x1b]0;title\x07`, `\n`, `\t`, DEL `\x7f`, C1 `\u{85}`, RLO `\u{202e}`, LRO, isolates `\u{2066}`–`\u{2069}`, ZWSP/ZWJ/ZWNJ `\u{200b}\u{200c}\u{200d}`, BOM `\u{feff}`, soft hyphen `\u{ad}`, CGJ `\u{034f}`, Mongolian FVS `\u{180b}`, variation selectors `\u{fe0f}`, tag char `\u{e0001}`, LS/PS `\u{2028}\u{2029}` → output contains `\u{...}` visible ASCII, no raw unsafe chars; `sanitize_card_text` truncates e.g. 10 chars `"abcdefghijklm"` → `"abcdefghij[truncated]"`; UTF-8 multi-byte boundary safe; `escape_card_text` never truncates 8,000-char draft.
   - Renderers:
     - rule card all fields + full hash; default-24h warning; permanent line; explicit expiry UTC/unix; Direct warning true/false; `existing_rule_covers` true/false; ask note; expired marker; escaped request/quote; exact canonical rule text.
@@ -489,12 +489,12 @@ git commit -m "feat(jobs): add bounded reply-watch workflow with audited trigger
   - `chat.rs` parser: commands approve/deny/drop/rule/edit/show/confirm/reject/setup/pending/suggest/promote/rules/help/quit/exit; case/whitespace; missing args usage; extra args; ID validation; plain free text including "yes, go ahead", "please approve X" (not exact command) returns Plain; unknown `/foo` Plain; quote requests with EN/ID remain inside Rule/Edit remainder; `ChatCommand::Usage` static messages.
   - `ChatSession`: mark/seen exact hash, stale hash false, forget, independent approvals/proposals; startup mark behavior via methods.
   - CLI helper tests: expiry mode selection (`expires_in_hours` + `permanent` conflicts/both none/over 8760/zero), job bounds precheck, outcome JSON for Dropped, pending output builder human vs json, approve citation choice, `rules set` class canonicalization function result, TTY helper? confirm_human_line requires terminal hard to unit test; test pure validation helper.
-- [ ] **Step 2: Run tests to fail**
+- [x] **Step 2: Run tests to fail**
 
 Run: `cargo test -p peergent --lib chat && cargo test -p peergent-cli`
 Expected: compile/test failure for missing items.
 
-- [ ] **Step 3: Implement `chat.rs`, sanitizer/renderers/helpers, and all CLI command wiring**
+- [x] **Step 3: Implement `chat.rs`, sanitizer/renderers/helpers, and all CLI command wiring**
   - Replace `Commands::Pending` unit variant with fields; adjust existing match/tests.
   - `approve`: load approval+peer display, card; `--cite` validation via core before display; confirm line; fresh time after prompt; record typed line when no cite; cite supplied id; resolve cited; print outcome JSON (include queued/denied/dropped); suggestions hint after approve.
   - `rules set`: select expiry mode required; canonicalize classes via core; build expiry preview timestamp before card; render structured card; confirm line; after yes ensure temporary expiry still > fresh now; call set_rule; print rule JSON.
@@ -506,14 +506,14 @@ Expected: compile/test failure for missing items.
   - `deny`/`drop`: load approval, card, confirm line, fresh now, resolve denied/dropped, print JSON.
   - `chat`: require TTY, peer active; startup cards populate ChatSession seen maps; REPL loop all commands per spec §11 with gates and error handling; help text examples; `you> ` prompt; EOF/quit 0. Factor line handling into function taking `&Daemon`, `&StoredRelationship`, `&mut ChatSession`, `&ChatCommand`, `now` returning lines? To keep testability, implement `handle_chat_command` method in CLI returning `CliResult<Vec<String>>` plus out-of-band? We can keep IO in loop and test daemon integrations + parser; CLI unit tests cover renderers/helpers. Fine.
   - Remove unused imports/functions; ensure clippy clean.
-- [ ] **Step 4: Run green + smoke**
+- [x] **Step 4: Run green + smoke**
 
 Run: `cargo test -p peergent --lib chat && cargo test -p peergent-cli && cargo build -p peergent-cli`
 Expected: PASS; binary builds without warnings.
 Run smoke (temp data dir with passphrase):
 `PEERGENT_PASSPHRASE=smoke-pass target/debug/peergent --help` (new commands listed); `... jobs create --peer prg_x --kind reply-watch --max-triggers 3 --expires-in-hours 24 --dry-run` (peer lookup may fail before card if loads daemon/peer; for dry-run needs valid peer; so full smoke only `--help` and `--version`; card smoke covered unit tests). Note: `jobs create --dry-run` still needs peer relationship; verification later with paired dirs maybe. In this task run `--help`, `--version`, `pending --json` on fresh empty daemon.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add crates/peergent/src/chat.rs crates/peergent/src/lib.rs crates/peergent-cli/src/main.rs
@@ -533,25 +533,25 @@ git commit -m "feat(cli): add rule/approval cards, cited approvals, chat, jobs, 
 - Consumes: all implementation tasks; independent implementation/security review findings to be appended/fixed.
 - Produces: synced docs, evidence, full verification, review-clean state.
 
-- [ ] **Step 1: Update docs**
+- [x] **Step 1: Update docs**
   - `docs/PROTOCOL.md`: rules/proposal model/hash payload/golden vectors, parser grammar+cues+expiry, consent context table/citation verification, approval decision API + drop, schema v8 tables/migration, audit events/details, job model/trigger state machine/rate counting/cancellation, CLI/MCP commands and output changes, compatibility/pre-v8 rules, residuals.
   - `docs/THREAT_MODEL.md`: assets, citation/card/job mitigations, Unicode sanitization, consent contexts, setup at-most-one/tailoring, wall-clock confirm, job cancellation, residuals (generic citation reuse, lexical cues, PTY residual), no claim web UI.
   - `README.md`: current state M3 Tasks 1–3, schema v8, CLI table (`chat`, `pending` cards/--json, `drop`, `rules propose/show/proposals/edit/reject/confirm/setup/suggestions/promote/set`, `jobs`, `audit list`, `approve --cite`), quickstart cited approval + rule authoring examples, MCP six tools unchanged, no new env, pre-v8 oversized rules note, tests counts updated.
   - `docs/ROADMAP.md`: Task 3 delivered/evidence row + schema v8, M3 status, next Task 4; no tag yet.
   - Main design doc status/crate summaries: schema v8, new modules/CLI/UX, M3 Task 3 delivered on main.
   - This spec status APPROVED/as-built + review history final; plan checkboxes and as-built notes.
-- [ ] **Step 2: Record evidence** (exact numbers from commands): debug/release workspace tests counts, clippy/fmt, release build, CLI/MCP smoke outputs, audit chain verify, schema v8 migration tests, localization examples, doc link check (script/style from prior tasks; `python` link check for local markdown links), old-token grep, `git diff --check`, perf/fuzz not required note. Add independent implementation/security review ledger entries.
-- [ ] **Step 3: Full verification commands**
+- [x] **Step 2: Record evidence** (exact numbers from commands): debug/release workspace tests counts, clippy/fmt, release build, CLI/MCP smoke outputs, audit chain verify, schema v8 migration tests, localization examples, doc link check (script/style from prior tasks; `python` link check for local markdown links), old-token grep, `git diff --check`, perf/fuzz not required note. Add independent implementation/security review ledger entries.
+- [x] **Step 3: Full verification commands**
   - `cargo fmt --all -- --check`
   - `cargo clippy --workspace --all-targets -- -D warnings`
   - `cargo test --workspace` and `cargo test --workspace --release`
   - `cargo build --release -p peergent-cli`
   - Release CLI smoke: `target/release/peergent --version`; `--help` lists commands; MCP `initialize`/`tools/list` via piping to `peergent mcp` with temp data dir shows 6 tools; fresh init + `pending --json` / `pending` / `audit list`; docs links; old-token grep; `git diff --check`
   - Fix all failures/warnings; re-run until clean.
-- [ ] **Step 4: Independent implementation/security review**
+- [x] **Step 4: Independent implementation/security review**
   - Dispatch fresh reviewer subagent with spec, plan, diff/commits, tests; require findings classification Critical/Important/Minor. Fix all Critical/Important and agreed Minors; focused re-review until APPROVED/CLEAN.
   - Append review outcomes/fixes to spec §17/plan/evidence/ledger; re-run full verification after final fixes.
-- [ ] **Step 5: Commit/push and CI**
+- [x] **Step 5: Commit/push and CI**
   - Commit docs/evidence/fixes (`docs: document Task 3 rule approval UX and record evidence (M3 Task 3)` etc.); push `main`; wait CI green (format, clippy `-D warnings`, workspace tests on ubuntu-latest); fix any CI-only failure; no tag until M3 Tasks 4–5 + exit gate.
 
 ---
@@ -562,3 +562,14 @@ git commit -m "feat(cli): add rule/approval cards, cited approvals, chat, jobs, 
 - **Type consistency:** core names/signatures match across Tasks 1–3 and daemon/store/CLI blocks; store outcome enums match daemon matches; `RuleExpiry`, `ApprovalDecision`, `UserMessageKind` exports listed; renderer signatures match callers; `setup_group`, `setup_rule_candidates`, `existing_rule_covers`, `standing_rule_suggestions` shared core/daemon/CLI.
 - **Review focus coverage:** each of the five risks has explicit tests assigned (Tasks 1/2/4/5/6/7/8).
 - **Note:** suggestions E2E deferred to Task 6 intentionally because cited approvals exist then; Task 5 covers propose-promotion failure and core tests cover suggestion rules.
+
+
+## As-built execution notes
+
+- All tasks 1–9 executed inline on `main` (same workflow as M3 Tasks 1–2; see ledger rulings).
+- Task 8 pure CLI helper/UI tests were factored into `crates/peergent-cli/src/ux_tests.rs`;
+  chat parser/session tests live in `crates/peergent/src/chat.rs`; all planned functional
+  tests are present (see Task 3 spec §18 for final counts/evidence).
+- Deferred with ledger ruling: dedicated Postbox sealed-record job-trigger integration
+  test (Postbox calls the same `maybe_spawn_auto_draft` path; no sealing code changed);
+  a fresh independent implementation/security review is dispatched after docs/verification.

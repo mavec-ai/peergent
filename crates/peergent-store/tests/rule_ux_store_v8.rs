@@ -402,6 +402,22 @@ fn proposal_write_invariants_and_edit_supersession() {
     ));
 
     let previous = auth_proposal("rprop_prev", NOW);
+    // Direct insertion of an edit proposal is rejected; edits must supersede atomically.
+    let direct_edit = proposal(
+        "rprop_direct_edit",
+        RuleProposalOrigin::Edit {
+            previous_proposal_id: previous.id.clone(),
+        },
+        None,
+        &["message", "link"],
+        Some(NOW + 3 * 86_400_000),
+        ExpiryBasis::Explicit,
+        NOW + 1,
+    );
+    assert!(matches!(
+        store.insert_rule_proposal(&direct_edit),
+        Err(StoreError::Corrupt(_))
+    ));
     store.insert_rule_proposal(&previous).unwrap();
     let edit = proposal(
         "rprop_edit",
@@ -1172,4 +1188,28 @@ fn rotation_cancels_active_jobs_atomically() {
         assert_eq!(stored_job.status, OngoingJobStatus::Cancelled);
         assert_eq!(stored_job.updated_at_ms, NOW + 100);
     }
+}
+
+#[test]
+fn legacy_oversized_rule_remains_listable_and_usable() {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .upsert_relationship(&stored_relationship(REL, PEER, true))
+        .unwrap();
+    // Simulate a pre-v8 row written before the 500-char write cap existed.
+    let mut legacy = rule(
+        "rule_legacy_big",
+        REL,
+        RuleEffect::Allow,
+        &["message"],
+        None,
+    );
+    legacy.text = format!("Legacy-{}", "r".repeat(600));
+    assert!(legacy.text.chars().count() > 500);
+    store.upsert_rule(&legacy).unwrap();
+    assert_eq!(store.get_rule("rule_legacy_big").unwrap().unwrap(), legacy);
+    let listed = store.list_rules(REL).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "rule_legacy_big");
+    assert!(listed[0].covers(Capability::ChatSend, &["message".to_string()], NOW));
 }

@@ -1136,7 +1136,7 @@ fn render_structured_rule_card(
     lines
 }
 
-fn render_approval_card(approval: &Approval, peer_display: &str, now_ms: u64) -> Vec<String> {
+fn render_approval_card(approval: &Approval, peer_display: &str, _now_ms: u64) -> Vec<String> {
     let status = match approval.status {
         ApprovalStatus::Pending => "pending",
         ApprovalStatus::Sending => "sending",
@@ -1211,7 +1211,7 @@ fn render_approval_card(approval: &Approval, peer_display: &str, now_ms: u64) ->
             }
         }
     }
-    if approval.status == ApprovalStatus::Pending && approval.created_at_ms <= now_ms {
+    if approval.status == ApprovalStatus::Pending {
         lines.push(format!(
             "Approve once: reply \"approve {}\" in peergent chat --peer {}, or cite your own message with peergent approve {} --cite <user-message-id>.",
             approval.id, approval.peer_agent_id, approval.id
@@ -1222,11 +1222,6 @@ fn render_approval_card(approval: &Approval, peer_display: &str, now_ms: u64) ->
             "Approving once never creates or widens a rule. Standing rules need a separate preview and confirmation."
                 .to_string(),
         );
-    } else if approval.status == ApprovalStatus::Pending {
-        lines.push(format!(
-            "Approve once: reply \"approve {}\" in peergent chat --peer {}.",
-            approval.id, approval.peer_agent_id
-        ));
     }
     lines
 }

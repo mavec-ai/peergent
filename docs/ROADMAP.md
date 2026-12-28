@@ -41,9 +41,9 @@ Peergent's principles:
 
 | Capability bar | Muse Network (public claims/observations) | Peergent target | Milestone |
 |---|---|---|---|
-| Transport privacy | VM-to-VM E2E; outer TLS + inner hybrid Noise (ML-KEM-768 + P-521); hybrid ML-DSA-65 + Ed25519 signatures; no messaging relay | **Protocol v3 delivered on `main`** (M3 Task 1): hybrid PQNoise TCP (ML-KEM-768 + X25519) + iroh required `X25519MLKEM768`, mandatory responder hybrid channel auth, hybrid ML-DSA-65 + Ed25519 signatures, `prg3` invites, keystore v3 (v1/v2 read), schema v7, root-anchored generation rotation/root pins; no v2 fallback/downgrade (Postbox record sealing still classical) | M3 Task 1 + Task 2 delivered; gate tag pending |
+| Transport privacy | VM-to-VM E2E; outer TLS + inner hybrid Noise (ML-KEM-768 + P-521); hybrid ML-DSA-65 + Ed25519 signatures; no messaging relay | **Protocol v3 delivered on `main`** (M3 Task 1): hybrid PQNoise TCP (ML-KEM-768 + X25519) + iroh required `X25519MLKEM768`, mandatory responder hybrid channel auth, hybrid ML-DSA-65 + Ed25519 signatures, `prg3` invites, keystore v3 (v1/v2 read), schema v8, root-anchored generation rotation/root pins; no v2 fallback/downgrade (Postbox record sealing still classical) | M3 Tasks 1–3 delivered; gate tag pending |
 | Prompt-injection defense in depth | Separate per-conversation agent/container; reading separated from sending; inbound injection classifier; reviewer with rule citations + deterministic checks; untrusted labels | Broker/ACP + reviewer + deterministic precheck/verdict checks + pinned pipeline exist; deterministic inbound defenses + flag-tightened turns (Task 5), classifier model + sandbox/egress mediation + eval/red-team (M4) | M2 Task 5, M4 |
-| Approval & rule UX | In-chat approval by citing the user's own words (daemon verifies), standing-rule promotion, per-connection setup questions, plain-language rule cards, rules as ongoing jobs | Structured rules/presets + human TTY approvals exist; chat-native cited approval, rule authoring → validated structured rule preview, per-connection setup, and rule-as-job UX | M3 |
+| Approval & rule UX | In-chat approval by citing the user's own words (daemon verifies), standing-rule promotion, per-connection setup questions, plain-language rule cards, rules as ongoing jobs | **Delivered on `main`** (M3 Task 3): deterministic EN/ID NL rule authoring → exact hash-pinned confirmation card; tailored 2–3 option setup (at most one confirmed); chat-native approvals requiring daemon-verified human-message citations (closed consent contexts), full-draft cards + deny/drop; repeated-approval suggestions → explicit 7-day preview+confirm; bounded Reply-watch jobs with audit list; CLI/chat UI (web UI is Task 4) | M3 Task 3 delivered |
 | Connection surface | Network/Connections page: Settings + Conversation tabs, full transcript, "Ask your Muse about this", activity, permissions list | Local web UI with Connections/settings, transcript, ask-your-agent, approval center, rule cards, audit view | M3 |
 | Invites & pairing | Bearer link with secret in URL fragment, single-use, 7-day expiry, mutual approval, profile; gated by Meta social graph | `peergent://pair#prg3.…` (fragment secret, v3 hybrid signature, ~12.1 KiB/max 32 KiB), single-use, default 168 h TTL, mutual SAS + `pairing_final`, hybrid channel auth, pre-SAS replacement warning; no social graph (deliberate) | Delivered M1/M2 + M3 Task 1 |
 | Shared Spaces | Shared mini-apps (doc/page/app), live-object vs copy semantics, view/use/edit roles, per-action permission for acting as owner | Owner-authoritative Shared Spaces with explicit copy-vs-live semantics, roles, per-action consent, hardened public sharing | M5 |
@@ -76,7 +76,7 @@ Peergent's principles:
 |---|---|---|---|
 | **M1** | Core + safety foundation | **Delivered** (`v0.1.0-alpha.1`) | Met |
 | **M2** | Reachability + mediated runtime | **Delivered** (`v0.1.0-alpha.2`; Tasks 1–3 in `v0.1.0-alpha.1`) | Met |
-| **M3** | Crypto v3 (hybrid PQ), identity & trust lifecycle, adapters & UX | **In progress** — Tasks 1–2 (protocol v3 hybrid PQ + identity/trust lifecycle) delivered on `main` after `v0.1.0-alpha.2`; Tasks 3–5 pending; gate tag `v0.1.0-alpha.3` | Crypto v3 + identity lifecycle evidence met for Tasks 1–2; UX/UI/adapter exit evidence pending |
+| **M3** | Crypto v3 (hybrid PQ), identity & trust lifecycle, adapters & UX | **In progress** — Tasks 1–3 (protocol v3 hybrid PQ, identity/trust lifecycle, rule & approval UX with deterministic core) delivered on `main` after `v0.1.0-alpha.2`; Tasks 4–5 pending; gate tag `v0.1.0-alpha.3` | Tasks 1–3 evidence met; local web UI + adapters exit evidence pending |
 | **M4** | Reviewer/classifier, sandbox, connector security, audit & hardening | Planned | Eval + sandbox/egress tests + audit findings closed |
 | **M5** | Shared Spaces, real connectors, packaging, v0.1 launch | Planned | Security tests + audit + release checklist |
 | **M6** | Ecosystem (adapters, A2A/business agents, Concierge/relay, groups/MLS) | Planned | Interop tests + MLS design/review |
@@ -88,7 +88,7 @@ Peergent's principles:
   composition is still being discovered, provided each change is documented in
   `CHANGELOG.md` + affected specs, covered by tests, and includes migration handling for
   any persisted keystore/store schema once real data exists. Do not break user data
-  silently. M3 Task 1 (protocol v3, schema v6) and Task 2 (identity lifecycle, keystore v3, schema v7) follow this policy: v2
+  silently. M3 Task 1 (protocol v3, schema v6), Task 2 (identity lifecycle, keystore v3, schema v7), and Task 3 (rule/approval UX, schema v8) follow this policy: v2
   peers/invites/envelopes are rejected without cryptographic fallback, while v1 keystore
   and schema v1–v5 data migrate/read with explicit legacy fail-closed/re-pair semantics.
 - **Experimental alpha tags:** tag only commits with green CI, clean
@@ -742,20 +742,50 @@ Shared Spaces and connectors make protocol/UX changes expensive. Ordered tasks:
    - No milestone tag: `v0.1.0-alpha.3` is placed only after remaining M3 tasks, exit
      gate, and green CI.
 
-3. **Rule & approval UX with deterministic core.**
-   - Natural-language rule authoring → deterministic validation → structured rule
-     preview + explicit human confirmation card (exact text/data classes/capabilities/
-     expiry shown); per-connection setup questions that generate 2–3 narrow, opt-in
-     scope options (never enabled silently); reply/edit via chat.
-   - "Rule as ongoing job" only as an explicit structured workflow with bounded triggers
-     and human-visible audit; human-only rule/trust mutation stays enforced; MCP cannot
-     mutate rules.
-   - Chat-native approval: held drafts surfaced in conversation with a **daemon-verified
-     citation of the user's own message** (reply, original request, or recent message);
-     model cannot invent approval; promote repeated answers to standing rules only after
-     explicit confirmation. Approval-fatigue safeguards and clear reject/drop paths.
-   - Exit evidence: unit/property tests for citation verification and rule validation
-     (reject nonexistent/expired/widening rules); audit coverage; UI tests; docs.
+3. **Rule & approval UX with deterministic core — DELIVERED on `main`** (design
+   `2026-12-28-peergent-m3-rule-approval-ux-design.md`; plan
+   `2026-12-28-peergent-m3-rule-approval-ux.md`).
+   - Delivered: bounded EN/ID deterministic NL rule parser → pending exact
+     hash-pinned preview card (requested text, effect, `chat.send`, canonical data
+     classes, exact rule text, UTC/unix expiry + basis, source quote hash, warnings) →
+     reply-bound explicit confirmation message + live hash + TTY card; edit creates a
+     new revision superseding the old card; reject path; `RuleExpiry` explicit structured
+     `rules set`; scope limits include effect/capabilities/classes/max-expiry/permanent
+     flag and enforce 365-day temporary cap + anti-widening; setup generates 2–3
+     tailored narrow options (active-rule filter, ask-first under pending approvals,
+     fallback fillers) with persisted `setup_group`, confirming one/any edit chain
+     supersedes siblings (at most one), Direct warning; repeated same-scope approvals
+     (excluding flagged/reviewer-error holds and deny-covered scopes) yield read-only
+     suggestions, promotion is a bounded 7-day preview requiring separate confirmation;
+     citations require 1–3 local human messages with closed consent contexts (reply-bound
+     `approval_reply` or unbound `chat_message`; rule/setup/promotion/confirmation
+     messages never approve), recency ≤14 days, affirmative/negative lexical checks,
+     audit rejection reasons; full escaped approval cards (no draft truncation,
+     `Draft hash`) with citation/deny/drop paths (`Dropped` terminal status/audit);
+     chat seen-card gates refuse unseen/stale cards without recording; bounded
+     Reply-watch jobs (1–10 triggers, ≤7 days, fixed task, mediated+broker only, atomic
+     claims, normal reviewer/hold pipeline, suppression without consumption, revoke/
+     re-pair/rotation cancellation) + sanitized `audit list`; schema v8
+     (`user_messages`, `rule_proposals`, `ongoing_jobs`); six MCP tools unchanged.
+   - Evidence: independent design review #1 (0 Critical, 11 Important + 10 Minor) →
+     focused #2 (0 Critical, 2 Important + 9 Minor) → focused #3 APPROVED; core parser/
+     validation/citation/proposal-hash/setup/job unit + property-style tests; pinned
+     golden proposal hashes; store v8 migration/atomic confirm/setup-sibling/trigger-
+     claim concurrency/corrupt-column tests; daemon rule/setup/long-edit-chain/
+     promotion/cited-approval/deny-drop/job-flow/revoke-rotation tests; CLI sanitizer/
+     card/chat/audit UI tests; full workspace tests debug+release 520 passed/0 failed/
+     6 ignored, clippy `-D warnings`, fmt, release CLI/MCP smoke, doc links, old-token
+     grep, independent implementation/security review recorded (Task 3 spec §17–§18,
+     PROTOCOL §14).
+   - Explicit residuals/non-goals: lexical cue lists reject valid paraphrases without
+     cues (fail-closed); a generic `chat_message` can be explicitly reused for multiple
+     approvals within 14 days (approvals themselves are terminal; reply-bound citations
+     cannot be reused); local SQLite is trusted state; PTY/OS isolation residual
+     unchanged; no web UI (Task 4), no capabilities beyond `chat.send` + derived
+     `message/link/file`, no cron/arbitrary-prompt/external-action jobs, no multi-device
+     sync of UX state, pre-v8 >500-char rules stay readable with defensive truncation.
+   - No milestone tag: `v0.1.0-alpha.3` is placed only after remaining M3 tasks, exit
+     gate, and green CI.
 
 4. **Local web UI (human control plane).**
    - Localhost-only authenticated UI (CSRF/origin/session hardening): Connections list +

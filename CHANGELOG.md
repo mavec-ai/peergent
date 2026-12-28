@@ -6,6 +6,62 @@ versioning once 1.0 is reached.
 
 ## [Unreleased]
 
+### M3 Task 3 — Rule & approval UX with deterministic core
+
+Deterministic rule authoring, exact confirmation cards, tailored per-connection setup,
+chat-native cited approvals, bounded standing-rule promotion, and explicit Reply-watch
+jobs. Protocol v3 and six MCP tools remain unchanged; schema v8 adds local tables.
+Implemented on `main` after `v0.1.0-alpha.2`; the M3 tag `v0.1.0-alpha.3` stays
+reserved until Tasks 4–5 and exit gate.
+
+#### Added
+
+- **Core (`peergent-core`):** bounded EN/ID `parse_rule_request` grammar with stable
+  `RuleAuthoringError` codes, canonical rule text/`format_utc_ms`, `validate_rule_fields`
+  (canonical `message,link,file`, `chat.send` only, control-free ≤500-char text, 365-day
+  temporary cap), `normalize_supported_data_classes`; `UserMessage`/`UserMessageKind`/
+  `ApprovalDecision`, `user_quote_hash`, closed consent-context citation verification
+  (`verify_approval_citations`, `verify_rule_confirmation`) with affirmative/negative
+  cue matrices; `RuleProposal` with pinned canonical hash payload/vectors, scope limits
+  including effect + anti-widening/expiry-limit validation, setup groups; tailored
+  2–3 `setup_rule_candidates`, read-only `standing_rule_suggestions` (excluding
+  flagged/reviewer-error holds and deny-covered scopes); `OngoingJob`/`JobPreview`/
+  `ONGOING_JOB_TASK` + bounds; explicit `RuleExpiry`.
+- **Store (`peergent-store`, schema v8):** `user_messages`, `rule_proposals`,
+  `ongoing_jobs` (one-active partial unique index) + v7→v8 migration; atomic
+  confirm/edit/setup-replace/setup-sibling supersession/claim/expire/cancel transactions
+  with column↔payload validation; `ApprovalStatus::Dropped`; job cancellation returned
+  from revoke/supersede/rotation; `list_relationships_for_peer`, `get_rule`,
+  `delete_rule_returning`.
+- **Daemon (`peergent`):** `rule_ux` APIs (record user messages with closed target
+  table, propose/edit/reject/confirm with authoritative wall clock + test seam, setup
+  view, suggestions, promotion), `set_rule` explicit expiry/validation, hard delete
+  audit `rel_id`; `resolve_approval(decision, citations, note, now)` with verified
+  citations on direct and queued Postbox audit branches, deny/drop terminal paths;
+  `jobs` APIs + broker attribution (`source: "job"`, fixed task, atomic trigger claims,
+  suppression without consuming, rate/auto-chain parity, lifecycle cancellation audits);
+  `chat` parser/session.
+- **CLI:** Unicode-safe `escape_card_text`/`sanitize_card_text` (C0/C1/DEL/ESC, bidi,
+  zero-width/format, variation selectors, separators); full escaped approval cards with
+  complete draft + `Draft hash` + deny/drop/reject guidance; rule/structured/setup/job/
+  citation/audit renderers; `pending` cards default + `--peer`/`--json`; `rules
+  propose/show/proposals/edit/reject/confirm/setup/suggestions/promote`; `rules set`
+  requires `--expires-in-hours 1..=8760` or `--permanent` with card; `approve --cite`
+  (validated before citation text display), `deny`, new `drop`; `jobs list/create/
+  cancel` including TTY-less `--dry-run`; `audit list` with peer/event/job/limit/json
+  filters; human TTY `chat --peer` with seen-card hash gates and no free-text
+  auto-approval.
+
+#### Changed / compatibility
+
+- `Daemon::resolve_approval` now takes `ApprovalDecision`, citation IDs, note, now;
+  approve without citations is rejected. `Daemon::set_rule` takes explicit `RuleExpiry`.
+  Store `upsert_relationship_superseding`/`revoke_relationships_for_peer` return
+  cancelled jobs and rotation outcome adds `cancelled_jobs`. CLI `pending` defaults to
+  cards (`--json` legacy); positive-approval tests migrated to cited test helpers; ACP
+  oversized-rules fixture now seeds 80 valid ≤500-char rules while pre-v8 >500-char rules
+  remain readable/listable/usable. No new env vars; no new crates; no protocol/MCP change.
+
 ### M3 Task 2 — Identity & trust lifecycle (root-anchored rotation, backups, device enrollment)
 
 Self-sovereign identity lifecycle on top of protocol v3 (protocol version remains `3`;

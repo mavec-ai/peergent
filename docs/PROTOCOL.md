@@ -1913,3 +1913,287 @@ Generation-0 encodings and existing Task 1 vectors are unchanged. Binding design
   non-empty; legacy/corrupt roots stay empty → no trusted baseline). Older Task 1/alpha.2
   binaries fail closed on v3 keystore payload/schema v7/rotated identity fields/backup/
   enrollment formats; downgrade is unsupported and backups restore only into fresh dirs.
+
+## 14. Rule & approval UX with deterministic core (M3 Task 3)
+
+This section is the protocol/local-state/CLI contract added by M3 Task 3. Wire protocol
+version remains **3**; envelopes, pairing, transports, and reviewer verdict JSON are
+unchanged. New state lives only in local SQLite schema v8. Binding design:
+`docs/superpowers/specs/2026-12-28-peergent-m3-rule-approval-ux-design.md`.
+
+### 14.1 Deterministic natural-language rule authoring
+
+- `peergent_core::parse_rule_request(text, now_ms)` is a pure bounded parser (≤500
+  chars, no LLM) supporting English and Indonesian phrase grammar documented in the
+  design §5.2: exactly one effect cue (`allow`/`deny`/`ask`), data classes `message`,
+  `link`, `file` (canonical order `message, link, file`, `message` added/required), and
+  expiry (relative `for/during/selama/untuk N minute(s)/hour(s)/day(s)/week(s)`,
+  absolute `until/sampai/hingga YYYY-MM-DD[THH:MM[:SS]Z]` with date-only expiring at
+  next UTC midnight, or explicit permanent phrases). Missing duration defaults to
+  **24 hours** (`default_24h`); temporary rules require `now < expires_at_ms <= now +
+  365 days`; `"always"` in an effect phrase is not permanent. Literal capability tokens
+  (e.g. `file.share`, `calendar.freebusy.read`) and unsupported scope/workflow/schedule
+  words are rejected; workflow requests direct users to `peergent jobs create`.
+- Stable `RuleAuthoringError` codes: `empty_request`, `request_too_long`,
+  `control_character`, `missing_effect`, `ambiguous_effect`, `missing_data_classes`,
+  `unsupported_scope`, `unsupported_workflow`, `unsupported_schedule`,
+  `unsupported_expiry`, `conflicting_expiry`, `invalid_expiry`, `already_expired`,
+  `expiry_too_short`, `expiry_too_long`.
+- `validate_rule_fields` accepts only capability `chat.send`, non-empty canonical data
+  classes containing `message`, trimmed non-empty control-free text ≤500 chars, valid
+  windows, and temporary expiry ≤365 days. `RuleValidationError` codes include
+  `empty_capabilities`, `unsupported_capability`, `duplicate_capability`,
+  `empty_data_classes`, `unsupported_data_class`, `duplicate_data_class`,
+  `missing_message_class`, `noncanonical_data_classes`, `empty_text`, `text_too_long`,
+  `control_character`, `invalid_time_window`, `expired`, `expiry_too_long`,
+  `missing_expiry`, `permanent_not_allowed`, `invalid_expiry_basis`,
+  `invalid_rule_text`, `invalid_origin`, `invalid_setup_group`, `scope_widened`.
+- `normalize_supported_data_classes` canonicalizes CLI input (trim/lowercase, dedup,
+  implicit `message`, canonical order; unknown rejected). Canonical rule text is
+  `"Allow chat.send for data classes: {list} on this connection."` / `"Deny ..."` /
+  `"Require approval (ask) for chat.send with data classes: {list} on this connection."`.
+- `Daemon::set_rule` now takes explicit `RuleExpiry::Temporary(ms)` or
+  `RuleExpiry::Permanent` (no silent `None` permanent default) and validates via
+  `validate_rule_fields`; `rule_set` audit keeps existing fields and adds only
+  `expires_at_ms`. Pre-v8 rules longer than 500 chars remain readable/listable/usable
+  with defensive ACP/reviewer truncation, but new writes are capped at 500 chars.
+
+### 14.2 Rule proposals, hash, confirmation, setup, and promotion
+
+- `RuleProposal { id: rprop_<uuid>, relationship_id, peer_agent_id, peer_display_name,
+  status: pending|confirmed|rejected|superseded, origin, setup_group: Option<String>,
+  original_request, effect, capabilities, data_classes, constraints, expires_at_ms,
+  expiry_basis: explicit|default_24h|permanent, rule_text, source_message_id,
+  source_quote_hash, scope_limit, replaces, created_at_ms, resolved_at_ms,
+  confirmed_rule_id }`.
+- `origin` is internally tagged `kind`: `{"kind":"authoring"}`,
+  `{"kind":"setup","option":1..=3}`, `{"kind":"promotion","approval_ids":[...]}`,
+  `{"kind":"edit","previous_proposal_id":"rprop_..."}`. `setup_group` is
+  `Some("setup_<uuid>")` for all options of one setup call and is copied verbatim
+  through edits; authoring/promotion have `None`.
+- `scope_limit = { effect, capabilities, data_classes, expires_at_ms, allow_permanent }`.
+  `validate_rule_proposal` requires: fields valid; effect exactly equal to limit;
+  capabilities/classes subsets of limit; exhaustive expiry cases (temporary limit
+  requires `Some(e <= max)`; permanent allowed only when limit allows; permanent-only
+  limit (`expires None, allow_permanent true`) permits only permanent/None; finite
+  expiry under it is `scope_widened`; `None/false` is unsatisfiable); basis
+  consistency; canonical text; not expired; origin/setup invariants (`authoring`/
+  `promotion` None/no replaces; `setup` option 1..=3 + valid group + no replaces; `edit`
+  replaces must equal origin previous id).
+- `proposal_hash() = "sha256:" + hex(sha256(b"peergent/rule-proposal-hash/v1\0" ||
+  serde_json::to_vec(payload)))` where `payload` is a dedicated compact struct in this
+  exact field order: `v=1, id, relationship_id, peer_agent_id, origin, setup_group,
+  original_request, effect, capabilities (wire strings), data_classes, constraints,
+  expires_at_ms, expiry_basis, rule_text, source_message_id, source_quote_hash,
+  scope_limit {effect, capabilities, data_classes, expires_at_ms, allow_permanent},
+  replaces, created_at_ms`. Status/resolution fields are excluded. Pinned golden
+  vectors (core tests and design §6.1):
+  - authoring explicit 2d: `sha256:30d539324082d9189466ea32e9eb6cfdc9c300a3fd66a3195473fc10f1789160`
+  - authoring default 24h: `sha256:f14a4eebb2f8664edc7f7d593e09fa30f199b440777706a416ab7ea89813f31c`
+  - setup option 1: `sha256:0f054be99f58d653726f9491a7cd366cf15a00cbf9c110e0fa32c3e60b6eaf72`
+  - promotion: `sha256:26b6de3df033e05a0f3858f8f86e265d8d617ebfbed46956a397ee83f9b70a11`
+  - edit (setup-rooted): `sha256:28394a3412b7477612d35bcafd4a0ad33b5135beefcb5a6c7907c639e968f51c`
+- Daemon flows (human CLI/library only; none via MCP): `record_user_message`,
+  `propose_rule_from_message`, `edit_rule_proposal`, `reject_rule_proposal`,
+  `rule_proposals`, `rule_proposal`, `confirm_rule_proposal` (public wall-clock
+  `now_ms()`; crate test seam `confirm_rule_proposal_at(..., now)`),
+  `create_setup_options`, `standing_rule_suggestions`, `propose_promoted_rule`.
+  Confirm re-checks hash, reply-bound confirmation message, live active relationship,
+  proposal validity, then atomically confirms in the store.
+- Setup generates 2–3 options from pool A–E (`allow message 7d`, `allow message,link
+  7d`, `ask message,link,file 30d`, `ask message 14d`, `ask message,link 14d`),
+  filtering unexpired same-effect covering rules and ordering ask-first when this
+  relationship has `Pending|Sending` approvals; fallback covered fillers keep at least
+  2 options. All options share one persisted `setup_group`; refreshing setup or
+  confirming one option (or any edit chain of that group) superposes siblings/old
+  setup-rooted pending proposals atomically (at most one setup-derived rule). Setup
+  request messages are fresh for 5 minutes.
+- Repeated same-scope approved drafts (≥2 distinct approvals, excluding triggers
+  `flagged_inbound` and `reviewer_error`, suppressed by active allow **or deny** rule
+  coverage; Direct returns none) yield read-only `StandingRuleSuggestion` records
+  (`sug_<16 hex>`), never rules. Promotion creates a pending 7-day allow proposal
+  bounded to observed classes/capabilities; confirmation uses the normal exact card +
+  reply-bound confirmation. Approvals never auto-create rules.
+- Store confirm `ConfirmRuleProposalOutcome::{Confirmed{proposal, rule,
+  superseded_setup}, NotPending, RelationshipInactive}` runs in one immediate
+  transaction: re-checks relationship Active/same peer, asserts the supplied `Rule`
+  exactly matches the proposal (relationship/effect/capabilities/data_classes/
+  constraints/expiry/text/source_quote_hash; mismatch → `StoreError::Corrupt` rollback),
+  inserts the rule, marks proposal confirmed, supersedes pending setup siblings with the
+  same `setup_group`.
+
+### 14.3 Consent contexts, cited approvals, citations, and drop
+
+- `UserMessage { id: umsg_<uuid>, relationship_id, peer_agent_id, kind, text,
+  created_at_ms, reply_to_approval_id, reply_to_proposal_id }`; kinds `chat_message`,
+  `approval_reply`, `rule_request`, `rule_edit_request`, `rule_confirmation`,
+  `setup_request`, `promotion_request`. `record_user_message` enforces closed target
+  rules: `approval_reply` requires `Some(existing approval_id)` (same relationship/
+  peer) and no proposal binding; `chat_message`/`rule_request`/`setup_request`/
+  `promotion_request` carry no bindings; `rule_edit_request`/`rule_confirmation` require
+  `Some(existing proposal_id)` and no approval binding. Text trimmed, ≤2000 scalars,
+  only `\n`/`\t` controls allowed at storage; cards escape everything.
+- `user_quote_hash(rel, text) = "sha256:" + hex(sha256("peergent/user-quote/v1\0" ||
+  u32_be(rel.len) || rel || u32_be(text.len) || text))`.
+- Approval citations (`verify_approval_citations`): 1..=3 unique messages; only
+  `approval_reply` (must bind this exact approval; missing → `missing_approval_binding`,
+  other → `reply_mismatch`) or unbound `chat_message` (proposal binding → `wrong_kind`,
+  approval binding → `reply_mismatch`); all other kinds `wrong_kind`; same relationship;
+  `created_at <= now`; age ≤14 days; text valid; any negative cue → `negative_intent`;
+  affirmative cue required (`missing_affirmative_cue`). Approval is terminal/single-use;
+  generic `chat_message` evidence may be reused across approvals within 14 days;
+  `approval_reply` is reply-bound to one approval. Rejections audit
+  `approval_citation_rejected {approval_id, rel_id, reason, citation_ids}` and never
+  claim/change the approval.
+- `resolve_approval(approval_id, decision: ApprovalDecision, citations: &[String],
+  note: Option<&str>, now)` replaces the old boolean signature. `Approve` requires
+  valid citations and audits `approval_approved` with `citations: [{message_id,
+  quote_hash}]` on both direct-sent and Postbox-queued branches. `Deny` finishes
+  `denied` (`approval_denied`); `Drop` finishes `dropped` (`approval_dropped
+  {approval_id, rel_id, reason}`), no delivery/message/rule. Deny/Drop with non-empty
+  citations fail `unexpected_citations` + audit rejection. `ApprovalStatus::Dropped`
+  and `ResolveOutcome::Dropped` exist; dropped/denied are terminal and excluded from
+  pending suppression/standing-rule suggestions. Release failure path treats `Dropped`
+  as known terminal.
+- Rule confirmation (`verify_rule_confirmation`): kind `rule_confirmation`, no approval
+  binding, `reply_to_proposal_id == Some(proposal_id)`, same relationship, created
+  ≥ proposal creation, age ≤5 minutes, no future timestamp, no negatives, confirmation
+  cue required. Confirmation message can only confirm that proposal; CLI/Chat record it
+  only after the live card+hash was displayed/reviewed.
+
+### 14.4 Bounded ongoing jobs (Reply-watch)
+
+- `OngoingJob { id: job_<uuid>, relationship_id, peer_agent_id, kind: reply_watch,
+  status: active|cancelled|exhausted|expired, task: ONGOING_JOB_TASK, trigger:
+  "new_inbound", max_triggers: 1..=10, triggers_used, expires_at_ms, created_at_ms,
+  updated_at_ms }`. Fixed task: `"Draft a concise, helpful reply to the peer's latest
+  message. Do not claim anything is approved. If no useful reply is possible, choose
+  no_reply."`
+- Creation requires an active **mediated** relationship, broker configured,
+  `max_triggers 1..=10`, `ttl 60_000..=7 days`, no other active job; expires due jobs
+  first. No rule is created. Trigger is only a newly accepted, non-duplicate inbound
+  (`inserted == true`) through the shared direct/Postbox `maybe_spawn_auto_draft` path.
+  Direct mode and flagged inbound suppress before spawn without consuming; inside the
+  detached run pending approval/in-flight/auto-reply chain/rate limit suppress before
+  claim without consuming. Claim is an atomic store transaction incrementing
+  `triggers_used` (sets `exhausted` on last trigger) and auditing `ongoing_job_triggered`
+  (+ `ongoing_job_exhausted`); broker run uses `source: "job"`, origin `broker_auto`,
+  fixed task, and the normal precheck/reviewer/rules/hold pipeline (never direct-sends).
+  Jobs count against the same auto-draft outbound/attempt 10-minute budgets and
+  auto-chain guard as `source: "auto"`.
+- `create_ongoing_job`, `cancel_ongoing_job` (reason `user` audit only on active→
+  cancelled), `list_ongoing_jobs` (wall-clock expires due jobs, audits `ongoing_job_expired`
+  once), `ongoing_job` are daemon APIs. Relationship revoke, re-pair supersession, and
+  identity rotation cancel active jobs in the same store transaction and the daemon
+  audits `ongoing_job_cancelled` with reason `relationship_revoked`,
+  `relationship_superseded`, or `identity_rotated`. Jobs on old relationships are not
+  listed again but remain visible in audit history. Every job audit detail includes
+  `job_id`, `rel_id`, and `peer_agent_id` so `audit list --peer` surfaces old history.
+
+### 14.5 Store schema v8
+
+Fresh schema and transactional v7→v8 migration add `user_messages` (FK relationship,
+kind/body/created/reply targets + index), `rule_proposals` (id, relationship, status,
+created/resolved, payload JSON + indexes), and `ongoing_jobs` (id, relationship, peer,
+kind, status, max/used, expires, payload JSON, timestamps; partial unique index
+`idx_ongoing_jobs_one_active`). Older v1–v7 migration arms chain through
+`migrate_v7_to_v8` and set `user_version = 8`. Rule proposal and job columns are checked
+against payload fields on every read (mismatch → `StoreError::Corrupt`); every transition
+updates columns+payload in one immediate transaction. Proposal writes enforce origin/
+setup_group invariants (`authoring`/`promotion` None; `setup` Some; edits atomically
+require `replaces` and identical `setup_group`; direct `insert_rule_proposal` rejects
+edits). `Store::list_relationships_for_peer`, `get_rule`, `delete_rule_returning`
+(daemon `rule_deleted` adds `rel_id`) support the human audit view. Existing v7->
+v8 migration preserves all pre-existing rows/devices/audit.
+
+### 14.6 CLI / chat / UI contract
+
+- All human card text is escaped via `escape_card_text`: C0/C1/DEL controls (including
+  ESC), bidi controls/isolates (`U+061C`, `U+200E/200F`, `U+202A–202E`, `U+2066–2069`),
+  zero-width/format chars (`U+00AD`, `U+034F`, U+0600–0605, U+06DD, U+070F,
+  U+0890–0891, U+08E2, U+180B–180F, U+200B–200D, U+2060–206F, U+FEFF, U+FFF9–FFFB,
+  U+110BD, U+110CD, U+13430–1343F, U+1BCA0–1BCA3, U+1D173–1D17A, U+E0001, U+E0020–E007F),
+  variation selectors (`U+FE00–FE0F`, `U+E0100–E01EF`), and `U+2028/U+2029` become
+  visible `\u{xxxx}` escapes. The authoritative draft (all text parts/lines and file
+  metadata) is rendered **in full** (never truncated) with `Draft hash`; only
+  non-authoritative metadata (peer display max 80, reason max 1000, audit detail max
+  500) is bounded with `[truncated]`.
+- `peergent pending [--peer <peer>] [--json]`: default human approval cards
+  (`render_approval_card`) + summary `N pending approval(s)`; `--json` preserves the
+  legacy JSON array. MCP `peergent_pending` remains the existing read-only JSON view.
+- `peergent rules`: `list`, `delete`, `set` (TTY filled `render_structured_rule_card`;
+  exactly one of `--expires-in-hours 1..=8760` or `--permanent`; classes canonicalized),
+  `propose --peer --text` (records `rule_request`, prints card; errors include code +
+  examples), `show <proposal-id>`, `proposals --peer` (JSON array newest first),
+  `edit <proposal-id> --text` (records `rule_edit_request` reply, prints new card),
+  `reject <proposal-id>`, `confirm <proposal-id> [--hash]` (TTY: prints live card,
+  optional stale-hash rejection, preview validation, prompt, records typed `yes` as
+  reply-bound `rule_confirmation`, calls wall-clock confirm), `setup --peer` (2–3 card
+  view, no rule), `suggestions --peer` (JSON), `promote --peer --suggestion <id>`
+  (pending preview).
+- `peergent approve <id> [--cite <user-message-id>] [--reason]` (TTY): prints approval
+  card; with `--cite` validates relationship/kind/cue via core **before** printing the
+  citation preview and aborts on failure; after `yes` re-samples wall time; without
+  `--cite` records typed line `yes` as reply-bound `approval_reply`; calls cited resolve;
+  prints outcome JSON and suggestion hint. `deny`/`drop` (TTY, cards, no citations).
+- `peergent jobs list --peer`, `jobs create --peer --kind reply-watch --max-triggers
+  1..=10 --expires-in-hours 1..=168 [--dry-run]` (dry-run prints card + no-job footer
+  without TTY/mutation; real create prompts TTY, preserves exact preview expiry by
+  passing remaining TTL), `jobs cancel <job-id>` (TTY).
+- `peergent chat --peer <peer>` (human TTY only): startup/pending/show cards populate
+  `seen_approvals` (ID→draft_hash) and `seen_proposals` (ID→proposal_hash) in
+  `ChatSession`. Commands: `approve/deny/drop <id> [note]` require the live approval card
+  (matching draft_hash) to have been shown; unseen/stale prints card and refuses without
+  recording/resolving. `rule <request>`/`edit <id> <request>`/`show <id>`/`reject <id>`/
+  `setup`/`pending`/`suggest`/`promote <sug>`/`rules`/`help`/`quit|exit`; `confirm <id>`
+  requires the live hash seen, prints card and refuses without recording when unseen/
+  stale, then records `rule_confirmation` and calls wall-clock confirm (on race error
+  refreshes card). Free text is saved as `chat_message` only; it never auto-approves or
+  confirms. Known command syntax errors return usage without storing.
+- `peergent audit verify` unchanged; `audit list [--peer] [--event] [--job] [--limit
+  1..=500, default 50] [--json]` human sanitized lines/JSON (seq, UTC, event, bounded
+  detail JSON), newest limit entries in ascending order. `--peer` matches detail
+  `peer_agent_id` or any `rel_id` in `peer_relationship_ids(peer)` (all relationship
+  states, via store `list_relationships_for_peer`), so old approval/rule/job history
+  remains visible after revoke/re-pair. This is the human-visible job audit surface.
+
+### 14.7 Audit events added by Task 3
+
+`rule_proposal_created {proposal_id, proposal_hash, rel_id, origin, effect,
+capabilities, data_classes, expires_at_ms, expiry_basis, source_message_id,
+source_quote_hash, replaces[, approval_ids/option/previous_proposal_id/setup_group]}`,
+`rule_proposal_edited {old_proposal_id, old_proposal_hash, new_proposal_id,
+new_proposal_hash, rel_id}`, `rule_proposal_superseded {proposal_id, proposal_hash,
+rel_id, reason: setup_refresh|setup_option_confirmed}`, `rule_proposal_rejected
+{proposal_id, rel_id}`, `rule_confirmation_rejected {proposal_id, rel_id, reason}`,
+`rule_confirmed {rule_id, proposal_id, proposal_hash, rel_id, origin, effect,
+capabilities, data_classes, expires_at_ms, source_message_id, source_quote_hash,
+confirmation_message_id, confirmation_quote_hash}`, `rule_setup_options_created
+{rel_id, options: [{proposal_id, proposal_hash, effect, data_classes, expires_at_ms}],
+active_rules_created: 0}`, `approval_citation_rejected {approval_id, rel_id, reason,
+citation_ids}`, `approval_approved` + `citations: [{message_id, quote_hash}]`,
+`approval_dropped {approval_id, rel_id, reason}`, `ongoing_job_created` (job/rel/peer/
+kind/max_triggers/expires/task), `ongoing_job_cancelled` (job/rel/peer/reason),
+`ongoing_job_triggered` (job/rel/peer/trigger_index/max_triggers/message_id),
+`ongoing_job_exhausted` (job/rel/peer/max_triggers), `ongoing_job_expired` (job/rel/
+peer/expires_at_ms), `ongoing_job_suppressed` (job/rel/peer/reason[, message_id, flags]).
+Existing `rule_set` adds `expires_at_ms`; `rule_deleted` adds `rel_id`;
+`broker_drafted`/`broker_no_reply`/`broker_failed` for jobs use `source: "job"` plus
+`job_id`, `trigger_index`, `max_triggers`. Audit details contain IDs/hashes/scope/reason
+codes, never raw user message/draft/rule text.
+
+### 14.8 Compatibility and evidence summary (Task 3)
+
+- Protocol v3 unchanged; six MCP tools unchanged; no new dependencies; schema v8;
+  workspace version `0.1.0-alpha.2`; no milestone tag. API breaks: `resolve_approval`
+  decision+citations signature, `set_rule` explicit `RuleExpiry`, store
+  upsert/revoke/rotation outcome job lists, CLI `pending` cards default/`--json`, CLI
+  `rules set` explicit expiry + structured card, `approve` citation flow. Existing
+  positive-approval tests were migrated to cited test helpers; ACP oversized-rules test
+  now seeds 80 valid ≤500-char rules; pre-v8 >500-char rules remain listable/usable
+  (store-level fixture).
+- Full tests/evidence: `cargo test --workspace` debug and release 520 passed / 0 failed /
+  6 ignored (Task 3 final verification; see Task 3 spec §17–§18), clippy `-D warnings`,
+  fmt, release CLI/MCP smoke, doc links, old-token grep, diff check, and CI recorded in
+  the Task 3 spec/plan and `.superpowers` ledger. Independent design review #1–#3
+  APPROVED; implementation/security review recorded in §17/§18.

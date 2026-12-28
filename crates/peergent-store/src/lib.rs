@@ -3884,7 +3884,15 @@ impl Store {
     }
 
     /// Insert a pending rule proposal after validating its full structure.
+    ///
+    /// Edit revisions must go through [`Store::supersede_and_insert_rule_proposal`]
+    /// so the previous proposal is superseded atomically and its setup root checked.
     pub fn insert_rule_proposal(&mut self, proposal: &RuleProposal) -> Result<(), StoreError> {
+        if matches!(proposal.origin, RuleProposalOrigin::Edit { .. }) {
+            return Err(StoreError::Corrupt(
+                "edit proposals must use supersede_and_insert_rule_proposal".to_string(),
+            ));
+        }
         Self::validate_proposal_for_insert(proposal)?;
         Self::insert_rule_proposal_conn(&self.conn, proposal)
     }
