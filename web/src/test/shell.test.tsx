@@ -19,28 +19,81 @@ const SESSION = {
 };
 
 const STATUS = {
+  agentId: "prg_alice",
+  displayName: "Alice",
+  keyGeneration: 0,
+  deviceId: "dev_1",
+  deviceName: "Primary device",
+  devicesActive: 1,
+  keystoreVersion: 3,
+  legacyKeystore: false,
+  pqKeyOrigin: "fresh",
+  legacyPqKeys: false,
+  rootPqOrigin: "fresh",
+  legacyRootKeys: false,
+  protocolVersion: 3,
+  version: "0.1.0-alpha.2",
+  reviewMode: "strict",
+  brokerMode: "off",
+  acpMode: "off",
+  postboxMode: "off",
+  postboxOutbox: { pending: 0, deposited: 0, withdrawPending: 0 },
+  directPeers: 0,
+  peerCount: 2,
+  activePeerCount: 1,
   pendingApprovals: 2,
+  stalePendingApprovals: 0,
   pendingProposals: 0,
   activeJobs: 0,
   inboundListeners: [],
+  serverTimeMs: 1_700_000_000_000,
 };
+
+function peer(overrides: Record<string, unknown>) {
+  return {
+    relationshipId: "rel_x",
+    preset: "restricted",
+    lowerSecurityTier: false,
+    keyState: "v3",
+    legacyV2: false,
+    peerKeyGeneration: 0,
+    mlDsaFingerprint: "sha256:x",
+    endpoints: [],
+    spaceOnly: false,
+    generation: 1,
+    revision: 4,
+    startedAtMs: 100,
+    createdAtMs: 100,
+    updatedAtMs: 1_700_000_000_000,
+    canDetach: true,
+    canResume: false,
+    canRevoke: true,
+    pendingApprovals: 0,
+    activeJobCount: 0,
+    inboundListenerActive: true,
+    ...overrides,
+  };
+}
 
 const PEERS = {
   peers: [
-    {
+    peer({
       agentId: "prg_bob",
       displayName: "Bob",
       state: "active",
       mode: "mediated",
       pendingApprovals: 1,
-    },
-    {
+    }),
+    peer({
       agentId: "prg_carol",
       displayName: "Carol",
       state: "paused",
       mode: "direct",
-      pendingApprovals: 0,
-    },
+      lowerSecurityTier: true,
+      canDetach: false,
+      canResume: true,
+      inboundListenerActive: false,
+    }),
   ],
 };
 
@@ -126,7 +179,7 @@ describe("App shell", () => {
     await waitFor(() => expect(screen.getByRole("heading", { name: "Connections" })).toBeInTheDocument());
     await waitFor(() => expect(screen.getAllByText("Bob").length).toBeGreaterThan(0));
     expect(screen.getAllByText("Carol").length).toBeGreaterThan(0);
-    await waitFor(() => expect(screen.getByText("2")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getAllByText("2").length).toBeGreaterThan(0));
     const source = FakeEventSource.instances[0];
     expect(source.url).toBe("/api/events");
     expect(source.withCredentials).toBe(true);

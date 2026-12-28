@@ -84,3 +84,13 @@ export function logoutRequest(csrfToken: string): Promise<{ ok: boolean }> {
     silent401: true,
   });
 }
+
+export function errorMessage(error: unknown): string {
+  if (error instanceof ApiError) {
+    return error.code && !error.message.includes(error.code)
+      ? `${error.message} (${error.code})`
+      : error.message;
+  }
+  if (error instanceof Error) return error.message;
+  return "Request failed.";
+}

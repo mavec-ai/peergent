@@ -8,6 +8,7 @@ export function createQueryClient(): QueryClient {
       queries: {
         staleTime: 5_000,
         refetchOnWindowFocus: true,
+        retryDelay: 150,
         retry: (failureCount, error) => {
           if (error instanceof ApiError && error.status < 500) return false;
           return failureCount < 1;
