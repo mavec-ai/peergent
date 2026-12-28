@@ -1198,16 +1198,19 @@ preset dialogs literals; audit filters/verify; system doctor; QR chunk/CRC/actua
   `web-connections-light.png`, `web-connection-transcript-light.png`,
   `web-approvals-light.png`, `web-rule-settings-light.png`, `web-audit-light.png`,
   `web-transcript-dark.png`, `web-connections-mobile.png`.
-- CI (`ci.yml` run `52384014321` on final code commit `b1c2c73`): main
+- CI (`ci.yml` run `52389501110` on final commit `3e83efc`): main
   `test (ubuntu-latest)` **success** (Bun install/typecheck/test/build, link checker,
   fallback asset test, fmt, clippy, workspace tests, real asset test) and `web-e2e
-  (ubuntu-latest)` **success**. Two CI-only flakes surfaced and were fixed during
-  verification: Testing Library `asyncUtilTimeout` raised to 5 s in `web/src/test/setup.ts`
-  so lazy route chunks can load on busy runners, and the pre-existing daemon enrollment
-  delayed-confirmation test now initializes its existing keystore before starting the
-  host TTL clock (larger TTL/sleep margins while preserving sleep > TTL < human timeout).
-  Re-run local debug workspace after the fix: 566 passed / 0 failed / 6 ignored; clippy
-  and fmt clean.
+  (ubuntu-latest)` **success** (`web-e2e` passed on every run). Four timing-sensitive
+  tests surfaced on loaded GitHub runners and were hardened without weakening
+  assertions: (1) Testing Library `asyncUtilTimeout` raised to 5 s in
+  `web/src/test/setup.ts` so lazy route chunks finish loading; (2) the pre-existing
+  enrollment delayed-confirmation test initializes its existing keystore before starting
+  the host TTL clock and uses wider TTL/sleep/human margins while preserving sleep > TTL
+  < human timeout; (3) the detached-approval test uses generous 30 s deposit / 15 s
+  completion CI budgets; (4) the pre-existing ongoing-job flow tests wait for the
+  `broker_drafted` audit before asserting it. Final local debug workspace after all fixes:
+  566 passed / 0 failed / 6 ignored; clippy and fmt clean.
 
 ### 13.3 Review record
 
