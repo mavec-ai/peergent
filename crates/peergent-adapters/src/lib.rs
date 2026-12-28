@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod diagnose;
 pub mod error;
+pub mod hook;
 pub mod merge;
 pub mod paths;
 pub mod plan;
