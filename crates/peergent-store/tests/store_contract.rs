@@ -628,10 +628,11 @@ fn v1_database_migrates_atomically_and_recovers_legacy_rows() {
     let duplicate = stored_relationship("rel-dup", "prg_bob");
     assert!(store.upsert_relationship(&duplicate).is_err());
     let superseding = stored_relationship("rel-dup", "prg_bob");
-    let superseded = store
+    let (superseded, cancelled_jobs) = store
         .upsert_relationship_superseding(&superseding, 300)
         .unwrap();
     assert_eq!(superseded, vec!["rel-new".to_string()]);
+    assert!(cancelled_jobs.is_empty());
     let rels = store.list_relationships().unwrap();
     assert_eq!(
         rels.iter()
@@ -680,28 +681,34 @@ fn relationship_supersede_and_revoke_are_transactional() {
     store
         .upsert_relationship(&stored_relationship("rel-1", "prg_bob"))
         .unwrap();
-    let other = store
+    let (other, cancelled) = store
         .upsert_relationship_superseding(&stored_relationship("rel-2", "prg_bob"), 200)
         .unwrap();
     assert_eq!(other, vec!["rel-1".to_string()]);
+    assert!(cancelled.is_empty());
     // Idempotent upsert of the current relationship does not revoke itself.
-    let again = store
+    let (again, cancelled) = store
         .upsert_relationship_superseding(&stored_relationship("rel-2", "prg_bob"), 300)
         .unwrap();
     assert!(again.is_empty());
+    assert!(cancelled.is_empty());
     // Another peer is unaffected.
     store
         .upsert_relationship(&stored_relationship("rel-c", "prg_carol"))
         .unwrap();
 
-    let (newest, revoked) = store.revoke_relationships_for_peer("prg_bob", 400).unwrap();
+    let (newest, revoked, cancelled_jobs) =
+        store.revoke_relationships_for_peer("prg_bob", 400).unwrap();
     assert_eq!(revoked, 1);
+    assert!(cancelled_jobs.is_empty());
     let newest = newest.unwrap();
     assert_eq!(newest.relationship.id, "rel-2");
     assert_eq!(newest.relationship.state, RelationshipState::Revoked);
     // Idempotent revoke reports zero newly revoked rows.
-    let (newest, revoked) = store.revoke_relationships_for_peer("prg_bob", 500).unwrap();
+    let (newest, revoked, cancelled_jobs) =
+        store.revoke_relationships_for_peer("prg_bob", 500).unwrap();
     assert_eq!(revoked, 0);
+    assert!(cancelled_jobs.is_empty());
     assert_eq!(newest.unwrap().relationship.id, "rel-2");
     let carol = store
         .list_relationships()
@@ -1134,7 +1141,7 @@ fn fresh_store_and_v4_database_migrate_to_schema_v7_with_outbox_and_pq_columns()
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         for (table, cols) in [
             ("identity", "('ml_dsa_pub','ml_kem_pub')"),
             ("relationships", "('peer_ml_dsa_pub','peer_ml_kem_pub')"),
@@ -1252,7 +1259,7 @@ fn fresh_store_and_v4_database_migrate_to_schema_v7_with_outbox_and_pq_columns()
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
 }
 
 #[test]
@@ -2191,7 +2198,7 @@ fn v5_database_migrates_to_v7_with_legacy_history_and_display_only_envelopes() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
 
     let identity = store.get_identity().unwrap().unwrap();
     assert_eq!(identity.agent_id, "prg_alice");

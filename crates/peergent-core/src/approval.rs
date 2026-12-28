@@ -60,6 +60,8 @@ pub enum ApprovalStatus {
     Sending,
     Approved,
     Denied,
+    /// Explicit human discard of the held draft; terminal, never delivered.
+    Dropped,
 }
 
 /// A held outbound draft awaiting human resolution.

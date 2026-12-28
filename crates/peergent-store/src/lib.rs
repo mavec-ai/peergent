@@ -14,8 +14,10 @@ use std::{
 
 use peergent_core::{
     Approval, ApprovalStatus, Capability, CoreError, EndpointDescriptor, LegacyMessageEnvelope,
-    MessageEnvelope, MessageKind, Part, Relationship, RelationshipMode, RelationshipState, Rule,
-    TrustPreset, new_device_id, validate_device_id, validate_device_name, validate_endpoint_set,
+    MessageEnvelope, MessageKind, OngoingJob, OngoingJobStatus, Part, Relationship,
+    RelationshipMode, RelationshipState, Rule, RuleProposal, RuleProposalOrigin,
+    RuleProposalStatus, TrustPreset, UserMessage, UserMessageKind, new_device_id,
+    validate_device_id, validate_device_name, validate_endpoint_set,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde::Serialize;
@@ -23,7 +25,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Errors produced by peergent-store.
@@ -102,6 +104,7 @@ pub struct IdentityRotationStoreOutcome {
     pub revoked_relationships: usize,
     pub revoked_devices: Vec<StoredDevice>,
     pub target_device_id: Option<String>,
+    pub cancelled_jobs: Vec<OngoingJob>,
 }
 
 /// A relationship plus the pinned public keys and reachable endpoints of the peer.
@@ -330,6 +333,38 @@ pub const MAX_POSTBOX_OUTBOX_PER_RELATIONSHIP: usize = 32;
 /// Maximum durable Postbox outbox rows globally across all states.
 pub const MAX_POSTBOX_OUTBOX_TOTAL: usize = 256;
 
+/// Atomic result of confirming a rule proposal.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmRuleProposalOutcome {
+    Confirmed {
+        proposal: RuleProposal,
+        rule: Rule,
+        superseded_setup: Vec<RuleProposal>,
+    },
+    NotPending,
+    RelationshipInactive,
+}
+
+/// Atomic result of cancelling an ongoing job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelOngoingJobOutcome {
+    Cancelled(OngoingJob),
+    Expired(OngoingJob),
+    AlreadyTerminal(OngoingJob),
+    NotFound,
+}
+
+/// Atomic result of claiming one trigger for an ongoing job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimOngoingJobOutcome {
+    Claimed { job: OngoingJob, trigger_index: u32 },
+    Expired(OngoingJob),
+    Exhausted(OngoingJob),
+    Cancelled(OngoingJob),
+    Unavailable,
+}
+
 /// Lifecycle of a durable sender outbox row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PostboxOutboxState {
@@ -468,6 +503,7 @@ fn approval_status_str(status: ApprovalStatus) -> &'static str {
         ApprovalStatus::Sending => "sending",
         ApprovalStatus::Approved => "approved",
         ApprovalStatus::Denied => "denied",
+        ApprovalStatus::Dropped => "dropped",
     }
 }
 
@@ -589,6 +625,46 @@ CREATE TABLE devices (
 );
 CREATE UNIQUE INDEX idx_devices_one_current ON devices(is_current) WHERE is_current = 1;
 CREATE INDEX idx_devices_status ON devices(status);
+
+CREATE TABLE user_messages (
+  id TEXT PRIMARY KEY,
+  relationship_id TEXT NOT NULL REFERENCES relationships(id),
+  peer_agent_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  body TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  reply_to_approval_id TEXT,
+  reply_to_proposal_id TEXT
+);
+CREATE INDEX idx_user_messages_rel ON user_messages(relationship_id, created_at_ms, id);
+
+CREATE TABLE rule_proposals (
+  id TEXT PRIMARY KEY,
+  relationship_id TEXT NOT NULL REFERENCES relationships(id),
+  status TEXT NOT NULL CHECK (status IN ('pending','confirmed','rejected','superseded')),
+  created_at_ms INTEGER NOT NULL,
+  resolved_at_ms INTEGER,
+  payload_json TEXT NOT NULL
+);
+CREATE INDEX idx_rule_proposals_rel ON rule_proposals(relationship_id, created_at_ms, id);
+CREATE INDEX idx_rule_proposals_status ON rule_proposals(status, relationship_id);
+
+CREATE TABLE ongoing_jobs (
+  id TEXT PRIMARY KEY,
+  relationship_id TEXT NOT NULL REFERENCES relationships(id),
+  peer_agent_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('active','cancelled','exhausted','expired')),
+  max_triggers INTEGER NOT NULL,
+  triggers_used INTEGER NOT NULL,
+  expires_at_ms INTEGER NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX idx_ongoing_jobs_one_active
+  ON ongoing_jobs(relationship_id) WHERE status = 'active';
+CREATE INDEX idx_ongoing_jobs_rel ON ongoing_jobs(relationship_id, created_at_ms, id);
 "#;
 
 /// A claimed in-flight approval (`pending -> sending`).
@@ -705,6 +781,7 @@ impl Store {
                 Self::migrate_v4_to_v5(&tx)?;
                 Self::migrate_v5_to_v6(&tx)?;
                 Self::migrate_v6_to_v7(&tx)?;
+                Self::migrate_v7_to_v8(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -714,6 +791,7 @@ impl Store {
                 Self::migrate_v4_to_v5(&tx)?;
                 Self::migrate_v5_to_v6(&tx)?;
                 Self::migrate_v6_to_v7(&tx)?;
+                Self::migrate_v7_to_v8(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -722,6 +800,7 @@ impl Store {
                 Self::migrate_v4_to_v5(&tx)?;
                 Self::migrate_v5_to_v6(&tx)?;
                 Self::migrate_v6_to_v7(&tx)?;
+                Self::migrate_v7_to_v8(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -729,17 +808,25 @@ impl Store {
                 Self::migrate_v4_to_v5(&tx)?;
                 Self::migrate_v5_to_v6(&tx)?;
                 Self::migrate_v6_to_v7(&tx)?;
+                Self::migrate_v7_to_v8(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
             5 => {
                 Self::migrate_v5_to_v6(&tx)?;
                 Self::migrate_v6_to_v7(&tx)?;
+                Self::migrate_v7_to_v8(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
             6 => {
                 Self::migrate_v6_to_v7(&tx)?;
+                Self::migrate_v7_to_v8(&tx)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.commit()?;
+            }
+            7 => {
+                Self::migrate_v7_to_v8(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -863,6 +950,50 @@ impl Store {
              );
              CREATE UNIQUE INDEX idx_devices_one_current ON devices(is_current) WHERE is_current = 1;
              CREATE INDEX idx_devices_status ON devices(status);",
+        )?;
+        Ok(())
+    }
+
+    /// v7 -> v8: add local human messages, rule proposals, and bounded ongoing jobs.
+    fn migrate_v7_to_v8(tx: &Connection) -> Result<(), StoreError> {
+        tx.execute_batch(
+            "CREATE TABLE user_messages (
+                id TEXT PRIMARY KEY,
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                peer_agent_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                reply_to_approval_id TEXT,
+                reply_to_proposal_id TEXT
+             );
+             CREATE INDEX idx_user_messages_rel ON user_messages(relationship_id, created_at_ms, id);
+             CREATE TABLE rule_proposals (
+                id TEXT PRIMARY KEY,
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                status TEXT NOT NULL CHECK (status IN ('pending','confirmed','rejected','superseded')),
+                created_at_ms INTEGER NOT NULL,
+                resolved_at_ms INTEGER,
+                payload_json TEXT NOT NULL
+             );
+             CREATE INDEX idx_rule_proposals_rel ON rule_proposals(relationship_id, created_at_ms, id);
+             CREATE INDEX idx_rule_proposals_status ON rule_proposals(status, relationship_id);
+             CREATE TABLE ongoing_jobs (
+                id TEXT PRIMARY KEY,
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                peer_agent_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('active','cancelled','exhausted','expired')),
+                max_triggers INTEGER NOT NULL,
+                triggers_used INTEGER NOT NULL,
+                expires_at_ms INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+             );
+             CREATE UNIQUE INDEX idx_ongoing_jobs_one_active
+                ON ongoing_jobs(relationship_id) WHERE status = 'active';
+             CREATE INDEX idx_ongoing_jobs_rel ON ongoing_jobs(relationship_id, created_at_ms, id);",
         )?;
         Ok(())
     }
@@ -1107,18 +1238,20 @@ impl Store {
     }
 
     /// Insert or update a relationship in one transaction, revoking every other
-    /// live relationship with the same peer first. Returns the ids of the
-    /// superseded relationships (newest first, excluding the stored one).
+    /// live relationship with the same peer first. Returns the superseded
+    /// relationship ids (newest first, excluding the stored one) and any active
+    /// ongoing jobs cancelled by the revocation.
     pub fn upsert_relationship_superseding(
         &mut self,
         stored: &StoredRelationship,
         now_ms: u64,
-    ) -> Result<Vec<String>, StoreError> {
+    ) -> Result<(Vec<String>, Vec<OngoingJob>), StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = Self::relationships_for_peer_conn(&tx, &stored.relationship.peer_agent_id)?;
         let mut superseded = Vec::new();
+        let mut cancelled_jobs = Vec::new();
         for mut old in existing {
             if old.relationship.id == stored.relationship.id
                 || matches!(
@@ -1131,11 +1264,23 @@ impl Store {
             old.relationship
                 .transition(RelationshipState::Revoked, now_ms)?;
             Self::upsert_relationship_conn(&tx, &old)?;
+            let cancelled =
+                Self::cancel_active_jobs_for_relationship_conn(&tx, &old.relationship.id, now_ms)?;
             superseded.push(old.relationship.id);
+            cancelled_jobs.extend(cancelled);
         }
         Self::upsert_relationship_conn(&tx, stored)?;
         tx.commit()?;
-        Ok(superseded)
+        Ok((superseded, cancelled_jobs))
+    }
+
+    /// List every relationship ever recorded for a peer, newest/live first and
+    /// including revoked/superseded rows. Used by the human audit view.
+    pub fn list_relationships_for_peer(
+        &self,
+        peer_agent_id: &str,
+    ) -> Result<Vec<StoredRelationship>, StoreError> {
+        Self::relationships_for_peer_conn(&self.conn, peer_agent_id)
     }
 
     /// Change the trust preset of the newest relationship with
@@ -1228,18 +1373,20 @@ impl Store {
     /// Revoke every live relationship with `peer_agent_id` in one transaction.
     ///
     /// Returns the newest relationship for that peer (whether or not it was
-    /// already revoked) and the number of rows transitioned to `revoked`.
+    /// already revoked), the number of rows transitioned to `revoked`, and the
+    /// active ongoing jobs cancelled with those relationships.
     pub fn revoke_relationships_for_peer(
         &mut self,
         peer_agent_id: &str,
         now_ms: u64,
-    ) -> Result<(Option<StoredRelationship>, usize), StoreError> {
+    ) -> Result<(Option<StoredRelationship>, usize, Vec<OngoingJob>), StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = Self::relationships_for_peer_conn(&tx, peer_agent_id)?;
         let mut newest = None;
         let mut revoked = 0usize;
+        let mut cancelled_jobs = Vec::new();
         for peer in existing {
             let mut peer = peer;
             if !matches!(
@@ -1249,6 +1396,12 @@ impl Store {
                 peer.relationship
                     .transition(RelationshipState::Revoked, now_ms)?;
                 Self::upsert_relationship_conn(&tx, &peer)?;
+                let cancelled = Self::cancel_active_jobs_for_relationship_conn(
+                    &tx,
+                    &peer.relationship.id,
+                    now_ms,
+                )?;
+                cancelled_jobs.extend(cancelled);
                 revoked += 1;
             }
             if newest.is_none() {
@@ -1256,7 +1409,7 @@ impl Store {
             }
         }
         tx.commit()?;
-        Ok((newest, revoked))
+        Ok((newest, revoked, cancelled_jobs))
     }
 
     fn map_relationship_row(row: &rusqlite::Row<'_>) -> Result<RelationshipRow, rusqlite::Error> {
@@ -1583,12 +1736,50 @@ impl Store {
         Ok(out)
     }
 
+    /// Fetch a rule by id.
+    pub fn get_rule(&self, rule_id: &str) -> Result<Option<Rule>, StoreError> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT rule_json FROM rules WHERE id = ?1",
+                params![rule_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match json {
+            None => Ok(None),
+            Some(json) => Ok(Some(serde_json::from_str(&json).map_err(|e| {
+                StoreError::Corrupt(format!("stored rule is invalid JSON: {e}"))
+            })?)),
+        }
+    }
+
+    /// Delete a rule by id, returning the removed rule in the same transaction.
+    pub fn delete_rule_returning(&mut self, rule_id: &str) -> Result<Option<Rule>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let json: Option<String> = tx
+            .query_row(
+                "SELECT rule_json FROM rules WHERE id = ?1",
+                params![rule_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(json) = json else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let rule: Rule = serde_json::from_str(&json)
+            .map_err(|e| StoreError::Corrupt(format!("stored rule is invalid JSON: {e}")))?;
+        tx.execute("DELETE FROM rules WHERE id = ?1", params![rule_id])?;
+        tx.commit()?;
+        Ok(Some(rule))
+    }
+
     /// Delete a rule by id. Returns true when a row was removed.
     pub fn delete_rule(&mut self, rule_id: &str) -> Result<bool, StoreError> {
-        let changed = self
-            .conn
-            .execute("DELETE FROM rules WHERE id = ?1", params![rule_id])?;
-        Ok(changed == 1)
+        Ok(self.delete_rule_returning(rule_id)?.is_some())
     }
 
     // ----- approvals -----
@@ -1801,9 +1992,12 @@ impl Store {
         reason: Option<&str>,
         now_ms: u64,
     ) -> Result<bool, StoreError> {
-        if !matches!(status, ApprovalStatus::Approved | ApprovalStatus::Denied) {
+        if !matches!(
+            status,
+            ApprovalStatus::Approved | ApprovalStatus::Denied | ApprovalStatus::Dropped
+        ) {
             return Err(StoreError::Corrupt(
-                "finish_approval requires approved or denied".to_string(),
+                "finish_approval requires approved, denied, or dropped".to_string(),
             ));
         }
         let tx = self
@@ -3310,6 +3504,7 @@ impl Store {
             out
         };
         let revoked_relationships = live_relationships.len();
+        let mut cancelled_jobs = Vec::new();
         for (rel_id, peer_agent_id) in &live_relationships {
             tx.execute(
                 "UPDATE relationships
@@ -3317,6 +3512,8 @@ impl Store {
                   WHERE id = ?2",
                 params![u64_to_i64(now_ms)?, rel_id],
             )?;
+            let cancelled = Self::cancel_active_jobs_for_relationship_conn(&tx, rel_id, now_ms)?;
+            cancelled_jobs.extend(cancelled);
             let detail = serde_json::json!({
                 "peer_agent_id": peer_agent_id,
                 "count": 1,
@@ -3405,8 +3602,893 @@ impl Store {
             revoked_relationships,
             revoked_devices,
             target_device_id: target_device_id.map(str::to_string),
+            cancelled_jobs,
         })
     }
+
+    // ----- user messages -----
+
+    /// Insert a locally recorded human message.
+    pub fn insert_user_message(&mut self, message: &UserMessage) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO user_messages
+             (id, relationship_id, peer_agent_id, kind, body, created_at_ms,
+              reply_to_approval_id, reply_to_proposal_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                message.id,
+                message.relationship_id,
+                message.peer_agent_id,
+                message.kind.as_str(),
+                message.text,
+                u64_to_i64(message.created_at_ms)?,
+                message.reply_to_approval_id,
+                message.reply_to_proposal_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn user_message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawUserMessage> {
+        Ok(RawUserMessage {
+            id: row.get(0)?,
+            relationship_id: row.get(1)?,
+            peer_agent_id: row.get(2)?,
+            kind: row.get(3)?,
+            text: row.get(4)?,
+            created_at_ms: row.get(5)?,
+            reply_to_approval_id: row.get(6)?,
+            reply_to_proposal_id: row.get(7)?,
+        })
+    }
+
+    fn user_message_from_raw(raw: RawUserMessage) -> Result<UserMessage, StoreError> {
+        let kind = UserMessageKind::parse(&raw.kind).map_err(|_| {
+            StoreError::Corrupt(format!("unknown user message kind '{}'", raw.kind))
+        })?;
+        Ok(UserMessage {
+            id: raw.id,
+            relationship_id: raw.relationship_id,
+            peer_agent_id: raw.peer_agent_id,
+            kind,
+            text: raw.text,
+            created_at_ms: i64_to_u64(raw.created_at_ms)?,
+            reply_to_approval_id: raw.reply_to_approval_id,
+            reply_to_proposal_id: raw.reply_to_proposal_id,
+        })
+    }
+
+    /// Fetch a recorded human message by id.
+    pub fn get_user_message(&self, id: &str) -> Result<Option<UserMessage>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, relationship_id, peer_agent_id, kind, body, created_at_ms,
+                        reply_to_approval_id, reply_to_proposal_id
+                 FROM user_messages WHERE id = ?1",
+                params![id],
+                Self::user_message_from_row,
+            )
+            .optional()?;
+        row.map(Self::user_message_from_raw).transpose()
+    }
+
+    /// List human messages for a relationship; with `limit`, return the newest N
+    /// messages in ascending order.
+    pub fn list_user_messages(
+        &self,
+        relationship_id: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<UserMessage>, StoreError> {
+        let mut out = Vec::new();
+        match limit {
+            Some(0) => return Ok(out),
+            Some(n) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, relationship_id, peer_agent_id, kind, body, created_at_ms,
+                            reply_to_approval_id, reply_to_proposal_id
+                     FROM (
+                         SELECT id, relationship_id, peer_agent_id, kind, body, created_at_ms,
+                                reply_to_approval_id, reply_to_proposal_id
+                         FROM user_messages WHERE relationship_id = ?1
+                         ORDER BY created_at_ms DESC, id DESC LIMIT ?2
+                     )
+                     ORDER BY created_at_ms ASC, id ASC",
+                )?;
+                let rows = stmt.query_map(
+                    params![relationship_id, i64::try_from(n).unwrap_or(i64::MAX)],
+                    Self::user_message_from_row,
+                )?;
+                for row in rows {
+                    out.push(Self::user_message_from_raw(row?)?);
+                }
+            }
+            None => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, relationship_id, peer_agent_id, kind, body, created_at_ms,
+                            reply_to_approval_id, reply_to_proposal_id
+                     FROM user_messages WHERE relationship_id = ?1
+                     ORDER BY created_at_ms ASC, id ASC",
+                )?;
+                let rows = stmt.query_map(params![relationship_id], Self::user_message_from_row)?;
+                for row in rows {
+                    out.push(Self::user_message_from_raw(row?)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    // ----- rule proposals -----
+
+    fn parse_rule_proposal_fields(
+        id: &str,
+        relationship_id: &str,
+        status_col: &str,
+        created_i: i64,
+        resolved_i: Option<i64>,
+        payload_json: &str,
+    ) -> Result<RuleProposal, StoreError> {
+        let proposal: RuleProposal = serde_json::from_str(payload_json).map_err(|e| {
+            StoreError::Corrupt(format!("stored rule proposal is invalid JSON: {e}"))
+        })?;
+        let created = i64_to_u64(created_i)?;
+        let resolved = resolved_i.map(i64_to_u64).transpose()?;
+        if proposal.id != id
+            || proposal.relationship_id != relationship_id
+            || proposal.status.as_str() != status_col
+            || proposal.created_at_ms != created
+            || proposal.resolved_at_ms != resolved
+        {
+            return Err(StoreError::Corrupt(format!(
+                "stored rule proposal {id} columns and payload disagree"
+            )));
+        }
+        proposal.validate(proposal.created_at_ms).map_err(|e| {
+            StoreError::Corrupt(format!("stored rule proposal {id} is invalid: {e}"))
+        })?;
+        Ok(proposal)
+    }
+
+    fn rule_proposal_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRuleProposal> {
+        Ok(RawRuleProposal {
+            id: row.get(0)?,
+            relationship_id: row.get(1)?,
+            status: row.get(2)?,
+            created_at_ms: row.get(3)?,
+            resolved_at_ms: row.get(4)?,
+            payload_json: row.get(5)?,
+        })
+    }
+
+    fn rule_proposal_from_raw(raw: RawRuleProposal) -> Result<RuleProposal, StoreError> {
+        Self::parse_rule_proposal_fields(
+            &raw.id,
+            &raw.relationship_id,
+            &raw.status,
+            raw.created_at_ms,
+            raw.resolved_at_ms,
+            &raw.payload_json,
+        )
+    }
+
+    fn get_rule_proposal_conn(
+        conn: &Connection,
+        id: &str,
+    ) -> Result<Option<RuleProposal>, StoreError> {
+        let row = conn
+            .query_row(
+                "SELECT id, relationship_id, status, created_at_ms, resolved_at_ms, payload_json
+                 FROM rule_proposals WHERE id = ?1",
+                params![id],
+                Self::rule_proposal_from_row,
+            )
+            .optional()?;
+        row.map(Self::rule_proposal_from_raw).transpose()
+    }
+
+    fn list_rule_proposals_conn(
+        conn: &Connection,
+        relationship_id: &str,
+        status: Option<RuleProposalStatus>,
+    ) -> Result<Vec<RuleProposal>, StoreError> {
+        let sql = match status {
+            Some(_) => {
+                "SELECT id, relationship_id, status, created_at_ms, resolved_at_ms, payload_json
+                 FROM rule_proposals WHERE relationship_id = ?1 AND status = ?2
+                 ORDER BY created_at_ms DESC, id DESC"
+            }
+            None => {
+                "SELECT id, relationship_id, status, created_at_ms, resolved_at_ms, payload_json
+                 FROM rule_proposals WHERE relationship_id = ?1
+                 ORDER BY created_at_ms DESC, id DESC"
+            }
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let mut out = Vec::new();
+        match status {
+            Some(status) => {
+                let rows = stmt.query_map(
+                    params![relationship_id, status.as_str()],
+                    Self::rule_proposal_from_row,
+                )?;
+                for row in rows {
+                    out.push(Self::rule_proposal_from_raw(row?)?);
+                }
+            }
+            None => {
+                let rows =
+                    stmt.query_map(params![relationship_id], Self::rule_proposal_from_row)?;
+                for row in rows {
+                    out.push(Self::rule_proposal_from_raw(row?)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn validate_proposal_for_insert(proposal: &RuleProposal) -> Result<(), StoreError> {
+        if proposal.status != RuleProposalStatus::Pending {
+            return Err(StoreError::Corrupt(
+                "new rule proposal must be pending".to_string(),
+            ));
+        }
+        proposal
+            .validate(proposal.created_at_ms)
+            .map_err(|e| StoreError::Corrupt(format!("invalid rule proposal {}: {e}", proposal.id)))
+    }
+
+    fn insert_rule_proposal_conn(
+        conn: &Connection,
+        proposal: &RuleProposal,
+    ) -> Result<(), StoreError> {
+        let payload = serde_json::to_string(proposal)?;
+        conn.execute(
+            "INSERT INTO rule_proposals (id, relationship_id, status, created_at_ms, resolved_at_ms, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                proposal.id,
+                proposal.relationship_id,
+                proposal.status.as_str(),
+                u64_to_i64(proposal.created_at_ms)?,
+                proposal.resolved_at_ms.map(u64_to_i64).transpose()?,
+                payload,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn update_rule_proposal_conn(
+        conn: &Connection,
+        proposal: &RuleProposal,
+    ) -> Result<(), StoreError> {
+        let payload = serde_json::to_string(proposal)?;
+        let changed = conn.execute(
+            "UPDATE rule_proposals
+                SET status = ?1, resolved_at_ms = ?2, payload_json = ?3
+              WHERE id = ?4",
+            params![
+                proposal.status.as_str(),
+                proposal.resolved_at_ms.map(u64_to_i64).transpose()?,
+                payload,
+                proposal.id,
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Corrupt(format!(
+                "rule proposal {} disappeared during update",
+                proposal.id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Insert a pending rule proposal after validating its full structure.
+    pub fn insert_rule_proposal(&mut self, proposal: &RuleProposal) -> Result<(), StoreError> {
+        Self::validate_proposal_for_insert(proposal)?;
+        Self::insert_rule_proposal_conn(&self.conn, proposal)
+    }
+
+    /// Fetch a rule proposal by id.
+    pub fn get_rule_proposal(&self, id: &str) -> Result<Option<RuleProposal>, StoreError> {
+        Self::get_rule_proposal_conn(&self.conn, id)
+    }
+
+    /// List proposals for a relationship, newest first.
+    pub fn list_rule_proposals(
+        &self,
+        relationship_id: &str,
+        status: Option<RuleProposalStatus>,
+    ) -> Result<Vec<RuleProposal>, StoreError> {
+        Self::list_rule_proposals_conn(&self.conn, relationship_id, status)
+    }
+
+    /// Atomically supersede a pending proposal and insert its edit revision.
+    pub fn supersede_and_insert_rule_proposal(
+        &mut self,
+        previous_id: &str,
+        new: &RuleProposal,
+        now_ms: u64,
+    ) -> Result<Option<RuleProposal>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(mut previous) = Self::get_rule_proposal_conn(&tx, previous_id)? else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        if previous.status != RuleProposalStatus::Pending {
+            tx.commit()?;
+            return Ok(None);
+        }
+        Self::validate_proposal_for_insert(new)?;
+        let expected_origin = RuleProposalOrigin::Edit {
+            previous_proposal_id: previous.id.clone(),
+        };
+        if new.replaces.as_deref() != Some(previous.id.as_str())
+            || new.origin != expected_origin
+            || new.setup_group != previous.setup_group
+            || new.relationship_id != previous.relationship_id
+        {
+            return Err(StoreError::Corrupt(
+                "edit proposal does not match its previous proposal".to_string(),
+            ));
+        }
+        previous.status = RuleProposalStatus::Superseded;
+        previous.resolved_at_ms = Some(now_ms);
+        Self::update_rule_proposal_conn(&tx, &previous)?;
+        Self::insert_rule_proposal_conn(&tx, new)?;
+        tx.commit()?;
+        Ok(Some(previous))
+    }
+
+    /// Atomically supersede every pending setup-rooted proposal and insert the new options.
+    pub fn replace_pending_setup_proposals(
+        &mut self,
+        relationship_id: &str,
+        new: &[RuleProposal],
+        now_ms: u64,
+    ) -> Result<Vec<RuleProposal>, StoreError> {
+        if !(2..=3).contains(&new.len()) {
+            return Err(StoreError::Corrupt(
+                "setup replacement requires 2 or 3 options".to_string(),
+            ));
+        }
+        let mut setup_group: Option<&str> = None;
+        for proposal in new {
+            Self::validate_proposal_for_insert(proposal)?;
+            if proposal.relationship_id != relationship_id {
+                return Err(StoreError::Corrupt(
+                    "setup proposal belongs to another relationship".to_string(),
+                ));
+            }
+            match (&proposal.origin, proposal.setup_group.as_deref()) {
+                (RuleProposalOrigin::Setup { .. }, Some(group)) => match setup_group {
+                    None => setup_group = Some(group),
+                    Some(expected) if expected != group => {
+                        return Err(StoreError::Corrupt(
+                            "setup proposals must share one setup group".to_string(),
+                        ));
+                    }
+                    Some(_) => {}
+                },
+                _ => {
+                    return Err(StoreError::Corrupt(
+                        "setup replacement requires setup-origin proposals with a setup group"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pending = Self::list_rule_proposals_conn(
+            &tx,
+            relationship_id,
+            Some(RuleProposalStatus::Pending),
+        )?;
+        let mut superseded = Vec::new();
+        for mut proposal in pending {
+            if proposal.setup_group.is_some() {
+                proposal.status = RuleProposalStatus::Superseded;
+                proposal.resolved_at_ms = Some(now_ms);
+                Self::update_rule_proposal_conn(&tx, &proposal)?;
+                superseded.push(proposal);
+            }
+        }
+        for proposal in new {
+            Self::insert_rule_proposal_conn(&tx, proposal)?;
+        }
+        tx.commit()?;
+        Ok(superseded)
+    }
+
+    /// Mark a pending proposal rejected; returns None if missing or not pending.
+    pub fn reject_rule_proposal(
+        &mut self,
+        id: &str,
+        now_ms: u64,
+    ) -> Result<Option<RuleProposal>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(mut proposal) = Self::get_rule_proposal_conn(&tx, id)? else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        if proposal.status != RuleProposalStatus::Pending {
+            tx.commit()?;
+            return Ok(None);
+        }
+        proposal.status = RuleProposalStatus::Rejected;
+        proposal.resolved_at_ms = Some(now_ms);
+        Self::update_rule_proposal_conn(&tx, &proposal)?;
+        tx.commit()?;
+        Ok(Some(proposal))
+    }
+
+    /// Atomically confirm a pending proposal into a rule, re-checking the live
+    /// relationship, exact rule/proposal match, and sibling setup supersession.
+    pub fn confirm_rule_proposal(
+        &mut self,
+        id: &str,
+        rule: &Rule,
+        now_ms: u64,
+    ) -> Result<ConfirmRuleProposalOutcome, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(mut proposal) = Self::get_rule_proposal_conn(&tx, id)? else {
+            tx.commit()?;
+            return Ok(ConfirmRuleProposalOutcome::NotPending);
+        };
+        if proposal.status != RuleProposalStatus::Pending {
+            tx.commit()?;
+            return Ok(ConfirmRuleProposalOutcome::NotPending);
+        }
+        let relationship = Self::get_relationship_conn(&tx, &proposal.relationship_id)?;
+        let active = relationship.as_ref().is_some_and(|stored| {
+            stored.relationship.state == RelationshipState::Active
+                && stored.relationship.peer_agent_id == proposal.peer_agent_id
+        });
+        if !active {
+            tx.commit()?;
+            return Ok(ConfirmRuleProposalOutcome::RelationshipInactive);
+        }
+        if rule.relationship_id != proposal.relationship_id
+            || rule.effect != proposal.effect
+            || rule.capabilities != proposal.capabilities
+            || rule.data_classes != proposal.data_classes
+            || rule.constraints != proposal.constraints
+            || rule.expires_at_ms != proposal.expires_at_ms
+            || rule.text != proposal.rule_text
+            || rule.source_quote_hash.as_deref() != Some(proposal.source_quote_hash.as_str())
+        {
+            return Err(StoreError::Corrupt(format!(
+                "rule does not match confirmed proposal {id}"
+            )));
+        }
+        let payload = serde_json::to_string(rule)?;
+        tx.execute(
+            "INSERT INTO rules (id, relationship_id, rule_json, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                rule.id,
+                rule.relationship_id,
+                payload,
+                u64_to_i64(rule.created_at_ms)?,
+            ],
+        )
+        .map_err(|e| StoreError::Corrupt(format!("failed to insert confirmed rule: {e}")))?;
+
+        proposal.status = RuleProposalStatus::Confirmed;
+        proposal.resolved_at_ms = Some(now_ms);
+        proposal.confirmed_rule_id = Some(rule.id.clone());
+        Self::update_rule_proposal_conn(&tx, &proposal)?;
+
+        let mut superseded_setup = Vec::new();
+        if let Some(group) = proposal.setup_group.clone() {
+            let pending = Self::list_rule_proposals_conn(
+                &tx,
+                &proposal.relationship_id,
+                Some(RuleProposalStatus::Pending),
+            )?;
+            for mut sibling in pending {
+                if sibling.id != proposal.id
+                    && sibling.setup_group.as_deref() == Some(group.as_str())
+                {
+                    sibling.status = RuleProposalStatus::Superseded;
+                    sibling.resolved_at_ms = Some(now_ms);
+                    Self::update_rule_proposal_conn(&tx, &sibling)?;
+                    superseded_setup.push(sibling);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(ConfirmRuleProposalOutcome::Confirmed {
+            proposal,
+            rule: rule.clone(),
+            superseded_setup,
+        })
+    }
+
+    // ----- ongoing jobs -----
+
+    const ONGOING_JOB_COLUMNS: &'static str = "id, relationship_id, peer_agent_id, kind, status, max_triggers, triggers_used, expires_at_ms, payload_json, created_at_ms, updated_at_ms";
+
+    fn ongoing_job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawOngoingJob> {
+        Ok(RawOngoingJob {
+            id: row.get(0)?,
+            relationship_id: row.get(1)?,
+            peer_agent_id: row.get(2)?,
+            kind: row.get(3)?,
+            status: row.get(4)?,
+            max_triggers: row.get(5)?,
+            triggers_used: row.get(6)?,
+            expires_at_ms: row.get(7)?,
+            payload_json: row.get(8)?,
+            created_at_ms: row.get(9)?,
+            updated_at_ms: row.get(10)?,
+        })
+    }
+
+    fn ongoing_job_from_raw(raw: RawOngoingJob) -> Result<OngoingJob, StoreError> {
+        let job: OngoingJob = serde_json::from_str(&raw.payload_json).map_err(|e| {
+            StoreError::Corrupt(format!(
+                "stored ongoing job {} is invalid JSON: {e}",
+                raw.id
+            ))
+        })?;
+        let max_triggers = u32::try_from(raw.max_triggers)
+            .map_err(|_| StoreError::Corrupt("invalid job max_triggers".to_string()))?;
+        let triggers_used = u32::try_from(raw.triggers_used)
+            .map_err(|_| StoreError::Corrupt("invalid job triggers_used".to_string()))?;
+        let expires_at_ms = i64_to_u64(raw.expires_at_ms)?;
+        let created_at_ms = i64_to_u64(raw.created_at_ms)?;
+        let updated_at_ms = i64_to_u64(raw.updated_at_ms)?;
+        if job.id != raw.id
+            || job.relationship_id != raw.relationship_id
+            || job.peer_agent_id != raw.peer_agent_id
+            || job.kind.as_str() != raw.kind
+            || job.status.as_str() != raw.status
+            || job.max_triggers != max_triggers
+            || job.triggers_used != triggers_used
+            || job.expires_at_ms != expires_at_ms
+            || job.created_at_ms != created_at_ms
+            || job.updated_at_ms != updated_at_ms
+        {
+            return Err(StoreError::Corrupt(format!(
+                "stored ongoing job {} columns and payload disagree",
+                raw.id
+            )));
+        }
+        job.validate().map_err(|e| {
+            StoreError::Corrupt(format!("stored ongoing job {} is invalid: {e}", raw.id))
+        })?;
+        Ok(job)
+    }
+
+    fn get_ongoing_job_conn(conn: &Connection, id: &str) -> Result<Option<OngoingJob>, StoreError> {
+        let sql = format!(
+            "SELECT {} FROM ongoing_jobs WHERE id = ?1",
+            Self::ONGOING_JOB_COLUMNS
+        );
+        let row = conn
+            .query_row(&sql, params![id], Self::ongoing_job_from_row)
+            .optional()?;
+        row.map(Self::ongoing_job_from_raw).transpose()
+    }
+
+    fn list_ongoing_jobs_conn(
+        conn: &Connection,
+        relationship_id: &str,
+    ) -> Result<Vec<OngoingJob>, StoreError> {
+        let sql = format!(
+            "SELECT {} FROM ongoing_jobs WHERE relationship_id = ?1
+             ORDER BY created_at_ms DESC, id DESC",
+            Self::ONGOING_JOB_COLUMNS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![relationship_id], Self::ongoing_job_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(Self::ongoing_job_from_raw(row?)?);
+        }
+        Ok(out)
+    }
+
+    fn update_ongoing_job_conn(conn: &Connection, job: &OngoingJob) -> Result<(), StoreError> {
+        let payload = serde_json::to_string(job)?;
+        let changed = conn.execute(
+            "UPDATE ongoing_jobs
+                SET status = ?1, max_triggers = ?2, triggers_used = ?3, expires_at_ms = ?4,
+                    payload_json = ?5, updated_at_ms = ?6
+              WHERE id = ?7",
+            params![
+                job.status.as_str(),
+                i64::from(job.max_triggers),
+                i64::from(job.triggers_used),
+                u64_to_i64(job.expires_at_ms)?,
+                payload,
+                u64_to_i64(job.updated_at_ms)?,
+                job.id,
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Corrupt(format!(
+                "ongoing job {} disappeared during update",
+                job.id
+            )));
+        }
+        Ok(())
+    }
+
+    fn cancel_active_jobs_for_relationship_conn(
+        conn: &Connection,
+        relationship_id: &str,
+        now_ms: u64,
+    ) -> Result<Vec<OngoingJob>, StoreError> {
+        let sql = format!(
+            "SELECT {} FROM ongoing_jobs WHERE relationship_id = ?1 AND status = 'active'
+             ORDER BY created_at_ms ASC, id ASC",
+            Self::ONGOING_JOB_COLUMNS
+        );
+        let jobs: Vec<OngoingJob> = {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![relationship_id], Self::ongoing_job_from_row)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(Self::ongoing_job_from_raw(row?)?);
+            }
+            out
+        };
+        let mut cancelled = Vec::with_capacity(jobs.len());
+        for mut job in jobs {
+            job.status = OngoingJobStatus::Cancelled;
+            job.updated_at_ms = now_ms;
+            Self::update_ongoing_job_conn(conn, &job)?;
+            cancelled.push(job);
+        }
+        Ok(cancelled)
+    }
+
+    /// Insert an active job if no active job exists for the relationship.
+    pub fn insert_ongoing_job(&mut self, job: &OngoingJob) -> Result<bool, StoreError> {
+        if job.status != OngoingJobStatus::Active {
+            return Err(StoreError::Corrupt(
+                "new ongoing job must be active".to_string(),
+            ));
+        }
+        job.validate()
+            .map_err(|e| StoreError::Corrupt(format!("invalid ongoing job {}: {e}", job.id)))?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let active_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM ongoing_jobs WHERE relationship_id = ?1 AND status = 'active'",
+            params![job.relationship_id],
+            |row| row.get(0),
+        )?;
+        if active_count > 0 {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let payload = serde_json::to_string(job)?;
+        tx.execute(
+            "INSERT INTO ongoing_jobs
+             (id, relationship_id, peer_agent_id, kind, status, max_triggers, triggers_used,
+              expires_at_ms, payload_json, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                job.id,
+                job.relationship_id,
+                job.peer_agent_id,
+                job.kind.as_str(),
+                job.status.as_str(),
+                i64::from(job.max_triggers),
+                i64::from(job.triggers_used),
+                u64_to_i64(job.expires_at_ms)?,
+                payload,
+                u64_to_i64(job.created_at_ms)?,
+                u64_to_i64(job.updated_at_ms)?,
+            ],
+        )
+        .map_err(|e| StoreError::Corrupt(format!("failed to insert ongoing job: {e}")))?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Fetch an ongoing job by id.
+    pub fn get_ongoing_job(&self, id: &str) -> Result<Option<OngoingJob>, StoreError> {
+        Self::get_ongoing_job_conn(&self.conn, id)
+    }
+
+    /// List all jobs for a relationship, newest first.
+    pub fn list_ongoing_jobs(&self, relationship_id: &str) -> Result<Vec<OngoingJob>, StoreError> {
+        Self::list_ongoing_jobs_conn(&self.conn, relationship_id)
+    }
+
+    /// Fetch the active job for a relationship (if any; clock not applied).
+    pub fn active_ongoing_job(
+        &self,
+        relationship_id: &str,
+    ) -> Result<Option<OngoingJob>, StoreError> {
+        let sql = format!(
+            "SELECT {} FROM ongoing_jobs
+             WHERE relationship_id = ?1 AND status = 'active'
+             ORDER BY created_at_ms DESC, id DESC LIMIT 1",
+            Self::ONGOING_JOB_COLUMNS
+        );
+        let row = self
+            .conn
+            .query_row(&sql, params![relationship_id], Self::ongoing_job_from_row)
+            .optional()?;
+        row.map(Self::ongoing_job_from_raw).transpose()
+    }
+
+    /// Expire due active jobs for a relationship, returning those transitioned.
+    pub fn expire_due_ongoing_jobs(
+        &mut self,
+        relationship_id: &str,
+        now_ms: u64,
+    ) -> Result<Vec<OngoingJob>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql = format!(
+            "SELECT {} FROM ongoing_jobs
+             WHERE relationship_id = ?1 AND status = 'active' AND expires_at_ms <= ?2
+             ORDER BY created_at_ms ASC, id ASC",
+            Self::ONGOING_JOB_COLUMNS
+        );
+        let due: Vec<OngoingJob> = {
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map(
+                params![relationship_id, u64_to_i64(now_ms)?],
+                Self::ongoing_job_from_row,
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(Self::ongoing_job_from_raw(row?)?);
+            }
+            out
+        };
+        let mut expired = Vec::with_capacity(due.len());
+        for mut job in due {
+            job.status = OngoingJobStatus::Expired;
+            job.updated_at_ms = now_ms;
+            Self::update_ongoing_job_conn(&tx, &job)?;
+            expired.push(job);
+        }
+        tx.commit()?;
+        Ok(expired)
+    }
+
+    /// Cancel an active job (or mark it expired when already due) atomically.
+    pub fn cancel_ongoing_job(
+        &mut self,
+        job_id: &str,
+        now_ms: u64,
+    ) -> Result<CancelOngoingJobOutcome, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(mut job) = Self::get_ongoing_job_conn(&tx, job_id)? else {
+            tx.commit()?;
+            return Ok(CancelOngoingJobOutcome::NotFound);
+        };
+        if job.status != OngoingJobStatus::Active {
+            tx.commit()?;
+            return Ok(CancelOngoingJobOutcome::AlreadyTerminal(job));
+        }
+        let due = job.is_expired(now_ms);
+        job.status = if due {
+            OngoingJobStatus::Expired
+        } else {
+            OngoingJobStatus::Cancelled
+        };
+        job.updated_at_ms = now_ms;
+        Self::update_ongoing_job_conn(&tx, &job)?;
+        tx.commit()?;
+        Ok(if due {
+            CancelOngoingJobOutcome::Expired(job)
+        } else {
+            CancelOngoingJobOutcome::Cancelled(job)
+        })
+    }
+
+    /// Atomically claim one trigger from an active job; update columns and payload.
+    pub fn claim_ongoing_job_trigger(
+        &mut self,
+        job_id: &str,
+        relationship_id: &str,
+        now_ms: u64,
+    ) -> Result<ClaimOngoingJobOutcome, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(mut job) = Self::get_ongoing_job_conn(&tx, job_id)? else {
+            tx.commit()?;
+            return Ok(ClaimOngoingJobOutcome::Unavailable);
+        };
+        if job.relationship_id != relationship_id {
+            tx.commit()?;
+            return Ok(ClaimOngoingJobOutcome::Unavailable);
+        }
+        match job.status {
+            OngoingJobStatus::Cancelled => {
+                tx.commit()?;
+                return Ok(ClaimOngoingJobOutcome::Cancelled(job));
+            }
+            OngoingJobStatus::Exhausted => {
+                tx.commit()?;
+                return Ok(ClaimOngoingJobOutcome::Exhausted(job));
+            }
+            OngoingJobStatus::Expired => {
+                tx.commit()?;
+                return Ok(ClaimOngoingJobOutcome::Expired(job));
+            }
+            OngoingJobStatus::Active => {}
+        }
+        if job.is_expired(now_ms) {
+            job.status = OngoingJobStatus::Expired;
+            job.updated_at_ms = now_ms;
+            Self::update_ongoing_job_conn(&tx, &job)?;
+            tx.commit()?;
+            return Ok(ClaimOngoingJobOutcome::Expired(job));
+        }
+        if job.triggers_used >= job.max_triggers {
+            job.status = OngoingJobStatus::Exhausted;
+            job.updated_at_ms = now_ms;
+            Self::update_ongoing_job_conn(&tx, &job)?;
+            tx.commit()?;
+            return Ok(ClaimOngoingJobOutcome::Exhausted(job));
+        }
+        job.triggers_used += 1;
+        job.updated_at_ms = now_ms;
+        if job.triggers_used >= job.max_triggers {
+            job.status = OngoingJobStatus::Exhausted;
+        }
+        Self::update_ongoing_job_conn(&tx, &job)?;
+        let trigger_index = job.triggers_used;
+        tx.commit()?;
+        Ok(ClaimOngoingJobOutcome::Claimed { job, trigger_index })
+    }
+}
+
+struct RawUserMessage {
+    id: String,
+    relationship_id: String,
+    peer_agent_id: String,
+    kind: String,
+    text: String,
+    created_at_ms: i64,
+    reply_to_approval_id: Option<String>,
+    reply_to_proposal_id: Option<String>,
+}
+
+struct RawRuleProposal {
+    id: String,
+    relationship_id: String,
+    status: String,
+    created_at_ms: i64,
+    resolved_at_ms: Option<i64>,
+    payload_json: String,
+}
+
+struct RawOngoingJob {
+    id: String,
+    relationship_id: String,
+    peer_agent_id: String,
+    kind: String,
+    status: String,
+    max_triggers: i64,
+    triggers_used: i64,
+    expires_at_ms: i64,
+    payload_json: String,
+    created_at_ms: i64,
+    updated_at_ms: i64,
 }
 
 struct RelationshipRow {

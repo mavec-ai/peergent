@@ -192,6 +192,11 @@ impl RuleProposal {
         format!("sha256:{}", hex::encode(hasher.finalize()))
     }
 
+    /// Validate the proposal against its own scope limit at `now_ms`.
+    pub fn validate(&self, now_ms: u64) -> Result<(), RuleValidationError> {
+        validate_rule_proposal(self, now_ms).map(|_| ())
+    }
+
     /// Convert a valid proposal into a persistable rule.
     pub fn to_rule(
         &self,

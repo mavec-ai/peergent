@@ -95,7 +95,7 @@ fn fresh_schema_is_v7_with_generation_root_and_device_structures() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     let identity_cols: Vec<String> = conn
         .prepare("SELECT name FROM pragma_table_info('identity')")
         .unwrap()
@@ -181,6 +181,9 @@ fn v6_database_migrates_to_v7_with_root_pin_backfill_and_no_devices() {
              ALTER TABLE relationships DROP COLUMN peer_root_ed25519_pub;
              ALTER TABLE relationships DROP COLUMN peer_root_x25519_pub;
              ALTER TABLE relationships DROP COLUMN peer_root_ml_dsa_pub;
+             DROP TABLE ongoing_jobs;
+             DROP TABLE rule_proposals;
+             DROP TABLE user_messages;
              PRAGMA user_version = 6;",
         )
         .unwrap();
@@ -211,7 +214,7 @@ fn v6_database_migrates_to_v7_with_root_pin_backfill_and_no_devices() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
 }
 
 #[test]
