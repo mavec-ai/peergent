@@ -41,7 +41,7 @@ pub struct IdentityRotationOutcome {
     pub target_device_id: Option<String>,
 }
 
-fn stored_identity_row(
+pub(crate) fn stored_identity_row(
     identity: &Identity,
     display_name: &str,
     created_at_ms: u64,
@@ -111,7 +111,7 @@ fn remove_store_files(data_dir: &Path) -> Result<(), DaemonError> {
 /// Validate that `data_dir` is a fresh or safely-recoverable identity-less
 /// target, cleaning only orphan `.next`/identity-less empty stores. Must be
 /// called while holding the identity lock.
-fn prepare_fresh_target_locked(data_dir: &Path) -> Result<(), DaemonError> {
+pub(crate) fn prepare_fresh_target_locked(data_dir: &Path) -> Result<(), DaemonError> {
     let keystore_path = data_dir.join(KEYSTORE_FILE);
     if keystore_path.exists() {
         return Err(DaemonError::AlreadyInitialized(

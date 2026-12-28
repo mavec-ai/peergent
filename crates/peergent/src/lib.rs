@@ -5,6 +5,7 @@
 pub mod acp;
 pub mod broker;
 pub mod daemon;
+pub mod enrollment;
 pub mod error;
 pub mod identity;
 pub mod identity_lock;
@@ -24,6 +25,10 @@ pub use daemon::{
     APPROVAL_CLAIM_LEASE_MS, Daemon, DaemonOptions, InboundMessage, ResolveOutcome, SubmitOutcome,
     TransportOptions, approval_message_id, derive_data_classes, relationship_key_state,
     verify_inbound_envelope,
+};
+pub use enrollment::{
+    DeviceEnrollPrompt, DeviceEnrollmentOutcome, DeviceJoinHost, DeviceJoinOptions,
+    DeviceJoinOutcome, DeviceJoinPrompt,
 };
 pub use error::DaemonError;
 pub use identity::{IdentityRotationOutcome, write_backup_file_new};

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{fmt, time::Duration};
 
 use peergent_core::{HybridSignature, MessageEnvelope, PROTOCOL_VERSION};
 use peergent_crypto::{Identity, PublicIdentity, SignatureDomain, verify_hybrid_signature};
@@ -8,6 +8,7 @@ pub(crate) use peergent_crypto::{
 use peergent_transport::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::error::DaemonError;
 
@@ -23,6 +24,40 @@ pub(crate) const HUMAN_CONFIRM_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Wire wrapper version (protocol v3).
 pub const WIRE_PROTOCOL_VERSION: u32 = PROTOCOL_VERSION;
+
+/// Secret identity bundle carried by `device_enroll_bundle`. Redacted `Debug`
+/// and zeroized on drop; serialized transparently as a JSON string.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretBundleWire(Zeroizing<String>);
+
+impl SecretBundleWire {
+    pub fn new(bundle: Zeroizing<String>) -> Self {
+        Self(bundle)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretBundleWire {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl Serialize for SecretBundleWire {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SecretBundleWire {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bundle = String::deserialize(deserializer)?;
+        Ok(Self(Zeroizing::new(bundle)))
+    }
+}
 
 /// Messages exchanged over a Peergent connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +98,23 @@ pub enum WireMessage {
     PairingReject {
         reason: String,
     },
+    DeviceEnrollOpen {
+        secret_b64: String,
+        identity: PublicIdentity,
+        device_id: String,
+        device_name: String,
+        transcript_sig: HybridSignature,
+    },
+    DeviceEnrollConfirm {
+        signature: HybridSignature,
+    },
+    DeviceEnrollBundle {
+        bundle: SecretBundleWire,
+    },
+    DeviceEnrollComplete {
+        signature: HybridSignature,
+    },
+    DeviceEnrollAck {},
     Envelope {
         envelope: MessageEnvelope,
     },
@@ -151,7 +203,7 @@ pub(crate) async fn send_wire(
     conn: &mut Connection,
     message: &WireMessage,
 ) -> Result<(), DaemonError> {
-    let bytes = serialize_wire_frame(message)?;
+    let bytes = Zeroizing::new(serialize_wire_frame(message)?);
     tokio::time::timeout(IO_TIMEOUT, conn.send_bytes(&bytes))
         .await
         .map_err(|_| DaemonError::Timeout)?
@@ -166,17 +218,19 @@ pub(crate) async fn recv_wire_timeout(
     conn: &mut Connection,
     max_wait: Duration,
 ) -> Result<WireMessage, DaemonError> {
-    let bytes = tokio::time::timeout(max_wait, conn.recv_bytes())
-        .await
-        .map_err(|_| DaemonError::Timeout)?
-        .map_err(DaemonError::Transport)?;
+    let bytes = Zeroizing::new(
+        tokio::time::timeout(max_wait, conn.recv_bytes())
+            .await
+            .map_err(|_| DaemonError::Timeout)?
+            .map_err(DaemonError::Transport)?,
+    );
     parse_wire_frame(&bytes)
 }
 
 /// Best-effort send of a rejection/error frame before closing a connection.
 pub(crate) async fn best_effort_send(conn: &mut Connection, message: WireMessage) {
     let _ = tokio::time::timeout(IO_TIMEOUT, async {
-        let bytes = serialize_wire_frame(&message)?;
+        let bytes = Zeroizing::new(serialize_wire_frame(&message)?);
         conn.send_bytes(&bytes).await.map_err(DaemonError::from)
     })
     .await;
@@ -301,6 +355,11 @@ pub(crate) fn wire_kind(message: &WireMessage) -> &'static str {
         WireMessage::PairingFinal { .. } => "pairing_final",
         WireMessage::PairingComplete { .. } => "pairing_complete",
         WireMessage::PairingReject { .. } => "pairing_reject",
+        WireMessage::DeviceEnrollOpen { .. } => "device_enroll_open",
+        WireMessage::DeviceEnrollConfirm { .. } => "device_enroll_confirm",
+        WireMessage::DeviceEnrollBundle { .. } => "device_enroll_bundle",
+        WireMessage::DeviceEnrollComplete { .. } => "device_enroll_complete",
+        WireMessage::DeviceEnrollAck {} => "device_enroll_ack",
         WireMessage::Envelope { .. } => "envelope",
         WireMessage::Ack { .. } => "ack",
         WireMessage::Error { .. } => "error",
@@ -676,5 +735,63 @@ mod tests {
             channel_auth_responder_bytes(&binding)
                 .starts_with(b"peergent/channel-auth/v3/responder\0")
         );
+    }
+
+    #[test]
+    fn device_enrollment_wire_frames_are_strict_and_bundle_debug_redacts() {
+        let bundle = SecretBundleWire::new(zeroize::Zeroizing::new(
+            "SUPER_SECRET_BUNDLE_CONTENT".to_string(),
+        ));
+        let message = WireMessage::DeviceEnrollBundle {
+            bundle: bundle.clone(),
+        };
+        let debug = format!("{message:?}");
+        assert!(!debug.contains("SUPER_SECRET_BUNDLE_CONTENT"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        let bytes = serialize_wire_frame(&message).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(text.contains(r#""type":"device_enroll_bundle""#));
+        assert!(text.contains("SUPER_SECRET_BUNDLE_CONTENT"));
+        match parse_wire_frame(&bytes).unwrap() {
+            WireMessage::DeviceEnrollBundle { bundle } => {
+                assert_eq!(bundle.as_str(), "SUPER_SECRET_BUNDLE_CONTENT");
+                assert!(!format!("{bundle:?}").contains("SUPER_SECRET_BUNDLE_CONTENT"));
+            }
+            other => panic!("unexpected wire message: {other:?}"),
+        }
+
+        // All new variants roundtrip in strict v3 frames.
+        let identity = bob_identity();
+        let sig = HybridSignature::default();
+        let variants = [
+            WireMessage::DeviceEnrollOpen {
+                secret_b64: "AAAA".to_string(),
+                identity: identity.clone(),
+                device_id: "0123456789abcdef0123456789abcdef".to_string(),
+                device_name: "Laptop".to_string(),
+                transcript_sig: sig.clone(),
+            },
+            WireMessage::DeviceEnrollConfirm {
+                signature: sig.clone(),
+            },
+            WireMessage::DeviceEnrollComplete { signature: sig },
+            WireMessage::DeviceEnrollAck {},
+        ];
+        for variant in variants {
+            let encoded = serialize_wire_frame(&variant).unwrap();
+            let decoded = parse_wire_frame(&encoded).unwrap();
+            assert_eq!(
+                serde_json::to_value(&decoded).unwrap(),
+                serde_json::to_value(&variant).unwrap()
+            );
+        }
+
+        // Unknown fields and wrong versions fail before state changes.
+        let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+        value["message"]["extra"] = serde_json::json!(true);
+        assert!(parse_wire_frame(&serde_json::to_vec(&value).unwrap()).is_err());
+        let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+        value["v"] = serde_json::json!(2);
+        assert!(parse_wire_frame(&serde_json::to_vec(&value).unwrap()).is_err());
     }
 }
