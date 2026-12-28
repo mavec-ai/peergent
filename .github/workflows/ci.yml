@@ -38,6 +38,9 @@ jobs:
       - name: Build embedded web UI
         working-directory: web
         run: bun run build
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
       - name: Web link checker
         run: python3 scripts/check_links.py
       - uses: dtolnay/rust-toolchain@stable
@@ -60,6 +63,15 @@ jobs:
         env:
           PEERGENT_REQUIRE_REAL: "1"
         run: cargo test -p peergent-web --test assets_real
+      - name: Build debug CLI and adapter fixture example
+        run: |
+          cargo build -p peergent-cli
+          cargo build -p peergent-adapters --example seed_pending
+      - name: Adapter smoke
+        env:
+          PEERGENT_BIN: target/debug/peergent
+          PEERGENT_SEED_BIN: target/debug/examples/seed_pending
+        run: bash scripts/adapter-smoke.sh
 
   web-e2e:
     name: web-e2e (ubuntu-latest)

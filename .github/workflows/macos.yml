@@ -37,6 +37,9 @@ jobs:
       - name: Build embedded web UI
         working-directory: web
         run: bun run build
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -47,3 +50,12 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+      - name: Build debug CLI and adapter fixture example
+        run: |
+          cargo build -p peergent-cli
+          cargo build -p peergent-adapters --example seed_pending
+      - name: Adapter smoke
+        env:
+          PEERGENT_BIN: target/debug/peergent
+          PEERGENT_SEED_BIN: target/debug/examples/seed_pending
+        run: bash scripts/adapter-smoke.sh
