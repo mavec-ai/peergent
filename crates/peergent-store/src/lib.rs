@@ -19,7 +19,9 @@ use peergent_core::{
     RuleProposalStatus, TrustPreset, UserMessage, UserMessageKind, new_device_id,
     validate_device_id, validate_device_name, validate_endpoint_set,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, params_from_iter,
+};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -752,6 +754,38 @@ impl Store {
         store.configure(true)?;
         store.migrate()?;
         Ok(store)
+    }
+
+    /// Open an existing local store strictly for read-only queries.
+    ///
+    /// No migration, lock directory, pragma writes, or application writes:
+    /// the path must be an existing regular file, the connection uses
+    /// `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`, and the schema
+    /// version must already be the current [`SCHEMA_VERSION`].
+    pub fn open_read_only(path: &Path) -> Result<Self, StoreError> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.file_type().is_file() {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "read-only store path must be an existing regular file",
+            )));
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_millis(500))?;
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version != SCHEMA_VERSION {
+            return Err(StoreError::Corrupt(format!(
+                "unsupported schema version {version}"
+            )));
+        }
+        Ok(Self {
+            conn,
+            lock_dir: None,
+        })
     }
 
     /// Open an ephemeral in-memory store (used by tests and `doctor`).
@@ -4829,4 +4863,34 @@ fn u64_to_i64(value: u64) -> Result<i64, StoreError> {
 
 fn i64_to_u64(value: i64) -> Result<u64, StoreError> {
     u64::try_from(value).map_err(|_| StoreError::Corrupt(format!("negative integer {value}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_only_connection_blocks_direct_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peergent.sqlite");
+        {
+            let mut writer = Store::open(&path).unwrap();
+            writer.append_audit("alice", "init", "{}", 100).unwrap();
+        }
+        let reader = Store::open_read_only(&path).unwrap();
+        let query_only: i64 = reader
+            .conn
+            .query_row("PRAGMA query_only", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(query_only, 1);
+        let err = reader
+            .conn
+            .execute("INSERT INTO audit_log (ts_ms, actor, event, detail_json, prev_hash, hash) VALUES (1, 'a', 'b', '{}', 'p', 'h')", [])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("readonly") || err.to_string().contains("read-only"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(reader.list_audit().unwrap().len(), 1);
+    }
 }
