@@ -312,14 +312,14 @@ fn peer_pin_classification_is_tri_state() {
 }
 
 #[test]
-fn keystore_v2_roundtrip_and_wrong_passphrase() {
+fn keystore_v3_roundtrip_and_wrong_passphrase() {
     let alice = Identity::generate();
     let json = encrypt_keystore(&alice, "correct horse battery staple").unwrap();
     assert!(!json.contains("correct horse"));
     assert!(!json.contains(&hex::encode(*alice.ed25519_secret_bytes())));
     assert!(!json.contains(&hex::encode(*alice.ml_kem_seed_bytes())));
     let file: serde_json::Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(file["version"], 2);
+    assert_eq!(file["version"], 3);
     assert!(file["ciphertext"].as_str().unwrap().len() > 200);
 
     let restored = decrypt_keystore(&json, "correct horse battery staple").unwrap();
@@ -366,7 +366,7 @@ fn keystore_rejects_tampered_ciphertext_and_header() {
         decrypt_keystore(&value.to_string(), "passphrase-123"),
         Err(CryptoError::DecryptionFailed)
     ));
-    value["version"] = serde_json::json!(3);
+    value["version"] = serde_json::json!(2);
     assert!(decrypt_keystore(&value.to_string(), "passphrase-123").is_err());
 
     let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();

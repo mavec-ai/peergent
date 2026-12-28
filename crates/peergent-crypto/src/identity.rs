@@ -244,7 +244,7 @@ impl Identity {
         )
     }
 
-    fn from_secret_material_with_origins(
+    pub(crate) fn from_secret_material_with_origins(
         ed25519_seed: &[u8; 32],
         x25519_secret: &[u8; 32],
         ml_dsa_seed: &[u8; 32],
@@ -547,17 +547,14 @@ impl Identity {
         Zeroizing::new(*self.ml_kem_seed)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn root_ed25519_seed_bytes(&self) -> Zeroizing<[u8; 32]> {
         Zeroizing::new(*self.root_ed25519_seed)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn root_ml_dsa_seed_bytes(&self) -> Zeroizing<[u8; 32]> {
         Zeroizing::new(*self.root_ml_dsa_seed)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn root_x25519_public(&self) -> [u8; 32] {
         self.root_x25519_pub
     }

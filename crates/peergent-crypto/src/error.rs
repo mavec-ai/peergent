@@ -13,6 +13,14 @@ pub enum CryptoError {
     Keystore(String),
     #[error("invalid invite: {0}")]
     InvalidInvite(String),
+    #[error("invalid enrollment: {0}")]
+    InvalidEnrollment(String),
+    #[error("invalid recovery code: {0}")]
+    InvalidRecoveryCode(String),
+    #[error("invalid backup: {0}")]
+    InvalidBackup(String),
+    #[error("invalid secret bundle: {0}")]
+    InvalidSecretBundle(String),
     #[error("encoding error: {0}")]
     Encoding(String),
     #[error("key derivation error: {0}")]
