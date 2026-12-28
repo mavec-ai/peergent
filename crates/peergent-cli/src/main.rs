@@ -1699,21 +1699,40 @@ mod tests {
             TrustPreset::Collaborator,
             100,
         );
-        let make = |with_dsa: bool, with_kem: bool| StoredRelationship {
-            relationship: rel.clone(),
-            peer_ed25519_pub: b64url_encode(peer.ed25519_public()),
-            peer_x25519_pub: b64url_encode(peer.x25519_public()),
-            peer_ml_dsa_pub: if with_dsa {
-                b64url_encode(peer.ml_dsa_public())
-            } else {
-                String::new()
-            },
-            peer_ml_kem_pub: if with_kem {
-                b64url_encode(peer.ml_kem_public())
-            } else {
-                String::new()
-            },
-            peer_endpoints: Vec::new(),
+        let make = |with_dsa: bool, with_kem: bool| {
+            let valid_v3 = with_dsa && with_kem;
+            StoredRelationship {
+                relationship: rel.clone(),
+                peer_ed25519_pub: b64url_encode(peer.ed25519_public()),
+                peer_x25519_pub: b64url_encode(peer.x25519_public()),
+                peer_ml_dsa_pub: if with_dsa {
+                    b64url_encode(peer.ml_dsa_public())
+                } else {
+                    String::new()
+                },
+                peer_ml_kem_pub: if with_kem {
+                    b64url_encode(peer.ml_kem_public())
+                } else {
+                    String::new()
+                },
+                peer_endpoints: Vec::new(),
+                peer_key_generation: 0,
+                peer_root_ed25519_pub: if valid_v3 {
+                    b64url_encode(peer.ed25519_public())
+                } else {
+                    String::new()
+                },
+                peer_root_x25519_pub: if valid_v3 {
+                    b64url_encode(peer.x25519_public())
+                } else {
+                    String::new()
+                },
+                peer_root_ml_dsa_pub: if valid_v3 {
+                    b64url_encode(peer.ml_dsa_public())
+                } else {
+                    String::new()
+                },
+            }
         };
         let v3 = peer_json(&make(true, true));
         assert_eq!(v3["key_state"], "v3");

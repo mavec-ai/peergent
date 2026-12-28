@@ -15,7 +15,7 @@ use std::{
 use peergent_core::{
     Approval, ApprovalStatus, Capability, CoreError, EndpointDescriptor, LegacyMessageEnvelope,
     MessageEnvelope, MessageKind, Part, Relationship, RelationshipMode, RelationshipState, Rule,
-    TrustPreset, validate_endpoint_set,
+    TrustPreset, new_device_id, validate_device_id, validate_device_name, validate_endpoint_set,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde::Serialize;
@@ -23,7 +23,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Errors produced by peergent-store.
@@ -41,6 +41,8 @@ pub enum StoreError {
     Corrupt(String),
     #[error("audit chain error: {0}")]
     AuditChain(String),
+    #[error("already initialized: {0}")]
+    AlreadyInitialized(String),
 }
 
 /// Identity row persisted locally.
@@ -53,6 +55,53 @@ pub struct StoredIdentity {
     pub ml_dsa_pub: String,
     pub ml_kem_pub: String,
     pub created_at_ms: u64,
+    pub key_generation: u32,
+}
+
+/// Lifecycle status of a local device record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceStatus {
+    Active,
+    Revoked,
+}
+
+impl DeviceStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Revoked => "revoked",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "active" => Ok(Self::Active),
+            "revoked" => Ok(Self::Revoked),
+            other => Err(StoreError::Corrupt(format!(
+                "unknown device status '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Local device metadata record. This is a local roster/UX record, not a
+/// distributed trust list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredDevice {
+    pub device_id: String,
+    pub display_name: String,
+    pub status: DeviceStatus,
+    pub is_current: bool,
+    pub enrolled_at_ms: u64,
+    pub revoked_at_ms: Option<u64>,
+}
+
+/// Outcome of the atomic identity-rotation store transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityRotationStoreOutcome {
+    pub revoked_relationships: usize,
+    pub revoked_devices: Vec<StoredDevice>,
+    pub target_device_id: Option<String>,
 }
 
 /// A relationship plus the pinned public keys and reachable endpoints of the peer.
@@ -64,6 +113,10 @@ pub struct StoredRelationship {
     pub peer_ml_dsa_pub: String,
     pub peer_ml_kem_pub: String,
     pub peer_endpoints: Vec<EndpointDescriptor>,
+    pub peer_key_generation: u32,
+    pub peer_root_ed25519_pub: String,
+    pub peer_root_x25519_pub: String,
+    pub peer_root_ml_dsa_pub: String,
 }
 
 impl StoredRelationship {
@@ -427,7 +480,8 @@ CREATE TABLE identity (
     x25519_pub TEXT NOT NULL,
     ml_dsa_pub TEXT NOT NULL DEFAULT '',
     ml_kem_pub TEXT NOT NULL DEFAULT '',
-    created_at_ms INTEGER NOT NULL
+    created_at_ms INTEGER NOT NULL,
+    key_generation INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE relationships (
@@ -447,7 +501,11 @@ CREATE TABLE relationships (
     revision INTEGER NOT NULL,
     started_at_ms INTEGER NOT NULL,
     created_at_ms INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL
+    updated_at_ms INTEGER NOT NULL,
+    peer_key_generation INTEGER NOT NULL DEFAULT 0,
+    peer_root_ed25519_pub TEXT NOT NULL DEFAULT '',
+    peer_root_x25519_pub TEXT NOT NULL DEFAULT '',
+    peer_root_ml_dsa_pub TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX idx_relationships_peer ON relationships(peer_agent_id);
 -- At most one live relationship per peer agent id.
@@ -520,6 +578,17 @@ CREATE TABLE postbox_outbox (
 );
 CREATE INDEX idx_postbox_outbox_state_next ON postbox_outbox(state, next_attempt_at_ms);
 CREATE INDEX idx_postbox_outbox_rel ON postbox_outbox(relationship_id, state);
+
+CREATE TABLE devices (
+    device_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active','revoked')),
+    is_current INTEGER NOT NULL DEFAULT 0 CHECK (is_current IN (0, 1)),
+    enrolled_at_ms INTEGER NOT NULL,
+    revoked_at_ms INTEGER
+);
+CREATE UNIQUE INDEX idx_devices_one_current ON devices(is_current) WHERE is_current = 1;
+CREATE INDEX idx_devices_status ON devices(status);
 "#;
 
 /// A claimed in-flight approval (`pending -> sending`).
@@ -635,6 +704,7 @@ impl Store {
                 Self::migrate_v3_to_v4(&tx)?;
                 Self::migrate_v4_to_v5(&tx)?;
                 Self::migrate_v5_to_v6(&tx)?;
+                Self::migrate_v6_to_v7(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -643,6 +713,7 @@ impl Store {
                 Self::migrate_v3_to_v4(&tx)?;
                 Self::migrate_v4_to_v5(&tx)?;
                 Self::migrate_v5_to_v6(&tx)?;
+                Self::migrate_v6_to_v7(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -650,17 +721,25 @@ impl Store {
                 Self::migrate_v3_to_v4(&tx)?;
                 Self::migrate_v4_to_v5(&tx)?;
                 Self::migrate_v5_to_v6(&tx)?;
+                Self::migrate_v6_to_v7(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
             4 => {
                 Self::migrate_v4_to_v5(&tx)?;
                 Self::migrate_v5_to_v6(&tx)?;
+                Self::migrate_v6_to_v7(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
             5 => {
                 Self::migrate_v5_to_v6(&tx)?;
+                Self::migrate_v6_to_v7(&tx)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.commit()?;
+            }
+            6 => {
+                Self::migrate_v6_to_v7(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -760,14 +839,46 @@ impl Store {
         Ok(())
     }
 
+    /// v6 -> v7: add identity/relationship generations, peer root pins with
+    /// generation-0 backfill for normal v3 rows, and the local devices table.
+    fn migrate_v6_to_v7(tx: &Connection) -> Result<(), StoreError> {
+        tx.execute_batch(
+            "ALTER TABLE identity ADD COLUMN key_generation INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE relationships ADD COLUMN peer_key_generation INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE relationships ADD COLUMN peer_root_ed25519_pub TEXT NOT NULL DEFAULT '';
+             ALTER TABLE relationships ADD COLUMN peer_root_x25519_pub TEXT NOT NULL DEFAULT '';
+             ALTER TABLE relationships ADD COLUMN peer_root_ml_dsa_pub TEXT NOT NULL DEFAULT '';
+             UPDATE relationships
+                SET peer_root_ed25519_pub = peer_ed25519_pub,
+                    peer_root_x25519_pub = peer_x25519_pub,
+                    peer_root_ml_dsa_pub = peer_ml_dsa_pub
+              WHERE peer_ml_dsa_pub <> '' AND peer_ml_kem_pub <> '';
+             CREATE TABLE devices (
+                device_id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('active','revoked')),
+                is_current INTEGER NOT NULL DEFAULT 0 CHECK (is_current IN (0, 1)),
+                enrolled_at_ms INTEGER NOT NULL,
+                revoked_at_ms INTEGER
+             );
+             CREATE UNIQUE INDEX idx_devices_one_current ON devices(is_current) WHERE is_current = 1;
+             CREATE INDEX idx_devices_status ON devices(status);",
+        )?;
+        Ok(())
+    }
+
     // ----- identity -----
 
     /// Insert or replace the single local identity row.
     pub fn set_identity(&mut self, identity: &StoredIdentity) -> Result<(), StoreError> {
-        self.conn.execute(
+        Self::set_identity_conn(&self.conn, identity)
+    }
+
+    fn set_identity_conn(conn: &Connection, identity: &StoredIdentity) -> Result<(), StoreError> {
+        conn.execute(
             "INSERT INTO identity (id, agent_id, display_name, ed25519_pub, x25519_pub,
-                                   ml_dsa_pub, ml_kem_pub, created_at_ms)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                                   ml_dsa_pub, ml_kem_pub, created_at_ms, key_generation)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET
                 agent_id = excluded.agent_id,
                 display_name = excluded.display_name,
@@ -775,7 +886,8 @@ impl Store {
                 x25519_pub = excluded.x25519_pub,
                 ml_dsa_pub = excluded.ml_dsa_pub,
                 ml_kem_pub = excluded.ml_kem_pub,
-                created_at_ms = excluded.created_at_ms",
+                created_at_ms = excluded.created_at_ms,
+                key_generation = excluded.key_generation",
             params![
                 identity.agent_id,
                 identity.display_name,
@@ -784,6 +896,7 @@ impl Store {
                 identity.ml_dsa_pub,
                 identity.ml_kem_pub,
                 u64_to_i64(identity.created_at_ms)?,
+                i64::from(identity.key_generation),
             ],
         )?;
         Ok(())
@@ -794,7 +907,7 @@ impl Store {
         let row = self
             .conn
             .query_row(
-                "SELECT agent_id, display_name, ed25519_pub, x25519_pub, ml_dsa_pub, ml_kem_pub, created_at_ms FROM identity WHERE id = 1",
+                "SELECT agent_id, display_name, ed25519_pub, x25519_pub, ml_dsa_pub, ml_kem_pub, created_at_ms, key_generation FROM identity WHERE id = 1",
                 [],
                 |row| {
                     Ok((
@@ -805,6 +918,7 @@ impl Store {
                         row.get::<_, String>(4)?,
                         row.get::<_, String>(5)?,
                         row.get::<_, i64>(6)?,
+                        row.get::<_, i64>(7)?,
                     ))
                 },
             )
@@ -819,6 +933,7 @@ impl Store {
                 ml_dsa_pub,
                 ml_kem_pub,
                 created_at_ms,
+                key_generation,
             )) => Ok(Some(StoredIdentity {
                 agent_id,
                 display_name,
@@ -827,6 +942,9 @@ impl Store {
                 ml_dsa_pub,
                 ml_kem_pub,
                 created_at_ms: i64_to_u64(created_at_ms)?,
+                key_generation: u32::try_from(key_generation).map_err(|_| {
+                    StoreError::Corrupt(format!("invalid identity key_generation {key_generation}"))
+                })?,
             })),
         }
     }
@@ -917,8 +1035,10 @@ impl Store {
             "INSERT INTO relationships (
                 id, peer_agent_id, peer_display_name, peer_ed25519_pub, peer_x25519_pub,
                 peer_ml_dsa_pub, peer_ml_kem_pub, peer_endpoints_json, preset, mode, state,
-                space_only, generation, revision, started_at_ms, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                space_only, generation, revision, started_at_ms, created_at_ms, updated_at_ms,
+                peer_key_generation, peer_root_ed25519_pub, peer_root_x25519_pub, peer_root_ml_dsa_pub
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                       ?18, ?19, ?20, ?21)
              ON CONFLICT(id) DO UPDATE SET
                 peer_agent_id = excluded.peer_agent_id,
                 peer_display_name = excluded.peer_display_name,
@@ -935,7 +1055,11 @@ impl Store {
                 revision = excluded.revision,
                 started_at_ms = excluded.started_at_ms,
                 created_at_ms = excluded.created_at_ms,
-                updated_at_ms = excluded.updated_at_ms",
+                updated_at_ms = excluded.updated_at_ms,
+                peer_key_generation = excluded.peer_key_generation,
+                peer_root_ed25519_pub = excluded.peer_root_ed25519_pub,
+                peer_root_x25519_pub = excluded.peer_root_x25519_pub,
+                peer_root_ml_dsa_pub = excluded.peer_root_ml_dsa_pub",
             params![
                 rel.id,
                 rel.peer_agent_id,
@@ -954,6 +1078,10 @@ impl Store {
                 u64_to_i64(rel.started_at_ms)?,
                 u64_to_i64(rel.created_at_ms)?,
                 u64_to_i64(rel.updated_at_ms)?,
+                i64::from(stored.peer_key_generation),
+                stored.peer_root_ed25519_pub,
+                stored.peer_root_x25519_pub,
+                stored.peer_root_ml_dsa_pub,
             ],
         )?;
         Ok(())
@@ -1150,10 +1278,14 @@ impl Store {
             started_at_ms: row.get::<_, i64>(14)?,
             created_at_ms: row.get::<_, i64>(15)?,
             updated_at_ms: row.get::<_, i64>(16)?,
+            peer_key_generation: row.get::<_, i64>(17)?,
+            peer_root_ed25519_pub: row.get(18)?,
+            peer_root_x25519_pub: row.get(19)?,
+            peer_root_ml_dsa_pub: row.get(20)?,
         })
     }
 
-    const RELATIONSHIP_COLUMNS: &'static str = "id, peer_agent_id, peer_display_name, peer_ed25519_pub, peer_x25519_pub, peer_ml_dsa_pub, peer_ml_kem_pub, peer_endpoints_json, preset, mode, state, space_only, generation, revision, started_at_ms, created_at_ms, updated_at_ms";
+    const RELATIONSHIP_COLUMNS: &'static str = "id, peer_agent_id, peer_display_name, peer_ed25519_pub, peer_x25519_pub, peer_ml_dsa_pub, peer_ml_kem_pub, peer_endpoints_json, preset, mode, state, space_only, generation, revision, started_at_ms, created_at_ms, updated_at_ms, peer_key_generation, peer_root_ed25519_pub, peer_root_x25519_pub, peer_root_ml_dsa_pub";
 
     /// Get a relationship by its id.
     pub fn get_relationship(&self, id: &str) -> Result<Option<StoredRelationship>, StoreError> {
@@ -2768,6 +2900,496 @@ impl Store {
     }
 }
 
+fn validate_stored_device(device: &StoredDevice) -> Result<(), StoreError> {
+    validate_device_id(&device.device_id).map_err(StoreError::Corrupt)?;
+    let normalized = validate_device_name(&device.display_name).map_err(StoreError::Corrupt)?;
+    if normalized != device.display_name {
+        return Err(StoreError::Corrupt(
+            "device display_name must be trimmed".to_string(),
+        ));
+    }
+    match (device.status, device.revoked_at_ms) {
+        (DeviceStatus::Active, None) | (DeviceStatus::Revoked, Some(_)) => Ok(()),
+        (DeviceStatus::Active, Some(_)) => Err(StoreError::Corrupt(
+            "active device must not have revoked_at_ms".to_string(),
+        )),
+        (DeviceStatus::Revoked, None) => Err(StoreError::Corrupt(
+            "revoked device requires revoked_at_ms".to_string(),
+        )),
+    }
+}
+
+type DeviceRowParts = (String, String, String, i64, i64, Option<i64>);
+
+fn device_row_parts(row: &rusqlite::Row<'_>) -> Result<DeviceRowParts, rusqlite::Error> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+    ))
+}
+
+fn device_from_parts(parts: DeviceRowParts) -> Result<StoredDevice, StoreError> {
+    let (device_id, display_name, status, is_current, enrolled_at_ms, revoked_at_ms) = parts;
+    if is_current != 0 && is_current != 1 {
+        return Err(StoreError::Corrupt(format!(
+            "invalid device is_current value {is_current}"
+        )));
+    }
+    Ok(StoredDevice {
+        device_id,
+        display_name,
+        status: DeviceStatus::parse(&status)?,
+        is_current: is_current == 1,
+        enrolled_at_ms: i64_to_u64(enrolled_at_ms)?,
+        revoked_at_ms: revoked_at_ms.map(i64_to_u64).transpose()?,
+    })
+}
+
+const DEVICE_COLUMNS: &str =
+    "device_id, display_name, status, is_current, enrolled_at_ms, revoked_at_ms";
+
+impl Store {
+    fn has_any_state_conn(conn: &Connection) -> Result<bool, StoreError> {
+        let has_state: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM identity)
+                 OR EXISTS(SELECT 1 FROM relationships)
+                 OR EXISTS(SELECT 1 FROM invites)
+                 OR EXISTS(SELECT 1 FROM messages)
+                 OR EXISTS(SELECT 1 FROM rules)
+                 OR EXISTS(SELECT 1 FROM approvals)
+                 OR EXISTS(SELECT 1 FROM audit_log)
+                 OR EXISTS(SELECT 1 FROM postbox_outbox)
+                 OR EXISTS(SELECT 1 FROM devices)",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(has_state != 0)
+    }
+
+    /// True if any table (identity, relationships, messages, approvals, audit,
+    /// invites, outbox, or devices) contains at least one row.
+    pub fn has_any_state(&self) -> Result<bool, StoreError> {
+        Self::has_any_state_conn(&self.conn)
+    }
+
+    // ----- devices -----
+
+    /// Insert one local device record.
+    pub fn insert_device(&mut self, device: &StoredDevice) -> Result<(), StoreError> {
+        validate_stored_device(device)?;
+        let revoked_at = device.revoked_at_ms.map(u64_to_i64).transpose()?;
+        self.conn.execute(
+            "INSERT INTO devices (device_id, display_name, status, is_current, enrolled_at_ms, revoked_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                device.device_id,
+                device.display_name,
+                device.status.as_str(),
+                i64::from(device.is_current),
+                u64_to_i64(device.enrolled_at_ms)?,
+                revoked_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Ensure a current active device exists for migrated databases. If no
+    /// device rows exist, inserts a random canonical id named "Primary device".
+    /// If non-current device rows exist without a current device, fails closed.
+    pub fn ensure_current_device(&mut self, now_ms: u64) -> Result<StoredDevice, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(current) = Self::get_current_device_conn(&tx)? {
+            tx.commit()?;
+            return Ok(current);
+        }
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM devices", [], |row| row.get(0))?;
+        if count != 0 {
+            return Err(StoreError::Corrupt(
+                "device rows exist without a current device".to_string(),
+            ));
+        }
+        let device = StoredDevice {
+            device_id: new_device_id(),
+            display_name: "Primary device".to_string(),
+            status: DeviceStatus::Active,
+            is_current: true,
+            enrolled_at_ms: now_ms,
+            revoked_at_ms: None,
+        };
+        Self::insert_device_conn(&tx, &device)?;
+        tx.commit()?;
+        Ok(device)
+    }
+
+    fn insert_device_conn(conn: &Connection, device: &StoredDevice) -> Result<(), StoreError> {
+        validate_stored_device(device)?;
+        let revoked_at = device.revoked_at_ms.map(u64_to_i64).transpose()?;
+        conn.execute(
+            "INSERT INTO devices (device_id, display_name, status, is_current, enrolled_at_ms, revoked_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                device.device_id,
+                device.display_name,
+                device.status.as_str(),
+                i64::from(device.is_current),
+                u64_to_i64(device.enrolled_at_ms)?,
+                revoked_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn get_device_conn(
+        conn: &Connection,
+        device_id: &str,
+    ) -> Result<Option<StoredDevice>, StoreError> {
+        let sql = format!("SELECT {DEVICE_COLUMNS} FROM devices WHERE device_id = ?1");
+        let row = conn
+            .query_row(&sql, params![device_id], device_row_parts)
+            .optional()?;
+        row.map(device_from_parts).transpose()
+    }
+
+    fn get_current_device_conn(conn: &Connection) -> Result<Option<StoredDevice>, StoreError> {
+        let sql = format!("SELECT {DEVICE_COLUMNS} FROM devices WHERE is_current = 1");
+        let row = conn.query_row(&sql, [], device_row_parts).optional()?;
+        row.map(device_from_parts).transpose()
+    }
+
+    /// Fetch a device by canonical device id.
+    pub fn get_device(&self, device_id: &str) -> Result<Option<StoredDevice>, StoreError> {
+        Self::get_device_conn(&self.conn, device_id)
+    }
+
+    /// Fetch the current active device, if one exists.
+    pub fn get_current_device(&self) -> Result<Option<StoredDevice>, StoreError> {
+        Self::get_current_device_conn(&self.conn)
+    }
+
+    /// List all local device records (current first, then enrollment order).
+    pub fn list_devices(&self) -> Result<Vec<StoredDevice>, StoreError> {
+        let sql = format!(
+            "SELECT {DEVICE_COLUMNS} FROM devices ORDER BY is_current DESC, enrolled_at_ms ASC, device_id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], device_row_parts)?;
+        let mut devices = Vec::new();
+        for row in rows {
+            devices.push(device_from_parts(row?)?);
+        }
+        Ok(devices)
+    }
+
+    /// Count active local device records.
+    pub fn active_device_count(&self) -> Result<usize, StoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM devices WHERE status = 'active'",
+            [],
+            |row| row.get(0),
+        )?;
+        usize::try_from(count).map_err(|_| StoreError::Corrupt("negative device count".to_string()))
+    }
+
+    /// Atomically record/update an enrolled non-current active device and
+    /// append the `device_enrolled` audit event in the same transaction.
+    pub fn record_enrolled_device(
+        &mut self,
+        device: &StoredDevice,
+        actor: &str,
+        audit_detail_json: &str,
+        now_ms: u64,
+    ) -> Result<StoredDevice, StoreError> {
+        validate_stored_device(device)?;
+        if device.is_current {
+            return Err(StoreError::Corrupt(
+                "enrolled device must not be marked current".to_string(),
+            ));
+        }
+        let stored = StoredDevice {
+            device_id: device.device_id.clone(),
+            display_name: device.display_name.clone(),
+            status: DeviceStatus::Active,
+            is_current: false,
+            enrolled_at_ms: device.enrolled_at_ms,
+            revoked_at_ms: None,
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(current) = Self::get_current_device_conn(&tx)?
+            && current.device_id == stored.device_id
+        {
+            return Err(StoreError::Corrupt(
+                "cannot enroll the current device as a new device".to_string(),
+            ));
+        }
+        tx.execute(
+            "INSERT INTO devices (device_id, display_name, status, is_current, enrolled_at_ms, revoked_at_ms)
+             VALUES (?1, ?2, 'active', 0, ?3, NULL)
+             ON CONFLICT(device_id) DO UPDATE SET
+                display_name = excluded.display_name,
+                status = 'active',
+                is_current = 0,
+                enrolled_at_ms = excluded.enrolled_at_ms,
+                revoked_at_ms = NULL",
+            params![
+                stored.device_id,
+                stored.display_name,
+                u64_to_i64(stored.enrolled_at_ms)?,
+            ],
+        )?;
+        Self::append_audit_conn(&tx, actor, "device_enrolled", audit_detail_json, now_ms)?;
+        tx.commit()?;
+        Ok(stored)
+    }
+
+    /// Atomically initialize an empty store with the identity row, optional
+    /// current/parent device rows, and the initial audit event.
+    #[allow(clippy::too_many_arguments)]
+    pub fn initialize_identity_with_devices(
+        &mut self,
+        identity: &StoredIdentity,
+        current_device: &StoredDevice,
+        parent_device: Option<&StoredDevice>,
+        actor: &str,
+        audit_event: &str,
+        audit_detail_json: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        validate_stored_device(current_device)?;
+        if !current_device.is_current || current_device.status != DeviceStatus::Active {
+            return Err(StoreError::Corrupt(
+                "current device must be active and marked current".to_string(),
+            ));
+        }
+        if let Some(parent) = parent_device {
+            validate_stored_device(parent)?;
+            if parent.is_current || parent.status != DeviceStatus::Active {
+                return Err(StoreError::Corrupt(
+                    "parent device must be active and non-current".to_string(),
+                ));
+            }
+            if parent.device_id == current_device.device_id {
+                return Err(StoreError::Corrupt(
+                    "parent device must differ from the current device".to_string(),
+                ));
+            }
+        }
+        if identity.agent_id.trim().is_empty() {
+            return Err(StoreError::Corrupt(
+                "identity agent_id is empty".to_string(),
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if Self::has_any_state_conn(&tx)? {
+            return Err(StoreError::AlreadyInitialized(
+                "store is not empty".to_string(),
+            ));
+        }
+        Self::set_identity_conn(&tx, identity)?;
+        Self::insert_device_conn(&tx, current_device)?;
+        if let Some(parent) = parent_device {
+            Self::insert_device_conn(&tx, parent)?;
+        }
+        Self::append_audit_conn(&tx, actor, audit_event, audit_detail_json, now_ms)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically rotate the identity row to generation+1, revoke all live
+    /// relationships and active non-current devices, and append all audit
+    /// entries in one immediate transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rotate_identity_and_revoke(
+        &mut self,
+        new_identity_row: &StoredIdentity,
+        current_device_id: &str,
+        target_device_id: Option<&str>,
+        old_ml_dsa_fingerprint: &str,
+        new_ml_dsa_fingerprint: &str,
+        old_pq_key_origin: &str,
+        new_pq_key_origin: &str,
+        root_pq_origin: &str,
+        now_ms: u64,
+    ) -> Result<IdentityRotationStoreOutcome, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let old_row: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT agent_id, key_generation FROM identity WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((old_agent_id, old_generation_i64)) = old_row else {
+            return Err(StoreError::Corrupt(
+                "identity row missing during rotation".to_string(),
+            ));
+        };
+        let old_generation = u32::try_from(old_generation_i64)
+            .map_err(|_| StoreError::Corrupt("invalid old key_generation".to_string()))?;
+        let expected_generation = old_generation
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Corrupt("identity key generation overflow".to_string()))?;
+        if new_identity_row.agent_id != old_agent_id {
+            return Err(StoreError::Corrupt(
+                "rotation agent_id mismatch".to_string(),
+            ));
+        }
+        if new_identity_row.key_generation != expected_generation {
+            return Err(StoreError::Corrupt(format!(
+                "rotation must advance generation {old_generation} -> {expected_generation}"
+            )));
+        }
+
+        let Some(current) = Self::get_device_conn(&tx, current_device_id)? else {
+            return Err(StoreError::Corrupt(
+                "current device missing during rotation".to_string(),
+            ));
+        };
+        if !current.is_current || current.status != DeviceStatus::Active {
+            return Err(StoreError::Corrupt(
+                "current device is not active/current during rotation".to_string(),
+            ));
+        }
+        if let Some(target_id) = target_device_id {
+            let Some(target) = Self::get_device_conn(&tx, target_id)? else {
+                return Err(StoreError::Corrupt(
+                    "target device not found during rotation".to_string(),
+                ));
+            };
+            if target.is_current || target.status != DeviceStatus::Active {
+                return Err(StoreError::Corrupt(
+                    "target device must be an active non-current device".to_string(),
+                ));
+            }
+        }
+
+        Self::set_identity_conn(&tx, new_identity_row)?;
+
+        // Revoke every live relationship and audit per peer.
+        let live_relationships: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, peer_agent_id FROM relationships
+                 WHERE state NOT IN ('revoked', 'expired')
+                 ORDER BY created_at_ms ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        let revoked_relationships = live_relationships.len();
+        for (rel_id, peer_agent_id) in &live_relationships {
+            tx.execute(
+                "UPDATE relationships
+                    SET state = 'revoked', revision = revision + 1, updated_at_ms = ?1
+                  WHERE id = ?2",
+                params![u64_to_i64(now_ms)?, rel_id],
+            )?;
+            let detail = serde_json::json!({
+                "peer_agent_id": peer_agent_id,
+                "count": 1,
+                "reason": "identity_rotated",
+            });
+            Self::append_audit_conn(
+                &tx,
+                &old_agent_id,
+                "relationship_revoked",
+                &detail.to_string(),
+                now_ms,
+            )?;
+        }
+
+        // Revoke every active non-current device and audit each.
+        let active_devices: Vec<StoredDevice> = {
+            let sql = format!(
+                "SELECT {DEVICE_COLUMNS} FROM devices
+                 WHERE is_current = 0 AND status = 'active'
+                 ORDER BY enrolled_at_ms ASC, device_id ASC"
+            );
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map([], device_row_parts)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(device_from_parts(row?)?);
+            }
+            out
+        };
+        let mut revoked_devices = Vec::with_capacity(active_devices.len());
+        for mut device in active_devices {
+            device.status = DeviceStatus::Revoked;
+            device.revoked_at_ms = Some(now_ms);
+            tx.execute(
+                "UPDATE devices SET status = 'revoked', revoked_at_ms = ?1 WHERE device_id = ?2",
+                params![u64_to_i64(now_ms)?, device.device_id],
+            )?;
+            let is_target = target_device_id == Some(device.device_id.as_str());
+            let detail = serde_json::json!({
+                "device_id": device.device_id,
+                "display_name": device.display_name,
+                "reason": if is_target { "device_revoked" } else { "identity_rotated" },
+                "target": is_target,
+            });
+            Self::append_audit_conn(
+                &tx,
+                &old_agent_id,
+                "device_revoked",
+                &detail.to_string(),
+                now_ms,
+            )?;
+            revoked_devices.push(device);
+        }
+
+        let revoked_summaries: Vec<serde_json::Value> = revoked_devices
+            .iter()
+            .map(|device| {
+                serde_json::json!({
+                    "device_id": device.device_id,
+                    "display_name": device.display_name,
+                })
+            })
+            .collect();
+        let rotation_detail = serde_json::json!({
+            "agent_id": old_agent_id,
+            "old_generation": old_generation,
+            "new_generation": expected_generation,
+            "old_ml_dsa_fingerprint": old_ml_dsa_fingerprint,
+            "new_ml_dsa_fingerprint": new_ml_dsa_fingerprint,
+            "old_pq_key_origin": old_pq_key_origin,
+            "new_pq_key_origin": new_pq_key_origin,
+            "root_pq_origin": root_pq_origin,
+            "revoked_relationships": revoked_relationships,
+            "revoked_devices": revoked_summaries,
+            "target_device_id": target_device_id,
+        });
+        Self::append_audit_conn(
+            &tx,
+            &old_agent_id,
+            "identity_rotated",
+            &rotation_detail.to_string(),
+            now_ms,
+        )?;
+        tx.commit()?;
+        Ok(IdentityRotationStoreOutcome {
+            revoked_relationships,
+            revoked_devices,
+            target_device_id: target_device_id.map(str::to_string),
+        })
+    }
+}
+
 struct RelationshipRow {
     id: String,
     peer_agent_id: String,
@@ -2786,6 +3408,10 @@ struct RelationshipRow {
     started_at_ms: i64,
     created_at_ms: i64,
     updated_at_ms: i64,
+    peer_key_generation: i64,
+    peer_root_ed25519_pub: String,
+    peer_root_x25519_pub: String,
+    peer_root_ml_dsa_pub: String,
 }
 
 impl RelationshipRow {
@@ -2822,6 +3448,15 @@ impl RelationshipRow {
             peer_ml_dsa_pub: self.peer_ml_dsa_pub,
             peer_ml_kem_pub: self.peer_ml_kem_pub,
             peer_endpoints,
+            peer_key_generation: u32::try_from(self.peer_key_generation).map_err(|_| {
+                StoreError::Corrupt(format!(
+                    "invalid relationship peer_key_generation {}",
+                    self.peer_key_generation
+                ))
+            })?,
+            peer_root_ed25519_pub: self.peer_root_ed25519_pub,
+            peer_root_x25519_pub: self.peer_root_x25519_pub,
+            peer_root_ml_dsa_pub: self.peer_root_ml_dsa_pub,
         })
     }
 }

@@ -463,6 +463,22 @@ async fn list_peers_exposes_key_state_for_v3_legacy_and_corrupt_rows() {
                 String::new()
             },
             peer_endpoints: Vec::new(),
+            peer_key_generation: 0,
+            peer_root_ed25519_pub: if with_dsa && with_kem {
+                b64url_encode(peer.ed25519_public())
+            } else {
+                String::new()
+            },
+            peer_root_x25519_pub: if with_dsa && with_kem {
+                b64url_encode(peer.x25519_public())
+            } else {
+                String::new()
+            },
+            peer_root_ml_dsa_pub: if with_dsa && with_kem {
+                b64url_encode(peer.ml_dsa_public())
+            } else {
+                String::new()
+            },
         }
     };
     let legacy_peer = Identity::generate();

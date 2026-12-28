@@ -26,6 +26,10 @@ fn stored_relationship(id: &str, peer: &str) -> StoredRelationship {
         peer_ml_dsa_pub: "peer-dsa-pub".to_string(),
         peer_ml_kem_pub: "peer-kem-pub".to_string(),
         peer_endpoints: vec![EndpointDescriptor::tcp("127.0.0.1:7000")],
+        peer_key_generation: 0,
+        peer_root_ed25519_pub: "peer-ed-pub".to_string(),
+        peer_root_x25519_pub: "peer-x-pub".to_string(),
+        peer_root_ml_dsa_pub: "peer-dsa-pub".to_string(),
     }
 }
 
@@ -76,6 +80,7 @@ fn identity_roundtrip_and_replace() {
         ml_dsa_pub: "dsa".to_string(),
         ml_kem_pub: "kem".to_string(),
         created_at_ms: 10,
+        key_generation: 0,
     };
     store.set_identity(&alice).unwrap();
     assert_eq!(store.get_identity().unwrap().unwrap(), alice);
@@ -1119,8 +1124,8 @@ fn rejected(outcome: PostboxCommitOutcome) -> PostboxCommitRejection {
 }
 
 #[test]
-fn fresh_store_and_v4_database_migrate_to_schema_v6_with_outbox_and_pq_columns() {
-    // Fresh store uses schema v6 and creates the outbox table/indexes.
+fn fresh_store_and_v4_database_migrate_to_schema_v7_with_outbox_and_pq_columns() {
+    // Fresh store uses schema v7 and creates the outbox table/indexes.
     let dir = tempfile::tempdir().unwrap();
     let fresh_path = dir.path().join("fresh.sqlite");
     drop(Store::open(&fresh_path).unwrap());
@@ -1129,7 +1134,7 @@ fn fresh_store_and_v4_database_migrate_to_schema_v6_with_outbox_and_pq_columns()
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         for (table, cols) in [
             ("identity", "('ml_dsa_pub','ml_kem_pub')"),
             ("relationships", "('peer_ml_dsa_pub','peer_ml_kem_pub')"),
@@ -1247,7 +1252,7 @@ fn fresh_store_and_v4_database_migrate_to_schema_v6_with_outbox_and_pq_columns()
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
 }
 
 #[test]
@@ -2174,7 +2179,7 @@ fn write_v5_fixture(path: &std::path::Path, legacy_msg: &str) {
 }
 
 #[test]
-fn v5_database_migrates_to_v6_with_legacy_history_and_display_only_envelopes() {
+fn v5_database_migrates_to_v7_with_legacy_history_and_display_only_envelopes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("peergent-v5.sqlite");
     let legacy_msg =
@@ -2186,7 +2191,7 @@ fn v5_database_migrates_to_v6_with_legacy_history_and_display_only_envelopes() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
 
     let identity = store.get_identity().unwrap().unwrap();
     assert_eq!(identity.agent_id, "prg_alice");

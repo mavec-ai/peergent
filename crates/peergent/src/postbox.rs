@@ -1183,6 +1183,10 @@ mod tests {
             peer_ml_dsa_pub: peergent_crypto::b64url_encode(bob.ml_dsa_public()),
             peer_ml_kem_pub: peergent_crypto::b64url_encode(bob.ml_kem_public()),
             peer_endpoints: Vec::new(),
+            peer_key_generation: 0,
+            peer_root_ed25519_pub: peergent_crypto::b64url_encode(bob.ed25519_public()),
+            peer_root_x25519_pub: peergent_crypto::b64url_encode(bob.x25519_public()),
+            peer_root_ml_dsa_pub: peergent_crypto::b64url_encode(bob.ml_dsa_public()),
         };
         daemon
             .lock_store()

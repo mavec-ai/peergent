@@ -501,6 +501,7 @@ impl PairingHost {
         let now = now_ms().max(now);
 
         let relationship = new_relationship_for_pairing(&self.payload.rel_id, &identity, now)?;
+        let root = identity.root_public_keys()?;
         let stored = StoredRelationship {
             relationship,
             peer_ed25519_pub: identity.ed25519_pub.clone(),
@@ -508,6 +509,10 @@ impl PairingHost {
             peer_ml_dsa_pub: identity.ml_dsa_pub.clone(),
             peer_ml_kem_pub: identity.ml_kem_pub.clone(),
             peer_endpoints: identity.endpoints.clone(),
+            peer_key_generation: identity.key_generation,
+            peer_root_ed25519_pub: b64url_encode(root.ed25519),
+            peer_root_x25519_pub: b64url_encode(root.x25519),
+            peer_root_ml_dsa_pub: b64url_encode(root.ml_dsa.as_ref()),
         };
         self.daemon.persist_paired_relationship(&stored, now)?;
         self.daemon.audit(
@@ -852,6 +857,7 @@ impl Daemon {
 
         let now = now_ms().max(now);
         let relationship = new_relationship_for_pairing(&payload.rel_id, &payload.inviter, now)?;
+        let root = payload.inviter.root_public_keys()?;
         let stored = StoredRelationship {
             relationship,
             peer_ed25519_pub: payload.inviter.ed25519_pub.clone(),
@@ -859,6 +865,10 @@ impl Daemon {
             peer_ml_dsa_pub: payload.inviter.ml_dsa_pub.clone(),
             peer_ml_kem_pub: payload.inviter.ml_kem_pub.clone(),
             peer_endpoints: payload.endpoints.clone(),
+            peer_key_generation: payload.inviter.key_generation,
+            peer_root_ed25519_pub: b64url_encode(root.ed25519),
+            peer_root_x25519_pub: b64url_encode(root.x25519),
+            peer_root_ml_dsa_pub: b64url_encode(root.ml_dsa.as_ref()),
         };
         self.persist_paired_relationship(&stored, now)?;
         self.audit(

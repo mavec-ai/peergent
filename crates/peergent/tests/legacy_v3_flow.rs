@@ -211,6 +211,7 @@ fn identity_row(identity: &Identity) -> StoredIdentity {
         ml_dsa_pub: b64url_encode(identity.ml_dsa_public()),
         ml_kem_pub: b64url_encode(identity.ml_kem_public()),
         created_at_ms: 10,
+        key_generation: identity.generation(),
     }
 }
 
@@ -449,6 +450,10 @@ fn active_relationship(id: &str, peer: &Identity, with_pq: bool) -> StoredRelati
         },
         peer_ml_kem_pub: String::new(),
         peer_endpoints: Vec::new(),
+        peer_key_generation: 0,
+        peer_root_ed25519_pub: String::new(),
+        peer_root_x25519_pub: String::new(),
+        peer_root_ml_dsa_pub: String::new(),
     }
 }
 

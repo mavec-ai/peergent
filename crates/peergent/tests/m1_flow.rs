@@ -468,6 +468,10 @@ fn active_relationship_for_test(peer: &Identity, now_ms: u64) -> StoredRelations
         peer_ml_dsa_pub: b64url_encode(peer.ml_dsa_public()),
         peer_ml_kem_pub: b64url_encode(peer.ml_kem_public()),
         peer_endpoints: vec![EndpointDescriptor::tcp("127.0.0.1:1")],
+        peer_key_generation: 0,
+        peer_root_ed25519_pub: b64url_encode(peer.ed25519_public()),
+        peer_root_x25519_pub: b64url_encode(peer.x25519_public()),
+        peer_root_ml_dsa_pub: b64url_encode(peer.ml_dsa_public()),
     }
 }
 

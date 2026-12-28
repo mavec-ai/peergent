@@ -764,6 +764,10 @@ async fn iroh_direct_delivery_rejects_bad_ml_dsa_channel_auth_before_envelope() 
         peer_ml_dsa_pub: b64url_encode(bob.ml_dsa_public()),
         peer_ml_kem_pub: b64url_encode(bob.ml_kem_public()),
         peer_endpoints: vec![recipient_desc.clone()],
+        peer_key_generation: 0,
+        peer_root_ed25519_pub: b64url_encode(bob.ed25519_public()),
+        peer_root_x25519_pub: b64url_encode(bob.x25519_public()),
+        peer_root_ml_dsa_pub: b64url_encode(bob.ml_dsa_public()),
     };
 
     let dir_a = tempfile::tempdir().unwrap();

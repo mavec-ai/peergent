@@ -303,6 +303,7 @@ impl Daemon {
             ml_dsa_pub: b64url_encode(identity.ml_dsa_public()),
             ml_kem_pub: b64url_encode(identity.ml_kem_public()),
             created_at_ms,
+            key_generation: identity.generation(),
         };
         let mut store = Store::open(&data_dir.join(STORE_FILE))?;
         store.set_identity(&row)?;
@@ -2376,6 +2377,10 @@ mod tests {
             peer_ml_dsa_pub: b64url_encode(alice.ml_dsa_public()),
             peer_ml_kem_pub: b64url_encode(alice.ml_kem_public()),
             peer_endpoints: Vec::new(),
+            peer_key_generation: 0,
+            peer_root_ed25519_pub: b64url_encode(alice.ed25519_public()),
+            peer_root_x25519_pub: b64url_encode(alice.x25519_public()),
+            peer_root_ml_dsa_pub: b64url_encode(alice.ml_dsa_public()),
         };
         let signed = |envelope: &mut MessageEnvelope| {
             envelope.sig = alice.sign(
@@ -2518,6 +2523,10 @@ mod tests {
             peer_ml_dsa_pub: b64url_encode(peer.ml_dsa_public()),
             peer_ml_kem_pub: b64url_encode(peer.ml_kem_public()),
             peer_endpoints: Vec::new(),
+            peer_key_generation: 0,
+            peer_root_ed25519_pub: b64url_encode(peer.ed25519_public()),
+            peer_root_x25519_pub: b64url_encode(peer.x25519_public()),
+            peer_root_ml_dsa_pub: b64url_encode(peer.ml_dsa_public()),
         }
     }
 
