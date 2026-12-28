@@ -16,10 +16,13 @@ pub mod envelope;
 pub mod error;
 pub mod filter;
 pub mod inbound;
+pub mod job;
 pub mod loopguard;
 pub mod relationship;
 pub mod rule;
 pub mod rule_authoring;
+pub mod rule_proposal;
+pub mod setup;
 pub mod verdict;
 
 pub use approval::{Approval, ApprovalStatus, Draft, draft_hash};
@@ -46,6 +49,10 @@ pub use inbound::{
     DeterministicInboundDetector, InboundAssessment, InboundDetector, InboundFlag,
     MAX_INBOUND_LINKS, MAX_INBOUND_SCAN_CHARS, assess_inbound_parts, assess_inbound_text,
 };
+pub use job::{
+    JobPreview, JobValidationError, MAX_JOB_TRIGGERS, MAX_JOB_TTL_MS, MIN_JOB_TTL_MS,
+    ONGOING_JOB_TASK, OngoingJob, OngoingJobKind, OngoingJobStatus, validate_job_creation,
+};
 pub use loopguard::check_rate;
 pub use relationship::{Relationship, RelationshipMode, RelationshipState, TrustPreset};
 pub use rule::{Rule, RuleConstraints, RuleEffect};
@@ -54,6 +61,14 @@ pub use rule_authoring::{
     MIN_RULE_TTL_MS, ParsedRuleRequest, RULE_CAPABILITIES, RULE_DATA_CLASSES, RuleAuthoringError,
     RuleValidationError, ValidatedRuleFields, canonical_rule_text, format_utc_ms,
     normalize_supported_data_classes, parse_rule_request, validate_rule_fields,
+};
+pub use rule_proposal::{
+    PROMOTION_RULE_TTL_MS, RuleProposal, RuleProposalOrigin, RuleProposalStatus, RuleScopeLimit,
+    origin_label, validate_rule_proposal, validate_rule_scope_against_limit,
+};
+pub use setup::{
+    SetupCandidate, StandingRuleSuggestion, existing_rule_covers, setup_rule_candidates,
+    standing_rule_suggestions,
 };
 pub use verdict::{
     DraftContext, ReviewerVerdict, ValidatedVerdict, VerdictDecision, validate_verdict,

@@ -27,10 +27,12 @@ pub const DEFAULT_RULE_TTL_MS: u64 = 24 * 3_600_000;
 
 /// How a rule proposal's expiry was chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum ExpiryBasis {
+    #[serde(rename = "explicit")]
     Explicit,
+    #[serde(rename = "default_24h")]
     Default24h,
+    #[serde(rename = "permanent")]
     Permanent,
 }
 
