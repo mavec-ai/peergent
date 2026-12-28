@@ -227,7 +227,6 @@ pub struct SetupSummaryView {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
 pub struct SetupOptionView {
     pub proposal: ProposalView,
     pub already_covered: bool,
@@ -235,7 +234,6 @@ pub struct SetupOptionView {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
 pub struct SetupView {
     pub relationship_id: String,
     pub peer_agent_id: String,
@@ -496,4 +494,59 @@ pub struct PairingSessionsResponse {
 #[allow(dead_code)]
 pub struct PairingSessionResponse {
     pub session: PairingSessionView,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposalResponse {
+    pub proposal: ProposalView,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmProposalResponse {
+    pub rule: RuleView,
+    pub proposal: ProposalView,
+    pub superseded_setup: Vec<ProposalView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleDeleteResponse {
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupResponse {
+    pub view: SetupView,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveOutcomeView {
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApproveResponse {
+    pub outcome: ResolveOutcomeView,
+    pub recorded_message: Option<UserMessageView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutcomeResponse {
+    pub outcome: ResolveOutcomeView,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobResponse {
+    pub job: JobView,
 }

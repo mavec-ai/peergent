@@ -3143,6 +3143,7 @@ dependencies = [
 name = "peergent-web"
 version = "0.1.0-alpha.2"
 dependencies = [
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "peergent",

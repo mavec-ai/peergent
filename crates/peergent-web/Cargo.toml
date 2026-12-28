@@ -24,6 +24,7 @@ tokio-stream.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 peergent-llm.workspace = true
 tempfile.workspace = true
 

@@ -7,6 +7,7 @@ mod auth;
 mod dto;
 mod error;
 mod events;
+mod mutate;
 mod pairing;
 mod security;
 mod util;
@@ -29,7 +30,7 @@ use axum::{
     Router,
     extract::DefaultBodyLimit,
     middleware,
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use peergent::Daemon;
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
@@ -274,6 +275,35 @@ fn build_router(state: Arc<WebState>) -> Router {
             "/api/pairing/sessions/{id}/cancel",
             post(api::pairing_cancel),
         )
+        .route(
+            "/api/peers/{peer}/rules/propose",
+            post(mutate::rule_propose),
+        )
+        .route("/api/proposals/{id}/edit", post(mutate::proposal_edit))
+        .route(
+            "/api/proposals/{id}/confirm",
+            post(mutate::proposal_confirm),
+        )
+        .route("/api/proposals/{id}/reject", post(mutate::proposal_reject))
+        .route("/api/rules/{id}", delete(mutate::rule_delete))
+        .route("/api/peers/{peer}/setup", post(mutate::setup_create))
+        .route(
+            "/api/peers/{peer}/suggestions/{id}/promote",
+            post(mutate::suggestion_promote),
+        )
+        .route(
+            "/api/approvals/{id}/approve",
+            post(mutate::approval_approve),
+        )
+        .route("/api/approvals/{id}/deny", post(mutate::approval_deny))
+        .route("/api/approvals/{id}/drop", post(mutate::approval_drop))
+        .route("/api/peers/{peer}/jobs", post(mutate::job_create))
+        .route("/api/jobs/{id}/cancel", post(mutate::job_cancel))
+        .route("/api/peers/{peer}/pause", post(mutate::peer_pause))
+        .route("/api/peers/{peer}/resume", post(mutate::peer_resume))
+        .route("/api/peers/{peer}/preset", post(mutate::peer_preset))
+        .route("/api/peers/{peer}/mode", post(mutate::peer_mode))
+        .route("/api/peers/{peer}/revoke", post(mutate::peer_revoke))
         .fallback(assets::fallback_handler)
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(
