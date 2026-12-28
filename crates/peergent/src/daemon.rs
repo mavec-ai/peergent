@@ -1873,28 +1873,48 @@ impl Daemon {
         inserted: bool,
         now: u64,
     ) {
-        if !(inserted && self.auto_draft_enabled()) {
+        if !inserted {
             return;
         }
+        let eligible_job = self
+            .eligible_ongoing_job(&stored.relationship.id, now)
+            .ok()
+            .flatten();
+        if !self.auto_draft_enabled() && eligible_job.is_none() {
+            return;
+        }
+        let job_id = eligible_job.map(|job| job.id);
         if let Some(reason) = auto_draft_suppression_for_turn(stored.relationship.mode, assessment)
         {
-            let mut detail = json!({
-                "rel_id": stored.relationship.id,
-                "peer_agent_id": stored.relationship.peer_agent_id,
-                "source": "auto",
-                "reason": reason,
-            });
-            if reason == "inbound_flags" {
-                detail["flags"] = json!(assessment.codes());
+            if let Some(job_id) = &job_id {
+                let _ = self.audit_ongoing_job_suppressed(
+                    job_id,
+                    &stored.relationship.id,
+                    &stored.relationship.peer_agent_id,
+                    reason,
+                    Some(envelope.id.as_str()),
+                    &assessment.codes(),
+                    now,
+                );
+            } else {
+                let mut detail = json!({
+                    "rel_id": stored.relationship.id,
+                    "peer_agent_id": stored.relationship.peer_agent_id,
+                    "source": "auto",
+                    "reason": reason,
+                });
+                if reason == "inbound_flags" {
+                    detail["flags"] = json!(assessment.codes());
+                }
+                let _ = self.audit("broker_suppressed", detail, now);
             }
-            let _ = self.audit("broker_suppressed", detail, now);
         } else {
             let daemon = self.clone();
             let stored_for_broker = stored.clone();
             let envelope_for_broker = envelope.clone();
             tokio::spawn(async move {
                 daemon
-                    .auto_draft_inbound(&stored_for_broker, &envelope_for_broker)
+                    .auto_draft_inbound(&stored_for_broker, &envelope_for_broker, job_id)
                     .await;
             });
         }

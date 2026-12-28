@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use peergent_core::{
-    ApprovalStatus, Capability, InboundAssessment, MessageEnvelope, Part, RelationshipMode,
-    RelationshipState, check_rate,
+    ApprovalStatus, Capability, InboundAssessment, MessageEnvelope, ONGOING_JOB_TASK,
+    OngoingJobStatus, Part, RelationshipMode, RelationshipState, check_rate,
 };
 use peergent_llm::{BrokerAgent, BrokerInput, ChatModel, FreeBusyProvider, FreeBusySlot, LlmError};
 use peergent_store::{AuditEntry, MessageDirection, StoredMessage, StoredRelationship};
@@ -282,7 +282,10 @@ pub(crate) fn auto_draft_suppressed_reason(
                 return false;
             };
             detail.get("rel_id").and_then(serde_json::Value::as_str) == Some(rel_id)
-                && detail.get("source").and_then(serde_json::Value::as_str) == Some("auto")
+                && matches!(
+                    detail.get("source").and_then(serde_json::Value::as_str),
+                    Some("auto") | Some("job")
+                )
                 && matches!(
                     detail.get("outcome").and_then(serde_json::Value::as_str),
                     Some("sent") | Some("queued")
@@ -320,8 +323,10 @@ pub(crate) fn auto_draft_suppressed_reason(
                 return None;
             }
             let detail: serde_json::Value = serde_json::from_str(&entry.detail_json).ok()?;
-            if detail.get("source").and_then(serde_json::Value::as_str) == Some("auto")
-                && detail.get("rel_id").and_then(serde_json::Value::as_str) == Some(rel_id)
+            if matches!(
+                detail.get("source").and_then(serde_json::Value::as_str),
+                Some("auto") | Some("job")
+            ) && detail.get("rel_id").and_then(serde_json::Value::as_str) == Some(rel_id)
             {
                 Some(entry.ts_ms.min(now))
             } else {
@@ -538,6 +543,7 @@ impl Daemon {
             "ask",
             Some(&rel_id),
             context.assessment,
+            None,
         )
         .await
     }
@@ -567,35 +573,48 @@ impl Daemon {
         &self,
         stored: &StoredRelationship,
         envelope: &MessageEnvelope,
+        job_id: Option<String>,
     ) {
         let rel_id = stored.relationship.id.clone();
         let peer_id = stored.relationship.peer_agent_id.clone();
         let _guard = match self.acquire_auto_draft_guard(&rel_id) {
             Ok(Some(guard)) => guard,
             Ok(None) => {
-                let _ = self.audit(
-                    "broker_suppressed",
-                    json!({
-                        "rel_id": rel_id,
-                        "peer_agent_id": peer_id,
-                        "source": "auto",
-                        "reason": "in_flight",
-                    }),
-                    now_ms(),
-                );
+                if let Some(job_id) = &job_id {
+                    let _ = self.audit_ongoing_job_suppressed(
+                        job_id,
+                        &rel_id,
+                        &peer_id,
+                        "in_flight",
+                        Some(envelope.id.as_str()),
+                        &[],
+                        now_ms(),
+                    );
+                } else {
+                    let _ = self.audit(
+                        "broker_suppressed",
+                        json!({
+                            "rel_id": rel_id,
+                            "peer_agent_id": peer_id,
+                            "source": "auto",
+                            "reason": "in_flight",
+                        }),
+                        now_ms(),
+                    );
+                }
                 return;
             }
             Err(err) => {
-                let _ = self.audit(
-                    "broker_failed",
-                    json!({
-                        "rel_id": rel_id,
-                        "peer_agent_id": peer_id,
-                        "source": "auto",
-                        "error": err.to_string(),
-                    }),
-                    now_ms(),
-                );
+                let mut detail = json!({
+                    "rel_id": rel_id,
+                    "peer_agent_id": peer_id,
+                    "source": if job_id.is_some() { "job" } else { "auto" },
+                    "error": err.to_string(),
+                });
+                if let Some(job_id) = &job_id {
+                    detail["job_id"] = json!(job_id);
+                }
+                let _ = self.audit("broker_failed", detail, now_ms());
                 return;
             }
         };
@@ -614,16 +633,28 @@ impl Daemon {
             && let Some(reason) =
                 auto_draft_suppression_for_turn(current.relationship.mode, &assessment)
         {
-            let mut detail = json!({
-                "rel_id": rel_id,
-                "peer_agent_id": peer_id,
-                "source": "auto",
-                "reason": reason,
-            });
-            if reason == "inbound_flags" {
-                detail["flags"] = json!(assessment.codes());
+            if let Some(job_id) = &job_id {
+                let _ = self.audit_ongoing_job_suppressed(
+                    job_id,
+                    &rel_id,
+                    &peer_id,
+                    reason,
+                    Some(envelope.id.as_str()),
+                    &assessment.codes(),
+                    now,
+                );
+            } else {
+                let mut detail = json!({
+                    "rel_id": rel_id,
+                    "peer_agent_id": peer_id,
+                    "source": "auto",
+                    "reason": reason,
+                });
+                if reason == "inbound_flags" {
+                    detail["flags"] = json!(assessment.codes());
+                }
+                let _ = self.audit("broker_suppressed", detail, now);
             }
-            let _ = self.audit("broker_suppressed", detail, now);
             return;
         }
         let suppression = (|| -> Result<Option<&'static str>, DaemonError> {
@@ -653,33 +684,145 @@ impl Daemon {
         })();
         match suppression {
             Ok(Some(reason)) => {
-                let _ = self.audit(
-                    "broker_suppressed",
-                    json!({
-                        "rel_id": rel_id,
-                        "peer_agent_id": peer_id,
-                        "source": "auto",
-                        "reason": reason,
-                    }),
-                    now,
-                );
+                if let Some(job_id) = &job_id {
+                    let _ = self.audit_ongoing_job_suppressed(
+                        job_id,
+                        &rel_id,
+                        &peer_id,
+                        reason,
+                        Some(envelope.id.as_str()),
+                        &[],
+                        now,
+                    );
+                } else {
+                    let _ = self.audit(
+                        "broker_suppressed",
+                        json!({
+                            "rel_id": rel_id,
+                            "peer_agent_id": peer_id,
+                            "source": "auto",
+                            "reason": reason,
+                        }),
+                        now,
+                    );
+                }
                 return;
             }
             Ok(None) => {}
             Err(err) => {
-                let _ = self.audit(
-                    "broker_failed",
-                    json!({
-                        "rel_id": rel_id,
-                        "peer_agent_id": peer_id,
-                        "source": "auto",
-                        "error": err.to_string(),
-                    }),
-                    now,
-                );
+                let mut detail = json!({
+                    "rel_id": rel_id,
+                    "peer_agent_id": peer_id,
+                    "source": if job_id.is_some() { "job" } else { "auto" },
+                    "error": err.to_string(),
+                });
+                if let Some(job_id) = &job_id {
+                    detail["job_id"] = json!(job_id);
+                }
+                let _ = self.audit("broker_failed", detail, now);
                 return;
             }
         }
+
+        // Claim a job trigger only after every suppression check passed, so
+        // suppressed turns never consume the bounded job budget.
+        let mut job_run: Option<(String, u32, u32)> = None;
+        if let Some(job_id) = &job_id {
+            let claim_result = self
+                .lock_store()
+                .and_then(|mut store| Ok(store.claim_ongoing_job_trigger(job_id, &rel_id, now)?));
+            let claim = match claim_result {
+                Ok(claim) => claim,
+                Err(err) => {
+                    let _ = self.audit(
+                        "broker_failed",
+                        json!({
+                            "rel_id": rel_id,
+                            "peer_agent_id": peer_id,
+                            "source": "job",
+                            "job_id": job_id,
+                            "error": err.to_string(),
+                        }),
+                        now,
+                    );
+                    return;
+                }
+            };
+            match claim {
+                peergent_store::ClaimOngoingJobOutcome::Claimed { job, trigger_index } => {
+                    let _ = self.audit_ongoing_job_triggered(
+                        &job,
+                        trigger_index,
+                        envelope.id.as_str(),
+                        now,
+                    );
+                    if job.status == OngoingJobStatus::Exhausted {
+                        let _ = self.audit_ongoing_job_exhausted(&job, now);
+                    }
+                    job_run = Some((job.id, trigger_index, job.max_triggers));
+                }
+                peergent_store::ClaimOngoingJobOutcome::Expired(job) => {
+                    let _ = self.audit_ongoing_job_expired(&job, now);
+                    if !self.auto_draft_enabled() {
+                        return;
+                    }
+                }
+                peergent_store::ClaimOngoingJobOutcome::Exhausted(job) => {
+                    let _ = self.audit_ongoing_job_suppressed(
+                        &job.id,
+                        &rel_id,
+                        &peer_id,
+                        "exhausted",
+                        Some(envelope.id.as_str()),
+                        &[],
+                        now,
+                    );
+                    if !self.auto_draft_enabled() {
+                        return;
+                    }
+                }
+                peergent_store::ClaimOngoingJobOutcome::Cancelled(job) => {
+                    let _ = self.audit_ongoing_job_suppressed(
+                        &job.id,
+                        &rel_id,
+                        &peer_id,
+                        "cancelled",
+                        Some(envelope.id.as_str()),
+                        &[],
+                        now,
+                    );
+                    if !self.auto_draft_enabled() {
+                        return;
+                    }
+                }
+                peergent_store::ClaimOngoingJobOutcome::Unavailable => {
+                    let _ = self.audit_ongoing_job_suppressed(
+                        job_id,
+                        &rel_id,
+                        &peer_id,
+                        "unavailable",
+                        Some(envelope.id.as_str()),
+                        &[],
+                        now,
+                    );
+                    if !self.auto_draft_enabled() {
+                        return;
+                    }
+                }
+            }
+        }
+        let (source, task, job_context) =
+            if let Some((job_id, trigger_index, max_triggers)) = job_run {
+                (
+                    "job",
+                    ONGOING_JOB_TASK,
+                    Some((job_id, trigger_index, max_triggers)),
+                )
+            } else if self.auto_draft_enabled() {
+                ("auto", AUTO_DRAFT_TASK, None)
+            } else {
+                return;
+            };
         let peer_message = render_parts_for_prompt(&envelope.parts, MAX_BROKER_PEER_MESSAGE_CHARS);
         // Errors are audited inside broker_draft; auto-draft failures must never
         // fail the already-acknowledged inbound delivery.
@@ -690,14 +833,16 @@ impl Daemon {
             .broker_draft(
                 &peer_id,
                 &peer_message,
-                AUTO_DRAFT_TASK,
-                "auto",
+                task,
+                source,
                 Some(&rel_id),
                 assessment,
+                job_context,
             )
             .await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn broker_draft(
         &self,
         peer_agent_id: &str,
@@ -706,6 +851,7 @@ impl Daemon {
         source: &'static str,
         expected_relationship_id: Option<&str>,
         assessment: InboundAssessment,
+        job: Option<(String, u32, u32)>,
     ) -> Result<BrokerDraft, DaemonError> {
         let result = self
             .broker_draft_inner(
@@ -715,6 +861,7 @@ impl Daemon {
                 source,
                 expected_relationship_id,
                 assessment,
+                job.clone(),
             )
             .await;
         if let Err(err) = &result {
@@ -725,20 +872,23 @@ impl Daemon {
                     .ok()
                     .map(|peer| peer.relationship.id)
             });
-            let _ = self.audit(
-                "broker_failed",
-                json!({
-                    "rel_id": rel_id,
-                    "peer_agent_id": peer_agent_id,
-                    "source": source,
-                    "error": err.to_string(),
-                }),
-                now_ms(),
-            );
+            let mut detail = json!({
+                "rel_id": rel_id,
+                "peer_agent_id": peer_agent_id,
+                "source": source,
+                "error": err.to_string(),
+            });
+            if let Some((job_id, trigger_index, max_triggers)) = &job {
+                detail["job_id"] = json!(job_id);
+                detail["trigger_index"] = json!(trigger_index);
+                detail["max_triggers"] = json!(max_triggers);
+            }
+            let _ = self.audit("broker_failed", detail, now_ms());
         }
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn broker_draft_inner(
         &self,
         peer_agent_id: &str,
@@ -747,6 +897,7 @@ impl Daemon {
         source: &'static str,
         expected_relationship_id: Option<&str>,
         assessment: InboundAssessment,
+        job: Option<(String, u32, u32)>,
     ) -> Result<BrokerDraft, DaemonError> {
         let Some(options) = self.inner.broker.clone() else {
             return Err(DaemonError::Broker(
@@ -803,15 +954,17 @@ impl Daemon {
         let output = match run_result {
             Ok(Ok(output)) => output,
             Ok(Err(LlmError::NoDraft)) => {
-                self.audit(
-                    "broker_no_reply",
-                    json!({
-                        "rel_id": rel_id,
-                        "peer_agent_id": peer_agent_id,
-                        "source": source,
-                    }),
-                    now_ms(),
-                )?;
+                let mut detail = json!({
+                    "rel_id": rel_id,
+                    "peer_agent_id": peer_agent_id,
+                    "source": source,
+                });
+                if let Some((job_id, trigger_index, max_triggers)) = &job {
+                    detail["job_id"] = json!(job_id);
+                    detail["trigger_index"] = json!(trigger_index);
+                    detail["max_triggers"] = json!(max_triggers);
+                }
+                self.audit("broker_no_reply", detail, now_ms())?;
                 return Ok(BrokerDraft {
                     outcome: BrokerDraftOutcome::NoReply,
                     steps: 0,
@@ -826,7 +979,7 @@ impl Daemon {
         };
         let steps = output.steps;
         let now_after = now_ms().max(now);
-        let origin = if source == "auto" {
+        let origin = if matches!(source, "auto" | "job") {
             DraftOrigin::BrokerAuto
         } else {
             DraftOrigin::BrokerAsk
@@ -856,6 +1009,11 @@ impl Daemon {
             "outcome": outcome.status(),
             "inbound_flags": inbound_flags,
         });
+        if let Some((job_id, trigger_index, max_triggers)) = &job {
+            detail["job_id"] = json!(job_id);
+            detail["trigger_index"] = json!(trigger_index);
+            detail["max_triggers"] = json!(max_triggers);
+        }
         if let BrokerDraftOutcome::Held { approval_id, .. } = &outcome {
             detail["approval_id"] = json!(approval_id);
         }
@@ -1167,8 +1325,49 @@ mod tests {
             now - 80,
         );
         assert_eq!(
-            auto_draft_suppressed_reason(&[last], &[human_sent], false, rel, now),
+            auto_draft_suppressed_reason(
+                std::slice::from_ref(&last),
+                &[human_sent],
+                false,
+                rel,
+                now
+            ),
             None
+        );
+
+        // Job-sourced attempts consume the same per-relationship attempt budget.
+        let job_attempts: Vec<AuditEntry> = failed_attempts
+            .iter()
+            .map(|entry| {
+                let mut entry = entry.clone();
+                entry.detail_json = json!({"source": "job", "rel_id": rel}).to_string();
+                entry
+            })
+            .collect();
+        assert_eq!(
+            auto_draft_suppressed_reason(&[], &job_attempts, false, rel, now),
+            Some("rate_limit")
+        );
+        // Job-sourced automatic sends also trip the auto-reply chain guard.
+        let job_sent = audit_entry(
+            "broker_drafted",
+            json!({
+                "rel_id": rel,
+                "source": "job",
+                "outcome": "queued",
+                "message_id": last_id,
+            }),
+            now - 90,
+        );
+        assert_eq!(
+            auto_draft_suppressed_reason(
+                std::slice::from_ref(&last),
+                std::slice::from_ref(&job_sent),
+                false,
+                rel,
+                now,
+            ),
+            Some("auto_reply_chain")
         );
 
         // Old outbound messages and inbound messages do not trip the guard.

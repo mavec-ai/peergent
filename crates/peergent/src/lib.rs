@@ -9,6 +9,7 @@ pub mod enrollment;
 pub mod error;
 pub mod identity;
 pub mod identity_lock;
+pub mod jobs;
 pub mod pairing;
 pub mod postbox;
 pub mod rule_ux;
