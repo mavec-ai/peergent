@@ -1081,19 +1081,8 @@ mod tests {
     async fn delayed_confirmation_within_timeout_and_ttl_expiry_during_prompt_succeed() {
         let existing_dir = tempfile::tempdir().unwrap();
         let new_dir = tempfile::tempdir().unwrap();
-        let timeouts = EnrollmentTimeouts {
-            human: Duration::from_secs(3),
-            io: Duration::from_secs(2),
-            accept: Duration::from_secs(2),
-            dial: Duration::from_secs(5),
-        };
-        let mut options = options_for(new_dir.path());
-        options.ttl_ms = 1_500;
-        options.now_ms = now_ms();
-        let host = DeviceJoinHost::start_with_timeouts(options, timeouts)
-            .await
-            .unwrap();
-        let code = host.enrollment_code().to_string();
+        // Initialize the existing keystore before starting the host clock so slow
+        // debug/CI Argon2 setup cannot consume the invite TTL before the dial.
         let existing = Daemon::init_with_device_name(
             existing_dir.path(),
             "Alice",
@@ -1101,11 +1090,24 @@ mod tests {
             "existing-timeout-pass",
         )
         .unwrap();
+        let timeouts = EnrollmentTimeouts {
+            human: Duration::from_secs(7),
+            io: Duration::from_secs(3),
+            accept: Duration::from_secs(3),
+            dial: Duration::from_secs(6),
+        };
+        let mut options = options_for(new_dir.path());
+        options.ttl_ms = 4_000;
+        options.now_ms = now_ms();
+        let host = DeviceJoinHost::start_with_timeouts(options, timeouts)
+            .await
+            .unwrap();
+        let code = host.enrollment_code().to_string();
         let host_task = host.wait_for_existing_device(|_| {
             // Human confirmation takes longer than the original code TTL but
             // within the human-confirm budget; an already-accepted valid open
             // must not be aborted by TTL expiry.
-            std::thread::sleep(Duration::from_millis(1_800));
+            std::thread::sleep(Duration::from_millis(4_500));
             true
         });
         let client_task = existing.enroll_device_with_timeouts(&code, |_| true, timeouts);
