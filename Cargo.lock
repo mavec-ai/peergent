@@ -3140,6 +3140,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "peergent-web"
+version = "0.1.0-alpha.2"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "peergent",
+ "peergent-core",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "pem"
 version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
