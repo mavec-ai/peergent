@@ -156,7 +156,7 @@ async fn send_draft_is_held_and_cannot_be_resolved_via_mcp() {
     assert_eq!(status_body["postbox_mode"], "off");
     assert_eq!(status_body["postbox_outbox_pending"], 0);
     assert_eq!(status_body["direct_peers"], 0);
-    assert_eq!(status_body["protocol_version"], 2);
+    assert_eq!(status_body["protocol_version"], 3);
 
     let peers = call(
         &server,
@@ -168,6 +168,8 @@ async fn send_draft_is_held_and_cannot_be_resolved_via_mcp() {
     assert_eq!(peer_items.len(), 1);
     assert_eq!(peer_items[0]["mode"], "mediated");
     assert_eq!(peer_items[0]["lower_security_tier"], false);
+    assert_eq!(peer_items[0]["key_state"], "v3");
+    assert_eq!(peer_items[0]["legacy_v2"], false);
     assert_eq!(peer_items[0]["endpoints"][0]["transport"], "tcp");
     assert!(
         peer_items[0]["listen_addr"]
@@ -428,4 +430,81 @@ async fn postbox_status_and_queued_send_draft_over_mcp() {
     let body: Value = serde_json::from_str(&tool_text(&status)).unwrap();
     assert_eq!(body["postbox_mode"], "on");
     assert_eq!(body["postbox_outbox_pending"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_peers_exposes_key_state_for_v3_legacy_and_corrupt_rows() {
+    use peergent_core::{Relationship, RelationshipState, TrustPreset};
+    use peergent_crypto::{Identity, b64url_encode};
+    use peergent_store::{Store, StoredRelationship};
+
+    let dir = tempfile::tempdir().unwrap();
+    let pass = "mcp-key-state-pass";
+    drop(Daemon::init(dir.path(), "Alice", pass).unwrap());
+
+    let active = |id: &str, peer: &Identity, with_dsa: bool, with_kem: bool| {
+        let mut rel =
+            Relationship::new(id, peer.agent_id(), "Peer", TrustPreset::Collaborator, 100);
+        rel.transition(RelationshipState::Accepted, 100).unwrap();
+        rel.transition(RelationshipState::Connecting, 100).unwrap();
+        rel.transition(RelationshipState::Active, 100).unwrap();
+        StoredRelationship {
+            relationship: rel,
+            peer_ed25519_pub: b64url_encode(peer.ed25519_public()),
+            peer_x25519_pub: b64url_encode(peer.x25519_public()),
+            peer_ml_dsa_pub: if with_dsa {
+                b64url_encode(peer.ml_dsa_public())
+            } else {
+                String::new()
+            },
+            peer_ml_kem_pub: if with_kem {
+                b64url_encode(peer.ml_kem_public())
+            } else {
+                String::new()
+            },
+            peer_endpoints: Vec::new(),
+        }
+    };
+    let legacy_peer = Identity::generate();
+    let corrupt_peer = Identity::generate();
+    {
+        let mut store = Store::open(&dir.path().join("peergent.sqlite")).unwrap();
+        store
+            .upsert_relationship(&active("rel-legacy", &legacy_peer, false, false))
+            .unwrap();
+        store
+            .upsert_relationship(&active("rel-corrupt", &corrupt_peer, true, false))
+            .unwrap();
+    }
+    let daemon = Daemon::open(dir.path(), pass).unwrap();
+    let server = McpServer::new(daemon);
+    let status = call(
+        &server,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"peergent_status","arguments":{}}}),
+    )
+    .await;
+    let status_body: Value = serde_json::from_str(&tool_text(&status)).unwrap();
+    assert_eq!(status_body["protocol_version"], 3);
+    assert_eq!(status_body["peers"], 2);
+
+    let peers = call(
+        &server,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"peergent_list_peers","arguments":{}}}),
+    )
+    .await;
+    let peers_body: Value = serde_json::from_str(&tool_text(&peers)).unwrap();
+    let items = peers_body["peers"].as_array().unwrap();
+    let find = |agent_id: &str| {
+        items
+            .iter()
+            .find(|item| item["agent_id"] == agent_id)
+            .unwrap()
+            .clone()
+    };
+    let legacy = find(legacy_peer.agent_id());
+    assert_eq!(legacy["key_state"], "legacy_v2");
+    assert_eq!(legacy["legacy_v2"], true);
+    let corrupt = find(corrupt_peer.agent_id());
+    assert_eq!(corrupt["key_state"], "corrupt");
+    assert_eq!(corrupt["legacy_v2"], false);
 }

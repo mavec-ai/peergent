@@ -22,18 +22,95 @@ schema v5 (`postbox_outbox`), CLI env/command/status fields, and `Queued` outcom
 does not change the existing Noise/iroh wire protocol, pairing, envelope v1, or the
 six-tool MCP set.
 
+# Peergent Protocol v3 (hybrid post-quantum; M1 + M2 + M3 Task 1)
+
+Status: **M3 Task 1 (protocol v3) is implemented on `main` after `v0.1.0-alpha.2`**; the
+M3 milestone tag `v0.1.0-alpha.3` waits until the remaining M3 tasks and exit gate are
+complete. This document describes the wire, storage-migration, and CLI/MCP behavior
+implemented in the workspace. The binding design rationale lives in
+[docs/superpowers/specs/2026-12-27-peergent-design.md](superpowers/specs/2026-12-27-peergent-design.md),
+[docs/superpowers/specs/2026-12-28-peergent-m3-crypto-v3-design.md](superpowers/specs/2026-12-28-peergent-m3-crypto-v3-design.md),
+and the M2 specs
+([iroh](superpowers/specs/2026-12-27-peergent-m2-iroh-design.md),
+[broker](superpowers/specs/2026-12-27-peergent-m2-broker-design.md),
+[ACP](superpowers/specs/2026-12-27-peergent-m2-acp-design.md),
+[Direct](superpowers/specs/2026-12-27-peergent-m2-direct-design.md),
+[inbound defenses](superpowers/specs/2026-12-27-peergent-m2-inbound-defense-design.md),
+[Postbox](superpowers/specs/2026-12-28-peergent-m2-postbox-design.md)).
+
+Protocol v3 is a deliberate, pre-1.0 breaking protocol change: hybrid key exchange
+(X25519 + ML-KEM-768) and hybrid signatures (Ed25519 + ML-DSA-65, **both required**), new
+versioned wire framing, mandatory responder channel authentication, `prg3` invites,
+envelope `v = 3`, keystore v2, and SQLite schema v6. **There is no protocol v2
+compatibility or cryptographic downgrade**: v2 invites, v2 invite payloads, bare v2 wire
+frames, v2/legacy envelopes on active paths, v2 Noise/ALPN peers, and classical-only iroh
+TLS groups are rejected. Local data is not silently lost: keystore v1 remains readable
+and migrates to a v3 identity deterministically, schema v1–v5 databases migrate to v6,
+legacy v1 message rows stay display-only readable (`legacy_v2: true`), and legacy v2
+relationships fail closed with a clear re-pair error. M2 wire features described below
+(Postbox, broker/ACP/Direct/inbound semantics) are unchanged except for carrying v3
+envelopes/signatures and the protocol-v3 fields noted here.
+
 ## 1. Identity
 
 - `agent_id = "prg_" + lowercase(base32(sha256(ed25519_pub || x25519_pub))[..26])`
-  (base32 without padding; 30 characters total).
-- `PublicIdentity` JSON: `{ agent_id, display_name, ed25519_pub, x25519_pub, endpoints }`
-  where public keys are base64url (no padding) 32-byte values and `endpoints` is a list
-  of [`EndpointDescriptor`](#endpoint-descriptors).
-- Ed25519 signatures are domain separated: `peergent/sig/v1\0 || message`.
-- `x25519_pub` is the Noise static public key and `ed25519_pub` is both the signing key
-  and the iroh endpoint id (`EndpointId`/NodeId). Each transport authenticates the
-  matching key: Noise `remote_static == x25519_pub` (TCP), iroh QUIC `remote_id ==
-  ed25519_pub` (TLS-authenticated).
+  (base32 without padding; 30 characters total). The formula is unchanged from v1/v2 so
+  migrated identities keep their `agent_id`; it is a stable lookup identifier, not the
+  v3 authenticator.
+- A v3 identity has **four** key pairs: Ed25519 signing seed (32 B) + public (32 B),
+  X25519 static secret/public (32 B each), ML-DSA-65 signing seed (32 B) + verifying key
+  (1,952 B), ML-KEM-768 static seed (64 B) + encapsulation key (1,184 B). `agent_id`
+  remains derived from Ed25519 + X25519 only; v3 authentication requires the pinned
+  hybrid keys and both signature algorithms.
+- `PublicIdentity` JSON (strict `deny_unknown_fields`):
+  `{ agent_id, display_name, ed25519_pub, x25519_pub, ml_dsa_pub, ml_kem_pub, endpoints }`
+  where all public keys are canonical unpadded base64url of their exact byte lengths and
+  `endpoints` is a list of [`EndpointDescriptor`](#endpoint-descriptors).
+  `validate()` checks non-empty display name, canonical encoding + lengths, Ed25519 point
+  validation, X25519 contributory-key validation (rejects all-zero/low-order points),
+  ML-KEM encapsulation-key decoding, ML-DSA verifying-key decoding, and
+  `agent_id_for(ed25519, x25519) == agent_id`. `ed25519_pub_bytes`, `x25519_pub_bytes`,
+  `ml_dsa_pub_bytes`, and `ml_kem_pub_bytes` share the same strict checks.
+- **Hybrid signatures** use the shared strict type
+  `HybridSignature { ed25519: "<b64url 64 B>", ml_dsa: "<b64url 3,309 B>" }` (canonical
+  base64url, missing fields default empty for unsigned construction, unknown fields
+  rejected). Verification re-encodes canonical base64url, checks lengths, verifies
+  Ed25519 `verify_strict`, and verifies strict-decoded ML-DSA-65; **either failure fails
+  the whole signature** (`InvalidSignature`; no error distinction). Signing is
+  deterministic for both algorithms. Domain-separated signed bytes are:
+
+  ```text
+  peergent/sig/v3/{purpose}/ed25519\0    || message
+  peergent/sig/v3/{purpose}/ml-dsa-65\0  || message
+    purpose ∈ { invite, pair-open, pair-confirm, envelope, channel-auth }
+  ```
+
+  The typed `SignatureDomain` enum (`Invite`, `PairOpen`, `PairConfirm`, `Envelope`,
+  `ChannelAuth`) prevents cross-purpose replay. No Ed25519-only or ML-DSA-only verifier
+  is exported; the old single-Ed25519 `peergent/sig/v1` path is removed. ML-DSA uses the
+  deterministic FIPS 204 variant (`rnd = 0`, empty context); see §12 for the provider
+  details and residuals.
+- **Keystore v2** is always written by `encrypt_keystore`:
+  `{"version":2,"kdf":"argon2id","m_cost_kib":19456,"t_cost":2,"p_cost":1,
+  "salt":"<b64url 16 B>","nonce":"<b64url 24 B>","ciphertext":"<b64url>"}`. Plaintext
+  payload (strict, zeroized): `ed25519_secret_hex`, `x25519_secret_hex`,
+  `ml_dsa_seed_hex` (32 B hex), `ml_kem_seed_hex` (64 B hex). AAD is
+  `peergent-keystore-v2|argon2id|{m_cost_kib}|{t_cost}|{p_cost}`; Argon2id parameters
+  and caps are unchanged. Fresh identities draw all four seeds independently from the OS
+  RNG.
+- **Keystore v1 read/migration:** `decrypt_keystore` still reads a v1 file using the v1
+  AAD/payload (`ed25519_secret_hex`, `x25519_secret_hex`) and derives migration-only PQ
+  seeds as `SHA-256("peergent/pq/v3/mldsa-seed\0" || ed25519_seed)` (32 B) and
+  `SHA-512("peergent/pq/v3/mlkem-seed\0" || ed25519_seed)` (64 B), yielding the same
+  `agent_id` with PQ keys. The file is not rewritten automatically. **Residual:** those
+  PQ keys are not independent of the legacy Ed25519 seed, so an old v1 keystore backup +
+  passphrase is equivalent to the migrated identity; M3 Task 2 key rotation/re-encryption
+  must generate fresh random PQ seeds. Unknown keystore versions/KDF/params/fields fail
+  closed.
+- Transport-key roles: `x25519_pub` + `ml_kem_pub` are the hybrid TCP Noise static keys;
+  `ed25519_pub` remains the iroh endpoint id (`EndpointId`). Every active v3 connection
+  also completes the mandatory responder hybrid channel authentication in §3.1 before a
+  dialer emits an invite secret or envelope.
 
 ### Endpoint descriptors
 
@@ -48,8 +125,8 @@ six-tool MCP set.
   at most one descriptor per transport; TCP `addr` is a normalized reachable `host:port`
   (no wildcards or unspecified addresses); iroh `endpoint_id` is exactly 43 base64url
   chars (invite/identity checks additionally require it to equal the owning identity's
-  `ed25519_pub`); `relay_url` is an
-  `http(s)://` URL; `direct_addrs` are `ip:port` socket addresses (no wildcards).
+  `ed25519_pub`); `relay_url` is an `http(s)://` URL; `direct_addrs` are `ip:port` socket
+  addresses (no wildcards).
 - Iroh endpoints are dialed as `EndpointAddr` (endpoint id + optional relay URL +
   direct addresses). `N0` endpoints also publish/resolve through n0 DNS/PKARR
   discovery; custom-relay endpoints rely on the descriptors embedded in the invite or
@@ -58,19 +135,33 @@ six-tool MCP set.
 ## 2. Invite
 
 ```text
-peergent://pair#prg1.<base64url(payload_json)>.<base64url(secret)>
+peergent://pair#prg3.<base64url(payload_json)>.<base64url(secret)>
 ```
 
 - `secret`: 32 random bytes; only `sha256(secret)` (hex) is stored by the host.
-- `payload_json` fields: `v` (2), `rel_id`, `inviter` (`PublicIdentity` with
+- `payload_json` fields: `v` (3), `rel_id`, `inviter` (`PublicIdentity` with
   `endpoints`), `endpoints` (same list as `inviter.endpoints`), `expires_at_ms`, `nonce`
-  (16 random bytes hex), `space_only`, `sig`. The `prg1.` code prefix identifies the
-  invite format; the payload `v` field is the protocol version. v1 invite payloads
-  (which carried `listen_addr`) are rejected with "unsupported invite version 1".
-- `sig` is the inviter's Ed25519 signature over the payload with `sig = ""`.
-- `verify()` requires `v == 2`, a non-empty valid endpoint set, `inviter.validate()`,
+  (16 random bytes hex), `space_only`, `sig`. `sig` is a `HybridSignature` over the
+  payload with both signature strings cleared, using `SignatureDomain::Invite` and the
+  inviter's Ed25519 + ML-DSA-65 keys.
+- `verify()` requires `v == 3`, a non-empty valid endpoint set, `inviter.validate()`,
   `inviter.endpoints == endpoints`, every iroh `endpoint_id == inviter.ed25519_pub`, and
-  a valid signature.
+  a valid hybrid signature.
+- **Version/prefix rejection:** prefix `prg1` yields
+  `unsupported invite prefix 'prg1': protocol v2 invites are rejected; create a new v3
+  invite`; unknown prefixes are rejected generically. A payload missing `v` yields
+  `missing invite payload version; protocol v3 requires payload v=3`; any `v != 3`
+  (including v1/v2) yields `unsupported invite version {v}; protocol v3 requires payload
+  v=3`. Old string `sig` or missing PQ fields fail strict typed deserialization.
+- **Size budget:** a v3 invite for a short display name and a single TCP endpoint measures
+  **12,281 bytes** total code: a 12,232-character base64url payload part encoding a
+  9,174-byte JSON payload (identity public keys + 3,309-byte ML-DSA signature + fields).
+  `MAX_INVITE_CODE_BYTES = 32 KiB`; both decoding (before base64/JSON parsing) and
+  creation reject oversize codes. The cap applies to the bare
+  `prg3.<payload>.<secret>` code (the optional `peergent://pair#` link prefix is not
+  counted), matching the length measured by `create_invite`. This exceeds single-QR
+  capacity; QR/UI flows (M3 Task 4) must use multi-frame transfer or a shorter
+  presentation, never a protocol downgrade.
 - Invites are single-use, expire at `expires_at_ms` (default TTL 7 days in the CLI), and
   are consumed atomically with a conditional SQLite `UPDATE` (exactly one concurrent joiner
   can win).
@@ -82,43 +173,129 @@ peergent://pair#prg1.<base64url(payload_json)>.<base64url(secret)>
 
 Two transports sit behind one `Connection`/`TransportListener` API:
 
-- **Noise/TCP** (M1 path, used for local/LAN/offline and `--no-iroh`): pattern
-  `Noise_XX_25519_ChaChaPoly_BLAKE2s` (`snow` crate), using identities' X25519 keys as
-  static keys. Handshake frames use a `u16` big-endian length prefix. The initiator
-  verifies the responder's static key equals the expected pinned X25519 key **after
-  reading message 2 and before sending message 3**. Application frames use a `u32`
-  big-endian plaintext length prefix followed by Noise ciphertext.
-- **iroh/QUIC** (M2 Task 1): iroh 1.7 QUIC (`noq`) with TLS 1.3 (`tls-ring-ml-kem`),
-  relay fallback, hole punching and optional n0 DNS/PKARR discovery. The endpoint secret
-  key is the identity's Ed25519 secret, so `EndpointId == ed25519_pub`; the dialer
-  connects to the `EndpointId` named in the signed invite and both sides verify
-  `remote_id == expected ed25519_pub`. ALPN is `peergent/transport/1`. Each connection uses
-  one bidirectional QUIC stream with the same `u32` big-endian length-prefixed frames.
+- **Hybrid Noise/TCP (v3):** PQNoise pattern
+  `Noise_hybridXX_25519+MLKEM768_ChaChaPoly_SHA256` using `clatter` 2.3.0 (Noise rev 34 +
+  PQNoise; `use-chacha20poly1305`, `use-sha`, `use-25519`; no AES/BLAKE2/pqcrypto/legacy
+  ML-KEM features) with our seed-based `MlKem768` adapter over RustCrypto `ml-kem` 0.3.8.
+  Pattern messages: `-> e`; `<- ekem, e, ee, s, es`; `-> skem, s, se`; `<- skem` (4
+  handshake messages, +1 RTT vs v2). Each side provides its X25519 static keypair and
+  ML-KEM-768 static keypair (seed-expanded) as hybrid static keys; ephemeral X25519 +
+  ML-KEM keys are generated per handshake from clatter's RNG and never persisted. Prologue
+  is `peergent/transport/v3\0`.
+  - Handshake frames use a 4-byte big-endian `u32` length prefix + handshake message, cap
+    `MAX_NOISE_HANDSHAKE_FRAME_BYTES = 65,535`; zero/oversize/truncated frames fail with
+    typed errors before allocation beyond the cap. Handshake payloads must be empty on
+    both sides (non-empty peer payload is rejected).
+  - The dialer verifies the responder's **hybrid** static public key pair after reading
+    message 2 and before writing message 3; mismatch (X25519 or any byte of the 1,184-byte
+    ML-KEM key) is `RemoteKeyMismatch` and msg3 is never sent. The responder exposes the
+    initiator's hybrid static keys as `AuthenticatedPeer::NoiseHybrid { x25519, ml_kem }`.
+  - The 32-byte Noise handshake hash is the per-connection channel binding. Clatter calls
+    that process peer bytes are wrapped in `catch_unwind` and mapped to
+    `TransportError::Noise("noise engine failed")`; panics never escape and the connection
+    is dropped. `MAX_FRAME_LEN + 16 == clatter::constants::MAX_MESSAGE_LEN` is pinned by
+    assertion/test.
+  - Application frames keep the 4-byte big-endian plaintext length + ChaCha20-Poly1305
+    ciphertext (16-byte tag), `MAX_FRAME_LEN = 65,519` plaintext bytes.
+- **iroh/QUIC (v3):** iroh 1.7 QUIC (`noq`) with TLS 1.3 (`tls-ring-ml-kem`), relay
+  fallback, hole punching, and optional n0 DNS/PKARR discovery. The endpoint secret key is
+  the identity's Ed25519 secret, so `EndpointId == ed25519_pub`; the dialer connects to
+  the `EndpointId` named in the signed invite and both sides verify
+  `remote_id == expected ed25519_pub`. ALPN is `peergent/transport/3` (old `/1` peers fail
+  the handshake; no fallback ALPN).
+  - **Required TLS key-exchange group:** the negotiated group must be
+    `X25519MLKEM768`. A helper inspects `Conn::handshake_data()` downcast to
+    `noq::crypto::rustls::HandshakeData` and requires
+    `negotiated_key_exchange_group == Some(NamedGroup::X25519MLKEM768)`; classical/None
+    groups fail with `TransportError::Protocol("iroh TLS peer did not negotiate
+    X25519MLKEM768 (protocol v3 downgrade rejected)")`. The check runs immediately after
+    the TLS/QUIC handshake completes, before `open_bi`/`accept_bi` and before deriving the
+    channel binding; connection construction requires it. Missing handshake data/group
+    fails closed. TLS resumption still negotiates a key share/group and a fresh exporter.
+    Relay HTTPS connections may use classical TLS because relays see only QUIC ciphertext;
+    peer connections are strictly hybrid.
+  - **Channel binding:** `sha256("peergent/iroh/channel-binding/v3\0" || exporter)` where
+    exporter is the 32-byte TLS exporter with label `peergent/iroh/channel-binding/v3`
+    and context `peergent/iroh/v3`.
+  - `AuthenticatedPeer::IrohEd25519([u8; 32])` identifies the TLS Ed25519 channel peer.
+    TLS Ed25519 alone is **not** sufficient for v3 peer authentication/confidentiality;
+    every connection also completes §3.1 channel authentication. The peer's ML-KEM static
+    key is still pinned in the identity/relationship and verified via hybrid signatures.
+- Both transports cap application plaintext frames at **65,519 bytes** (larger sends are
+  rejected before encryption/writing; larger incoming lengths are rejected before reading
+  the payload).
 
-Both transports cap application plaintext frames at **65,519 bytes** (larger sends are
-rejected before encryption/writing; larger incoming lengths are rejected before reading
-the payload). JSON `WireMessage` values are exchanged one per frame. `WireMessage` is
-internally tagged with `type` (unknown fields rejected) and variants: `invite_open`,
-`invite_accepted`, `pairing_confirm`, `pairing_final`, `pairing_complete`,
-`pairing_reject`, `envelope`, `ack`, `error`.
+### Wire framing and channel authentication (v3)
 
-### Channel binding
+Every application frame is a strict versioned wrapper (`WireFrame`, unknown fields
+rejected):
 
-Pairing transcripts and SAS bind a 32-byte per-connection **channel binding**:
+```json
+{"v":3,"message":{"type":"invite_open","secret_b64":"...","identity":{...},
+  "transcript_sig":{"ed25519":"...","ml_dsa":"..."}}}
+```
 
-- Noise/TCP: the Noise handshake hash.
-- iroh/QUIC: `sha256("peergent/iroh/channel-binding/v1\0" || exporter)` where `exporter`
-  is the 32-byte RFC 5705/8446 TLS exporter (`Connection::export_keying_material`) with
-  label `peergent/iroh/channel-binding/v1` and context `peergent/iroh/v1`.
+`recv_wire` parses JSON and checks the top-level version before strict typed parsing:
+missing `v` → `Protocol("missing wire protocol version; protocol v3 required")`; non-3 or
+non-integer `v` → `Protocol("unsupported wire protocol version; protocol v3 required")`;
+malformed JSON/shape → `Protocol("invalid wire frame: ...")`; an `envelope` message also
+pre-checks `message.envelope.v` (missing → `Protocol("missing envelope version; protocol
+v3 requires v=3")`; other → `Protocol("unsupported envelope version {v}; protocol v3
+requires v=3")`). Bare v2 frames and legacy envelopes therefore fail before any state
+change. `WireMessage` remains internally tagged by `type`: `channel_hello`,
+`channel_auth`, `invite_open`, `invite_accepted`, `pairing_confirm`, `pairing_final`,
+`pairing_complete`, `pairing_reject`, `envelope`, `ack`, `error`; signature fields on
+`channel_auth`, `invite_open.transcript_sig`, and `pairing_confirm` are
+`HybridSignature`s.
 
-Both peers compute identical bytes bound to the actual encrypted session. The field is
-still carried in `pairing_confirm` as `binding_b64` (formerly `handshake_hash_b64`).
+**Mandatory responder channel authentication (applies to both transports, before any
+`invite_open` secret or `envelope`):**
+
+1. The dialer sends `{"v":3,"message":{"type":"channel_hello"}}` (no sensitive data;
+   on iroh this also opens/wakes the bidirectional stream so the responder can answer).
+2. The responder expects `channel_hello` as the first frame within its timeout, then
+   sends `{"v":3,"message":{"type":"channel_auth","signature":{...}}}` where
+   `signature = identity.sign(ChannelAuth, channel_auth_responder_bytes(channel_binding))`
+   and
+   `channel_auth_responder_bytes(binding) = b"peergent/channel-auth/v3/responder\0" ||
+   binding[32]`. It signs only this fixed-purpose transcript over the fresh per-connection
+   binding (no attacker-chosen content). A wrong/missing first frame closes the
+   connection and no `ChannelAuth` is sent.
+3. The dialer verifies `channel_auth` against the expected responder's pinned Ed25519 +
+   ML-DSA-65 keys (direct delivery: stored `key_state == v3` pins; pairing: the verified
+   invite's inviter keys) over the same channel binding. Missing/wrong frame, timeout on
+   the auth frame, or an invalid hybrid signature closes the connection and returns
+   `DaemonError::Protocol("channel authentication failed: ...")` (non-queueable) **before**
+   sending `invite_open`, its secret, or `envelope`. The dialer's own first application
+   frame is hybrid-signed (`PairOpen` transcript or v3 envelope), authenticating the
+   dialer to the responder with both algorithms.
+4. Only after `channel_auth` verifies does the caller send `InviteOpen` (pairing) or
+   `Envelope` (direct delivery). This runs **inside each endpoint attempt** of the
+   multi-endpoint dial race: an impostor endpoint that wins the connection race but fails
+   `ChannelAuth` closes that attempt and the race continues with remaining endpoints; if
+   every endpoint fails, a preferred non-queueable error is returned (`RemoteKeyMismatch`
+   first, then channel-auth/protocol errors). `PairingHost::wait_for_peer` runs responder
+   auth per accept attempt and continues waiting (without consuming the invite) on
+   failure; `Daemon::accept_inbound` runs it immediately after accepting and closes/errors
+   on failure before reading any envelope.
+
+This closes the active-impersonation gap of iroh's Ed25519-only endpoint identity under
+the hybrid goal: an attacker who breaks Ed25519 alone can forge the TLS endpoint id but
+cannot produce the responder's ML-DSA-65 signature, so the dialer aborts before emitting
+secrets/envelopes; breaking ML-DSA alone leaves Ed25519/TLS and the dialer's Ed25519
+checks intact. Distinct purpose domains and per-connection channel bindings prevent
+reflection/replay across roles or sessions; no 0-RTT early data is used. The exchange
+costs one ~50-byte hello + one ~4.6 KiB hybrid-signed `ChannelAuth` frame and one round
+trip per connection (included in §12 measurements).
 
 ### Timeouts and acceptance budgets
 
-- Outbound pairing dial + handshake: 120 s total (`PAIRING_TIMEOUT`). Message dialing:
-  15 s (`IO_TIMEOUT`), including lazy first-use iroh endpoint setup on that attempt.
-  Wire reads/writes: 15 s.
+- Outbound pairing dial + handshake + channel auth: 120 s total (`PAIRING_TIMEOUT`).
+  Message dialing: 15 s (`IO_TIMEOUT`) per endpoint attempt, including lazy first-use
+  iroh endpoint setup, transport connect, and responder channel auth. Wire reads/writes:
+  15 s; the channel-auth `channel_auth` wait is bounded by the attempt's remaining budget
+  (capped at `IO_TIMEOUT`) and a timeout there is a non-queueable channel-auth protocol
+  failure, while transport setup/connect timeouts remain queueable-class.
 - Accepted connections are buffered in bounded per-transport queues fed by persistent
   accept loops (up to 16 concurrent pending handshakes and 16 queued connections per
   transport), so concurrent peers are served in order and an accept timeout/select only
@@ -128,9 +305,10 @@ still carried in `pairing_confirm` as `binding_b64` (formerly `handshake_hash_b6
   endpoint/accept queue across listeners; only one listener should accept from it at a
   time (the CLI reuses its pairing listener for inbound serving).
 - Pairing host wait loop: keeps listening until the invite expires (selecting on the
-  accept queue and the invite deadline). Broken handshakes, stray clients,
-  non-`invite_open` frames, and opens with a wrong secret or invalid pre-consume fields
-  are rejected on that connection and never abort the session (unauthenticated
+  accept queue and the invite deadline). Broken handshakes, stray clients, wrong/missing
+  `channel_hello`, failed channel-auth writes, non-`invite_open` first application
+  frames, and opens with a wrong secret or invalid pre-consume fields are rejected on
+  that connection and never abort the session or consume the invite (unauthenticated
   wrong-secret opens are not audited). A closed listener/endpoint ends the wait with a
   transport error.
 - After sending `invite_open`, the host waits up to 300 s for the invitee's signed
@@ -143,94 +321,121 @@ still carried in `pairing_confirm` as `binding_b64` (formerly `handshake_hash_b6
 - Iroh replies are kept alive on drop for up to 5 s (`LINGER_TIMEOUT`) until the peer
   closes; the peer that read the final reply calls an immediate `close()`. A QUIC
   connection signals `accept_bi` only when the client writes its first frame; Peergent
-  clients send their first `WireMessage` immediately after connecting.
+  clients send `channel_hello` immediately after connecting (after the required TLS
+  group/`remote_id` checks).
 
 ## 4. Pairing protocol
 
 Roles: **host** (inviter, listener) and **invitee** (dialer).
 
 1. Host binds its listener(s) first (TCP, iroh, or both; wildcard TCP binds need an
-   explicit reachable `--advertise` `host:port`), then creates the invite with the
+   explicit reachable `--advertise` `host:port`), then creates the v3 invite with the
    reachable endpoint descriptors.
-2. Invitee validates the invite, validates its own `my_endpoints` (iroh ids must equal
-   its own `ed25519_pub`), and races connection attempts against every endpoint in
-   `payload.endpoints` (TCP: Noise with pinned X25519; iroh: QUIC to the pinned
-   `EndpointId`). The first established, key-pinned connection wins; losing dials are
-   aborted before any `invite_open` is sent. The legacy `join_invite` wrapper dials only
-   the invite's TCP endpoints.
-3. Invitee sends:
+2. Invitee validates/decodes the `prg3` invite (rejecting `prg1`/v2 payloads before any
+   dial), validates its own `my_endpoints` (iroh ids must equal its own `ed25519_pub`),
+   and races connection attempts against every endpoint in `payload.endpoints` (TCP:
+   hybrid Noise with pinned X25519 + ML-KEM-768 static keys; iroh: QUIC to the pinned
+   `EndpointId` with required `X25519MLKEM768` TLS group). Inside **each** endpoint attempt
+   the invitee establishes the transport, checks the authenticated channel keys against
+   the inviter identity, sends `channel_hello`, and verifies the host's
+   `ChannelAuth` hybrid signature against the inviter's `ed25519_pub` + `ml_dsa_pub`
+   (from the already verified invite) before that attempt may win. An endpoint failing
+   `ChannelAuth` is closed and the race continues; the first fully authenticated
+   connection wins. `join_invite` wraps the same logic dialing only the invite's TCP
+   endpoints.
+3. Invitee sends its first application frame:
 
    ```json
-   {"type":"invite_open","secret_b64":"...","identity":{...},"transcript_sig":"..."}
+   {"v":3,"message":{"type":"invite_open","secret_b64":"...","identity":{...},
+     "transcript_sig":{"ed25519":"...","ml_dsa":"..."}}}
    ```
 
-   `identity.endpoints` carries the invitee's own reachable endpoints (no separate
-   `listen_addr` field; a v1 `listen_addr` field is rejected by strict deserialization).
-   `transcript_sig` = Ed25519 over
-   `peergent/pair/open/v2\0 || hex(channel_binding) || "\n" || sha256_hex(secret)`.
-
-4. Host checks, in order (on failure: `pairing_reject` with a generic reason, or `error`
-   for framing; **the invite is not consumed** when a pre-consume check fails, the host
-   rejects that connection and goes back to waiting for another invitee; unauthenticated
-   wrong-secret opens are not audited, to avoid an audit-log flood; once the invite
-   expires the wait ends with `InviteUnavailable`):
+   `identity.endpoints` carries the invitee's own reachable v3 endpoints. `transcript_sig`
+   is a `HybridSignature` with `SignatureDomain::PairOpen` over
+   `peergent/pair/open/v3\0 || lowercase_hex(channel_binding) || '\n' ||
+   secret_hash_hex`.
+4. Host's accept loop has already completed responder channel auth (`channel_hello` →
+   host `channel_auth`) and expects `invite_open` as the next frame. It checks, in order
+   (on failure: `pairing_reject` with a generic reason, or `error` for framing; the
+   **invite is not consumed** when a pre-consume check fails, the host rejects that
+   connection and goes back to waiting for another invitee; unauthenticated wrong-secret
+   opens are not audited; once the invite expires the wait ends with
+   `InviteUnavailable`):
    - the invite is unexpired, the secret decodes to 32 bytes, and its SHA-256 hex equals
      the stored invite hash;
    - `identity.validate()` and endpoint validation pass (non-empty endpoint set,
-     canonical `ed25519_pub`, iroh `endpoint_id == ed25519_pub`, reachable TCP/direct
-     addresses);
+     canonical Ed25519/X25519/ML-DSA/ML-KEM keys and key sanity, iroh
+     `endpoint_id == ed25519_pub`, reachable TCP/direct addresses);
    - peer is not the host itself;
-   - channel authentication matches the claimed identity: TCP Noise
-     `remote_static == identity.x25519_pub`, or iroh `remote_id == identity.ed25519_pub`;
-   - `transcript_sig` verifies with `identity.ed25519_pub` over the channel binding;
+   - channel authentication matches the claimed identity: TCP
+     `NoiseHybrid { x25519, ml_kem }` requires both keys equal `identity.x25519_pub` /
+     `identity.ml_kem_pub`; iroh `IrohEd25519` requires `remote_id ==
+     identity.ed25519_pub` (TLS group already enforced);
+   - `transcript_sig` verifies as a **hybrid** `PairOpen` signature against
+     `identity.ed25519_pub` + `identity.ml_dsa_pub` over the channel binding and secret
+     hash;
    - **last**, atomically consume the invite (`UPDATE ... WHERE id = ? AND secret_hash = ?
      AND consumed_at_ms IS NULL AND expires_at_ms > now`). A failed consume returns the
      generic "invite unavailable" rejection. Once consumed, any later rejection burns it.
-
-5. Host replies `{"type":"invite_accepted","rel_id":"..."}`.
-6. Invitee derives `SAS = derive_sas(channel_binding)` (6 digits + 2 words) and asks its
-   human. On reject it sends `pairing_reject` and returns `SasRejected`. On confirm it
-   sends:
+5. Host replies `{"v":3,"message":{"type":"invite_accepted","rel_id":"..."}}`.
+6. Invitee derives `SAS = derive_sas(channel_binding)` using domain
+   `peergent/sas/v3\0` (6 digits + 2 words; word/digit extraction unchanged; v2 SAS codes
+   are intentionally not comparable) and builds a `PairingPrompt`:
+   `{ sas, replacement: Option<RelationshipReplacement> }`. The daemon computes
+   `replacement` before invoking the callback when an existing live relationship exists
+   for the inviter `agent_id`: old/new relationship id, `pq_keys_changed` (true when the
+   pinned ML-DSA or ML-KEM key differs), and short old/new ML-DSA fingerprints. CLI
+   `prompt_sas` prints the supersede/key-change warning **before** asking `yes` for both
+   host and join; SAS confirmation is never auto-accepted. On reject the invitee sends
+   `pairing_reject` and returns `SasRejected`. On confirm it sends:
 
    ```json
-   {"type":"pairing_confirm","rel_id":"...","binding_b64":"...",
-    "signature":"<ed25519 over peergent/pair/confirm/v2\0 || hex(channel_binding) || \n || rel_id>"}
+   {"v":3,"message":{"type":"pairing_confirm","rel_id":"...","binding_b64":"...",
+     "signature":{"ed25519":"...","ml_dsa":"..."}}}
    ```
 
-7. Host verifies `rel_id`, that `binding_b64` equals the channel binding, and the
-   signature with the invitee's Ed25519 key. It then asks its own human. On reject it
-   sends `pairing_reject` (the invite remains consumed/burned). On confirm it sends its
-   own signed `pairing_confirm` and waits up to 15 s for `pairing_final`.
+   `signature` is a hybrid `PairConfirm` signature over
+   `peergent/pair/confirm/v3\0 || lowercase_hex(channel_binding) || '\n' || rel_id`.
+7. Host verifies `rel_id`, that `binding_b64` equals the channel binding, and the hybrid
+   signature with the invitee's Ed25519 + ML-DSA keys. It then computes its own
+   `PairingPrompt` replacement preview (from the verified invitee identity) and asks its
+   human before SAS confirmation. On reject it sends `pairing_reject` (the invite remains
+   consumed/burned). On confirm it sends its own hybrid-signed `pairing_confirm` and waits
+   up to 15 s for `pairing_final`.
 8. Invitee verifies the host confirmation (same `rel_id`, same channel binding, host
-   Ed25519 key from the signed invite), sends `{"type":"pairing_final","rel_id":"..."}`,
-   and waits up to 15 s for `pairing_complete`.
+   Ed25519 + ML-DSA keys from the signed invite), sends
+   `{"v":3,"message":{"type":"pairing_final","rel_id":"..."}}`, and waits up to 15 s for
+   `pairing_complete`.
 9. Host accepts `pairing_final` with the matching `rel_id`, re-samples `now_ms()`,
-   persists the relationship as `active`, appends `pairing_completed`, and only then
-   sends `{"type":"pairing_complete","rel_id":"..."}`. If the invitee's human
-   confirmation window expired before the host's human confirmed, the invitee has already
-   closed the connection, `pairing_final` never arrives, and the host persists nothing.
-   Both sides re-sample `now_ms()` at persistence.
+   persists the relationship as `active` with all four peer public keys pinned
+   (`peer_ed25519_pub`, `peer_x25519_pub`, `peer_ml_dsa_pub`, `peer_ml_kem_pub`),
+   appends `pairing_completed`, and only then sends `pairing_complete`. If the invitee's
+   human confirmation window expired before the host's human confirmed, the invitee has
+   already closed the connection, `pairing_final` never arrives, and the host persists
+   nothing. Both sides re-sample `now_ms()` at persistence.
 10. Invitee accepts `pairing_complete` with the matching `rel_id`, persists the
     relationship, appends `pairing_completed`, and calls `close()`. The host's iroh linger
-    ends when it observes that close. Stored peer endpoints are `peer_endpoints` (a JSON
-    array of `EndpointDescriptor`) and `mode` (`mediated` default; schema v4). Persisting
-    a new pairing always creates the fresh relationship in `mediated` mode and first revokes any
-    previous non-revoked relationship with the same `peer_agent_id` (audited as
-    `relationship_superseded`), so each peer has at most one live link;
-    `peergent revoke --peer` revokes every live relationship with that peer.
+    ends when it observes that close. Stored peer endpoints are `peer_endpoints` (JSON
+    array of `EndpointDescriptor`) and `mode` (`mediated` default). Persisting a new
+    pairing always creates a fresh `mediated` relationship and first revokes any previous
+    non-revoked relationship with the same `peer_agent_id` (including a legacy v2 row),
+    audited as `relationship_superseded` with `old_rel_id`, `new_rel_id`, `peer_agent_id`,
+    and `pq_keys_changed`; each peer has at most one live link. `peergent revoke --peer`
+    revokes every live relationship with that peer.
 
-Nothing is pinned or activated on either side unless both humans confirmed the SAS and
-both signed confirmations were verified. The host persists first and confirms with
-`pairing_complete`; the invitee reports success only after receiving it. A crash or
-packet loss between the two commits (or a failed `pairing_complete` send, audited as
-`pairing_complete_failed`) can still leave one side paired without the other; re-pairing
-supersedes any stale invitation and remains the recovery path.
+Nothing is pinned or activated on either side unless both humans confirmed the SAS, the
+responder passed hybrid `ChannelAuth`, and both hybrid-signed confirmations were verified.
+The host persists first and confirms with `pairing_complete`; the invitee reports success
+only after receiving it. A crash or packet loss between the two commits (or a failed
+`pairing_complete` send, audited as `pairing_complete_failed`) can still leave one side
+paired without the other; re-pairing supersedes any stale invitation and remains the
+recovery path.
 
 ## 5. Envelope
 
 ```json
 {
-  "v": 1,
+  "v": 3,
   "id": "<uuid>",
   "rel": "<relationship id>",
   "generation": 1,
@@ -242,30 +447,63 @@ supersedes any stale invitation and remains the recovery path.
   "parts": [{"type": "text", "text": "..."}],
   "in_reply_to": null,
   "expires_at_ms": null,
-  "sig": "<base64url Ed25519>"
+  "sig": {"ed25519": "<b64url 64 B>", "ml_dsa": "<b64url 3309 B>"}
 }
 ```
 
-- Signing bytes: `serde_json::to_vec` of the same struct with `sig = ""`. Field order is
-  fixed by the Rust struct and pinned by a test vector. Inbound JSON rejects unknown
-  fields on the envelope and on parts.
+- Signing bytes: `serde_json::to_vec` of the same struct with **both** signature fields
+  empty (`{"ed25519":"","ml_dsa":""}`). Field order is fixed by the Rust struct and pinned
+  by a test vector. Inbound JSON rejects unknown fields on the envelope and on parts.
 - `Part`: `{"type":"text","text":"..."}` or
   `{"type":"file","name":"...","sha256":"<64 hex>","mime":"...","size":123}`.
 - Limits: 1..=32 parts, total text ≤ 32,000 characters, ≤ 10 file parts, file size ≤ 10
   MiB, non-empty file name ≤ 255 chars and mime, sha256 exactly 64 hex characters,
   `from != to`; `expires_at_ms` must be in the future at validation time.
-- Inbound verification order (`verify_inbound_envelope`): relationship exists and `rel`
+  `validate_basic` rejects any `v != 3` with
+  `unsupported envelope version {v}; protocol v3 requires v=3` before other checks
+  (defense in depth).
+- **Legacy envelope rejection layers:** active wire ingress pre-checks `message.envelope.v`
+  and rejects missing/non-v3 with the clear `Protocol` errors in §3; Postbox sealed
+  plaintext pre-checks `envelope.v` and rejects non-v3 as `InvalidPlaintext`
+  (`invalid_plaintext`); `validate_basic` rejects non-v3 values constructed in code.
+  Legacy v1 rows never enter active types; they are stored as display-only
+  `StoredEnvelope::LegacyV1` (see below).
+- **Peer pin state (tri-state):** every stored relationship exposes four pinned peer
+  public keys. `classify_peer_pins(ed, x, ml_dsa, ml_kem)` validates canonical base64url,
+  exact lengths, Ed25519 point, X25519 contributory key, ML-KEM encapsulation key, and
+  ML-DSA verifying-key decode, returning `Complete(keys)` (all valid), `LegacyV2` (both PQ
+  columns empty and classical keys valid), or `Corrupt(reason)` (one PQ column empty,
+  malformed/wrong-length/invalid keys). Daemon crypto/transport/Postbox entry points call
+  `require_v3_peer_keys`: `LegacyV2` → `DaemonError::LegacyRelationship`, `Corrupt` →
+  protocol/peer-key error; never treated as valid or legacy. CLI/MCP expose
+  `key_state: "v3"|"legacy_v2"|"corrupt"` and `legacy_v2: bool`.
+- **Inbound verification order** (`verify_inbound_envelope`, shared by direct and Postbox
+  with the Postbox channel-check differences in §10.6): relationship exists and `rel`
   matches; `conv == relationship id`; `to == local agent id`; `from == pinned peer agent
-  id`; relationship state is `active`; `generation` matches the relationship; channel
-  authentication matches the pinned peer: TCP Noise `remote_static == peer_x25519_pub`
-  or iroh `remote_id == peer_ed25519_pub`; basic envelope validation; Ed25519 signature
-  valid. Outbound delivery races all stored `peer_endpoints` (dead endpoints are skipped
-  as soon as one connects) and fails closed (leaving the approval pending) if none work.
-- Storage: `INSERT OR IGNORE` by message id. A duplicate is acknowledged with
-  `duplicate: true` and not stored twice. Reply: `{"type":"ack","message_id":"...",
-  "duplicate":false}`; verification failures reply `{"type":"error","message":"..."}`
-  and audit `inbound_rejected`. Unknown `rel` values and non-envelope frames get an
-  `error` reply but are not audited (anti-flood); garbage before any envelope is ignored.
+  id`; relationship state is `active`; `generation` matches; classify pins (`LegacyV2` →
+  `LegacyRelationship`/code `legacy_relationship`, `Corrupt` → `PeerKey`); for direct
+  delivery the transport channel matches the pinned peer (`NoiseHybrid` both X25519 +
+  ML-KEM keys, or `IrohEd25519` Ed25519); `validate_basic`; then a valid **hybrid**
+  `Envelope` signature over `signing_bytes()` with the pinned Ed25519 + ML-DSA keys.
+  Outbound delivery first requires `Complete` pins (legacy/corrupt fail before
+  signing/dialing/queueing), dials endpoints with the per-endpoint channel-authenticated
+  race (§3.1), and fails closed (leaving an approval pending) if none work; when Postbox
+  is configured, only unreachable-class errors queue (legacy/corrupt pins and
+  channel-auth protocol failures never queue; see §10.5).
+- **Storage and legacy history:** `messages.envelope_json` stores v3 envelopes; message
+  inserts accept v3 only. Existing v1 rows (string `sig`) remain untouched and are read
+  as `StoredEnvelope::LegacyV1` via JSON-`v` dispatch (1 → strict `LegacyMessageEnvelope`,
+  3 → strict v3, missing/other → corrupt). Daemon history and CLI `inbox` list them as
+  display-only history with `"legacy_v2": true`; they are never verified,
+  re-signed, re-delivered, or converted. (MCP has no inbox tool and keeps its six-tool
+  surface unchanged.) Schema v6 adds PQ pin columns (see §10.4/§12).
+- Delivery/runtime semantics: `INSERT OR IGNORE` by message id; a duplicate is
+  acknowledged with `duplicate: true` and not stored twice. Reply:
+  `{"v":3,"message":{"type":"ack","message_id":"...","duplicate":false}}`; verification
+  failures reply `{"v":3,"message":{"type":"error","message":"..."}}` and audit
+  `inbound_rejected`; unknown `rel` values and non-envelope frames get an `error` reply
+  but are not audited (anti-flood); garbage before any envelope/channel auth is closed or
+  ignored.
 
 ## 6. Draft pipeline and verdicts
 
@@ -656,55 +894,60 @@ Append-only SQLite table `audit_log(seq, ts_ms, actor, event, detail_json, prev_
 hash)`. `hash = sha256(prev_hash || "\n" || ts_ms || "\n" || actor || "\n" || event ||
 "\n" || detail_json)`; `prev_hash` starts at 64 zeros. Appends use an immediate
 transaction. `verify_audit_chain()` recomputes the entire chain and reports the first
-mismatch. Events: `identity_created`, `invite_created`, `pairing_completed`,
-`pairing_rejected`, `rule_set`, `rule_deleted`, `draft_blocked`, `draft_held`,
-`draft_denied`, `draft_sent`, `draft_delivery_failed`, `approval_approved`,
-`approval_denied`, `message_received`, `message_duplicate`, `inbound_rejected`,
-`relationship_revoked`, `relationship_superseded`, `approval_delivery_failed`,
-`approval_claim_lost`, `approvals_recovered`, `pairing_complete_failed`,
-`relationship_preset_changed`, `relationship_mode_changed` (`peer_agent_id`, `rel_id`,
-`old_mode`, `new_mode`), `inbound_flagged` (`rel_id`, `message_id`, `flags`),
-`broker_tool_used`, `broker_tool_denied` (includes `inbound_flags`),
-`broker_drafted` (includes `approval_id` or `message_id` when applicable,
-`expires_at_ms` for queued outcomes, and `inbound_flags`; `outcome` may be `queued`),
-`broker_no_reply`, `broker_failed`, `broker_suppressed` (includes `flags` for
-`inbound_flags`), `acp_permission_denied`, `acp_drafted` (includes `approval_id` or
-`message_id` when applicable, `expires_at_ms` for queued outcomes,
-`permission_denied_count`, and `inbound_flags`; `outcome` may be `queued`), `acp_no_reply`,
-`acp_failed`. `draft_held`/`draft_denied` include `inbound_flags` when non-empty;
-deterministic flagged holds use trigger `flagged_inbound`. Postbox adds sender events
-`draft_queued`, `postbox_queued`, `postbox_deposited`, `postbox_deposit_failed`,
-`postbox_queue_failed`, `postbox_outbox_expired`, `postbox_outbox_cancelled`,
-`postbox_withdrawn`, `postbox_withdraw_failed`, and recipient events `postbox_received`,
-`postbox_rejected`, `postbox_fetch_failed`, `postbox_ack_failed` (see §10.7; audit
-details never contain plaintext, ciphertext, keys, routing IDs, or deposit IDs).
+mismatch. Events: `identity_created`, `identity_pq_migrated` (v1-keystore/legacy-identity
+daemon open: `{agent_id, count: 1}`; written atomically with the PQ public-key columns and
+never duplicated on reopen), `invite_created`, `pairing_completed`, `pairing_rejected`,
+`rule_set`, `rule_deleted`, `draft_blocked`, `draft_held`, `draft_denied`, `draft_sent`,
+`draft_delivery_failed`, `approval_approved`, `approval_denied`, `message_received`,
+`message_duplicate`, `inbound_rejected` (v3 direct and Postbox ingress both audit the
+stable `InboundVerifyError::code()` values: `legacy_relationship` for legacy-pair
+envelopes, `invalid_envelope` for corrupt/partial pins, `invalid_signature`, `expired`,
+etc. — never free-form key material or variable error text),
+`relationship_revoked`, `relationship_superseded` (`old_rel_id`, `new_rel_id`,
+`peer_agent_id`, `pq_keys_changed` — true when pinned ML-DSA/ML-KEM keys differ,
+including legacy v2 → v3 re-pair), `approval_delivery_failed`, `approval_claim_lost`,
+`approvals_recovered`, `pairing_complete_failed`, `relationship_preset_changed`,
+`relationship_mode_changed` (`peer_agent_id`, `rel_id`, `old_mode`, `new_mode`),
+`inbound_flagged` (`rel_id`, `message_id`, `flags`), `broker_tool_used`,
+`broker_tool_denied` (includes `inbound_flags`), `broker_drafted` (includes
+`approval_id` or `message_id` when applicable, `expires_at_ms` for queued outcomes, and
+`inbound_flags`; `outcome` may be `queued`), `broker_no_reply`, `broker_failed`,
+`broker_suppressed` (includes `flags` for `inbound_flags`), `acp_permission_denied`,
+`acp_drafted` (includes `approval_id` or `message_id` when applicable, `expires_at_ms`
+for queued outcomes, `permission_denied_count`, and `inbound_flags`; `outcome` may be
+`queued`), `acp_no_reply`, `acp_failed`. `draft_held`/`draft_denied` include
+`inbound_flags` when non-empty; deterministic flagged holds use trigger
+`flagged_inbound`. Postbox adds sender events `draft_queued`, `postbox_queued`,
+`postbox_deposited`, `postbox_deposit_failed`, `postbox_queue_failed`,
+`postbox_outbox_expired`, `postbox_outbox_cancelled` (v3 adds reasons
+`legacy_relationship` and `corrupt_peer_keys`), `postbox_withdrawn`,
+`postbox_withdraw_failed`, and recipient events `postbox_received`, `postbox_rejected`,
+`postbox_fetch_failed` (v3 adds `reason: "corrupt_peer_keys"` and skipped-legacy rows are
+counted without a failure audit), `postbox_ack_failed` (see §10.7; audit details never
+contain plaintext, ciphertext, keys, routing IDs, or deposit IDs).
 
-## 9. Transport roadmap
+## 9. Transport and protocol history
 
-M2 Task 1 delivers the iroh QUIC backend (hole punching, blind relay, optional n0
-discovery) and multi-endpoint invite payloads while retaining Noise/TCP for LAN/local
-tests and `--no-iroh`. The relay only forwards encrypted QUIC/TLS packets and sees
-metadata (addresses, timing, sizes) only; payloads are additionally Ed25519-signed
-envelopes. Invite payloads are protocol v2 (v1 invites are rejected); SQLite schema v4
-stores `peer_endpoints_json` and per-relationship `mode` (v1/v2/v3 stores migrate in
-place, backfilling legacy `listen_addr` as a `tcp` descriptor and defaulting mode to
-`mediated`). M2 Task 2 wires the broker into the daemon (`ask`, optional auto-draft,
-consent-aware free/busy stub, trust-preset consent) without changing the wire format,
-schema, or MCP tool set. M2 Task 3 adds the optional ACP runtime for explicit
-`peergent ask --runtime acp` (no wire/schema/MCP-tool changes). M2 Task 4 adds
-per-relationship Direct mode (local schema v4; status fields; no wire-format change and
-no new MCP tools). M2 Task 5 adds deterministic inbound prompt-injection screening
-(`inbound_flagged`, auto-draft suppression `inbound_flags`, broker tool denial, forced
-`flagged_inbound` human review, prompt/CLI labels; no wire/schema/MCP-tool change).
-M2 Task 6 adds Postbox offline store-and-forward (§10): SQLite schema v5
-(`postbox_outbox`), the separate blind relay protocol in `peergent-postbox` (framed JSON
-over TCP for the reference relay; compatible with an M6 Concierge TLS/QUIC/durable
-service), direct-first delivery with explicit `Queued` outcomes, durable sender outbox +
-serialized drain, recipient polling/verification/ingest/auto-draft parity, CLI env/command/
-status fields, and MCP status/queued fields (six-tool cap unchanged). Postbox is
-transport-independent and works for iroh-only peers via the offline fallback (including
-when the local daemon runs `--no-iroh`); the reference relay is an in-memory blind TCP
-service, not an iroh-hosted message store.
+- **M1:** direct Noise/TCP. **M2 Task 1:** iroh QUIC backend (hole punching, blind relay,
+  optional n0 discovery), multi-endpoint invites (protocol v2, store schema v3/v4), and
+  `--no-iroh` TCP fallback. **M2 Tasks 2–5:** broker wiring, ACP runtime, Direct mode, and
+  deterministic inbound prompt-injection screening without wire-format or MCP-tool changes
+  (schema v4). **M2 Task 6:** Postbox offline store-and-forward (§10): schema v5
+  (`postbox_outbox`), the separate blind relay protocol in `peergent-postbox`,
+  direct-first delivery with explicit `Queued` outcomes, durable sender outbox +
+  serialized drain, recipient polling/verification/ingest/auto-draft parity, and CLI/MCP
+  fields. Postbox is transport-independent and works for iroh-only peers via the offline
+  fallback (including when the local daemon runs `--no-iroh`); the reference relay is an
+  in-memory blind TCP service, not an iroh-hosted message store.
+- **M3 Task 1 (protocol v3):** hybrid PQNoise `hybridXX` over TCP (clatter + ML-KEM-768
+  adapter), hybrid `X25519MLKEM768` TLS-group enforcement on iroh, mandatory hybrid
+  responder channel authentication, `prg3` hybrid-signed invites, versioned wire frames,
+  v3 hybrid-signed envelopes, v3 SAS/pairing transcripts, keystore v2, schema v6 PQ pins,
+  legacy v1 history display, legacy relationship fail-closed/re-pair, and CLI/MCP fields.
+  No protocol v2 fallback/downgrade. Relay observers still see only encrypted QUIC/TLS
+  packets plus metadata; envelopes are end-to-end hybrid-signed. Postbox's own record
+  sealing remains classical X25519/XChaCha20Poly1305 (v1) over v3 hybrid-signed envelopes; it is
+  not yet hybrid post-quantum (residual; M4+ candidate).
 
 ## 10. Postbox (M2 Task 6)
 
@@ -744,7 +987,7 @@ RFC 4648 base64url without padding (re-encoding must match exactly).
  "nonce":"<b64url 24B>","ciphertext":"<b64url, <=65552 decoded bytes, >=16>"}
 
 // PostboxPlaintext (inside ciphertext)
-{"v":1,"expires_at_ms":0,"envelope":{ /* unchanged signed MessageEnvelope v1 */ }}
+{"v":1,"expires_at_ms":0,"envelope":{ /* v3 signed MessageEnvelope (v=3, hybrid sig) */ }}
 
 // Requests (tagged by "op"; one request per connection)
 {"op":"deposit","v":1,"record":{...}}
@@ -829,13 +1072,20 @@ instead of only display text.
   `PostboxPlaintext`; require `plaintext.v == 1`, `plaintext.expires_at_ms ==
   record.expires_at_ms`, `expires_at_ms > now_ms`, `expires_at_ms <=
   envelope.ts_ms + 72h + 2*5min` (saturating), and `envelope.expires_at_ms` is absent or
-  `>= expires_at_ms`. Typed `PostboxOpenError` codes: `routing_mismatch`,
-  `invalid_record`, `decrypt_failed`, `expired`.
+  `>= expires_at_ms`. The plaintext's `envelope` must be a v3 envelope: its version is
+  pre-checked before typed parsing and any other version (v1/v2/legacy string signature)
+  fails as `InvalidPlaintext` (stable code `invalid_plaintext`) — no verify/store.
+  Typed `PostboxOpenError` codes: `routing_mismatch`, `invalid_record`,
+  `invalid_plaintext` (bad plaintext shape or non-v3/invalid envelope version),
+  `decrypt_failed`, `expired`.
 - **Authentication boundary**: AEAD proves only that the record was sealed for this
   recipient/relationship/generation context; anyone with recipient public key and public
-  context can create an AEAD-valid ciphertext. Sender authenticity rests solely on the
-  inner `MessageEnvelope` Ed25519 signature verified against the pinned
-  `peer_ed25519_pub` plus relationship identity/generation/state checks (see §10.6).
+  context can create an AEAD-valid ciphertext (Postbox sealing is classical X25519 +
+  XChaCha20Poly1305, not hybrid PQ). Sender authenticity rests solely on the inner v3
+  `MessageEnvelope` **hybrid Ed25519 + ML-DSA-65** signature verified against the pinned
+  peer keys plus relationship identity/generation/state checks (see §10.6). Forged
+  AEAD-valid records with a wrong/missing Ed25519 or ML-DSA half are rejected as
+  `invalid_signature`.
 - **Published vectors** (also asserted in unit tests):
   - `postbox_routing_secret([1u8;32], pub([2u8;32]))`, then
     `postbox_routing_id(secret, "rel_0123456789abcdef", 7, 1234)` =
@@ -898,7 +1148,7 @@ for byte quotas is the decoded ciphertext byte length.
   exhaust relay quotas/mailboxes; M6 Concierge admission/TLS/QUIC mitigates. The
   reference server is local/private/testing scope, not production-ready.
 
-### 10.4 Durable sender outbox (store schema v5)
+### 10.4 Durable sender outbox (store schema v6)
 
 Migration v4→v5 adds:
 
@@ -923,8 +1173,12 @@ CREATE INDEX idx_postbox_outbox_state_next ON postbox_outbox(state, next_attempt
 CREATE INDEX idx_postbox_outbox_rel ON postbox_outbox(relationship_id, state);
 ```
 
-- Schema version is **5**; v0 fresh schema includes the table; v1/v2/v3/v4 databases
-  migrate in place and preserve rows.
+- Schema version is **6** (protocol v3); v0 fresh schema includes `postbox_outbox` and
+  the v6 PQ pin columns (`identity.ml_dsa_pub`, `identity.ml_kem_pub`,
+  `relationships.peer_ml_dsa_pub`, `relationships.peer_ml_kem_pub`, all
+  `TEXT NOT NULL DEFAULT ''`). v1/v2/v3/v4/v5 databases migrate in place and preserve
+  rows; legacy v2 relationships (empty PQ columns) fail closed with
+  `LegacyRelationship` and are superseded by a v3 re-pair.
 - Quotas: 32 rows per relationship and 256 rows total across all states; expired rows
   (`expires_at_ms <= now`) are purged before quota checks.
 - `commit_queued_postbox` is one immediate SQLite transaction: load relationship and
@@ -955,10 +1209,15 @@ CREATE INDEX idx_postbox_outbox_rel ON postbox_outbox(relationship_id, state);
   (pending, `next_attempt <= now`, unexpired, relationship active + same generation +
   non-space-only), `list_withdraw_postbox_outbox` (withdraw_pending due, unexpired, not
   paused), `expire_postbox_outbox` (deletes all states with `expires <= now`, returns
-  refs), `reconcile_postbox_outbox` (pending|deposited rows: `Paused` untouched;
-  `Revoked`/`Expired`/other non-Active → `relationship_inactive`; active generation
-  mismatch → `generation_mismatch`; active without `chat.send` → `capability_missing`;
-  cancels CAS-transition to `withdraw_pending` and are returned once), counts by state.
+  refs), `reconcile_postbox_outbox` (pending|deposited rows: `Paused` untouched; raw
+  legacy rows—both PQ pin columns empty—have pending rows deleted locally (never
+  deposited) and deposited rows CAS-transitioned to `withdraw_pending`, returned once
+  with reason `legacy_relationship`; `Revoked`/`Expired`/other non-Active →
+  `relationship_inactive`; active generation mismatch → `generation_mismatch`; active
+  without `chat.send` → `capability_missing`; non-legacy reasons CAS-transition to
+  `withdraw_pending` and are returned once), counts by state. Store stays crypto-free;
+  the daemon separately cancels pending rows on corrupt-pin relationships locally
+  (`corrupt_peer_keys`) before deposit (see §10.5).
 
 ### 10.5 Delivery, queueing, drain, and outcomes
 
@@ -966,8 +1225,10 @@ CREATE INDEX idx_postbox_outbox_rel ON postbox_outbox(relationship_id, state);
   configured and the direct error is unreachable-class:
   `MissingPeerAddress`, `Timeout`, `TransportDisabled` (iroh disabled locally), or
   `Transport(Io|Timeout|Closed|Iroh)`. It never queues `RemoteKeyMismatch`, `Protocol`
-  (including peer `WireMessage::Error` rejections), `Crypto`, `Json`, `Core`, `Store`,
-  `Noise`, `MessageTooLarge`, `InvalidAddress`, other `InvalidRequest`, or `PeerRejected`.
+  (including channel-auth failures), `Crypto`, `Json`, `Core`, `Store`, `Noise`,
+  `MessageTooLarge`, `InvalidAddress`, other `InvalidRequest`, `PeerRejected`,
+  `LegacyRelationship`, or corrupt-pin errors (legacy/corrupt relationships must re-pair
+  or fail closed, never queue).
   When dialing multiple endpoints, a definitive non-queueable error (identity mismatch
   first, then any non-queueable error) is preferred so a reachable peer's rejection is not
   masked by an offline/disabled endpoint.
@@ -1009,8 +1270,20 @@ CREATE INDEX idx_postbox_outbox_rel ON postbox_outbox(relationship_id, state);
   the in-process mutex non-blocking and OS lock non-blocking, returning
   `PostboxDrainReport { drain_skipped: true }` if either is busy. Otherwise: (1) expire
   rows (any state) returning refs → audit `postbox_outbox_expired`, count `expired`;
-  (2) reconcile rows → audit `postbox_outbox_cancelled {rel_id, message_id, reason:
-  relationship_inactive|generation_mismatch|capability_missing}`, count `cancelled`;
+  (2) reconcile rows: the store (crypto-free) deletes still-pending rows whose
+  relationship has the raw legacy shape (both PQ columns empty) and marks deposited
+  legacy rows `withdraw_pending`, returning cancel refs with reason
+  `legacy_relationship`; other reasons are `relationship_inactive|generation_mismatch|
+  capability_missing`; audit `postbox_outbox_cancelled {rel_id, message_id, reason}`,
+  count `cancelled`; then, before depositing due pending rows, the daemon classifies each
+  relationship's pins and deletes remaining pending rows with corrupt pins locally via
+  `cancel_pending_postbox_outbox`, auditing `postbox_outbox_cancelled` with reason
+  `corrupt_peer_keys` and counting `cancelled` (no network deposit; other due rows
+  continue). Deposited rows on corrupt/legacy relationships still follow the normal
+  withdraw path. Pending legacy rows are never deposited or marked `withdraw_pending`;
+  deposited legacy rows are marked `withdraw_pending` and withdrawn via relay ack (or
+  retried with backoff while offline, expiring on TTL or cancelling on permanent
+  rejection as usual);
   (3) for due `withdraw_pending` rows (limit 16) call `ack(routing_id, [deposit_id])`:
   success → CAS delete + audit `postbox_withdrawn`; retryable → record attempts/backoff +
   audit `postbox_withdraw_failed` (attempt), count `withdraw_failed`; `Expired` → delete +
@@ -1025,7 +1298,9 @@ CREATE INDEX idx_postbox_outbox_rel ON postbox_outbox(relationship_id, state);
   `ConnectionClosed`) fail fast: after the first one, no more network attempts in that
   drain call (remaining rows retry on the next poll); other retryable errors continue.
   `PostboxDrainReport { expired, cancelled, withdrawn, deposited, deposit_failed,
-  withdraw_failed, drain_skipped }`.
+  withdraw_failed, drain_skipped }`. Pending corrupt-pin rows are cancelled locally
+  before any relay deposit; if such a row was already `deposited`, it still withdraws
+  via the withdraw path. The store remains free of crypto dependencies.
 - `Daemon::poll_postbox(now)` requires Postbox configured and runs drain then fetch,
   returning `PostboxPollReport { drain, fetch }`.
 
@@ -1034,29 +1309,37 @@ CREATE INDEX idx_postbox_outbox_rel ON postbox_outbox(relationship_id, state);
 `Daemon::fetch_postbox(now)` requires Postbox configured and lists locally stored
 relationships in the `Active` state only (revoked/expired/paused skipped):
 
-1. Per active relationship derive the routing window (≤6 IDs) from the local identity
-   X25519 secret + pinned peer X25519 pub + relationship id + generation. Key/window
-   errors audit `postbox_fetch_failed {rel_id}` and count `fetch_failed` without aborting
-   other relationships. Exactly one `client.fetch(&routing_ids)` per relationship; on
-   error audit `postbox_fetch_failed {rel_id}`, count `fetch_failed`; a transport-class
-   error stops further relationship fetches for this call (fail-fast), other fetch errors
+1. Before any network access, classify each active relationship's pins. `LegacyV2`
+   relationships are skipped and counted in `legacy_skipped` (no fetch/audit, never
+   upgraded silently); `Corrupt` pins audit `postbox_fetch_failed {rel_id, reason:
+   "corrupt_peer_keys"}`, count `fetch_failed`, and make no network fetch. For a complete
+   v3 relationship derive the routing window (≤6 IDs) from the local identity X25519
+   secret + pinned peer X25519 pub + relationship id + generation. Key/window errors
+   audit `postbox_fetch_failed {rel_id}` and count `fetch_failed` without aborting other
+   relationships. Exactly one `client.fetch(&routing_ids)` per v3 relationship; on error
+   audit `postbox_fetch_failed {rel_id}`, count `fetch_failed`; a transport-class error
+   stops further relationship fetches for this call (fail-fast), other fetch errors
    continue to the next relationship.
 2. For each returned record: `routing_id` not in the requested set → audit
    `postbox_rejected {rel_id, reason:"routing_mismatch"}`, count `rejected`, **not acked**
    (availability-only residual: such records can occupy fetch slots). Otherwise
    `open_record` validates shape/window/decryption/plaintext/expiry: failure → audit
-   `postbox_rejected {rel_id, reason: routing_mismatch|invalid_record|decrypt_failed|
-   expired}`, count `rejected`, ack the deposit (lost ack is retried next poll). Then
+   `postbox_rejected {rel_id, reason: routing_mismatch|invalid_record|invalid_plaintext|
+   decrypt_failed|expired}`, count `rejected`, ack the deposit (lost ack is retried
+   next poll). Then
    re-read the relationship by id and verify the inner envelope with
    `verify_inbound_postbox_envelope(local_agent_id, stored, envelope, now)` — the same
    relationship/conversation/recipient/sender/active/generation/basic-structure/expiry/
-   signature checks as direct `verify_inbound_envelope`, without the transport-channel key
-   check because the sealed key context already binds the pinned peer X25519 key. Failure
-   audits `postbox_rejected {rel_id, reason: code}` **and** `inbound_rejected {rel_id,
-   reason: code}`, count `rejected`, ack, and never store or auto-draft. Stable codes:
-   `relationship_inactive`, `relationship_mismatch`, `sender_mismatch`, `recipient_mismatch`,
-   `generation_mismatch`, `channel_mismatch` (direct only), `invalid_envelope`, `expired`,
-   `invalid_signature`.
+   pin-state/hybrid-signature checks as direct `verify_inbound_envelope`, without the
+   transport-channel key check because the sealed key context already binds the pinned
+   peer X25519 key. Failure audits `postbox_rejected {rel_id, reason: code}` **and**
+   `inbound_rejected {rel_id, reason: code}`, count `rejected`, ack, and never store or
+   auto-draft. Stable codes: `relationship_inactive`, `relationship_mismatch`,
+   `sender_mismatch`, `recipient_mismatch`, `generation_mismatch`, `channel_mismatch`
+   (direct only), `invalid_envelope`, `expired`, `invalid_signature`,
+   `legacy_relationship` (legacy pins/legacy envelope rejected — though legacy active
+   rows are already skipped before fetch), and pin-corruption failures mapped to
+   `invalid_envelope`/peer-key errors as documented in the design spec.
 3. Verified records use the shared direct-ingest helper: assess inbound flags, insert
    with message-id dedupe, audit `message_received` or `message_duplicate`, audit
    `inbound_flagged` when newly inserted and flagged. Postbox additionally audits
@@ -1074,7 +1357,8 @@ relationships in the `Active` state only (revoked/expired/paused skipped):
    other relationships are not fetched). Terminal rejection records are acked; a lost ack
    causes redelivery that is re-verified, deduped, and re-acked without storing twice.
    `PostboxFetchReport { relationships, fetched, accepted, duplicates, rejected, acked,
-   ack_failed, fetch_failed }`.
+   ack_failed, fetch_failed, legacy_skipped }` (`relationships` counts v3 relationships
+   actually fetched; `legacy_skipped` counts active legacy rows skipped locally).
 
 ### 10.7 Audit events (Postbox)
 
@@ -1083,12 +1367,13 @@ Sender/pipeline: `draft_queued`, `postbox_queued {rel_id, message_id, expires_at
 `postbox_deposit_failed {rel_id, message_id, attempt}`,
 `postbox_queue_failed {rel_id, message_id, reason}`,
 `postbox_outbox_expired {rel_id, message_id}`,
-`postbox_outbox_cancelled {rel_id, message_id, reason}`,
-`postbox_withdrawn {rel_id, message_id}`,
+`postbox_outbox_cancelled {rel_id, message_id, reason}` (v3 adds
+`legacy_relationship`, `corrupt_peer_keys`), `postbox_withdrawn {rel_id, message_id}`,
 `postbox_withdraw_failed {rel_id, message_id, attempt}`.
 Recipient: `postbox_received {rel_id, message_id, duplicate}`,
-`postbox_rejected {rel_id, reason}`, `postbox_fetch_failed {rel_id}`,
-`postbox_ack_failed {rel_id, message_id}`; existing `message_received`/
+`postbox_rejected {rel_id, reason}`, `postbox_fetch_failed {rel_id}` (v3 adds
+`reason: "corrupt_peer_keys"`), `postbox_ack_failed {rel_id, message_id}`; existing
+`message_received`/
 `message_duplicate`/`inbound_flagged`/`inbound_rejected`/`broker_suppressed` are shared
 with direct inbound. Details contain only stable codes/counts/ids — never plaintext,
 ciphertext, routing IDs, deposit IDs, or keys. Post-commit audit failures propagate like
@@ -1109,9 +1394,241 @@ existing audit failures; retries reuse the existing outbox row/message idempoten
   line is printed only when a poll had activity (never raw messages; use `peergent inbox`).
   Inbound accept/ack runs in the existing loop/task and is never delayed by a slow/hanging
   Postbox poll.
+- Protocol v3 adds `"protocol_version": 3` to CLI `status`/`doctor` and MCP
+  `peergent_status`; peer JSON (CLI `peers list`/`status` and MCP `peergent_list_peers`)
+  adds `"key_state": "v3"|"legacy_v2"|"corrupt"` and `"legacy_v2": bool`; CLI `inbox`
+  message JSON adds `"legacy_v2": bool` (true for display-only v1 rows); CLI `postbox
+  poll` (and the activity line printed by the serve poll task) includes
+  `fetch.legacy_skipped` in the `PostboxFetchReport`; CLI `pair host`/`pair join` print
+  the pre-SAS replacement warning (old/new relationship ids and old/new short ML-DSA
+  fingerprints with `post-quantum keys changed|unchanged`) before asking `yes` when an
+  existing live relationship for the peer is being replaced. No new MCP tools (six-tool cap unchanged); MCP exposes no
+  inbox/poll tool, so the six-tool surface only gains the status/list_peers fields and
+  `queued` output from `peergent_send_draft`.
 - `status` and `doctor` JSON add `postbox_mode: "on"|"off"` and `postbox_outbox:
   {pending, deposited, withdraw_pending}`. MCP `peergent_status` adds `postbox_mode` and
   `postbox_outbox_pending` (informational; no new MCP tools; six-tool cap unchanged);
   MCP `peergent_send_draft` returns `{"status":"queued","message_id":...,"expires_at_ms":...}`
   when queued. CLI `send` and `approve` print the same queued JSON shape; broker/ACP `ask`
   output includes `"status":"queued","message_id":...,"expires_at_ms":...` in their JSON.
+
+## 11. Protocol v3 vectors, KATs, and interoperability evidence
+
+All pinned values live in `crates/peergent-crypto/tests/vectors/peergent_v3.rs` (asserted by
+`tests/v3_vectors.rs`) and `crates/peergent-crypto/tests/vectors/fips_acvp.rs` (asserted by
+`tests/v3_vectors.rs`); the transport transcript lives in `crates/peergent-transport/src/noise.rs`
+tests. They are compiled into the normal `cargo test --workspace` suite.
+
+### 11.1 Identity, signatures, transcripts, SAS, invite, discovery vector
+
+- **Fixed-seed identity vector:** Ed25519 seed `[1u8; 32]`, X25519 secret `[2u8; 32]`,
+  ML-DSA seed `[3u8; 32]`, ML-KEM seed `[4u8; 64]` →
+  - `agent_id` = `prg_mxh5nzxgenqhcja4x7px37vqsi`
+  - `ed25519_pub` = `iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w`
+  - `x25519_pub` = `zo060cy2M-x7cMF4FKXHbs0CloUFDTRHRboFhw5YfVk`
+  - `ml_dsa_pub` (base64url 1,952 B) and `ml_kem_pub` (base64url 1,184 B) exact strings
+    are `IDENTITY_ML_DSA_PUB` / `IDENTITY_ML_KEM_PUB` in the vectors file (too large to
+    duplicate here).
+  - `generate()` independence test: fresh identities never produce PQ keys equal to the
+    Ed25519-derived legacy KDF outputs; the deterministic test identity is built with
+    `from_secret_material`.
+- **Hybrid signature vectors:** deterministic Ed25519 + ML-DSA-65 signatures over
+  `b"peergent/test-vector/v3"` under each `SignatureDomain::{Invite, PairOpen,
+  PairConfirm, Envelope, ChannelAuth}`, with exact `ed25519` (base64url 64 B) and `ml_dsa`
+  (base64url 3,309 B) halves (`SIG_INVITE_*`, `SIG_PAIR_OPEN_*`, `SIG_PAIR_CONFIRM_*`,
+  `SIG_ENVELOPE_*`, `SIG_CHANNEL_AUTH_*`). Signing bytes use the domain prefixes in §1.
+- **Transcript vectors:** exact hex for `pair_open_signing_bytes([0x42; 32],
+  64-char-zero secret hash)` (`PAIR_OPEN_TRANSCRIPT_HEX`), `pair_confirm_signing_bytes(
+  [0x42; 32], "rel-test")` (`PAIR_CONFIRM_TRANSCRIPT_HEX`), and
+  `channel_auth_responder_bytes([0x42; 32])` (`CHANNEL_AUTH_TRANSCRIPT_HEX` =
+  `peergent/channel-auth/v3/responder\0 || 0x42*32`). A separate pinned
+  `ChannelAuth` signature over the responder transcript (`CHANNEL_AUTH_SIG_*`) differs from
+  the same-message signature under other purposes.
+- **SAS v3 vector:** `derive_sas([0x42; 32])` → digits `427126`, words `opal,baker`
+  (domain `peergent/sas/v3\0`); the test also computes the v2 derivation
+  (`peergent/sas/v1\0`) and asserts the outputs differ.
+- **Invite size vector:** code length `12281` bytes, base64url payload part length
+  `12232` chars / decoded JSON payload length `9174` bytes (`INVITE_CODE_LEN`,
+  `INVITE_PAYLOAD_LEN`) for the fixed-seed identity with one TCP endpoint.
+  `decode_invite` enforces `MAX_INVITE_CODE_BYTES = 32768` before parsing.
+- **Negative/domain tests:** Ed25519-valid + ML-DSA-mutated; ML-DSA-valid + Ed25519-mutated;
+  wrong key; non-canonical base64url; wrong lengths; swapped/missing signature halves;
+  cross-domain replay (including the same message bytes under a different
+  `SignatureDomain`); legacy `prg1`/v1/v2 invite payload rejection; oversize invite;
+  malformed PublicIdentity keys (invalid Ed25519 point, low-order X25519, invalid ML-KEM
+  encapsulation key, non-canonical encoding, wrong `agent_id`); partial/corrupt pin
+  classification.
+
+### 11.2 FIPS 203 / FIPS 204 ACVP known-answer tests (mandatory)
+
+- **Provenance (fetched 2026-12-28 from RustCrypto upstream test data mirroring NIST ACVP
+  server JSON, all `vsId 42`):**
+  - ML-KEM keyGen: `https://raw.githubusercontent.com/RustCrypto/KEMs/master/ml-kem/tests/key-gen.json`
+    (tcId 26).
+  - ML-KEM encapDecap: `https://raw.githubusercontent.com/RustCrypto/KEMs/master/ml-kem/tests/encap-decap.json`
+    (tgId 2/tcId 26; tgId 5/tcId 86 modified-ciphertext and tcId 88 valid decapsulation).
+  - ML-DSA keyGen: `https://raw.githubusercontent.com/RustCrypto/signatures/master/ml-dsa/tests/key-gen.json`
+    (tgId 2/tcId 26).
+  - ML-DSA sigGen: `https://raw.githubusercontent.com/RustCrypto/signatures/master/ml-dsa/tests/sig-gen.json`
+    (tgId 3/tcId 30, deterministic).
+  - ML-DSA sigVer: `https://raw.githubusercontent.com/RustCrypto/signatures/master/ml-dsa/tests/sig-ver.json`
+    (tgId 2/tcId 20 valid, tcId 16 invalid).
+- **What is exercised:** through RustCrypto's `ml-kem` 0.3.8 / `ml-dsa` 0.1.3 APIs:
+  ML-KEM-768 `DecapsulationKey::from_seed` key expansion equals the ACVP `ek`;
+  deterministic encapsulation (`encapsulate_deterministic` with ACVP `m`) equals the ACVP
+  ciphertext and shared secret; the ACVP decapsulation vector (which publishes an expanded
+  decoding key, not a seed) is loaded with `ExpandedDecapsulationKey`/`from_expanded` and
+  returns the ACVP valid/modified shared secrets, while a separate seed-based
+  `from_seed` → `encapsulate_deterministic` → `decapsulate_slice` roundtrip exercises the
+  exact production decapsulation path; ML-DSA-65 key expansion from seed equals the ACVP
+  `pk`; deterministic internal signing (`sign_internal` with `rnd = 0`, matching the ACVP
+  external-message format) equals the ACVP signature; `verify_internal` accepts the valid
+  ACVP vector and rejects the bad-message/bad-signature vector. Production ML-DSA signing
+  uses the FIPS 204 pure `Signer` with empty context plus Peergent's external domain
+  prefix, and is independently checked by the OpenSSL script below and the pinned
+  signature vectors.
+
+### 11.3 Independent hybrid-composition cross-check (OpenSSL 4.1.0)
+
+`scripts/verify-v3-interop.sh` runs an independent OpenSSL implementation of Ed25519 and
+ML-DSA-65 (`openssl pkeyutl -verify -pubin -inkey <SPKI DER> -keyform DER -rawin -in <msg>
+-sigfile <sig>`) over the exact domain-prefixed messages for every purpose and the
+responder channel-auth transcript. It reconstructs SPKI DER for the pinned public keys and
+uses the separate OpenSSL providers, so it does not share RustCrypto verification code.
+
+- Local provenance: `OpenSSL 4.1.0 23 Oct 2026 (Library: OpenSSL 4.1.0 23 Oct 2026)`,
+  command `bash scripts/verify-v3-interop.sh`.
+- Result (recorded 2026-12-28): `OK` for all 12 checks (`invite`, `pair-open`,
+  `pair-confirm`, `envelope`, `channel-auth`, and `channel-auth-transcript` × `ed25519` +
+  `ml-dsa-65`), ending with `ALL OPENSSL CROSS-CHECKS PASSED (12 Ed25519/ML-DSA-65
+  signatures over 6 domain-separated transcripts)`.
+- This is an external verification artifact, not a test dependency; `clatter`, `ml-kem`,
+  `ml-dsa` themselves remain unaudited third-party crates (see THREAT_MODEL).
+
+### 11.4 PQNoise deterministic transcript vector and provenance
+
+- Pinned unit test `pinned_deterministic_hybridxx_vector` (in `peergent-transport/src/noise.rs`)
+  uses `HybridHandshakeCore` with the test-only deterministic RNG, initiator X25519/KEM
+  seeds `[0x21; 32]` / `[0x22; 64]`, responder seeds `[0x31; 32]` / `[0x32; 64]`, protocol
+  `Noise_hybridXX_25519+MLKEM768_ChaChaPoly_SHA256`, prologue
+  `peergent/transport/v3\0`, adapter name `MLKEM768`.
+- Pinned handshake message lengths: `[1216, 3568, 2368, 1120]` bytes (msg1–msg4).
+  SHA-256 of each frame: `c1debff1e87f1e1dbd9a026e97aba87fe578e54405b52945911feb691c815687`,
+  `ce45dc30f07570ef440dce8ac9ecb18aa6c9202772cbf07f8b806d2c68b1782f`,
+  `263073afd3f7e7a3c5e48ba67cdb89ac62b80b44f3834b1458a2e8d37cb4dd6c`,
+  `267e7ebae0bdf060595ade2df54306fbbbd3c60acbb2d5218c9f6d3349d871fe`.
+  Pinned 32-byte handshake hash (channel binding):
+  `f5f78863da7ff3ad7684771023f89ea7e85b11891132a6997b0d1f3709d6a46c`.
+- The vector locks the protocol name, pattern, prologue, adapter name/layout, and
+  transcript. **Interop residual:** `herrie` (independent Elixir Clatter-compatible
+  implementation) publishes Clatter 2.3.0 replay vectors for BLAKE2s patterns only, and no
+  executable independent implementation of this exact SHA-256 `hybridXX` suite was
+  available in this environment. The pattern/transcript above is published so third
+  parties can cross-check; absence of an independent exact-suite executable is recorded as
+  a residual rather than claimed as interop evidence.
+
+## 12. Protocol v3 performance, fuzzing, and migration evidence
+
+### 12.1 Release-mode performance measurements
+
+Commands (ignored perf tests, release profile, Apple Silicon macOS development host;
+numbers are illustrative measurements, not contractual benchmarks):
+
+- `cargo test --release -p peergent-crypto --test perf_v3 -- --ignored --nocapture`
+- `cargo test --release -p peergent-transport --test perf_v3 -- --ignored --nocapture`
+- `cargo test --release -p peergent --test iroh_flow -- --ignored --nocapture measure_iroh_local_relay_pairing_with_channel_auth`
+
+| Operation | Measured (release) | Test regression bound |
+| --- | --- | --- |
+| Hybrid sign (Ed25519 + ML-DSA-65) | ~1.57 ms/op | < 50 ms |
+| Hybrid verify (Ed25519 + ML-DSA-65) | ~0.63 ms/op | < 50 ms |
+| Fresh identity keygen (ML-DSA + ML-KEM; Ed25519/X25519 too) | ~0.35 ms/op | < 100 ms |
+| ML-KEM-768 seed-expand keygen | ~0.014 ms/op | — |
+| ML-KEM-768 encapsulate | ~0.006 ms/op | < 50 ms |
+| ML-KEM-768 decapsulate | ~0.009 ms/op | < 50 ms |
+| SAS derive (SHA-256) | ~0.0006 ms/op | — |
+| TCP hybridXX handshake + 2 JSON frames, 20 sequential loopback | ~0.65 ms/conn (12.9 ms total) | < 1,000 ms/conn |
+| iroh local-relay `X25519MLKEM768` connection + 2 JSON frames, 5 sequential | ~0.98 ms/conn (4.88 ms total) | < 2,000 ms/conn |
+| iroh local-relay full pairing incl. invite + channel auth, 3 fresh pairs | ~5.21 ms/pair (15.6 ms total) | < 5,000 ms/pair |
+
+Interpretation: per-message hybrid signing/verification is milliseconds in release build,
+ML-KEM operations are sub-millisecond, and loopback hybrid handshakes are well under a
+millisecond. The extra ~4.6 KiB `ChannelAuth` frame adds roughly one RTT per connection.
+No dev-profile `opt-level` overrides were added: the complete debug workspace suite runs
+in a few minutes on the development host, so compile time and test iteration were kept
+simple. Debug-mode crypto is naturally slower, so release remains the calibration for
+performance bounds.
+
+### 12.2 Fuzzing
+
+Workspace-excluded `fuzz/` cargo-fuzz crate (`exclude = ["fuzz"]`; local-only, not built
+by stable CI) contains four targets:
+
+- `decode_invite` — arbitrary UTF-8 into `peergent_crypto::decode_invite` (prefix/version
+  prechecks, size cap, base64/JSON, strict typed parse, signature verification).
+- `wire_frame` — arbitrary bytes into `peergent::wire::parse_wire_frame` (version/JSON
+  strictness and envelope prechecks).
+- `postbox_plaintext` — arbitrary JSON bytes into strict `PostboxPlaintext`, envelope
+  `validate_basic`, and re-serialization.
+- `noise_handshake_frames` — arbitrary bytes into the production responder handshake
+  reader with throwaway static keys, enforcing the 65,535-byte frame cap, empty-payload
+  rule, and clatter `catch_unwind` panic boundary.
+
+- **Session command (local, cargo-fuzz 0.13.2, nightly toolchain, macOS arm64 dev host,
+  2026-12-28):**
+  `cargo +nightly fuzz build` followed by
+  `cargo +nightly fuzz run <target> -- -max_total_time=60 -print_final_stats=1` for each
+  target. `fuzz/` is excluded from the workspace (`exclude = ["fuzz"]`) and its
+  `target/`, `corpus/`, `artifacts/`, and `Cargo.lock` are git-ignored; stable CI keeps
+  running the normal workspace tests.
+- **Results (60 s per target; 0 crashes, 0 hangs, 0 OOMs, no artifact files produced):**
+
+  | Target | Executed runs | Avg exec/s | Coverage (edges/features) | Corpus after session |
+  | --- | ---: | ---: | --- | ---: |
+  | `decode_invite` | 1,162,184 | 19,052 | 103 / 294 | 122 units (2,554 B) |
+  | `wire_frame` | 115,379 | 1,891 | 708 / 2,037 | 595 units (11,135 B) |
+  | `postbox_plaintext` | 1,013,365 | 16,579 | 892 / 2,224 | 781 units (~46 KiB) |
+  | `noise_handshake_frames` | 151,412 | 2,482 | 1,339 / 1,339 | 1 unit (1 B) |
+
+  `noise_handshake_frames` spends most executions in frame-length/prefix rejection with
+  arbitrary bytes (hence tiny input growth/corpus), but exercises the responder reader's
+  bounds and typed-error path; handshake-valid frames are covered by deterministic
+  vectors and malformed-frame unit/contract tests. All four targets are built and run
+  locally; the generated corpus/artifacts are not committed.
+- **Always-on seeded regression loops:** in addition to the local fuzzers, the normal
+  workspace suite contains deterministic seeded (xorshift64) malformed-input loops with
+  bounded lengths (no external RNG dependency, run on stable CI):
+  `seeded_malformed_v3_parsing_inputs_never_panic` (crypto: random/structured
+  `HybridSignature`/`InvitePayload`/`PublicIdentity` JSON, random printable invite
+  strings, mutated/truncated valid invite codes); `seeded_malformed_wire_frames_never_panic`
+  (wire: random bytes and mutated/truncated valid `WireFrame`s); `seeded_malformed_plaintext_json_never_panics`
+  (postbox: random/mutated `PostboxPlaintext` JSON with `validate_basic`/re-serialize);
+  and `seeded_malformed_handshake_frames_never_panic` (transport: random raw handshake
+  payload bytes, including plausible u32 length-prefix-looking header bytes, plus
+  empty/65,536-byte bounds through the production responder handshake reader; the 4-byte
+  TCP framing layer itself is covered separately by the framing/nonce contract tests).
+  Assertions are no-panic/no-unbounded-allocation with typed-error or parse outcomes, not
+  exact error strings for random bytes.
+
+### 12.3 Migration, legacy, and downgrade matrix
+
+| Input | v3 behavior |
+| --- | --- |
+| `prg1` invite / payload v2 | Rejected with clear prefix/version error; oversize (>32 KiB) rejected before decode |
+| v3 invite `prg3` payload v3 | Accepted after hybrid signature + identity validation |
+| Wire frame missing `v`/`message` or `v=2`/bare v2 frame | Rejected with `Protocol` version/shape error before state |
+| Missing/wrong `channel_hello` first frame | Responder sends no `ChannelAuth`, closes; pairing accept loop retries without consuming invite |
+| Responder `ChannelAuth` missing/invalid/wrong-key/Ed25519-only | That dial attempt closes before sending `InviteOpen` secret / `Envelope`; race continues with other endpoints; if all fail `Protocol("channel authentication failed: ...")` |
+| Envelope v1/v2 on wire | `recv_wire` pre-check rejects with `Protocol("unsupported envelope version ...")` before typed parse/verify; `validate_basic` still rejects non-v3 values constructed in code |
+| Envelope v1/v2 inside Postbox sealed record | Open pre-check rejects as `InvalidPlaintext` (`invalid_plaintext`); no verify/storage |
+| Legacy v5 identity row (empty PQ cols) | Transactional local PQ public-key write + audit `identity_pq_migrated` on daemon open (idempotent, audit-once); same `agent_id` |
+| Partial identity PQ cols (one empty) | `IdentityMismatch` (never treated as legacy migration) |
+| Legacy v5 relationship (empty PQ cols) | Readable/status `key_state: "legacy_v2"`; all crypto/transport/Postbox use fails with `LegacyRelationship`; new v3 pairing supersedes/revokes with `pq_keys_changed` audit |
+| Partial/malformed PQ pins | `key_state: "corrupt"`; `Protocol`/`PeerKey` errors on all crypto/transport/Postbox paths; never legacy/valid |
+| Legacy v1 message rows | Display-only `StoredEnvelope::LegacyV1` via CLI inbox/daemon history (`legacy_v2: true`; MCP has no inbox tool); never verified/re-signed/delivered |
+| Legacy pending Postbox outbox rows | Cancelled/deleted locally (`postbox_outbox_cancelled` reason `legacy_relationship`), never deposited/withdrawn; deposited legacy rows withdraw normally |
+| Corrupt-pin pending/deposited Postbox outbox rows | Pending row deleted locally/cancelled (`corrupt_peer_keys`, no deposit, other rows continue); deposited row withdraws normally |
+| v1 keystore | Read + deterministic PQ seed derivation (documented migration residual; Task 2 must re-randomize); v2 written for new identities; v2/store v6 not readable by alpha.2 |
+| v2 Noise/ALPN peer | Cannot complete v3 hybrid handshake/ALPN; no app frames |
+| Classical TLS group on iroh peer | Rejected immediately after handshake (requires X25519MLKEM768), before stream/data |
+| Missing/invalid PQ key or signature field | Strict serde/length/key validation failure; never Ed25519-only/X25519-only fallback |

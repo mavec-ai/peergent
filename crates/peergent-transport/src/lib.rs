@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
-//! Transport layer for Peergent: Noise_XX over TCP and iroh QUIC behind one
-//! unified connection/listener API.
+//! Transport layer for Peergent: hybrid PQNoise XX over TCP and iroh QUIC/TLS
+//! behind one unified connection/listener API.
 //!
-//! Pattern for TCP: `Noise_XX_25519_ChaChaPoly_BLAKE2s` (mutual authentication,
-//! forward secrecy), with a 4-byte big-endian plaintext length prefix on
-//! encrypted frames. The iroh backend uses QUIC/TLS authenticated by the same
-//! Ed25519 identity as the peergent agent; both backends expose a 32-byte
-//! channel binding that pairing transcripts and SAS bind to. Application
+//! Pattern for TCP: `Noise_hybridXX_25519+MLKEM768_ChaChaPoly_SHA256` (X25519 +
+//! ML-KEM-768 hybrid static authentication and ephemeral key exchange), with a
+//! 4-byte big-endian plaintext length prefix on encrypted frames. The iroh
+//! backend uses QUIC/TLS authenticated by the Ed25519 endpoint id and requires
+//! TLS 1.3 `X25519MLKEM768`; both backends expose a 32-byte channel binding
+//! that pairing transcripts, channel auth, and SAS bind to. Application
 //! plaintext frames are capped at [`MAX_FRAME_LEN`] on both transports.
 
 use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
@@ -24,10 +25,14 @@ pub mod iroh_transport;
 pub mod noise;
 
 pub use iroh_transport::{IROH_ALPN, IrohConfig, IrohConnection, IrohRelayMode, IrohTransport};
-pub use noise::{NoiseConnection, NoiseListener, connect_tcp};
+pub use noise::{ExpectedTcpPeer, NoiseConnection, NoiseListener, NoiseStaticKeys, connect_tcp};
 
 /// Noise protocol parameters for every peergent TCP connection.
-pub const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
+pub const NOISE_PARAMS: &str = "Noise_hybridXX_25519+MLKEM768_ChaChaPoly_SHA256";
+/// Noise prologue mixed into every peergent TCP handshake.
+pub const NOISE_PROLOGUE: &[u8] = b"peergent/transport/v3\0";
+/// Maximum handshake frame length (clatter `MAX_MESSAGE_LEN`).
+pub const MAX_NOISE_HANDSHAKE_FRAME_BYTES: usize = 65_535;
 /// Maximum plaintext bytes in one application frame (65,535 - 16-byte tag).
 pub const MAX_FRAME_LEN: usize = 65_519;
 
@@ -41,7 +46,7 @@ pub enum TransportError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("noise error: {0}")]
-    Snow(String),
+    Noise(String),
     #[error("iroh error: {0}")]
     Iroh(String),
     #[error("json error: {0}")]
@@ -61,11 +66,15 @@ pub enum TransportError {
 }
 
 /// Cryptographic identity authenticated by the transport channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthenticatedPeer {
-    /// Noise/TCP: the peer's pinned X25519 static key.
-    NoiseX25519([u8; 32]),
-    /// iroh/QUIC: the peer's Ed25519 endpoint id (TLS-authenticated).
+    /// Hybrid Noise/TCP: the peer's pinned X25519 + ML-KEM-768 static keys.
+    NoiseHybrid {
+        x25519: [u8; 32],
+        ml_kem: Box<[u8; 1184]>,
+    },
+    /// iroh/QUIC: the peer's Ed25519 endpoint id (TLS-authenticated; v3
+    /// application channel auth adds the required ML-DSA proof).
     IrohEd25519([u8; 32]),
 }
 
@@ -77,6 +86,9 @@ pub enum TransportKind {
 }
 
 /// A transport-agnostic, framed, encrypted peer connection.
+// TCP `NoiseConnection` embeds hybrid cipher state (~488 bytes); the enum is
+// moved once per accepted connection, so boxing only adds indirection.
+#[allow(clippy::large_enum_variant)]
 pub enum Connection {
     Tcp(NoiseConnection),
     Iroh(IrohConnection),
@@ -103,7 +115,7 @@ impl Connection {
     /// Peer identity authenticated by the channel itself.
     pub fn authenticated_peer(&self) -> AuthenticatedPeer {
         match self {
-            Self::Tcp(conn) => AuthenticatedPeer::NoiseX25519(conn.remote_static()),
+            Self::Tcp(conn) => conn.authenticated_peer(),
             Self::Iroh(conn) => AuthenticatedPeer::IrohEd25519(conn.remote_ed25519()),
         }
     }
@@ -234,9 +246,9 @@ impl TransportListener {
     pub async fn bind_tcp(
         listen_addr: &str,
         advertise: Option<&str>,
-        x25519_secret: &[u8; 32],
+        static_keys: &NoiseStaticKeys,
     ) -> Result<Self, TransportError> {
-        let listener = Arc::new(NoiseListener::bind(listen_addr, x25519_secret).await?);
+        let listener = Arc::new(NoiseListener::bind(listen_addr, static_keys).await?);
         let bound = listener.local_addr()?;
         let advertised =
             resolve_advertised_addr(&bound, advertise).map_err(TransportError::InvalidAddress)?;

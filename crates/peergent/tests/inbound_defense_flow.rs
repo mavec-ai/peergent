@@ -343,10 +343,9 @@ async fn flagged_inbound_manual_broker_ask_forces_hold_despite_reviewer_allow() 
     );
     assert_eq!(outbound_messages(&b, a.agent_id()).len(), 0);
     assert!(
-        !b.messages(a.agent_id())
-            .unwrap()
-            .iter()
-            .any(|m| { m.direction == MessageDirection::Outbound && m.envelope.id != envelope.id })
+        !b.messages(a.agent_id()).unwrap().iter().any(|m| {
+            m.direction == MessageDirection::Outbound && m.envelope.id() != envelope.id
+        })
     );
 
     // Human approval of the held draft still delivers the exact stored draft.

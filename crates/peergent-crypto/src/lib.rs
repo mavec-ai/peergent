@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
-//! Cryptographic primitives for Peergent: identities, encrypted keystore,
-//! signed invites, and SAS derivation.
+//! Cryptographic primitives for Peergent: hybrid post-quantum identities
+//! (Ed25519 + ML-DSA-65 signatures, X25519 + ML-KEM-768 key exchange),
+//! encrypted keystore, signed invites, and SAS derivation.
 //!
-//! Uses audited RustCrypto / dalek primitives. No custom cryptographic
-//! constructions are implemented here beyond standard domain separation.
+//! Uses RustCrypto / dalek primitives. No custom cryptographic constructions
+//! are implemented here beyond standard domain separation and hybrid combiners.
 
 pub mod encoding;
 pub mod error;
@@ -12,13 +13,18 @@ pub mod invite;
 pub mod keystore;
 pub mod postbox;
 pub mod sas;
+pub mod transcripts;
 
 pub use encoding::{b64url_decode, b64url_encode};
 pub use error::CryptoError;
-pub use identity::{Identity, PublicIdentity, agent_id_for, verify_signature};
+pub use identity::{
+    ED25519_SIGNATURE_LEN, Identity, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN,
+    ML_KEM_768_PUBLIC_KEY_LEN, PeerKeyState, PeerPublicKeys, PublicIdentity, SignatureDomain,
+    agent_id_for, classify_peer_pins, verify_hybrid_signature,
+};
 pub use invite::{
-    DecodedInvite, INVITE_PREFIX, INVITE_VERSION, InvitePayload, create_invite, decode_invite,
-    encode_invite, invite_secret_hash_hex,
+    DecodedInvite, INVITE_PREFIX, INVITE_VERSION, InvitePayload, MAX_INVITE_CODE_BYTES,
+    create_invite, decode_invite, encode_invite, invite_secret_hash_hex,
 };
 pub use keystore::{decrypt_keystore, encrypt_keystore};
 pub use postbox::{
@@ -27,3 +33,6 @@ pub use postbox::{
     postbox_seal,
 };
 pub use sas::{Sas, WORDLIST, derive_sas};
+pub use transcripts::{
+    channel_auth_responder_bytes, pair_confirm_signing_bytes, pair_open_signing_bytes,
+};

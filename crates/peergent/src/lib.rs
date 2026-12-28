@@ -20,16 +20,17 @@ pub use broker::{
 };
 pub use daemon::{
     APPROVAL_CLAIM_LEASE_MS, Daemon, DaemonOptions, InboundMessage, ResolveOutcome, SubmitOutcome,
-    TransportOptions, approval_message_id, derive_data_classes, verify_inbound_envelope,
+    TransportOptions, approval_message_id, derive_data_classes, relationship_key_state,
+    verify_inbound_envelope,
 };
 pub use error::DaemonError;
-pub use pairing::PairingHost;
+pub use pairing::{PairingHost, PairingPrompt, RelationshipReplacement};
 pub use peergent_acp::{
     AcpAgentSpec, AcpConfigError, AcpError, AcpRuntime, DEFAULT_ACP_TIMEOUT, MAX_ACP_TIMEOUT_SECS,
 };
 pub use peergent_core::{
     DeterministicInboundDetector, EndpointDescriptor, InboundAssessment, InboundDetector,
-    InboundFlag, RelationshipMode,
+    InboundFlag, PROTOCOL_VERSION, RelationshipMode,
 };
 pub use peergent_postbox::{
     DepositResult, POSTBOX_CLOCK_SKEW_MS, POSTBOX_MAX_ACK_DEPOSIT_IDS, POSTBOX_MAX_FETCH_RECORDS,
@@ -41,8 +42,8 @@ pub use peergent_postbox::{
     open_record, record_hash, routing_window, seal_envelope,
 };
 pub use peergent_store::{
-    AuditEntry, MessageDirection, PostboxOutboxCounts, StoredIdentity, StoredMessage,
-    StoredRelationship,
+    AuditEntry, MessageDirection, PostboxOutboxCounts, StoredEnvelope, StoredIdentity,
+    StoredMessage, StoredRelationship,
 };
 pub use peergent_transport::{
     AuthenticatedPeer, Connection, IrohConfig, IrohRelayMode, IrohTransport, TransportError,

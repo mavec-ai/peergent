@@ -1,7 +1,7 @@
-use peergent_core::{MessageEnvelope, MessageKind, Part};
+use peergent_core::{HybridSignature, MessageEnvelope, MessageKind, Part};
 use peergent_crypto::{
-    Identity, PostboxAadFields, PostboxKeyContext, b64url_decode, b64url_encode,
-    postbox_routing_id, postbox_routing_secret, postbox_seal, verify_signature,
+    Identity, PostboxAadFields, PostboxKeyContext, SignatureDomain, b64url_decode, b64url_encode,
+    postbox_routing_id, postbox_routing_secret, postbox_seal, verify_hybrid_signature,
 };
 use peergent_postbox::{
     POSTBOX_CLOCK_SKEW_MS, POSTBOX_MAX_TTL_MS, POSTBOX_ROUTING_EPOCH_MS, PostboxError,
@@ -28,7 +28,10 @@ fn signed_envelope(
         MessageKind::Message,
         parts,
     );
-    envelope.sig = from.sign(&envelope.signing_bytes().unwrap());
+    envelope.sig = from.sign(
+        SignatureDomain::Envelope,
+        &envelope.signing_bytes().unwrap(),
+    );
     envelope
 }
 
@@ -68,6 +71,24 @@ fn craft_record(
     expires_record: u64,
     plaintext: &PostboxPlaintext,
 ) -> PostboxRecord {
+    craft_record_raw(
+        recipient,
+        sender_agent_id,
+        routing_id,
+        deposit_raw,
+        expires_record,
+        &serde_json::to_vec(plaintext).unwrap(),
+    )
+}
+
+fn craft_record_raw(
+    recipient: &Identity,
+    sender_agent_id: &str,
+    routing_id: &str,
+    deposit_raw: [u8; 16],
+    expires_record: u64,
+    plaintext_bytes: &[u8],
+) -> PostboxRecord {
     let fields = PostboxAadFields {
         version: 1,
         routing_id: decode_routing_id(routing_id).unwrap(),
@@ -80,12 +101,11 @@ fn craft_record(
         relationship_id: REL,
         generation: GEN,
     };
-    let plaintext_bytes = serde_json::to_vec(plaintext).unwrap();
     let sealed = postbox_seal(
         &recipient.x25519_public(),
         &context,
         &fields,
-        &plaintext_bytes,
+        plaintext_bytes,
     )
     .unwrap();
     PostboxRecord {
@@ -258,7 +278,10 @@ fn seal_open_roundtrip_tiny_clock_and_expiry_handling() {
     let now = 10 * POSTBOX_ROUTING_EPOCH_MS + 5_000;
     let mut expiring = text_envelope(&alice, &bob, now, "expires soon");
     expiring.expires_at_ms = Some(now + 60_000);
-    expiring.sig = alice.sign(&expiring.signing_bytes().unwrap());
+    expiring.sig = alice.sign(
+        SignatureDomain::Envelope,
+        &expiring.signing_bytes().unwrap(),
+    );
     let record = seal_envelope(
         &alice,
         bob.agent_id(),
@@ -352,6 +375,24 @@ fn seal_rejects_bad_context_expiry_oversize_and_low_order_keys() {
     // Low-order recipient X25519 key.
     assert_eq!(
         seal_envelope(&alice, bob.agent_id(), &[0u8; 32], REL, GEN, &envelope, now).unwrap_err(),
+        PostboxError::Server(PostboxErrorCode::InvalidRecord)
+    );
+
+    // Non-v3 envelope is rejected at seal time (fail fast instead of only
+    // producing a record that open_record would reject as invalid_plaintext).
+    let mut wrong_version = text_envelope(&alice, &bob, now, "bad-version");
+    wrong_version.v = 2;
+    assert_eq!(
+        seal_envelope(
+            &alice,
+            bob.agent_id(),
+            &bob.x25519_public(),
+            REL,
+            GEN,
+            &wrong_version,
+            now,
+        )
+        .unwrap_err(),
         PostboxError::Server(PostboxErrorCode::InvalidRecord)
     );
 
@@ -604,7 +645,8 @@ fn aead_valid_forged_envelope_decrypts_but_fails_signature_verification() {
     // Anyone knowing public context and an observed routing ID can build an
     // AEAD-valid record: AEAD authenticates the recipient/context, not sender.
     let mut forged_envelope = envelope.clone();
-    forged_envelope.sig = b64url_encode([7u8; 64]);
+    forged_envelope.sig =
+        HybridSignature::new(b64url_encode([7u8; 64]), b64url_encode([8u8; 3309]));
     let plaintext = PostboxPlaintext {
         v: 1,
         expires_at_ms: record.expires_at_ms,
@@ -631,8 +673,10 @@ fn aead_valid_forged_envelope_decrypts_but_fails_signature_verification() {
     .unwrap();
     assert_eq!(opened, forged_envelope);
     assert!(
-        verify_signature(
+        verify_hybrid_signature(
             &alice.ed25519_public(),
+            &alice.ml_dsa_public(),
+            SignatureDomain::Envelope,
             &opened.signing_bytes().unwrap(),
             &opened.sig
         )
@@ -640,8 +684,10 @@ fn aead_valid_forged_envelope_decrypts_but_fails_signature_verification() {
     );
     // The authentic record's signature verifies, proving the contrast.
     assert!(
-        verify_signature(
+        verify_hybrid_signature(
             &alice.ed25519_public(),
+            &alice.ml_dsa_public(),
+            SignatureDomain::Envelope,
             &envelope.signing_bytes().unwrap(),
             &envelope.sig
         )
@@ -686,7 +732,7 @@ fn open_rejects_plaintext_expiry_mismatch_outer_expiry_inconsistency_and_ttl_bou
     )
     .unwrap_err();
     assert_eq!(err, PostboxOpenError::InvalidPlaintext);
-    assert_eq!(err.code(), "invalid_record");
+    assert_eq!(err.code(), "invalid_plaintext");
 
     // Envelope expiry earlier than the sealed plaintext/outer expiry.
     let mut short_envelope = envelope.clone();
@@ -831,4 +877,114 @@ fn open_rejects_plaintext_expiry_mismatch_outer_expiry_inconsistency_and_ttl_bou
     .unwrap_err();
     assert_eq!(err, PostboxOpenError::InvalidPlaintext);
     let _ = decode_deposit_id(&record.deposit_id).unwrap();
+}
+
+#[test]
+fn open_rejects_legacy_and_non_v3_envelope_plaintext_as_invalid_plaintext() {
+    let alice = Identity::generate();
+    let bob = Identity::generate();
+    let now = 10 * POSTBOX_ROUTING_EPOCH_MS + 5_000;
+    let routing_id = current_routing_id(&alice, &bob, now);
+    let window = window_for(&alice, &bob, now);
+    let expires_record = now + 60_000;
+
+    // A sealed plaintext carrying a legacy v1 envelope (string sig).
+    let legacy = serde_json::json!({
+        "v": 1,
+        "expires_at_ms": expires_record,
+        "envelope": {
+            "v": 1,
+            "id": "m-legacy",
+            "rel": REL,
+            "generation": GEN,
+            "conv": "conv-test",
+            "from": alice.agent_id(),
+            "to": bob.agent_id(),
+            "ts_ms": now,
+            "kind": "message",
+            "parts": [{"type": "text", "text": "legacy"}],
+            "in_reply_to": null,
+            "expires_at_ms": null,
+            "sig": "bGVnYWN5LXNpZw"
+        }
+    });
+    let owned = text_envelope(&alice, &bob, now, "v3");
+    let mut v2_envelope = owned.clone();
+    v2_envelope.v = 2;
+    let non_v3 = serde_json::json!({
+        "v": 1,
+        "expires_at_ms": expires_record,
+        "envelope": v2_envelope,
+    });
+    for (label, plaintext) in [("legacy", legacy), ("non_v3", non_v3)] {
+        let record = craft_record_raw(
+            &bob,
+            alice.agent_id(),
+            &routing_id,
+            [7u8; 16],
+            expires_record,
+            &serde_json::to_vec(&plaintext).unwrap(),
+        );
+        let err = open_record(
+            &bob,
+            alice.agent_id(),
+            &alice.x25519_public(),
+            REL,
+            GEN,
+            &record,
+            &window,
+            now,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PostboxOpenError::InvalidPlaintext),
+            "{label}: unexpected {err:?}"
+        );
+        assert_eq!(err.code(), "invalid_plaintext", "{label}");
+    }
+}
+
+#[test]
+fn seeded_malformed_plaintext_json_never_panics() {
+    let alice = Identity::generate();
+    let bob = Identity::generate();
+    let now = 10 * POSTBOX_ROUTING_EPOCH_MS + 5_000;
+    let valid = PostboxPlaintext {
+        v: 1,
+        expires_at_ms: now + 60_000,
+        envelope: text_envelope(&alice, &bob, now, "valid"),
+    };
+    let valid_bytes = serde_json::to_vec(&valid).unwrap();
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        let mut x = state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        state = x;
+        x
+    };
+    for _ in 0..400 {
+        let len = (next() as usize) % 384;
+        let bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+        let _ = serde_json::from_slice::<PostboxPlaintext>(&bytes);
+
+        let ascii: String = bytes.iter().map(|b| char::from(32 + (b % 95))).collect();
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&ascii)
+            && let Ok(plaintext) = serde_json::from_value::<PostboxPlaintext>(value)
+        {
+            let _ = plaintext.envelope.validate_basic(0);
+            let _ = serde_json::to_vec(&plaintext);
+        }
+
+        let mut mutated = valid_bytes.clone();
+        let pos = (next() as usize) % mutated.len();
+        mutated[pos] = next() as u8;
+        let cut = (next() as usize) % (mutated.len() + 1);
+        mutated.truncate(cut);
+        if let Ok(plaintext) = serde_json::from_slice::<PostboxPlaintext>(&mutated) {
+            let _ = plaintext.envelope.validate_basic(0);
+            let _ = serde_json::to_vec(&plaintext);
+        }
+    }
 }

@@ -4,6 +4,9 @@
 //! This crate is intentionally I/O-free: everything here can be unit tested
 //! without a database, network, or language model.
 
+/// Current Peergent protocol version.
+pub const PROTOCOL_VERSION: u32 = 3;
+
 pub mod approval;
 pub mod capability;
 pub mod endpoint;
@@ -23,8 +26,8 @@ pub use endpoint::{
     validate_endpoint_set, validate_reachable_addr,
 };
 pub use envelope::{
-    MAX_FILE_MIME_CHARS, MAX_FILE_NAME_CHARS, MAX_FILE_PARTS, MAX_PARTS, MAX_TOTAL_TEXT_CHARS,
-    MessageEnvelope, MessageKind, Part,
+    HybridSignature, LegacyMessageEnvelope, MAX_FILE_MIME_CHARS, MAX_FILE_NAME_CHARS,
+    MAX_FILE_PARTS, MAX_PARTS, MAX_TOTAL_TEXT_CHARS, MessageEnvelope, MessageKind, Part,
 };
 pub use error::CoreError;
 pub use filter::{Precheck, PrecheckConfig, precheck_parts};

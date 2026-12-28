@@ -255,7 +255,7 @@ async fn direct_send_bypasses_reviewer_and_hold_end_to_end() {
     let peer_messages = b.messages(a.agent_id()).unwrap();
     assert_eq!(peer_messages.len(), 1);
     assert_eq!(
-        peer_messages[0].envelope.parts,
+        peer_messages[0].envelope.parts(),
         vec![text("Thursday works")]
     );
     assert_eq!(

@@ -31,7 +31,7 @@ impl Sas {
 /// Deterministic from the handshake hash; reveals no key material.
 pub fn derive_sas(handshake_hash: &[u8; 32]) -> Sas {
     let mut hasher = Sha256::new();
-    hasher.update(b"peergent/sas/v1\0");
+    hasher.update(b"peergent/sas/v3\0");
     hasher.update(handshake_hash);
     let digest = hasher.finalize();
 

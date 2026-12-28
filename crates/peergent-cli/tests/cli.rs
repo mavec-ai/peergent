@@ -89,6 +89,7 @@ fn init_status_audit_doctor_setup_and_errors() {
     let status_json = stdout_json(&status);
     assert_eq!(status_json["agent_id"], agent_id);
     assert_eq!(status_json["display_name"], "Alice");
+    assert_eq!(status_json["protocol_version"], 3);
     assert_eq!(status_json["review_mode"], "strict");
     assert_eq!(status_json["broker_mode"], "off");
     assert_eq!(status_json["acp_mode"], "off");
@@ -686,6 +687,8 @@ async fn status_peers_and_doctor_expose_relationship_mode() {
     assert_eq!(status_json["direct_peers"], 0);
     assert_eq!(status_json["peers"][0]["mode"], "mediated");
     assert_eq!(status_json["peers"][0]["lower_security_tier"], false);
+    assert_eq!(status_json["peers"][0]["key_state"], "v3");
+    assert_eq!(status_json["peers"][0]["legacy_v2"], false);
 
     a.set_mode(
         b.agent_id(),
@@ -705,6 +708,8 @@ async fn status_peers_and_doctor_expose_relationship_mode() {
     let peers_json = stdout_json(&peers);
     assert_eq!(peers_json[0]["mode"], "direct");
     assert_eq!(peers_json[0]["lower_security_tier"], true);
+    assert_eq!(peers_json[0]["key_state"], "v3");
+    assert_eq!(peers_json[0]["legacy_v2"], false);
 
     let doctor = run(dir_a.path(), PASS, &["doctor"]);
     assert!(doctor.status.success());
@@ -839,6 +844,7 @@ fn postbox_env_configuration_status_doctor_and_poll_command() {
     assert_eq!(report["drain"]["deposited"], 0);
     assert_eq!(report["fetch"]["relationships"], 0);
     assert_eq!(report["fetch"]["accepted"], 0);
+    assert_eq!(report["fetch"]["legacy_skipped"], 0);
 
     // Empty values count as unset.
     let empty = run_env(

@@ -930,7 +930,7 @@ async fn broker_auto_replies_are_not_chained_endlessly() {
     let messages = b.messages(a.agent_id()).unwrap();
     assert!(messages.iter().any(|message| {
         message.direction == peergent::MessageDirection::Inbound
-            && message.envelope.parts == vec![text("Great, see you then.")]
+            && message.envelope.parts() == vec![text("Great, see you then.")]
     }));
 }
 

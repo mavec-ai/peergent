@@ -12,7 +12,9 @@ use peergent::{
     PostboxOutboxCounts, PostboxQueue, PostboxRecord, PostboxServer, PostboxServerConfig,
     ResolveOutcome, SubmitOutcome, TcpPostboxClient, TransportListener, approval_message_id,
 };
-use peergent_core::{MessageEnvelope, MessageKind, Part, RelationshipMode, RelationshipState};
+use peergent_core::{
+    HybridSignature, MessageEnvelope, MessageKind, Part, RelationshipMode, RelationshipState,
+};
 use peergent_crypto::{
     PostboxAadFields, PostboxKeyContext, b64url_decode, b64url_encode, postbox_seal,
 };
@@ -380,8 +382,8 @@ async fn offline_to_online_queues_delivers_acks_dedupes_and_audits() {
         .filter(|message| message.direction == MessageDirection::Outbound)
         .collect();
     assert_eq!(outbound.len(), 1);
-    assert_eq!(outbound[0].envelope.id, message_id);
-    assert_eq!(outbound[0].envelope.parts, vec![text(canary)]);
+    assert_eq!(outbound[0].envelope.id(), message_id);
+    assert_eq!(outbound[0].envelope.parts(), vec![text(canary)]);
     assert_eq!(captured.lock().unwrap().len(), 1);
     let stored_record = captured.lock().unwrap()[0].clone();
 
@@ -421,8 +423,8 @@ async fn offline_to_online_queues_delivers_acks_dedupes_and_audits() {
         .filter(|message| message.direction == MessageDirection::Inbound)
         .collect();
     assert_eq!(inbound.len(), 1);
-    assert_eq!(inbound[0].envelope.id, message_id);
-    assert_eq!(inbound[0].envelope.parts, vec![text(canary)]);
+    assert_eq!(inbound[0].envelope.id(), message_id);
+    assert_eq!(inbound[0].envelope.parts(), vec![text(canary)]);
     assert_eq!(audit_event_count(&b, "message_received"), 1);
     let received = audit_details(&b, "postbox_received");
     assert_eq!(received.len(), 1);
@@ -621,7 +623,7 @@ async fn ciphertext_only_recording_proxy_sees_no_plaintext_on_the_wire() {
     assert_eq!(report.fetch.acked, 1);
     let inbound = b.messages(a.agent_id()).unwrap();
     assert_eq!(inbound.len(), 1);
-    assert_eq!(inbound[0].envelope.parts, vec![text(canary)]);
+    assert_eq!(inbound[0].envelope.parts(), vec![text(canary)]);
 
     let log = proxy.log.lock().unwrap().clone();
     assert!(!log.is_empty());
@@ -682,7 +684,8 @@ async fn forged_aead_valid_record_with_bad_signature_is_rejected_audited_and_ack
         MessageKind::Message,
         vec![text("forged but decryptable")],
     );
-    forged_envelope.sig = b64url_encode([7u8; 64]);
+    forged_envelope.sig =
+        HybridSignature::new(b64url_encode([7u8; 64]), b64url_encode([8u8; 3309]));
     let captured_record = Arc::new(Mutex::new(None::<PostboxRecord>));
     let hook_record = Arc::clone(&captured_record);
     let hook_envelope = forged_envelope.clone();
@@ -779,7 +782,8 @@ async fn fetch_routing_mismatch_not_acked_and_generation_mismatch_rejected() {
         MessageKind::Message,
         vec![text("stale generation")],
     );
-    stale_envelope.sig = b64url_encode([9u8; 64]);
+    stale_envelope.sig =
+        HybridSignature::new(b64url_encode([9u8; 64]), b64url_encode([10u8; 3309]));
     fake.set_fetch_hook(move |routing_ids, _queue, _now| {
         let record = craft_record_for_window(
             routing_ids.last().unwrap(),
@@ -1479,7 +1483,7 @@ async fn approval_resolution_queues_and_finishes_atomically_with_retryable_failu
         .filter(|message| message.direction == MessageDirection::Outbound)
         .collect();
     assert_eq!(outbound.len(), 1);
-    assert_eq!(outbound[0].envelope.id, message_id);
+    assert_eq!(outbound[0].envelope.id(), message_id);
 
     let approved = audit_details(&a, "approval_approved");
     assert_eq!(approved.len(), 1);
@@ -1511,7 +1515,7 @@ async fn approval_resolution_queues_and_finishes_atomically_with_retryable_failu
     assert_eq!(report.fetch.accepted, 1);
     let inbound = b.messages(a.agent_id()).unwrap();
     assert_eq!(inbound.len(), 1);
-    assert_eq!(inbound[0].envelope.parts, vec![text("approval body")]);
+    assert_eq!(inbound[0].envelope.parts(), vec![text("approval body")]);
 }
 
 #[tokio::test]

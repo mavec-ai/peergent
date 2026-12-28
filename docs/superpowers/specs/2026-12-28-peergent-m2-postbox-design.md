@@ -9,6 +9,17 @@ design for M2 Task 6 and builds on `2026-12-27-peergent-design.md`,
 Scope: deliver signed message envelopes when a peer daemon is offline, through a blind
 store-and-forward service that cannot decrypt or forge content.
 
+> **Protocol v3 (M3 Task 1) update:** the Postbox wire protocol and X25519/
+> XChaCha20Poly1305 record sealing remain `v = 1`, but sealed plaintext must now carry a
+> v3 envelope; non-v3/legacy plaintext is rejected as `InvalidPlaintext` with stable audit
+> code `invalid_plaintext` (in addition to `invalid_record`/`decrypt_failed`/`expired`),
+> and the inner envelope requires a valid hybrid Ed25519 + ML-DSA-65 signature against
+> complete v3 pins. Legacy active relationships are skipped (withdrawn from fetch and
+> counted in `legacy_skipped`), legacy pending outbox rows are cancelled locally
+> (`legacy_relationship`), corrupt-pin pending rows are cancelled locally
+> (`corrupt_peer_keys`), and deposited legacy/corrupt rows still withdraw normally. See
+> `2026-12-28-peergent-m3-crypto-v3-design.md` §9–§10 and `docs/PROTOCOL.md` §10.
+
 ## 1. Intent
 
 Today `deliver_envelope` requires a live Noise/TCP or iroh connection to the peer. Offline
@@ -399,7 +410,8 @@ host ≤253 chars/no controls, port 1..=65535; M6 fronts TLS/QUIC/Concierge.
      - routing_id not in requested set → audit `postbox_rejected {rel_id,
        reason:"routing_mismatch"}`, count rejected, do not ack.
      - open/decrypt/validate (`open_record` with window + `now`); failure → audit
-       `postbox_rejected {rel_id, reason: "decrypt_failed"|"expired"|"invalid_record"}`,
+       `postbox_rejected {rel_id, reason: "decrypt_failed"|"expired"|"invalid_record"|"invalid_plaintext"}`
+       (`invalid_plaintext` added by protocol v3),
        count rejected, ack delete (terminal rejection frees mailbox; lost ack retries).
      - verify envelope against freshly loaded relationship via new
        `verify_inbound_postbox_envelope(local_agent_id, stored, envelope, now)` (same

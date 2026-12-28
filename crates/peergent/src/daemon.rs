@@ -14,7 +14,8 @@ use peergent_core::{
     precheck_parts, validate_verdict,
 };
 use peergent_crypto::{
-    Identity, PublicIdentity, b64url_encode, encrypt_keystore, verify_signature,
+    Identity, PeerKeyState, PeerPublicKeys, PublicIdentity, SignatureDomain, b64url_encode,
+    classify_peer_pins, encrypt_keystore, verify_hybrid_signature,
 };
 use peergent_llm::{ChatModel, ReviewInput, Reviewer};
 use peergent_postbox::PostboxApi;
@@ -23,8 +24,8 @@ use peergent_store::{
     StoredRelationship,
 };
 use peergent_transport::{
-    AuthenticatedPeer, Connection, IrohConfig, IrohTransport, TransportError, TransportListener,
-    connect_tcp,
+    AuthenticatedPeer, Connection, ExpectedTcpPeer, IrohConfig, IrohTransport, NoiseStaticKeys,
+    TransportError, TransportListener, connect_tcp,
 };
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -33,7 +34,10 @@ use crate::{
     broker::{BrokerOptions, auto_draft_suppression_for_turn},
     error::DaemonError,
     util::{ensure_private_dir, now_ms, write_private_file},
-    wire::{IO_TIMEOUT, WireMessage, best_effort_send, decode_b64_32, recv_wire, send_wire},
+    wire::{
+        IO_TIMEOUT, WireMessage, best_effort_send, initiator_channel_auth, recv_wire,
+        responder_channel_auth, send_wire, wire_kind,
+    },
 };
 
 /// Lease duration for an approval claim (`sending`). A claim older than this is
@@ -296,6 +300,8 @@ impl Daemon {
             display_name: display_name.trim().to_string(),
             ed25519_pub: b64url_encode(identity.ed25519_public()),
             x25519_pub: b64url_encode(identity.x25519_public()),
+            ml_dsa_pub: b64url_encode(identity.ml_dsa_public()),
+            ml_kem_pub: b64url_encode(identity.ml_kem_public()),
             created_at_ms,
         };
         let mut store = Store::open(&data_dir.join(STORE_FILE))?;
@@ -363,13 +369,33 @@ impl Daemon {
             .map_err(|_| DaemonError::NotInitialized(keystore_path.display().to_string()))?;
         let identity = peergent_crypto::decrypt_keystore(&keystore, passphrase)?;
         let mut store = Store::open(&data_dir.join(STORE_FILE))?;
-        let row = store
+        let mut row = store
             .get_identity()?
             .ok_or_else(|| DaemonError::NotInitialized("store has no identity row".to_string()))?;
         if row.agent_id != identity.agent_id()
             || row.ed25519_pub != b64url_encode(identity.ed25519_public())
             || row.x25519_pub != b64url_encode(identity.x25519_public())
         {
+            return Err(DaemonError::IdentityMismatch);
+        }
+        let expected_dsa = b64url_encode(identity.ml_dsa_public());
+        let expected_kem = b64url_encode(identity.ml_kem_public());
+        if row.ml_dsa_pub.is_empty() && row.ml_kem_pub.is_empty() {
+            // Legacy schema-v5 identity row: transactionally backfill PQ pins
+            // and append the migration audit in the same transaction.
+            let migrated = store.migrate_identity_pq(
+                identity.agent_id(),
+                &expected_dsa,
+                &expected_kem,
+                now_ms(),
+            )?;
+            if !migrated {
+                return Err(DaemonError::IdentityMismatch);
+            }
+            row.ml_dsa_pub = expected_dsa;
+            row.ml_kem_pub = expected_kem;
+        } else if row.ml_dsa_pub != expected_dsa || row.ml_kem_pub != expected_kem {
+            // Mismatched or partial PQ columns fail closed (never migrate).
             return Err(DaemonError::IdentityMismatch);
         }
         let recovered = store.recover_stale_approvals(now_ms(), APPROVAL_CLAIM_LEASE_MS)?;
@@ -435,10 +461,16 @@ impl Daemon {
         PublicIdentity::from_identity(&self.inner.identity, self.display_name(), Vec::new())
     }
 
-    /// Bind a TCP-only transport listener configured with this daemon's static key.
+    pub(crate) fn noise_static_keys(&self) -> NoiseStaticKeys {
+        let x_secret = self.inner.identity.x25519_secret_bytes();
+        let ml_kem_seed = self.inner.identity.ml_kem_seed_bytes();
+        NoiseStaticKeys::new(&x_secret, &ml_kem_seed)
+    }
+
+    /// Bind a TCP-only transport listener configured with this daemon's hybrid static keys.
     pub async fn secure_listener(&self, addr: &str) -> Result<TransportListener, DaemonError> {
-        let secret = *self.inner.identity.x25519_secret_bytes();
-        Ok(TransportListener::bind_tcp(addr, None, &secret).await?)
+        let keys = self.noise_static_keys();
+        Ok(TransportListener::bind_tcp(addr, None, &keys).await?)
     }
 
     /// Bind a listener with a TCP endpoint (optional) and/or the daemon's iroh
@@ -459,8 +491,8 @@ impl Daemon {
     ) -> Result<TransportListener, DaemonError> {
         let mut listener = match tcp {
             Some((listen, advertise)) => {
-                let secret = *self.inner.identity.x25519_secret_bytes();
-                Some(TransportListener::bind_tcp(listen, advertise, &secret).await?)
+                let keys = self.noise_static_keys();
+                Some(TransportListener::bind_tcp(listen, advertise, &keys).await?)
             }
             None => None,
         };
@@ -640,12 +672,18 @@ impl Daemon {
             .lock_store()?
             .upsert_relationship_superseding(stored, now)?;
         for old_rel_id in superseded {
+            let old = self.lock_store()?.get_relationship(&old_rel_id)?;
+            let pq_keys_changed = old.as_ref().is_some_and(|old| {
+                old.peer_ml_dsa_pub != stored.peer_ml_dsa_pub
+                    || old.peer_ml_kem_pub != stored.peer_ml_kem_pub
+            });
             self.audit(
                 "relationship_superseded",
                 json!({
                     "old_rel_id": old_rel_id,
                     "new_rel_id": stored.relationship.id,
                     "peer_agent_id": stored.relationship.peer_agent_id,
+                    "pq_keys_changed": pq_keys_changed,
                 }),
                 now,
             )?;
@@ -820,6 +858,7 @@ impl Daemon {
         now: u64,
         message_id: String,
     ) -> Result<MessageEnvelope, DaemonError> {
+        let _ = peer_keys_for_v3(peer)?;
         let rel = &peer.relationship;
         let mut envelope = MessageEnvelope::new(
             rel.id.clone(),
@@ -832,61 +871,123 @@ impl Daemon {
             parts.to_vec(),
         );
         envelope.id = message_id;
-        envelope.sig = self.inner.identity.sign(&envelope.signing_bytes()?);
+        envelope.sig = self
+            .inner
+            .identity
+            .sign(SignatureDomain::Envelope, &envelope.signing_bytes()?);
         Ok(envelope)
     }
 
     /// Dial the first reachable endpoint descriptor, pinning the peer's
-    /// Ed25519 and X25519 keys.
+    /// Ed25519, X25519, ML-KEM-768, and ML-DSA-65 keys.
     ///
-    /// All endpoints race concurrently; only the first established connection
-    /// is used. Iroh setup happens inside its task so an unavailable iroh
-    /// runtime can never gate or abort a reachable TCP endpoint.
+    /// All endpoints race concurrently; only the first fully established and
+    /// channel-authenticated connection is used. Iroh setup happens inside its
+    /// task so an unavailable iroh runtime can never gate or abort a reachable
+    /// TCP endpoint. Each attempt (transport connect + mandatory hybrid
+    /// responder channel auth) shares the `max_wait` dial budget.
     pub(crate) async fn dial_endpoints(
         &self,
         endpoints: &[EndpointDescriptor],
         expected_ed25519: &[u8; 32],
         expected_x25519: &[u8; 32],
+        expected_ml_kem: &[u8; 1184],
+        expected_ml_dsa: &[u8; 1952],
         max_wait: Duration,
     ) -> Result<Connection, DaemonError> {
         if endpoints.is_empty() {
             return Err(DaemonError::MissingPeerAddress);
         }
-        let local_x25519 = *self.inner.identity.x25519_secret_bytes();
+        let local_x25519 = self.inner.identity.x25519_secret_bytes();
+        let local_ml_kem = self.inner.identity.ml_kem_seed_bytes();
+        let expected_tcp = ExpectedTcpPeer::new(*expected_x25519, *expected_ml_kem);
+        let expected_dsa = *expected_ml_dsa;
         let mut tasks: tokio::task::JoinSet<(usize, Result<Connection, DaemonError>)> =
             tokio::task::JoinSet::new();
         for (index, endpoint) in endpoints.iter().enumerate() {
             match endpoint {
                 EndpointDescriptor::Tcp { addr } => {
                     let addr = addr.clone();
-                    let expected = *expected_x25519;
+                    let expected_tcp = expected_tcp.clone();
+                    let expected_ed = *expected_ed25519;
+                    let local_x = local_x25519.clone();
+                    let local_kem = local_ml_kem.clone();
                     tasks.spawn(async move {
-                        let result = connect_tcp(addr.as_str(), &local_x25519, &expected, max_wait)
+                        // Channel auth runs inside each endpoint attempt: a bad
+                        // or impostor endpoint fails only this attempt and the
+                        // race continues with remaining endpoints. A transport
+                        // connect failure/timeout stays queueable-class; once
+                        // connected, the remaining dial budget bounds channel auth
+                        // and a missing/invalid ChannelAuth is a non-queueable
+                        // Protocol failure (never a Postbox fallback trigger).
+                        let started = tokio::time::Instant::now();
+                        let keys = NoiseStaticKeys::new(&local_x, &local_kem);
+                        let noise = match connect_tcp(addr.as_str(), &keys, &expected_tcp, max_wait)
                             .await
-                            .map(Connection::Tcp)
-                            .map_err(DaemonError::from);
+                        {
+                            Ok(noise) => noise,
+                            Err(err) => return (index, Err(DaemonError::from(err))),
+                        };
+                        let mut conn = Connection::Tcp(noise);
+                        let auth_budget =
+                            max_wait.saturating_sub(started.elapsed()).min(IO_TIMEOUT);
+                        let result = initiator_channel_auth(
+                            &mut conn,
+                            &expected_ed,
+                            &expected_dsa,
+                            auth_budget,
+                        )
+                        .await
+                        .map(|()| conn);
                         (index, result)
                     });
                 }
                 EndpointDescriptor::Iroh { .. } => {
                     let endpoint = endpoint.clone();
-                    let expected = *expected_ed25519;
+                    let expected_ed = *expected_ed25519;
                     let daemon = self.clone();
                     tasks.spawn(async move {
-                        // The whole attempt, including lazy first-use iroh bind,
-                        // shares the caller's dial budget.
-                        let result = match tokio::time::timeout(max_wait, async {
-                            let Some(iroh) = daemon.iroh_transport().await? else {
+                        // The whole attempt, including lazy first-use iroh bind
+                        // and responder hybrid channel auth, shares the dial
+                        // budget. Setup/connect timeouts remain queueable-class;
+                        // a channel-auth timeout/failure after the connection is
+                        // established is a non-queueable Protocol failure.
+                        let deadline = tokio::time::Instant::now() + max_wait;
+                        let result = async {
+                            let remaining =
+                                deadline.saturating_duration_since(tokio::time::Instant::now());
+                            let Some(iroh) =
+                                tokio::time::timeout(remaining, daemon.iroh_transport())
+                                    .await
+                                    .map_err(|_| DaemonError::Timeout)??
+                            else {
                                 return Err(DaemonError::TransportDisabled);
                             };
-                            let conn = iroh.connect(&endpoint, &expected, max_wait).await?;
-                            Ok(Connection::Iroh(conn))
-                        })
-                        .await
-                        {
-                            Ok(result) => result,
-                            Err(_) => Err(DaemonError::Timeout),
-                        };
+                            let remaining =
+                                deadline.saturating_duration_since(tokio::time::Instant::now());
+                            if remaining.is_zero() {
+                                return Err(DaemonError::Timeout);
+                            }
+                            let conn = tokio::time::timeout(
+                                remaining,
+                                iroh.connect(&endpoint, &expected_ed, remaining),
+                            )
+                            .await
+                            .map_err(|_| DaemonError::Timeout)??;
+                            let mut conn = Connection::Iroh(conn);
+                            let auth_budget = deadline
+                                .saturating_duration_since(tokio::time::Instant::now())
+                                .min(IO_TIMEOUT);
+                            initiator_channel_auth(
+                                &mut conn,
+                                &expected_ed,
+                                &expected_dsa,
+                                auth_budget,
+                            )
+                            .await?;
+                            Ok(conn)
+                        }
+                        .await;
                         (index, result)
                     });
                 }
@@ -936,16 +1037,17 @@ impl Daemon {
         peer: &StoredRelationship,
         envelope: &MessageEnvelope,
     ) -> Result<AckResult, DaemonError> {
+        let keys = peer_keys_for_v3(peer)?;
         if peer.peer_endpoints.is_empty() {
             return Err(DaemonError::MissingPeerAddress);
         }
-        let expected_x25519 = decode_b64_32(&peer.peer_x25519_pub, "peer x25519 key")?;
-        let expected_ed25519 = decode_b64_32(&peer.peer_ed25519_pub, "peer ed25519 key")?;
         let mut conn = self
             .dial_endpoints(
                 &peer.peer_endpoints,
-                &expected_ed25519,
-                &expected_x25519,
+                &keys.ed25519,
+                &keys.x25519,
+                &keys.ml_kem,
+                &keys.ml_dsa,
                 IO_TIMEOUT,
             )
             .await?;
@@ -1001,6 +1103,7 @@ impl Daemon {
         {
             return Err(DaemonError::RelationshipNotActive);
         }
+        let _ = peer_keys_for_v3(&current)?;
         let envelope = self.build_signed_envelope(&current, parts, now)?;
         match self
             .deliver_with_postbox(&current, &envelope, now, None)
@@ -1131,6 +1234,8 @@ impl Daemon {
         {
             return Err(DaemonError::RelationshipNotActive);
         }
+        // Legacy/corrupt pins fail before precheck, drafting, signing or delivery.
+        let _ = peer_keys_for_v3(&peer)?;
 
         let precheck = precheck_parts(&parts, &PrecheckConfig::default());
         if !precheck.is_ok() {
@@ -1494,6 +1599,7 @@ impl Daemon {
             if peer.relationship.state != RelationshipState::Active {
                 return Err(DaemonError::RelationshipNotActive);
             }
+            let _ = peer_keys_for_v3(&peer)?;
             let envelope = self.build_signed_envelope_with_id(
                 &peer,
                 &approval.draft.parts,
@@ -1757,6 +1863,7 @@ impl Daemon {
         max_wait: Duration,
     ) -> Result<InboundMessage, DaemonError> {
         let mut conn = listener.accept_timeout(max_wait).await?;
+        responder_channel_auth(&mut conn, &self.inner.identity, IO_TIMEOUT).await?;
         let message = match recv_wire(&mut conn).await {
             Ok(message) => message,
             Err(err) => {
@@ -1782,13 +1889,18 @@ impl Daemon {
                     .await;
                     return Err(err);
                 };
-                if let Err(err) = verify_inbound_envelope(
+                if let Err(verify_err) = verify_inbound_fields(
                     self.agent_id(),
                     &stored,
-                    conn.authenticated_peer(),
                     &envelope,
                     now,
+                    Some(conn.authenticated_peer()),
                 ) {
+                    // Audit the same stable reason code as the Postbox path
+                    // (legacy_relationship, invalid_envelope for corrupt pins,
+                    // invalid_signature, etc.), never free-form key material.
+                    let reason = verify_err.code().to_string();
+                    let err = verify_err.into_daemon_error();
                     best_effort_send(
                         &mut conn,
                         WireMessage::Error {
@@ -1798,7 +1910,7 @@ impl Daemon {
                     .await;
                     let _ = self.audit(
                         "inbound_rejected",
-                        json!({"rel_id": envelope.rel, "reason": err.to_string()}),
+                        json!({"rel_id": envelope.rel, "reason": reason}),
                         now,
                     );
                     return Err(err);
@@ -1878,6 +1990,7 @@ pub fn derive_data_classes(parts: &[Part]) -> Vec<String> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum InboundVerifyError {
     RelationshipInactive,
+    LegacyRelationship,
     RelationshipMismatch(&'static str),
     SenderMismatch,
     RecipientMismatch,
@@ -1899,6 +2012,7 @@ impl InboundVerifyError {
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::RelationshipInactive => "relationship_inactive",
+            Self::LegacyRelationship => "legacy_relationship",
             Self::RelationshipMismatch(_) => "relationship_mismatch",
             Self::SenderMismatch => "sender_mismatch",
             Self::RecipientMismatch => "recipient_mismatch",
@@ -1913,6 +2027,7 @@ impl InboundVerifyError {
     fn into_daemon_error(self) -> DaemonError {
         match self {
             Self::RelationshipInactive => DaemonError::RelationshipNotActive,
+            Self::LegacyRelationship => DaemonError::LegacyRelationship,
             Self::RelationshipMismatch(message) => DaemonError::Protocol(message.to_string()),
             Self::SenderMismatch => {
                 DaemonError::Protocol("envelope sender is not the pinned peer".to_string())
@@ -1938,10 +2053,74 @@ impl InboundVerifyError {
     }
 }
 
-fn peer_key_error(err: DaemonError) -> InboundVerifyError {
-    match err {
-        DaemonError::Protocol(message) => InboundVerifyError::PeerKey(message),
-        other => InboundVerifyError::PeerKey(other.to_string()),
+/// Display/status key state for a relationship: `"v3"`, `"legacy_v2"`, or `"corrupt"`.
+pub fn relationship_key_state(stored: &StoredRelationship) -> &'static str {
+    match classify_peer_pins(
+        &stored.peer_ed25519_pub,
+        &stored.peer_x25519_pub,
+        &stored.peer_ml_dsa_pub,
+        &stored.peer_ml_kem_pub,
+    ) {
+        PeerKeyState::Complete(_) => "v3",
+        PeerKeyState::LegacyV2 => "legacy_v2",
+        PeerKeyState::Corrupt(_) => "corrupt",
+    }
+}
+
+pub(crate) fn peer_keys_for_v3(stored: &StoredRelationship) -> Result<PeerPublicKeys, DaemonError> {
+    match classify_peer_pins(
+        &stored.peer_ed25519_pub,
+        &stored.peer_x25519_pub,
+        &stored.peer_ml_dsa_pub,
+        &stored.peer_ml_kem_pub,
+    ) {
+        PeerKeyState::Complete(keys) => Ok(keys),
+        PeerKeyState::LegacyV2 => Err(DaemonError::LegacyRelationship),
+        PeerKeyState::Corrupt(reason) => Err(DaemonError::Protocol(format!(
+            "stored relationship peer keys are corrupt: {reason}"
+        ))),
+    }
+}
+
+pub(crate) fn ml_dsa_fingerprint(encoded_b64: &str) -> String {
+    use sha2::{Digest, Sha256};
+    if encoded_b64.is_empty() {
+        return "none".to_string();
+    }
+    let bytes = peergent_crypto::b64url_decode(encoded_b64)
+        .unwrap_or_else(|_| encoded_b64.as_bytes().to_vec());
+    let digest = Sha256::digest(&bytes);
+    format!("sha256:{}", hex::encode(&digest[..8]))
+}
+
+impl Daemon {
+    /// Preview whether pairing with `peer_agent_id` would supersede an existing
+    /// live relationship, and whether the pinned PQ keys change.
+    pub(crate) fn pairing_replacement_preview(
+        &self,
+        peer_agent_id: &str,
+        new_rel_id: &str,
+        new_ml_dsa_pub: &str,
+        new_ml_kem_pub: &str,
+    ) -> Result<Option<crate::pairing::RelationshipReplacement>, DaemonError> {
+        let store = self.lock_store()?;
+        let Some(old) = store.get_relationship_by_agent(peer_agent_id)? else {
+            return Ok(None);
+        };
+        if matches!(
+            old.relationship.state,
+            RelationshipState::Revoked | RelationshipState::Expired
+        ) {
+            return Ok(None);
+        }
+        Ok(Some(crate::pairing::RelationshipReplacement {
+            old_rel_id: old.relationship.id.clone(),
+            new_rel_id: new_rel_id.to_string(),
+            pq_keys_changed: old.peer_ml_dsa_pub != new_ml_dsa_pub
+                || old.peer_ml_kem_pub != new_ml_kem_pub,
+            old_ml_dsa_fingerprint: ml_dsa_fingerprint(&old.peer_ml_dsa_pub),
+            new_ml_dsa_fingerprint: ml_dsa_fingerprint(new_ml_dsa_pub),
+        }))
     }
 }
 
@@ -1974,14 +2153,26 @@ fn verify_inbound_fields(
     if envelope.generation != stored.relationship.generation {
         return Err(InboundVerifyError::GenerationMismatch);
     }
-    let peer_x25519 =
-        decode_b64_32(&stored.peer_x25519_pub, "peer x25519 key").map_err(peer_key_error)?;
-    let peer_ed25519 =
-        decode_b64_32(&stored.peer_ed25519_pub, "peer ed25519 key").map_err(peer_key_error)?;
+    let keys = match classify_peer_pins(
+        &stored.peer_ed25519_pub,
+        &stored.peer_x25519_pub,
+        &stored.peer_ml_dsa_pub,
+        &stored.peer_ml_kem_pub,
+    ) {
+        PeerKeyState::Complete(keys) => keys,
+        PeerKeyState::LegacyV2 => return Err(InboundVerifyError::LegacyRelationship),
+        PeerKeyState::Corrupt(reason) => {
+            return Err(InboundVerifyError::PeerKey(format!(
+                "stored relationship peer keys are corrupt: {reason}"
+            )));
+        }
+    };
     if let Some(channel) = channel {
         let channel_ok = match channel {
-            AuthenticatedPeer::NoiseX25519(key) => key == peer_x25519,
-            AuthenticatedPeer::IrohEd25519(key) => key == peer_ed25519,
+            AuthenticatedPeer::NoiseHybrid { x25519, ml_kem } => {
+                x25519 == keys.x25519 && *ml_kem == *keys.ml_kem
+            }
+            AuthenticatedPeer::IrohEd25519(key) => key == keys.ed25519,
         };
         if !channel_ok {
             return Err(InboundVerifyError::ChannelMismatch);
@@ -1993,8 +2184,14 @@ fn verify_inbound_fields(
         }
         other => InboundVerifyError::InvalidEnvelope(other),
     })?;
-    verify_signature(&peer_ed25519, &envelope.signing_bytes()?, &envelope.sig)
-        .map_err(|_| InboundVerifyError::InvalidSignature)?;
+    verify_hybrid_signature(
+        &keys.ed25519,
+        &keys.ml_dsa,
+        SignatureDomain::Envelope,
+        &envelope.signing_bytes()?,
+        &envelope.sig,
+    )
+    .map_err(|_| InboundVerifyError::InvalidSignature)?;
     Ok(())
 }
 
@@ -2014,8 +2211,9 @@ pub fn verify_inbound_envelope(
 /// transport, so there is no transport-channel check. The sealed-record AEAD
 /// key context binds the peer's pinned static X25519 public key, agent IDs,
 /// relationship id, and generation, while authorship is enforced solely by
-/// the pinned-peer Ed25519 signature plus every relationship/generation/state/
-/// expiry check (identical to direct verification minus the channel binding).
+/// the pinned-peer hybrid Ed25519 + ML-DSA-65 signature plus every
+/// relationship/generation/state/expiry check (identical to direct
+/// verification minus the channel binding).
 pub(crate) fn verify_inbound_postbox_envelope(
     local_agent_id: &str,
     stored: &StoredRelationship,
@@ -2023,20 +2221,6 @@ pub(crate) fn verify_inbound_postbox_envelope(
     now_ms: u64,
 ) -> Result<(), InboundVerifyError> {
     verify_inbound_fields(local_agent_id, stored, envelope, now_ms, None)
-}
-
-fn wire_kind(message: &WireMessage) -> &'static str {
-    match message {
-        WireMessage::InviteOpen { .. } => "invite_open",
-        WireMessage::InviteAccepted { .. } => "invite_accepted",
-        WireMessage::PairingConfirm { .. } => "pairing_confirm",
-        WireMessage::PairingFinal { .. } => "pairing_final",
-        WireMessage::PairingComplete { .. } => "pairing_complete",
-        WireMessage::PairingReject { .. } => "pairing_reject",
-        WireMessage::Envelope { .. } => "envelope",
-        WireMessage::Ack { .. } => "ack",
-        WireMessage::Error { .. } => "error",
-    }
 }
 
 // Re-exported helpers used by pairing.rs.
@@ -2067,7 +2251,7 @@ mod tests {
     use super::*;
     use crate::{
         pairing::PairingHost,
-        wire::{decode_b64_32, recv_wire, send_wire},
+        wire::{initiator_channel_auth, recv_wire, send_wire},
     };
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2123,16 +2307,23 @@ mod tests {
         assert_eq!(count("inbound_flagged"), 1);
 
         // Re-deliver the exact same signed envelope from Alice's real channel.
-        let alice_stored = a.peer(b.agent_id()).unwrap();
-        let expected_remote = decode_b64_32(&alice_stored.peer_x25519_pub, "bob x25519").unwrap();
-        let secret = *a.inner.identity.x25519_secret_bytes();
+        let alice_keys = a.noise_static_keys();
+        let expected_bob = peergent_transport::ExpectedTcpPeer::new(
+            b.inner.identity.x25519_public(),
+            b.inner.identity.ml_kem_public(),
+        );
+        let bob_ed = b.inner.identity.ed25519_public();
+        let bob_dsa = b.inner.identity.ml_dsa_public();
         let addr = b_listener.tcp_local_addr().unwrap();
         let accept = b.accept_inbound(&b_listener, Duration::from_secs(10));
         let resend = async move {
-            let noise = connect_tcp(addr, &secret, &expected_remote, Duration::from_secs(5))
+            let noise = connect_tcp(addr, &alice_keys, &expected_bob, Duration::from_secs(5))
                 .await
                 .unwrap();
             let mut conn = Connection::Tcp(noise);
+            initiator_channel_auth(&mut conn, &bob_ed, &bob_dsa, crate::wire::IO_TIMEOUT)
+                .await
+                .unwrap();
             send_wire(
                 &mut conn,
                 &WireMessage::Envelope {
@@ -2182,10 +2373,15 @@ mod tests {
             relationship: rel,
             peer_ed25519_pub: b64url_encode(alice.ed25519_public()),
             peer_x25519_pub: b64url_encode(alice.x25519_public()),
+            peer_ml_dsa_pub: b64url_encode(alice.ml_dsa_public()),
+            peer_ml_kem_pub: b64url_encode(alice.ml_kem_public()),
             peer_endpoints: Vec::new(),
         };
         let signed = |envelope: &mut MessageEnvelope| {
-            envelope.sig = alice.sign(&envelope.signing_bytes().unwrap());
+            envelope.sig = alice.sign(
+                SignatureDomain::Envelope,
+                &envelope.signing_bytes().unwrap(),
+            );
             envelope.clone()
         };
         let base = MessageEnvelope::new(
@@ -2287,7 +2483,10 @@ mod tests {
             &stored,
             &valid,
             2_000,
-            Some(AuthenticatedPeer::NoiseX25519(bob.x25519_public())),
+            Some(AuthenticatedPeer::NoiseHybrid {
+                x25519: bob.x25519_public(),
+                ml_kem: Box::new(bob.ml_kem_public()),
+            }),
         )
         .unwrap_err();
         assert_eq!(err.code(), "channel_mismatch");
@@ -2295,11 +2494,286 @@ mod tests {
             verify_inbound_envelope(
                 bob.agent_id(),
                 &stored,
-                AuthenticatedPeer::NoiseX25519(bob.x25519_public()),
+                AuthenticatedPeer::NoiseHybrid {
+                    x25519: bob.x25519_public(),
+                    ml_kem: Box::new(bob.ml_kem_public()),
+                },
                 &valid,
                 2_000,
             ),
             Err(DaemonError::Protocol(_))
         ));
+    }
+
+    fn active_test_relationship(id: &str, peer: &Identity, now: u64) -> StoredRelationship {
+        let mut rel =
+            Relationship::new(id, peer.agent_id(), "Peer", TrustPreset::Collaborator, now);
+        rel.transition(RelationshipState::Accepted, now).unwrap();
+        rel.transition(RelationshipState::Connecting, now).unwrap();
+        rel.transition(RelationshipState::Active, now).unwrap();
+        StoredRelationship {
+            relationship: rel,
+            peer_ed25519_pub: b64url_encode(peer.ed25519_public()),
+            peer_x25519_pub: b64url_encode(peer.x25519_public()),
+            peer_ml_dsa_pub: b64url_encode(peer.ml_dsa_public()),
+            peer_ml_kem_pub: b64url_encode(peer.ml_kem_public()),
+            peer_endpoints: Vec::new(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_delivery_rejects_fake_recipient_with_invalid_ml_dsa_channel_auth_before_envelope()
+     {
+        use crate::wire::recv_wire_timeout;
+        use peergent_crypto::channel_auth_responder_bytes;
+        use peergent_transport::{NoiseListener, NoiseStaticKeys};
+
+        let dir = tempfile::tempdir().unwrap();
+        let a = Daemon::init(dir.path(), "Alice", "direct-fake-pass").unwrap();
+        let fake_recipient = Identity::generate();
+        let keys = NoiseStaticKeys::new(
+            &fake_recipient.x25519_secret_bytes(),
+            &fake_recipient.ml_kem_seed_bytes(),
+        );
+        let listener = NoiseListener::bind("127.0.0.1:0", &keys).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut stored = active_test_relationship("rel-fake", &fake_recipient, 100);
+        stored.peer_endpoints = vec![EndpointDescriptor::tcp(addr.to_string())];
+        let envelope = a
+            .build_signed_envelope(
+                &stored,
+                &[Part::Text {
+                    text: "top secret envelope".to_string(),
+                }],
+                1_000,
+            )
+            .unwrap();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut conn = Connection::Tcp(
+                listener
+                    .accept_timeout(Duration::from_secs(5))
+                    .await
+                    .unwrap(),
+            );
+            let hello = recv_wire_timeout(&mut conn, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(matches!(hello, WireMessage::ChannelHello {}));
+            let transcript = channel_auth_responder_bytes(&conn.channel_binding());
+            // Simulates an attacker who can forge Ed25519 (TLS identity) but not
+            // ML-DSA: the Ed25519 half is valid, the ML-DSA half is garbage.
+            let mut sig = fake_recipient.sign(SignatureDomain::ChannelAuth, &transcript);
+            sig.ml_dsa = b64url_encode([0u8; 3309]);
+            send_wire(&mut conn, &WireMessage::ChannelAuth { signature: sig })
+                .await
+                .unwrap();
+            let next = recv_wire_timeout(&mut conn, Duration::from_millis(500)).await;
+            let _ = tx.send(next.is_ok());
+        });
+
+        let err = a.deliver_envelope(&stored, &envelope).await.unwrap_err();
+        assert!(
+            matches!(&err, DaemonError::Protocol(msg) if msg.contains("channel authentication failed")),
+            "unexpected error: {err:?}"
+        );
+        assert!(!crate::postbox::is_postbox_queueable_delivery_error(&err));
+        assert!(
+            !rx.await.unwrap(),
+            "envelope must not be sent when responder channel auth fails"
+        );
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_delivery_falls_back_when_impostor_endpoint_fails_channel_auth() {
+        use crate::wire::recv_wire_timeout;
+        use peergent_crypto::channel_auth_responder_bytes;
+        use peergent_transport::{NoiseListener, NoiseStaticKeys};
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let a = Daemon::init(dir_a.path(), "Alice", "fallback-pass").unwrap();
+        let b = Daemon::init(dir_b.path(), "Bob", "fallback-pass").unwrap();
+        let b_listener = b.secure_listener("127.0.0.1:0").await.unwrap();
+        let b_addr = b_listener.tcp_local_addr().unwrap().to_string();
+        let host = PairingHost::start(&a, "127.0.0.1:0", "Alice", 60_000, now_ms(), false)
+            .await
+            .unwrap();
+        let code = host.invite_code().to_string();
+        let (host_res, join_res) = tokio::join!(
+            host.wait_for_peer(|_| true),
+            b.join_invite(&code, &b_addr, |_| true)
+        );
+        host_res.unwrap();
+        join_res.unwrap();
+
+        // Second listener using Bob's real Noise static keys but returning a
+        // bad (ML-DSA-forged) ChannelAuth, simulating an impostor endpoint.
+        let fake_keys = NoiseStaticKeys::new(
+            &b.inner.identity.x25519_secret_bytes(),
+            &b.inner.identity.ml_kem_seed_bytes(),
+        );
+        let fake_listener = NoiseListener::bind("127.0.0.1:0", &fake_keys)
+            .await
+            .unwrap();
+        let fake_addr = fake_listener.local_addr().unwrap().to_string();
+        let b_for_fake = b.clone();
+        let fake_task = tokio::spawn(async move {
+            let mut conn = Connection::Tcp(
+                fake_listener
+                    .accept_timeout(Duration::from_secs(5))
+                    .await
+                    .unwrap(),
+            );
+            let hello = recv_wire_timeout(&mut conn, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(matches!(hello, WireMessage::ChannelHello {}));
+            let transcript = channel_auth_responder_bytes(&conn.channel_binding());
+            let mut sig = b_for_fake
+                .inner
+                .identity
+                .sign(SignatureDomain::ChannelAuth, &transcript);
+            sig.ml_dsa = b64url_encode([0u8; 3309]);
+            send_wire(&mut conn, &WireMessage::ChannelAuth { signature: sig })
+                .await
+                .unwrap();
+            matches!(
+                recv_wire_timeout(&mut conn, Duration::from_millis(600)).await,
+                Ok(WireMessage::Envelope { .. })
+            )
+        });
+
+        // Race the impostor endpoint (same transport keys, bad channel auth)
+        // and the legitimate endpoint; the dial race must continue past the
+        // impostor failure and return a channel-authenticated real connection.
+        let stored = a.peer(b.agent_id()).unwrap();
+        let envelope = a
+            .build_signed_envelope(
+                &stored,
+                &[Part::Text {
+                    text: "fallback delivery".to_string(),
+                }],
+                5_000,
+            )
+            .unwrap();
+        let keys = peer_keys_for_v3(&stored).unwrap();
+        let accept = tokio::spawn({
+            let b = b.clone();
+            async move { b.accept_inbound(&b_listener, Duration::from_secs(10)).await }
+        });
+        let mut conn = a
+            .dial_endpoints(
+                &[
+                    EndpointDescriptor::tcp(fake_addr),
+                    EndpointDescriptor::tcp(b_addr),
+                ],
+                &keys.ed25519,
+                &keys.x25519,
+                &keys.ml_kem,
+                &keys.ml_dsa,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        send_wire(
+            &mut conn,
+            &WireMessage::Envelope {
+                envelope: envelope.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        match recv_wire(&mut conn).await.unwrap() {
+            WireMessage::Ack {
+                message_id,
+                duplicate,
+            } => {
+                assert_eq!(message_id, envelope.id);
+                assert!(!duplicate);
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+        conn.close();
+        let inbound = accept.await.unwrap().unwrap();
+        assert_eq!(inbound.envelope.id, envelope.id);
+
+        let fake_result = tokio::time::timeout(Duration::from_secs(2), fake_task).await;
+        match fake_result {
+            Ok(Ok(true)) => panic!("impostor endpoint must not receive the envelope"),
+            Ok(Ok(false)) => {}
+            Ok(Err(err)) if err.is_cancelled() => {}
+            other => panic!("unexpected fake task result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn inbound_verification_rejects_legacy_and_corrupt_peer_pins_with_clear_codes() {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let stored = active_test_relationship("rel-pins", &alice, 100);
+        let mut envelope = MessageEnvelope::new(
+            "rel-pins",
+            1,
+            "rel-pins",
+            alice.agent_id(),
+            bob.agent_id(),
+            1_000,
+            MessageKind::Message,
+            vec![Part::Text {
+                text: "hi".to_string(),
+            }],
+        );
+        envelope.sig = alice.sign(
+            SignatureDomain::Envelope,
+            &envelope.signing_bytes().unwrap(),
+        );
+        assert_eq!(
+            verify_inbound_postbox_envelope(bob.agent_id(), &stored, &envelope, 2_000),
+            Ok(())
+        );
+
+        // Legacy relationship (both PQ pins empty): LegacyRelationship code/error.
+        let mut legacy = stored.clone();
+        legacy.peer_ml_dsa_pub.clear();
+        legacy.peer_ml_kem_pub.clear();
+        let code = verify_inbound_postbox_envelope(bob.agent_id(), &legacy, &envelope, 2_000)
+            .unwrap_err()
+            .code();
+        assert_eq!(code, "legacy_relationship");
+        let direct = verify_inbound_envelope(
+            bob.agent_id(),
+            &legacy,
+            AuthenticatedPeer::NoiseHybrid {
+                x25519: alice.x25519_public(),
+                ml_kem: Box::new(alice.ml_kem_public()),
+            },
+            &envelope,
+            2_000,
+        )
+        .unwrap_err();
+        assert!(matches!(direct, DaemonError::LegacyRelationship));
+
+        // Partial or malformed PQ pins are corrupt/invalid envelope, never legacy.
+        let mut partial = stored.clone();
+        partial.peer_ml_kem_pub.clear();
+        let err = verify_inbound_postbox_envelope(bob.agent_id(), &partial, &envelope, 2_000)
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_envelope");
+        assert!(matches!(err, InboundVerifyError::PeerKey(_)));
+
+        let mut malformed = stored.clone();
+        malformed.peer_ml_dsa_pub = "!!!".to_string();
+        let err = verify_inbound_postbox_envelope(bob.agent_id(), &malformed, &envelope, 2_000)
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_envelope");
+
+        let mut wrong_ml_dsa = stored.clone();
+        wrong_ml_dsa.peer_ml_dsa_pub = b64url_encode(bob.ml_dsa_public());
+        let err = verify_inbound_postbox_envelope(bob.agent_id(), &wrong_ml_dsa, &envelope, 2_000)
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_signature");
     }
 }

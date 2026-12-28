@@ -7,7 +7,8 @@ personal AI agent collaborate with the agents of people you trust — for work a
 Every relationship is 1:1, end-to-end encrypted, governed by explicit sharing rules, and
 mediated so that a compromised or confused agent cannot leak data on its own.
 
-> **Status: v0.1.0-alpha.2 — M1 + M2 Tasks 1–6; M2 exit gate met.**
+> **Status: `v0.1.0-alpha.2` release + M3 Task 1 (protocol v3, hybrid post-quantum) on
+> `main`; M1 + M2 exit gates met.**
 > Core pairing, encrypted messaging, mediated outbound review/approval, inbound
 > verification, MCP server, CLI, the iroh QUIC transport backend (NAT traversal, relay
 > fallback, multi-endpoint invites), broker wiring (`peergent ask`, optional auto-draft,
@@ -19,16 +20,22 @@ mediated so that a compromised or confused agent cannot leak data on its own.
 > **deterministic inbound prompt-injection defenses** (flagged inbound messages suppress
 > auto-draft, disable broker calendar tools, force human review even after reviewer allow
 > or model-origin Direct asks, and are labeled in prompts, audits, and CLI transcript),
-> and **Postbox offline store-and-forward** (optional blind relay; direct-first with
-> explicit `Queued` outcomes, end-to-end sealed records with rotating routing IDs, durable
-> SQLite v5 sender outbox, retry/backoff, idempotent deposit/ack/dedupe, bounded TTL/quotas,
-> revocation/generation-pinning, recipient poll/auto-draft parity, and CLI/MCP status)
-> are implemented and tested; Noise/TCP remains available via `--no-iroh`. The reference
-> relay is an in-memory plain-TCP service for local/private testing; the deployable
-> durable/TLS/QUIC/admission-controlled **Concierge** service is M6 (same protocol). Not
-> yet included: kernel-sandboxed harness execution, real calendar connectors, native
-> harness plugins/hooks, web UI, shared Spaces, ML classifier model, or a hybrid PQ noise
-> handshake. See [docs/ROADMAP.md](docs/ROADMAP.md). Do not treat this alpha as
+> **Postbox offline store-and-forward** (optional blind relay; direct-first with explicit
+> `Queued` outcomes, end-to-end sealed records with rotating routing IDs, durable SQLite
+> v6 sender outbox, retry/backoff, idempotent deposit/ack/dedupe, bounded TTL/quotas,
+> revocation/generation-pinning, recipient poll/auto-draft parity, and CLI/MCP status),
+> and **protocol v3 hybrid post-quantum cryptography (M3 Task 1)** — hybrid PQNoise TCP
+> (`X25519+ML-KEM-768`), iroh `X25519MLKEM768` enforcement, mandatory hybrid responder
+> channel authentication, hybrid Ed25519+ML-DSA-65 signatures on invites/pairing/envelopes,
+> keystore v2, schema v6, legacy fail-closed/re-pair and display-only history — are
+> implemented and tested; TCP remains available via `--no-iroh`. The M3 milestone tag
+> `v0.1.0-alpha.3` waits for the rest of M3 (identity lifecycle, UX, adapters). The
+> reference Postbox relay is an in-memory plain-TCP service for local/private testing; the
+> deployable durable/TLS/QUIC/admission-controlled **Concierge** service is M6 (same
+> protocol). Not yet included: kernel-sandboxed harness execution, real calendar
+> connectors, native harness plugins/hooks, web UI, shared Spaces, ML classifier model,
+> hybrid PQ Postbox record sealing, identity multi-device recovery, or audited crypto
+> dependencies. See [docs/ROADMAP.md](docs/ROADMAP.md). Do not treat this alpha as
 > production security software.
 
 Peergent is an independent project, not affiliated with or endorsed by Meta. References to
@@ -43,28 +50,36 @@ more than needed.
 
 Peergent gives each person a daemon that can talk to another person's daemon with:
 
-- **1:1 pairing** via a single-use signed invite (protocol v2, multi-endpoint) and a
-  mutual SAS code (6 digits + 2 words) with an explicit host/invitee completion ack.
-- **Transport choice, end-to-end verified**: Noise_XX (`Noise_XX_25519_ChaChaPoly_BLAKE2s`)
-  over TCP for local/LAN/offline, plus an **iroh 1.7 QUIC backend** (NAT traversal, hole
-  punching, blind relay fallback, optional n0 discovery) using the same Ed25519 identity
-  as the iroh endpoint id, with pinned keys and Ed25519-signed envelopes. Pairing
-  transcripts and SAS bind a per-connection channel binding (Noise handshake hash or
-  TLS exporter over iroh). Invites carry multi-endpoint descriptors (`tcp` and `iroh`)
-  and dialing races reachable endpoints, falling back between iroh and TCP. Use
-  `--no-iroh` for strict TCP-only/offline operation.
-- **Offline delivery via Postbox (M2 Task 6, optional)**: direct Noise/TCP/iroh delivery
+- **1:1 pairing** via a single-use signed `prg3` invite (protocol v3, multi-endpoint,
+  hybrid Ed25519 + ML-DSA-65 signature, max 32 KiB) and a mutual SAS code (6 digits + 2
+  words, v3 domain) with an explicit host/invitee completion ack. Re-pairing an existing
+  peer warns both humans before SAS confirmation when pinned PQ keys change.
+- **Transport choice, hybrid post-quantum, end-to-end verified**: PQNoise
+  `Noise_hybridXX_25519+MLKEM768_ChaChaPoly_SHA256` over TCP (clatter + ML-KEM-768
+  adapter) for local/LAN/offline, plus an **iroh 1.7 QUIC backend** (NAT traversal, hole
+  punching, blind relay fallback, optional n0 discovery) that requires the
+  `X25519MLKEM768` TLS group immediately after handshake, uses the Ed25519 identity as
+  the iroh endpoint id, pinned four-key identities, and hybrid-signed v3 envelopes.
+  Every connection (both transports) must pass mandatory responder hybrid channel
+  authentication before the dialer sends an invite secret or envelope; pairing
+  transcripts and SAS bind a per-connection channel binding (Noise handshake hash or TLS
+  exporter v3). Invites carry multi-endpoint descriptors (`tcp` and `iroh`) and dialing
+  races reachable endpoints with channel auth per attempt, falling back between iroh and
+  TCP. Use `--no-iroh` for strict TCP-only/offline operation.
+- **Offline delivery via Postbox (M2 Task 6, optional)**: direct TCP/iroh delivery
   always runs first. When a peer is unreachable and `PEERGENT_POSTBOX_URL=tcp://host:port`
   is configured, the signed envelope is sealed end-to-end (ephemeral X25519 +
   XChaCha20Poly1305, AAD binding routing/deposit IDs, expiry, and ephemeral pub; key context
   binding agent/relationship/generation IDs) into an opaque relay record with a rotating
-  24 h routing ID and random deposit ID, then durably committed in one SQLite v5
+  24 h routing ID and random deposit ID, then durably committed in one SQLite v6
   transaction (local message + `postbox_outbox`, and approval finish for approvals) and
   returned as `Queued` (`SubmitOutcome`/`ResolveOutcome`/`BrokerDraftOutcome`; `Queued`
   means durable local outbox/relay acceptance, not recipient receipt). The relay sees no
   keys, plaintext, agent IDs, relationship IDs, or parts, and cannot forge records: sender
-  authorship is proven only by the Ed25519-signed inner envelope verified against the
-  pinned peer key. The sender outbox retries with saturating backoff (5 s → 1 h), enforces
+  authorship is proven only by the hybrid Ed25519 + ML-DSA-65 signature on the inner v3
+  envelope verified against the pinned peer keys. Postbox record sealing itself remains
+  classical X25519/XChaCha20Poly1305 (not yet hybrid PQ). The sender outbox retries with
+  saturating backoff (5 s → 1 h), enforces
   TTL (72 h), 32/relationship and 256-total rows, serializes drains (in-process mutex + OS
   lock), reconciles revocation/generation/capability (cancels or withdraws/tombstones
   cancelled records; `Paused` suspends), and expires rows with audits. Recipients poll
@@ -206,7 +221,8 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
   and, for strong isolation, run the host agent under a separate OS account/sandbox that
   cannot read `~/.peergent` or your secrets (see `docs/THREAT_MODEL.md`).
 - **Tamper-evident local audit log** (hash-chained) and an encrypted keystore
-  (Argon2id + XChaCha20-Poly1305, file mode 0600).
+  (Argon2id + XChaCha20-Poly1305, keystore v2 with four independent key seeds, file mode
+  0600; v1 read/migration derives PQ seeds deterministically — see THREAT_MODEL).
 
 ## How it works
 
@@ -217,8 +233,8 @@ Host agents (OpenCode, Claude Code, Codex CLI, Gemini CLI, any MCP client)
   Peergent daemon ── reviewer (optional OpenAI-compatible endpoint; absent => hold all)
         │         └── broker (optional; `peergent ask` or opt-in auto-draft after ack)
         │             └── consent-aware calendar free/busy (per-query capability check)
-        │  Noise_XX/TCP or iroh QUIC (relay/NAT traversal), pinned keys,
-        │  channel binding, Ed25519-signed envelopes
+        │  hybrid PQNoise/TCP or iroh QUIC (required X25519MLKEM768), pinned keys,
+        │  channel auth, channel binding v3, hybrid Ed25519+ML-DSA-65 envelopes
         │  fallback if unreachable + configured: blind Postbox relay
         │  (opaque sealed records; Queued != recipient receipt)
         ▼
@@ -252,15 +268,15 @@ peergent status
 #    Pairing commands need an interactive terminal for the SAS confirmation.
 #    Alice (advertises TCP + iroh by default):
 peergent pair host --listen 127.0.0.1:7777
-#    -> prints: peergent://pair#prg1.... and every advertised endpoint (tcp/iroh)
+#    -> prints: peergent://pair#prg3.... and every advertised endpoint (tcp/iroh)
 #    Bob:
-peergent pair join 'peergent://pair#prg1....' --listen 127.0.0.1:7778
+peergent pair join 'peergent://pair#prg3....' --listen 127.0.0.1:7778
 #    On a LAN/VPS where you bind a wildcard, advertise a reachable address:
 #    peergent pair host --listen 0.0.0.0:7777 --advertise 192.168.1.10:7777
 #    (wildcard binds without --advertise are rejected)
 #    Strictly local/TCP-only or offline (no iroh/relay/discovery traffic):
 peergent pair host --listen 127.0.0.1:7777 --no-iroh
-#    peergent pair join 'peergent://pair#prg1....' --listen 127.0.0.1:7778 --no-iroh
+#    peergent pair join 'peergent://pair#prg3....' --listen 127.0.0.1:7778 --no-iroh
 
 # Both sides print the same SAS (e.g. `123 456 · maple · harbor`). Type `yes` on both;
 # each side has up to 5 minutes to confirm. The host persists and sends a completion ack
@@ -507,10 +523,10 @@ and on unreachable-peer fallback.
 ```text
 crates/
   peergent-core/      pure domain logic, rules, verdict validation, prechecks
-  peergent-crypto/    identity, keystore, invites, SAS, signatures, Postbox route/seal primitives
-  peergent-postbox/   blind Postbox protocol, sealing helpers, TCP client, in-memory reference relay
-  peergent-store/     SQLite persistence, atomic invite consumption, audit chain, Postbox outbox v5
-  peergent-transport/ unified Connection/Listener over Noise_XX/TCP and iroh QUIC
+  peergent-crypto/    v3 identity, keystore v2/v1, prg3 invites, SAS v3, hybrid signatures, Postbox primitives
+  peergent-postbox/   blind Postbox protocol (classical sealing), TCP client, in-memory reference relay
+  peergent-store/     SQLite persistence, schema v6 (PQ pins + legacy history), audit chain, Postbox outbox
+  peergent-transport/ unified Connection/Listener over hybrid PQNoise/TCP and iroh QUIC (X25519MLKEM768)
   peergent-llm/       OpenAI-compatible client, reviewer, mediated broker agent
   peergent-acp/       ACP v1 runtime adapter (isolated harness execution, deny-all permissions)
   peergent/           daemon library (pairing, pipeline, approvals, inbound verification, broker + ACP wiring)
@@ -530,15 +546,23 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The suite covers 317 tests across the workspace: core validation (including endpoint
+Protocol v3 interop cross-check: `bash scripts/verify-v3-interop.sh` (OpenSSL 4.1.0).
+Fuzz targets live in `fuzz/` (excluded from the Cargo workspace; run with cargo-fuzz +
+nightly), and release-only performance tests are ignored by default
+(`--ignored --nocapture`); see `docs/PROTOCOL.md` §11–§12.
+
+The workspace suite covers **368 passing tests plus 4 ignored release-only performance
+measurements** (372 total): core validation (including endpoint
 descriptor/address validation, relationship modes, deterministic inbound flag attack +
 benign corpora, and `validate_verdict` blocking empty/vacuous says-nothing contexts),
-crypto/keystore/invite v2 (endpoints, iroh identity binding, v1 rejection), SQLite store (concurrent invite consumption, concurrent approval
-claims, claim-token fencing, v1/v2/v3→v4 in-place migrations with valid-endpoint backfill
-and invalid legacy address handling, transactional relationship supersede/revoke and
-mode updates, audit tampering, corrupt-mode rejection and expired-row handling), Noise TCP
-transport (key pinning, frame bounds, handshake timeout, concurrent stalled-client
-handling and non-lossy concurrent connections), iroh transport (relay-only roundtrip,
+crypto/keystore/invite v3 (endpoints, iroh identity binding, legacy v1/v2 rejection,
+hybrid signatures/KATs/vectors), SQLite store (concurrent invite consumption, concurrent
+approval claims, claim-token fencing, in-place v1–v5→v6 migrations with valid-endpoint
+backfill and invalid legacy address handling, transactional relationship
+supersede/revoke and mode updates, audit tampering, corrupt-mode rejection and
+expired-row handling), hybrid PQNoise TCP transport (hybrid static-key pinning, frame
+bounds, handshake timeout, concurrent stalled-client handling and non-lossy concurrent
+connections), iroh transport (relay-only roundtrip,
 Ed25519 identity + TLS-exporter channel binding freshness, wrong-identity and malformed
 descriptor rejection, frame limits, stalled accept and non-lossy concurrent connections,
 recording-proxy relay ciphertext check), reviewer/broker mock flows, HTTP client behavior, full
@@ -631,6 +655,29 @@ after direct failure; plus CLI env/status/doctor/`postbox poll`/broker+ACP queue
 background-poll non-blocking tests, and MCP status/queued send-draft tests keeping the
 six-tool cap.
 
+**Protocol v3 / M3 Task 1 tests** add: deterministic hybrid identity/signature/SAS/
+transcript/invite-size vectors; mandatory FIPS 203 ML-KEM-768 and FIPS 204 ML-DSA-65 ACVP
+KATs with upstream provenance; an independent OpenSSL 4.1.0 script verifying all 12
+published Ed25519/ML-DSA-65 signature halves; negative domain/cross-purpose/mutated-half/
+wrong-key tests; deterministic PQNoise `hybridXX` transcript vector (message lengths
+1,216/3,568/2,368/1,120, pinned hashes/handshake hash) and hybrid static-key pinning
+before msg3; iroh classical-only/missing-group rejection immediately after handshake,
+old-ALPN rejection, and ALPN `/3`/binding-v3 local-relay flows; mandatory channel-auth
+positive/negative tests on TCP + iroh + fake hosts/recipients (mutated ML-DSA,
+wrong-key/missing/short and replay/wrong-binding `ChannelAuth`, non-`ChannelHello` first
+frame refusal, no secret/envelope emitted, no Postbox fallback on channel-auth failure),
+per-endpoint dial fallback past an impostor endpoint, and host retry after failed
+channel-auth attempts without burning the invite; deterministic seeded malformed-input
+loops for v3 crypto JSON/invites, wire frames, Postbox plaintext, and handshake frames;
+legacy flow
+tests (v1 keystore + v5 schema fixtures, identity PQ migration audit-once, partial PQ
+columns `IdentityMismatch`, display-only v1 history, legacy relationship fail-closed +
+v2 invite/bare-frame rejection, re-pair replacement prompt + `pq_keys_changed` audit,
+Postbox legacy/corrupt fetch/drain/cancel/withdraw behavior); CLI/MCP
+`protocol_version: 3` and `key_state`/`legacy_v2` peer fields; CLI `legacy_v2` inbox,
+`legacy_skipped` poll, and replacement-warning tests; and cargo-fuzz targets + release performance measurements documented in
+`docs/PROTOCOL.md` §11–§12 and the M3 design spec §15.
+
 ## Roadmap
 
 Milestone 1 is complete and `v0.1.0-alpha.1` bundled **M2 Tasks 1–3**: iroh transport
@@ -641,8 +688,11 @@ the optional ACP runtime adapter (`peergent ask --runtime acp` with process-isol
 external harnesses). **`v0.1.0-alpha.2`** completes **M2 Tasks 4–6**: Direct mode,
 deterministic inbound prompt-injection defenses, and **Postbox** offline
 store-and-forward with a blind reference relay, schema v5 durable outbox, and the M2 exit
-gate met. The roadmap then continues in gated order: **M3** (hybrid PQ crypto
-v3, identity/multi-device recovery, rule/approval UX, local web UI, adapters) → **M4**
+gate met. On `main` after `v0.1.0-alpha.2`, **M3 Task 1 — protocol v3 hybrid post-quantum
+cryptography** is implemented and tested (see `docs/PROTOCOL.md` §11–§12 and the M3
+crypto design spec §15); the M3 milestone tag `v0.1.0-alpha.3` remains reserved until the
+rest of M3 (identity/multi-device lifecycle, rule/approval UX, local web UI, adapters) is
+complete. The roadmap then continues in gated order: **M3** (remaining tasks) → **M4**
 (adaptive reviewer red-team, optional local multilingual classifier via `InboundDetector`,
 taint-aware policy/Rule of Two + read/send separation, ACP sandbox + egress mediation
 hard gate, connector vault, audit) → **M5** (Shared Spaces, real connectors, safe

@@ -12,7 +12,7 @@ use peergent_core::{
     ApprovalStatus, Capability, MessageEnvelope, MessageKind, Part, Relationship,
     RelationshipState, RuleEffect, TrustPreset,
 };
-use peergent_crypto::{Identity, b64url_encode};
+use peergent_crypto::{Identity, SignatureDomain, b64url_encode};
 use peergent_llm::{ChatModel, ChatRequest, LlmError};
 use tempfile::TempDir;
 
@@ -150,7 +150,7 @@ async fn pair_hold_approve_deliver_flow() {
     let messages = b.messages(a.agent_id()).unwrap();
     assert_eq!(messages.len(), 1);
     assert_eq!(
-        messages[0].envelope.parts,
+        messages[0].envelope.parts(),
         vec![text("Which evenings work next week?")]
     );
     assert!(a.pending_approvals().unwrap().is_empty());
@@ -465,7 +465,16 @@ fn active_relationship_for_test(peer: &Identity, now_ms: u64) -> StoredRelations
         relationship: rel,
         peer_ed25519_pub: b64url_encode(peer.ed25519_public()),
         peer_x25519_pub: b64url_encode(peer.x25519_public()),
+        peer_ml_dsa_pub: b64url_encode(peer.ml_dsa_public()),
+        peer_ml_kem_pub: b64url_encode(peer.ml_kem_public()),
         peer_endpoints: vec![EndpointDescriptor::tcp("127.0.0.1:1")],
+    }
+}
+
+fn noise_peer(identity: &Identity) -> AuthenticatedPeer {
+    AuthenticatedPeer::NoiseHybrid {
+        x25519: identity.x25519_public(),
+        ml_kem: Box::new(identity.ml_kem_public()),
     }
 }
 
@@ -486,7 +495,7 @@ fn signed_envelope(
         MessageKind::Message,
         vec![text("hello")],
     );
-    let sig = sender.sign(&env.signing_bytes().unwrap());
+    let sig = sender.sign(SignatureDomain::Envelope, &env.signing_bytes().unwrap());
     env.sig = sig;
     env
 }
@@ -504,14 +513,7 @@ fn inbound_verification_rejects_bad_signers_generations_and_revoked_peers() {
         2_000,
     );
 
-    verify_inbound_envelope(
-        bob.agent_id(),
-        &stored,
-        AuthenticatedPeer::NoiseX25519(alice.x25519_public()),
-        &env,
-        2_100,
-    )
-    .unwrap();
+    verify_inbound_envelope(bob.agent_id(), &stored, noise_peer(&alice), &env, 2_100).unwrap();
 
     // A matching iroh Ed25519 channel identity also verifies.
     verify_inbound_envelope(
@@ -533,26 +535,23 @@ fn inbound_verification_rejects_bad_signers_generations_and_revoked_peers() {
     assert!(matches!(err, DaemonError::Protocol(_)));
 
     // Wrong static key on the channel.
-    let err = verify_inbound_envelope(
-        bob.agent_id(),
-        &stored,
-        AuthenticatedPeer::NoiseX25519(bob.x25519_public()),
-        &env,
-        2_100,
-    )
-    .unwrap_err();
+    let err = verify_inbound_envelope(bob.agent_id(), &stored, noise_peer(&bob), &env, 2_100)
+        .unwrap_err();
     assert!(matches!(err, DaemonError::Protocol(_)));
 
     // Wrong conversation id.
     let mut wrong_conv = env.clone();
     wrong_conv.conv = "conv-other".to_string();
-    let sig = alice.sign(&wrong_conv.signing_bytes().unwrap());
+    let sig = alice.sign(
+        SignatureDomain::Envelope,
+        &wrong_conv.signing_bytes().unwrap(),
+    );
     wrong_conv.sig = sig;
     assert!(matches!(
         verify_inbound_envelope(
             bob.agent_id(),
             &stored,
-            AuthenticatedPeer::NoiseX25519(alice.x25519_public()),
+            noise_peer(&alice),
             &wrong_conv,
             2_100
         ),
@@ -562,13 +561,16 @@ fn inbound_verification_rejects_bad_signers_generations_and_revoked_peers() {
     // Wrong recipient.
     let mut wrong_to = env.clone();
     wrong_to.to = "prg_someone_else".to_string();
-    let sig = alice.sign(&wrong_to.signing_bytes().unwrap());
+    let sig = alice.sign(
+        SignatureDomain::Envelope,
+        &wrong_to.signing_bytes().unwrap(),
+    );
     wrong_to.sig = sig;
     assert!(
         verify_inbound_envelope(
             bob.agent_id(),
             &stored,
-            AuthenticatedPeer::NoiseX25519(alice.x25519_public()),
+            noise_peer(&alice),
             &wrong_to,
             2_100
         )
@@ -578,13 +580,16 @@ fn inbound_verification_rejects_bad_signers_generations_and_revoked_peers() {
     // Wrong sender.
     let mut wrong_from = env.clone();
     wrong_from.from = bob.agent_id().to_string();
-    let sig = alice.sign(&wrong_from.signing_bytes().unwrap());
+    let sig = alice.sign(
+        SignatureDomain::Envelope,
+        &wrong_from.signing_bytes().unwrap(),
+    );
     wrong_from.sig = sig;
     assert!(
         verify_inbound_envelope(
             bob.agent_id(),
             &stored,
-            AuthenticatedPeer::NoiseX25519(alice.x25519_public()),
+            noise_peer(&alice),
             &wrong_from,
             2_100
         )
@@ -598,7 +603,7 @@ fn inbound_verification_rejects_bad_signers_generations_and_revoked_peers() {
         verify_inbound_envelope(
             bob.agent_id(),
             &stored,
-            AuthenticatedPeer::NoiseX25519(alice.x25519_public()),
+            noise_peer(&alice),
             &tampered,
             2_100
         )
@@ -614,57 +619,32 @@ fn inbound_verification_rejects_bad_signers_generations_and_revoked_peers() {
         2_000,
     );
     assert!(
-        verify_inbound_envelope(
-            bob.agent_id(),
-            &stored,
-            AuthenticatedPeer::NoiseX25519(alice.x25519_public()),
-            &old_gen,
-            2_100
-        )
-        .is_err()
+        verify_inbound_envelope(bob.agent_id(), &stored, noise_peer(&alice), &old_gen, 2_100)
+            .is_err()
     );
 
     // Expired envelope.
     let mut expired = env.clone();
     expired.expires_at_ms = Some(2_050);
-    let sig = alice.sign(&expired.signing_bytes().unwrap());
+    let sig = alice.sign(SignatureDomain::Envelope, &expired.signing_bytes().unwrap());
     expired.sig = sig;
     assert!(
-        verify_inbound_envelope(
-            bob.agent_id(),
-            &stored,
-            AuthenticatedPeer::NoiseX25519(alice.x25519_public()),
-            &expired,
-            2_100
-        )
-        .is_err()
+        verify_inbound_envelope(bob.agent_id(), &stored, noise_peer(&alice), &expired, 2_100)
+            .is_err()
     );
 
     // Revoked relationship.
     let mut revoked = stored.clone();
     revoked.relationship.state = RelationshipState::Revoked;
     assert!(
-        verify_inbound_envelope(
-            bob.agent_id(),
-            &revoked,
-            AuthenticatedPeer::NoiseX25519(alice.x25519_public()),
-            &env,
-            2_100
-        )
-        .is_err()
+        verify_inbound_envelope(bob.agent_id(), &revoked, noise_peer(&alice), &env, 2_100).is_err()
     );
 
     // Unknown relationship id.
     let unknown = signed_envelope(&alice, &bob, "rel-other", 1, 2_000);
     assert!(
-        verify_inbound_envelope(
-            bob.agent_id(),
-            &stored,
-            AuthenticatedPeer::NoiseX25519(alice.x25519_public()),
-            &unknown,
-            2_100
-        )
-        .is_err()
+        verify_inbound_envelope(bob.agent_id(), &stored, noise_peer(&alice), &unknown, 2_100)
+            .is_err()
     );
 }
 
@@ -991,7 +971,10 @@ async fn pairing_again_supersedes_previous_relationship_and_revoke_cuts_all() {
     let err = verify_inbound_envelope(
         b.agent_id(),
         old_b,
-        AuthenticatedPeer::NoiseX25519([0u8; 32]),
+        AuthenticatedPeer::NoiseHybrid {
+            x25519: [0u8; 32],
+            ml_kem: Box::new([0u8; 1184]),
+        },
         &old_envelope,
         10_001,
     )
@@ -1210,7 +1193,7 @@ async fn approval_retry_reuses_deterministic_message_id() {
     assert_eq!(inbound.envelope.id, expected_id);
     let messages = b.messages(a.agent_id()).unwrap();
     assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0].envelope.id, expected_id);
+    assert_eq!(messages[0].envelope.id(), expected_id);
     assert!(a.pending_approvals().unwrap().is_empty());
 }
 

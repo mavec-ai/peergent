@@ -1,8 +1,12 @@
-# Peergent Adapters (M1)
+# Peergent Adapters (M1 + M2 + M3 Task 1 status)
 
-In Milestone 1 the universal adapter is **MCP over stdio** (`peergent mcp`). Any agent
-that can launch an MCP server can use Peergent's agent-safe tools today. `peergent setup
-<agent>` prints the right snippet; copy-ready files live in [`../integrations/`](../integrations/).
+The universal adapter is **MCP over stdio** (`peergent mcp`). Any agent that can launch
+an MCP server can use Peergent's agent-safe tools today. `peergent setup <agent>` prints
+the right snippet; copy-ready files live in [`../integrations/`](../integrations/).
+Protocol v3 (M3 Task 1) changes no MCP tool names or count (six tools); it adds
+`protocol_version: 3` to `peergent_status`, `key_state`/`legacy_v2` to peer JSON, and
+`legacy_v2` to inbox/queued reporting as described below. Native plugin/hook adapters
+remain M3 work after Task 1; the M3 milestone tag is `v0.1.0-alpha.3`.
 
 ## Supported in M1 (MCP surface)
 
@@ -29,10 +33,14 @@ same-UID residual.
 
 ## Tools exposed to host agents
 
-- `peergent_status` — includes informational `broker_mode`, `acp_mode`,
-  `postbox_mode` (`on`/`off`), and `postbox_outbox_pending` (pending count only);
-  Postbox fields never expose content or IDs.
-- `peergent_list_peers`
+- `peergent_status` — includes `protocol_version: 3` plus informational `broker_mode`,
+  `acp_mode`, `postbox_mode` (`on`/`off`), and `postbox_outbox_pending` (pending count
+  only); Postbox fields never expose content or IDs.
+- `peergent_list_peers` — peer JSON includes `key_state` (`v3`/`legacy_v2`/`corrupt`) and
+  `legacy_v2` alongside mode/endpoint fields; legacy/corrupt peers cannot be sent to
+  until re-paired. MCP keeps its six tools (no inbox/poll); legacy v1 messages remain
+  display-only in human CLI `inbox` (`legacy_v2: true`) and are never exposed as raw
+  conversation content to MCP.
 - `peergent_list_rules`
 - `peergent_send_draft` — returns `status: "sent"|"held"|"denied"|"queued"`. With an
   optional Postbox relay configured and an unreachable peer, `status: "queued"` carries
@@ -62,7 +70,13 @@ own held drafts, widening its own sharing rules, or granting itself
   6 Postbox is delivered in `v0.1.0-alpha.2` (MCP surface unchanged at six tools, only
   `postbox_mode`/`postbox_outbox_pending` added to `peergent_status` and `queued` output
   status in `peergent_send_draft`; Postbox configuration/polling/status are CLI/env
-  concerns). M2 exit gate met; next: M3 adapters/plugins/wake/web UI.
+  concerns). M2 exit gate met. **M3 Task 1 (protocol v3 hybrid PQ)** is delivered on
+  `main` after `v0.1.0-alpha.2` without new MCP tools: `peergent_status` reports
+  `protocol_version: 3`, `peergent_list_peers` reports `key_state`/`legacy_v2`, and
+  `peergent_send_draft` returns queued outcomes for v3 envelopes only (legacy/corrupt
+  peers fail closed). Next M3 work: identity/multi-device lifecycle, rule/approval UX,
+  local web UI, native adapters/plugins/hooks/wake and multi-frame QR invite handling
+  (12.1 KiB v3 invites exceed a single QR; never downgrade the protocol).
 - **M3:** native OpenCode plugin v2 (hooks + MCP), Claude Code plugin/hooks, Codex hooks,
   Gemini extension; push/wake notifications; local web UI.
 - **M6:** OpenClaw, Cursor CLI, Copilot CLI, Hermes, Pi, OpenBot/OpenMausBot adapters.

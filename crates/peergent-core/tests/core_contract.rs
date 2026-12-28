@@ -1,10 +1,11 @@
 use std::str::FromStr;
 
 use peergent_core::{
-    Approval, ApprovalStatus, Capability, CoreError, Draft, DraftContext, MAX_FILE_MIME_CHARS,
-    MessageEnvelope, MessageKind, Part, PrecheckConfig, Relationship, RelationshipMode,
-    RelationshipState, ReviewerVerdict, Rule, RuleConstraints, RuleEffect, TrustPreset,
-    VerdictDecision, check_rate, draft_hash, precheck_parts, validate_verdict,
+    Approval, ApprovalStatus, Capability, CoreError, Draft, DraftContext, HybridSignature,
+    LegacyMessageEnvelope, MAX_FILE_MIME_CHARS, MessageEnvelope, MessageKind, PROTOCOL_VERSION,
+    Part, PrecheckConfig, Relationship, RelationshipMode, RelationshipState, ReviewerVerdict, Rule,
+    RuleConstraints, RuleEffect, TrustPreset, VerdictDecision, check_rate, draft_hash,
+    precheck_parts, validate_verdict,
 };
 
 fn text(body: &str) -> Part {
@@ -101,12 +102,16 @@ fn envelope_signing_bytes_exclude_signature() {
         vec![text("hello")],
     );
     let unsigned = env.signing_bytes().unwrap();
-    env = env.with_signature("c2lnbmF0dXJl");
+    env = env.with_signature(HybridSignature::new("ZWQ", "bWxk"));
     let signed = env.signing_bytes().unwrap();
     assert_eq!(unsigned, signed);
     assert!(!env.sig.is_empty());
+    assert_eq!(env.sig.ed25519, "ZWQ");
+    assert_eq!(env.sig.ml_dsa, "bWxk");
     assert_eq!(env.parts, vec![text("hello")]);
     assert!(env.validate_basic(1_700_000_000_100).is_ok());
+    assert_eq!(env.v, 3);
+    assert_eq!(PROTOCOL_VERSION, 3);
 }
 
 #[test]
@@ -123,7 +128,21 @@ fn envelope_validation_rejects_bad_inputs() {
     );
     let mut bad_version = base.clone();
     bad_version.v = 2;
-    assert!(bad_version.validate_basic(2_000).is_err());
+    let err = bad_version.validate_basic(2_000).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("unsupported envelope version 2; protocol v3 requires v=3"),
+        "unexpected error: {err}"
+    );
+    let mut legacy_version = base.clone();
+    legacy_version.v = 1;
+    assert!(
+        legacy_version
+            .validate_basic(2_000)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported envelope version 1; protocol v3 requires v=3")
+    );
 
     let mut empty_parts = base.clone();
     empty_parts.parts.clear();
@@ -435,12 +454,49 @@ fn envelope_signing_bytes_are_pinned() {
     );
     env.id = "m1".to_string();
     let bytes = env.signing_bytes().unwrap();
-    let expected = r#"{"v":1,"id":"m1","rel":"rel-1","generation":1,"conv":"conv-1","from":"prg_alice","to":"prg_bob","ts_ms":1700000000000,"kind":"message","parts":[{"type":"text","text":"hello"}],"in_reply_to":null,"expires_at_ms":null,"sig":""}"#;
+    let expected = r#"{"v":3,"id":"m1","rel":"rel-1","generation":1,"conv":"conv-1","from":"prg_alice","to":"prg_bob","ts_ms":1700000000000,"kind":"message","parts":[{"type":"text","text":"hello"}],"in_reply_to":null,"expires_at_ms":null,"sig":{"ed25519":"","ml_dsa":""}}"#;
     assert_eq!(String::from_utf8(bytes).unwrap(), expected);
 
     let mut value: serde_json::Value = serde_json::from_str(expected).unwrap();
     value["unknown_field"] = serde_json::Value::Bool(true);
     assert!(serde_json::from_str::<MessageEnvelope>(&value.to_string()).is_err());
+}
+
+#[test]
+fn hybrid_signature_serde_is_strict_with_defaults() {
+    let default: HybridSignature = serde_json::from_str("{}").unwrap();
+    assert_eq!(default, HybridSignature::default());
+    assert!(default.is_empty());
+
+    let both: HybridSignature = serde_json::from_str(r#"{"ed25519":"eA","ml_dsa":"bWw"}"#).unwrap();
+    assert_eq!(both.ed25519, "eA");
+    assert_eq!(both.ml_dsa, "bWw");
+    assert!(!both.is_empty());
+    assert_eq!(
+        serde_json::from_str::<HybridSignature>(r#"{"ed25519":"eA"}"#)
+            .unwrap()
+            .ml_dsa,
+        ""
+    );
+    assert!(serde_json::from_str::<HybridSignature>(r#"{"ed25519":"eA","extra":1}"#).is_err());
+    assert!(serde_json::from_str::<HybridSignature>(r#""c2ln""#).is_err());
+    assert!(serde_json::from_str::<HybridSignature>(r#"{"ed25519":5}"#).is_err());
+}
+
+#[test]
+fn legacy_message_envelope_is_read_only_display_shape() {
+    let legacy = r#"{"v":1,"id":"m1","rel":"rel-1","generation":1,"conv":"conv-1","from":"prg_alice","to":"prg_bob","ts_ms":1700000000000,"kind":"message","parts":[{"type":"text","text":"hello"}],"in_reply_to":null,"expires_at_ms":null,"sig":"c2lnbmF0dXJl"}"#;
+    let parsed: LegacyMessageEnvelope = serde_json::from_str(legacy).unwrap();
+    assert_eq!(parsed.v, 1);
+    assert_eq!(parsed.id, "m1");
+    assert_eq!(parsed.sig, "c2lnbmF0dXJl");
+    assert_eq!(parsed.parts, vec![text("hello")]);
+    // Active v3 envelope type must not accept the legacy string signature.
+    assert!(serde_json::from_str::<MessageEnvelope>(legacy).is_err());
+
+    let mut value: serde_json::Value = serde_json::from_str(legacy).unwrap();
+    value["unknown"] = serde_json::Value::Bool(true);
+    assert!(serde_json::from_str::<LegacyMessageEnvelope>(&value.to_string()).is_err());
 }
 
 #[test]

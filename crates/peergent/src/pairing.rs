@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use peergent_core::{EndpointDescriptor, validate_endpoint_set};
 use peergent_crypto::{
-    InvitePayload, PublicIdentity, Sas, b64url_decode, b64url_encode, create_invite, decode_invite,
-    derive_sas, invite_secret_hash_hex, verify_signature,
+    InvitePayload, PublicIdentity, Sas, SignatureDomain, b64url_decode, b64url_encode,
+    create_invite, decode_invite, derive_sas, invite_secret_hash_hex, verify_hybrid_signature,
 };
 use peergent_store::StoredRelationship;
 use peergent_transport::{AuthenticatedPeer, Connection, TransportError, TransportListener};
@@ -16,9 +16,26 @@ use crate::{
     wire::{
         HUMAN_CONFIRM_TIMEOUT, IO_TIMEOUT, PAIRING_ACCEPT_TIMEOUT, PAIRING_TIMEOUT, WireMessage,
         best_effort_send, pair_confirm_signing_bytes, pair_open_signing_bytes, recv_wire,
-        recv_wire_timeout, send_wire,
+        recv_wire_timeout, responder_channel_auth, send_wire, wire_kind,
     },
 };
+
+/// Preview of an existing live relationship that a new pairing would supersede.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelationshipReplacement {
+    pub old_rel_id: String,
+    pub new_rel_id: String,
+    pub pq_keys_changed: bool,
+    pub old_ml_dsa_fingerprint: String,
+    pub new_ml_dsa_fingerprint: String,
+}
+
+/// Structured SAS confirmation prompt shown to the human before accepting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingPrompt {
+    pub sas: Sas,
+    pub replacement: Option<RelationshipReplacement>,
+}
 
 /// Host side of one pairing session. Owns the listener bound before the invite
 /// is created so the invite always embeds the real reachable endpoints.
@@ -101,8 +118,8 @@ impl PairingHost {
         now_ms: u64,
         space_only: bool,
     ) -> Result<Self, DaemonError> {
-        let secret = *daemon.inner.identity.x25519_secret_bytes();
-        let listener = TransportListener::bind_tcp(listen_addr, advertise_addr, &secret).await?;
+        let keys = daemon.noise_static_keys();
+        let listener = TransportListener::bind_tcp(listen_addr, advertise_addr, &keys).await?;
         Self::start_with_listener(daemon, listener, display_name, ttl_ms, now_ms, space_only).await
     }
 
@@ -186,9 +203,9 @@ impl PairingHost {
     ///    (`pairing_final`). The host then sends `pairing_complete`.
     pub async fn wait_for_peer<F>(&self, confirm_sas: F) -> Result<StoredRelationship, DaemonError>
     where
-        F: FnOnce(&Sas) -> bool,
+        F: FnOnce(&PairingPrompt) -> bool,
     {
-        let (mut conn, channel_binding, peer_ed25519, identity, now) = loop {
+        let (mut conn, channel_binding, peer_ed25519, peer_ml_dsa, identity, now) = loop {
             // Accept loop: stray, broken, or stalled connections and opens with
             // a wrong secret/identity must never burn the invite or abort the
             // session; keep waiting for the legitimate invitee until expiry.
@@ -218,6 +235,17 @@ impl PairingHost {
                         continue;
                     }
                 };
+                if responder_channel_auth(
+                    &mut conn,
+                    &self.daemon.inner.identity,
+                    PAIRING_ACCEPT_TIMEOUT,
+                )
+                .await
+                .is_err()
+                {
+                    conn.close();
+                    continue;
+                }
                 let first = match recv_wire_timeout(&mut conn, PAIRING_ACCEPT_TIMEOUT).await {
                     Ok(message) => message,
                     Err(_) => {
@@ -281,8 +309,18 @@ impl PairingHost {
                 reject_with(&mut conn, "invalid peer key").await;
                 continue;
             };
+            let Ok(peer_ml_dsa) = identity.ml_dsa_pub_bytes() else {
+                reject_with(&mut conn, "invalid peer key").await;
+                continue;
+            };
+            let Ok(peer_ml_kem) = identity.ml_kem_pub_bytes() else {
+                reject_with(&mut conn, "invalid peer key").await;
+                continue;
+            };
             let channel_ok = match conn.authenticated_peer() {
-                AuthenticatedPeer::NoiseX25519(key) => key == peer_x25519,
+                AuthenticatedPeer::NoiseHybrid { x25519, ml_kem } => {
+                    x25519 == peer_x25519 && *ml_kem == peer_ml_kem
+                }
                 AuthenticatedPeer::IrohEd25519(key) => key == peer_ed25519,
             };
             if !channel_ok {
@@ -290,8 +328,10 @@ impl PairingHost {
                 continue;
             }
             let channel_binding = conn.channel_binding();
-            if verify_signature(
+            if verify_hybrid_signature(
                 &peer_ed25519,
+                &peer_ml_dsa,
+                SignatureDomain::PairOpen,
                 &pair_open_signing_bytes(&channel_binding, &secret_hash_now),
                 &transcript_sig,
             )
@@ -300,7 +340,14 @@ impl PairingHost {
                 reject_with(&mut conn, "invalid pairing transcript signature").await;
                 continue;
             }
-            break (conn, channel_binding, peer_ed25519, identity, now);
+            break (
+                conn,
+                channel_binding,
+                peer_ed25519,
+                peer_ml_dsa,
+                identity,
+                now,
+            );
         };
 
         let consumed = self.daemon.lock_store()?.consume_invite(
@@ -354,8 +401,10 @@ impl PairingHost {
                         "pairing confirmation channel binding mismatch".to_string(),
                     ));
                 }
-                if verify_signature(
+                if verify_hybrid_signature(
                     &peer_ed25519,
+                    &peer_ml_dsa,
+                    SignatureDomain::PairConfirm,
                     &pair_confirm_signing_bytes(&channel_binding, &rel_id),
                     &signature,
                 )
@@ -391,7 +440,13 @@ impl PairingHost {
         }
 
         let sas = derive_sas(&channel_binding);
-        if !confirm_sas(&sas) {
+        let replacement = self.daemon.pairing_replacement_preview(
+            &identity.agent_id,
+            &self.payload.rel_id,
+            &identity.ml_dsa_pub,
+            &identity.ml_kem_pub,
+        )?;
+        if !confirm_sas(&PairingPrompt { sas, replacement }) {
             let _ = self.daemon.audit(
                 "pairing_rejected",
                 json!({"rel_id": self.payload.rel_id, "reason": "sas rejected by host"}),
@@ -401,10 +456,10 @@ impl PairingHost {
             return Err(DaemonError::SasRejected);
         }
 
-        let host_signature = self.daemon.inner.identity.sign(&pair_confirm_signing_bytes(
-            &channel_binding,
-            &self.payload.rel_id,
-        ));
+        let host_signature = self.daemon.inner.identity.sign(
+            SignatureDomain::PairConfirm,
+            &pair_confirm_signing_bytes(&channel_binding, &self.payload.rel_id),
+        );
         send_wire(
             &mut conn,
             &WireMessage::PairingConfirm {
@@ -450,6 +505,8 @@ impl PairingHost {
             relationship,
             peer_ed25519_pub: identity.ed25519_pub.clone(),
             peer_x25519_pub: identity.x25519_pub.clone(),
+            peer_ml_dsa_pub: identity.ml_dsa_pub.clone(),
+            peer_ml_kem_pub: identity.ml_kem_pub.clone(),
             peer_endpoints: identity.endpoints.clone(),
         };
         self.daemon.persist_paired_relationship(&stored, now)?;
@@ -498,7 +555,7 @@ impl Daemon {
         confirm_sas: F,
     ) -> Result<StoredRelationship, DaemonError>
     where
-        F: FnOnce(&Sas) -> bool,
+        F: FnOnce(&PairingPrompt) -> bool,
     {
         let my_listen_addr = validate_reachable_addr(my_listen_addr).map_err(|_| {
             DaemonError::InvalidRequest(
@@ -525,7 +582,7 @@ impl Daemon {
         confirm_sas: F,
     ) -> Result<StoredRelationship, DaemonError>
     where
-        F: FnOnce(&Sas) -> bool,
+        F: FnOnce(&PairingPrompt) -> bool,
     {
         self.join_invite_inner(code, my_endpoints, false, confirm_sas)
             .await
@@ -554,7 +611,7 @@ impl Daemon {
         confirm_sas: F,
     ) -> Result<StoredRelationship, DaemonError>
     where
-        F: FnOnce(&Sas) -> bool,
+        F: FnOnce(&PairingPrompt) -> bool,
     {
         let decoded = decode_invite(code)
             .map_err(|e| DaemonError::InvalidRequest(format!("invalid invite: {e}")))?;
@@ -598,17 +655,29 @@ impl Daemon {
             .inviter
             .ed25519_pub_bytes()
             .map_err(|e| DaemonError::InvalidRequest(e.to_string()))?;
+        let inviter_ml_dsa = payload
+            .inviter
+            .ml_dsa_pub_bytes()
+            .map_err(|e| DaemonError::InvalidRequest(e.to_string()))?;
+        let inviter_ml_kem = payload
+            .inviter
+            .ml_kem_pub_bytes()
+            .map_err(|e| DaemonError::InvalidRequest(e.to_string()))?;
 
         let mut conn = self
             .dial_endpoints(
                 &dial_endpoints,
                 &inviter_ed25519,
                 &inviter_x25519,
+                &inviter_ml_kem,
+                &inviter_ml_dsa,
                 PAIRING_TIMEOUT,
             )
             .await?;
         let channel_ok = match conn.authenticated_peer() {
-            AuthenticatedPeer::NoiseX25519(key) => key == inviter_x25519,
+            AuthenticatedPeer::NoiseHybrid { x25519, ml_kem } => {
+                x25519 == inviter_x25519 && *ml_kem == inviter_ml_kem
+            }
             AuthenticatedPeer::IrohEd25519(key) => key == inviter_ed25519,
         };
         if !channel_ok {
@@ -623,10 +692,10 @@ impl Daemon {
             .inner
             .identity
             .public_identity(self.display_name(), my_endpoints.to_vec());
-        let transcript_sig = self
-            .inner
-            .identity
-            .sign(&pair_open_signing_bytes(&channel_binding, &secret_hash));
+        let transcript_sig = self.inner.identity.sign(
+            SignatureDomain::PairOpen,
+            &pair_open_signing_bytes(&channel_binding, &secret_hash),
+        );
         send_wire(
             &mut conn,
             &WireMessage::InviteOpen {
@@ -663,7 +732,13 @@ impl Daemon {
         }
 
         let sas = derive_sas(&channel_binding);
-        if !confirm_sas(&sas) {
+        let replacement = self.pairing_replacement_preview(
+            &payload.inviter.agent_id,
+            &payload.rel_id,
+            &payload.inviter.ml_dsa_pub,
+            &payload.inviter.ml_kem_pub,
+        )?;
+        if !confirm_sas(&PairingPrompt { sas, replacement }) {
             let _ = self.audit(
                 "pairing_rejected",
                 json!({"rel_id": payload.rel_id, "reason": "sas rejected by invitee"}),
@@ -672,10 +747,10 @@ impl Daemon {
             reject_with(&mut conn, "SAS rejected by invitee").await;
             return Err(DaemonError::SasRejected);
         }
-        let confirm_sig = self.inner.identity.sign(&pair_confirm_signing_bytes(
-            &channel_binding,
-            &payload.rel_id,
-        ));
+        let confirm_sig = self.inner.identity.sign(
+            SignatureDomain::PairConfirm,
+            &pair_confirm_signing_bytes(&channel_binding, &payload.rel_id),
+        );
         send_wire(
             &mut conn,
             &WireMessage::PairingConfirm {
@@ -706,8 +781,10 @@ impl Daemon {
                         "host confirmation channel binding mismatch".to_string(),
                     ));
                 }
-                verify_signature(
+                verify_hybrid_signature(
                     &inviter_ed25519,
+                    &inviter_ml_dsa,
+                    SignatureDomain::PairConfirm,
                     &pair_confirm_signing_bytes(&channel_binding, &rel_id),
                     &signature,
                 )
@@ -779,6 +856,8 @@ impl Daemon {
             relationship,
             peer_ed25519_pub: payload.inviter.ed25519_pub.clone(),
             peer_x25519_pub: payload.inviter.x25519_pub.clone(),
+            peer_ml_dsa_pub: payload.inviter.ml_dsa_pub.clone(),
+            peer_ml_kem_pub: payload.inviter.ml_kem_pub.clone(),
             peer_endpoints: payload.endpoints.clone(),
         };
         self.persist_paired_relationship(&stored, now)?;
@@ -794,20 +873,6 @@ impl Daemon {
         // Last receiver closes explicitly so the host's iroh linger ends now.
         conn.close();
         Ok(stored)
-    }
-}
-
-fn wire_kind(message: &WireMessage) -> &'static str {
-    match message {
-        WireMessage::InviteOpen { .. } => "invite_open",
-        WireMessage::InviteAccepted { .. } => "invite_accepted",
-        WireMessage::PairingConfirm { .. } => "pairing_confirm",
-        WireMessage::PairingFinal { .. } => "pairing_final",
-        WireMessage::PairingComplete { .. } => "pairing_complete",
-        WireMessage::PairingReject { .. } => "pairing_reject",
-        WireMessage::Envelope { .. } => "envelope",
-        WireMessage::Ack { .. } => "ack",
-        WireMessage::Error { .. } => "error",
     }
 }
 
@@ -841,7 +906,10 @@ mod tests {
         let my_listen = "127.0.0.1:19999".to_string();
         let my_identity = fake_identity
             .public_identity("Mallory", vec![EndpointDescriptor::tcp(my_listen.clone())]);
-        let local_secret = *fake_identity.x25519_secret_bytes();
+        let fake_keys = peergent_transport::NoiseStaticKeys::new(
+            &fake_identity.x25519_secret_bytes(),
+            &fake_identity.ml_kem_seed_bytes(),
+        );
         let host_addr = payload
             .endpoints
             .iter()
@@ -854,19 +922,33 @@ mod tests {
         let host_task = async { host.wait_for_peer(|_| true).await };
         let invitee = async {
             let inviter_x = payload.inviter.x25519_pub_bytes().unwrap();
+            let inviter_kem = payload.inviter.ml_kem_pub_bytes().unwrap();
+            let inviter_ed = payload.inviter.ed25519_pub_bytes().unwrap();
+            let inviter_dsa = payload.inviter.ml_dsa_pub_bytes().unwrap();
+            let expected_host = peergent_transport::ExpectedTcpPeer::new(inviter_x, inviter_kem);
             let noise = peergent_transport::connect_tcp(
                 host_addr.as_str(),
-                &local_secret,
-                &inviter_x,
+                &fake_keys,
+                &expected_host,
                 PAIRING_TIMEOUT,
             )
             .await
             .unwrap();
             let mut conn = Connection::Tcp(noise);
+            crate::wire::initiator_channel_auth(
+                &mut conn,
+                &inviter_ed,
+                &inviter_dsa,
+                crate::wire::IO_TIMEOUT,
+            )
+            .await
+            .unwrap();
             let channel_binding = conn.channel_binding();
             let secret_hash = invite_secret_hash_hex(&secret);
-            let transcript_sig =
-                fake_identity.sign(&pair_open_signing_bytes(&channel_binding, &secret_hash));
+            let transcript_sig = fake_identity.sign(
+                SignatureDomain::PairOpen,
+                &pair_open_signing_bytes(&channel_binding, &secret_hash),
+            );
             send_wire(
                 &mut conn,
                 &WireMessage::InviteOpen {
@@ -884,10 +966,10 @@ mod tests {
                 WireMessage::InviteAccepted { rel_id } => assert_eq!(rel_id, payload.rel_id),
                 other => panic!("expected invite_accepted, got {other:?}"),
             }
-            let signature = fake_identity.sign(&pair_confirm_signing_bytes(
-                &channel_binding,
-                &payload.rel_id,
-            ));
+            let signature = fake_identity.sign(
+                SignatureDomain::PairConfirm,
+                &pair_confirm_signing_bytes(&channel_binding, &payload.rel_id),
+            );
             send_wire(
                 &mut conn,
                 &WireMessage::PairingConfirm {
@@ -946,28 +1028,44 @@ mod tests {
         let attacker = Identity::generate();
         let claimed = Identity::generate();
         let inviter_x = payload.inviter.x25519_pub_bytes().unwrap();
+        let inviter_kem = payload.inviter.ml_kem_pub_bytes().unwrap();
+        let inviter_ed = payload.inviter.ed25519_pub_bytes().unwrap();
+        let inviter_dsa = payload.inviter.ml_dsa_pub_bytes().unwrap();
         let b_listener = b.secure_listener("127.0.0.1:0").await.unwrap();
         let b_addr = b_listener.tcp_local_addr().unwrap().to_string();
+        let attacker_keys = peergent_transport::NoiseStaticKeys::new(
+            &attacker.x25519_secret_bytes(),
+            &attacker.ml_kem_seed_bytes(),
+        );
+        let expected_host = peergent_transport::ExpectedTcpPeer::new(inviter_x, inviter_kem);
 
         let attacker_and_join = async {
-            // Attacker knows the invite secret but proves a different Noise
-            // X25519 key than the identity it claims.
+            // Attacker knows the invite secret but proves different Noise
+            // X25519/ML-KEM keys than the identity it claims.
             let noise = peergent_transport::connect_tcp(
                 host_addr.as_str(),
-                &attacker.x25519_secret_bytes(),
-                &inviter_x,
+                &attacker_keys,
+                &expected_host,
                 PAIRING_TIMEOUT,
             )
             .await
             .unwrap();
             let mut conn = Connection::Tcp(noise);
+            crate::wire::initiator_channel_auth(
+                &mut conn,
+                &inviter_ed,
+                &inviter_dsa,
+                crate::wire::IO_TIMEOUT,
+            )
+            .await
+            .unwrap();
             let binding = conn.channel_binding();
             let claimed_identity =
                 claimed.public_identity("Bob", vec![EndpointDescriptor::tcp("127.0.0.1:19998")]);
-            let transcript_sig = claimed.sign(&pair_open_signing_bytes(
-                &binding,
-                &invite_secret_hash_hex(&secret),
-            ));
+            let transcript_sig = claimed.sign(
+                SignatureDomain::PairOpen,
+                &pair_open_signing_bytes(&binding, &invite_secret_hash_hex(&secret)),
+            );
             send_wire(
                 &mut conn,
                 &WireMessage::InviteOpen {
@@ -1086,6 +1184,7 @@ mod tests {
         let secret = decoded.secret;
         let host_descriptor = payload.endpoints[0].clone();
         let host_ed25519 = payload.inviter.ed25519_pub_bytes().unwrap();
+        let host_ml_dsa = payload.inviter.ml_dsa_pub_bytes().unwrap();
 
         let attacker = IrohTransport::bind(&[55u8; 32], cfg).await.unwrap();
         let claimed = Identity::generate();
@@ -1105,12 +1204,20 @@ mod tests {
                 .await
                 .unwrap();
             let mut conn = Connection::Iroh(iroh_conn);
+            crate::wire::initiator_channel_auth(
+                &mut conn,
+                &host_ed25519,
+                &host_ml_dsa,
+                crate::wire::IO_TIMEOUT,
+            )
+            .await
+            .unwrap();
             let binding = conn.channel_binding();
             let claimed_identity = claimed.public_identity("Bob", claimed_endpoints);
-            let transcript_sig = claimed.sign(&pair_open_signing_bytes(
-                &binding,
-                &invite_secret_hash_hex(&secret),
-            ));
+            let transcript_sig = claimed.sign(
+                SignatureDomain::PairOpen,
+                &pair_open_signing_bytes(&binding, &invite_secret_hash_hex(&secret)),
+            );
             send_wire(
                 &mut conn,
                 &WireMessage::InviteOpen {
@@ -1142,5 +1249,337 @@ mod tests {
         assert_eq!(host_rel.relationship.id, join_rel.relationship.id);
         assert_eq!(a.list_peers().unwrap().len(), 1);
         assert_eq!(host_rel.peer_endpoints, b_endpoints);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn join_aborts_before_sending_invite_secret_when_host_channel_auth_fails() {
+        use peergent_crypto::channel_auth_responder_bytes;
+        use peergent_transport::{NoiseListener, NoiseStaticKeys};
+
+        let dir = tempfile::tempdir().unwrap();
+        let b = Daemon::init(dir.path(), "Bob", PASS).unwrap();
+        let host_identity = Identity::generate();
+        let host_keys = NoiseStaticKeys::new(
+            &host_identity.x25519_secret_bytes(),
+            &host_identity.ml_kem_seed_bytes(),
+        );
+        let listener = NoiseListener::bind("127.0.0.1:0", &host_keys)
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = EndpointDescriptor::tcp(addr.to_string());
+        let (code, _) = create_invite(
+            &host_identity,
+            "Mallory",
+            std::slice::from_ref(&endpoint),
+            "rel-evil",
+            60_000,
+            now_ms(),
+            false,
+        )
+        .unwrap();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut conn = Connection::Tcp(
+                listener
+                    .accept_timeout(Duration::from_secs(5))
+                    .await
+                    .unwrap(),
+            );
+            let hello = recv_wire_timeout(&mut conn, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(matches!(hello, WireMessage::ChannelHello {}));
+            let transcript = channel_auth_responder_bytes(&conn.channel_binding());
+            let mut sig = host_identity.sign(SignatureDomain::ChannelAuth, &transcript);
+            // Ed25519 half stays valid; ML-DSA half is replaced with zeros.
+            sig.ml_dsa = b64url_encode([0u8; 3309]);
+            send_wire(&mut conn, &WireMessage::ChannelAuth { signature: sig })
+                .await
+                .unwrap();
+            let next = recv_wire_timeout(&mut conn, Duration::from_millis(400)).await;
+            let _ = tx.send(next.is_ok());
+        });
+
+        let err = b
+            .join_invite(&code, "127.0.0.1:19998", |_| true)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, DaemonError::Protocol(msg) if msg.contains("channel authentication failed")),
+            "unexpected error: {err:?}"
+        );
+        let leaked_invite_open = rx.await.unwrap();
+        assert!(
+            !leaked_invite_open,
+            "invitee must not send InviteOpen/bearer secret after failed host ChannelAuth"
+        );
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repair_prompts_include_replacement_key_change_before_confirm_and_audit() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let a = Daemon::init(dir_a.path(), "Alice", PASS).unwrap();
+        let b = Daemon::init(dir_b.path(), "Bob", PASS).unwrap();
+        let b_listener = b.secure_listener("127.0.0.1:0").await.unwrap();
+        let b_addr = b_listener.tcp_local_addr().unwrap().to_string();
+
+        let host1 = PairingHost::start(&a, "127.0.0.1:0", "Alice", 60_000, now_ms(), false)
+            .await
+            .unwrap();
+        let code1 = host1.invite_code().to_string();
+        let (h1, j1) = tokio::join!(
+            host1.wait_for_peer(|_| true),
+            b.join_invite(&code1, &b_addr, |_| true)
+        );
+        let first_rel_id = h1.unwrap().relationship.id;
+        assert_eq!(j1.unwrap().relationship.id, first_rel_id);
+
+        // Simulate both sides having pinned different (older) PQ keys for the peer.
+        let fake_pq = Identity::generate();
+        for daemon in [&a, &b] {
+            let mut store = daemon.lock_store().unwrap();
+            let mut stored = store
+                .get_relationship_by_agent(if std::ptr::eq(daemon, &a) {
+                    b.agent_id()
+                } else {
+                    a.agent_id()
+                })
+                .unwrap()
+                .unwrap();
+            stored.peer_ml_dsa_pub = b64url_encode(fake_pq.ml_dsa_public());
+            stored.peer_ml_kem_pub = b64url_encode(fake_pq.ml_kem_public());
+            store.upsert_relationship(&stored).unwrap();
+        }
+
+        let host2 = PairingHost::start(&a, "127.0.0.1:0", "Alice", 60_000, now_ms(), false)
+            .await
+            .unwrap();
+        let code2 = host2.invite_code().to_string();
+        let host_prompt = std::sync::Arc::new(std::sync::Mutex::new(None::<PairingPrompt>));
+        let join_prompt = std::sync::Arc::new(std::sync::Mutex::new(None::<PairingPrompt>));
+        let host_prompt_cb = host_prompt.clone();
+        let join_prompt_cb = join_prompt.clone();
+        let (h2, j2) = tokio::join!(
+            host2.wait_for_peer(move |prompt| {
+                *host_prompt_cb.lock().unwrap() = Some(prompt.clone());
+                true
+            }),
+            b.join_invite(&code2, &b_addr, move |prompt| {
+                *join_prompt_cb.lock().unwrap() = Some(prompt.clone());
+                true
+            })
+        );
+        let host_rel = h2.unwrap();
+        let join_rel = j2.unwrap();
+        assert_eq!(host_rel.relationship.id, join_rel.relationship.id);
+        assert_ne!(host_rel.relationship.id, first_rel_id);
+
+        for prompt in [&host_prompt, &join_prompt] {
+            let prompt = prompt
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("prompt recorded before confirm");
+            let replacement = prompt.replacement.expect("replacement preview present");
+            assert_eq!(replacement.old_rel_id, first_rel_id);
+            assert_eq!(replacement.new_rel_id, host_rel.relationship.id);
+            assert!(replacement.pq_keys_changed);
+            assert_ne!(
+                replacement.old_ml_dsa_fingerprint,
+                replacement.new_ml_dsa_fingerprint
+            );
+            assert!(replacement.new_ml_dsa_fingerprint.starts_with("sha256:"));
+        }
+        // Host audit carries pq_keys_changed=true.
+        let superseded = a
+            .audit_events()
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.event == "relationship_superseded")
+            .collect::<Vec<_>>();
+        assert_eq!(superseded.len(), 1);
+        let detail: serde_json::Value = serde_json::from_str(&superseded[0].detail_json).unwrap();
+        assert_eq!(detail["pq_keys_changed"], true);
+        assert_eq!(detail["old_rel_id"], first_rel_id.as_str());
+        assert_eq!(
+            host_rel.peer_ml_dsa_pub,
+            b64url_encode(b.inner.identity.ml_dsa_public())
+        );
+        assert_eq!(
+            join_rel.peer_ml_dsa_pub,
+            b64url_encode(a.inner.identity.ml_dsa_public())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn join_rejects_host_channel_auth_signed_for_another_binding() {
+        use peergent_crypto::channel_auth_responder_bytes;
+        use peergent_transport::{NoiseListener, NoiseStaticKeys};
+
+        let dir = tempfile::tempdir().unwrap();
+        let b = Daemon::init(dir.path(), "Bob", PASS).unwrap();
+        let host_identity = Identity::generate();
+        let host_keys = NoiseStaticKeys::new(
+            &host_identity.x25519_secret_bytes(),
+            &host_identity.ml_kem_seed_bytes(),
+        );
+        let listener = NoiseListener::bind("127.0.0.1:0", &host_keys)
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = EndpointDescriptor::tcp(addr.to_string());
+        let (code, _) = create_invite(
+            &host_identity,
+            "ReplayHost",
+            std::slice::from_ref(&endpoint),
+            "rel-replay",
+            60_000,
+            now_ms(),
+            false,
+        )
+        .unwrap();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut conn = Connection::Tcp(
+                listener
+                    .accept_timeout(Duration::from_secs(5))
+                    .await
+                    .unwrap(),
+            );
+            let hello = recv_wire_timeout(&mut conn, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(matches!(hello, WireMessage::ChannelHello {}));
+            // Valid hybrid signature, but bound to a different channel binding
+            // (as if replayed from another connection/session).
+            let wrong_binding_transcript = channel_auth_responder_bytes(&[0u8; 32]);
+            let sig = host_identity.sign(SignatureDomain::ChannelAuth, &wrong_binding_transcript);
+            send_wire(&mut conn, &WireMessage::ChannelAuth { signature: sig })
+                .await
+                .unwrap();
+            let next = recv_wire_timeout(&mut conn, Duration::from_millis(400)).await;
+            let _ = tx.send(next.is_ok());
+        });
+
+        let err = b
+            .join_invite(&code, "127.0.0.1:19997", |_| true)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, DaemonError::Protocol(msg) if msg.contains("channel authentication failed")),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            !rx.await.unwrap(),
+            "replayed/cross-session ChannelAuth must not lead to InviteOpen being sent"
+        );
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_retries_after_failed_channel_auth_attempts_without_burning_invite() {
+        use peergent_transport::{ExpectedTcpPeer, NoiseStaticKeys, connect_tcp};
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let host_daemon = Daemon::init(dir_a.path(), "Alice", PASS).unwrap();
+        let host = PairingHost::start(
+            &host_daemon,
+            "127.0.0.1:0",
+            "Alice",
+            60_000,
+            now_ms(),
+            false,
+        )
+        .await
+        .unwrap();
+        let code = host.invite_code().to_string();
+        let payload = decode_invite(&code).unwrap().payload;
+        let host_addr = payload
+            .endpoints
+            .iter()
+            .find_map(|endpoint| match endpoint {
+                EndpointDescriptor::Tcp { addr } => Some(addr.clone()),
+                EndpointDescriptor::Iroh { .. } => None,
+            })
+            .unwrap();
+        let expected_host = ExpectedTcpPeer::new(
+            payload.inviter.x25519_pub_bytes().unwrap(),
+            payload.inviter.ml_kem_pub_bytes().unwrap(),
+        );
+        let stray_keys = NoiseStaticKeys::new(&[0x55; 32], &[0x56; 64]);
+
+        let dir_b = tempfile::tempdir().unwrap();
+        let b = Daemon::init(dir_b.path(), "Bob", PASS).unwrap();
+        let bob_agent_id = b.agent_id().to_string();
+        let b_addr = "127.0.0.1:19996".to_string();
+        let attacker_and_join = async move {
+            // Attempt 1: a valid v3 frame that is not ChannelHello. The host
+            // responder must close without sending ChannelAuth.
+            let noise = connect_tcp(
+                host_addr.as_str(),
+                &stray_keys,
+                &expected_host,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            let mut conn = Connection::Tcp(noise);
+            send_wire(
+                &mut conn,
+                &WireMessage::Ack {
+                    message_id: "stray".to_string(),
+                    duplicate: false,
+                },
+            )
+            .await
+            .unwrap();
+            let reply = recv_wire_timeout(&mut conn, Duration::from_millis(500)).await;
+            assert!(
+                reply.is_err(),
+                "host must close a non-hello attempt without ChannelAuth: {reply:?}"
+            );
+            drop(conn);
+
+            // Attempt 2: valid hello/ChannelAuth, then disconnects before
+            // InviteOpen. The host must keep waiting without burning the invite.
+            let noise = connect_tcp(
+                host_addr.as_str(),
+                &stray_keys,
+                &expected_host,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            let mut conn = Connection::Tcp(noise);
+            send_wire(&mut conn, &WireMessage::ChannelHello {})
+                .await
+                .unwrap();
+            let reply = recv_wire_timeout(&mut conn, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(
+                matches!(reply, WireMessage::ChannelAuth { .. }),
+                "unexpected reply: {reply:?}"
+            );
+            drop(conn);
+
+            let rel = b.join_invite(&code, &b_addr, |_| true).await?;
+            Ok::<_, DaemonError>(rel)
+        };
+
+        let (host_result, join_result) =
+            tokio::join!(host.wait_for_peer(|_| true), attacker_and_join);
+        let host_rel = host_result
+            .expect("host must still accept the legitimate invitee after failed auth attempts");
+        let join_rel =
+            join_result.expect("legitimate invitee pairs after failed channel-auth attempts");
+        assert_eq!(host_rel.relationship.id, join_rel.relationship.id);
+        assert_eq!(host_rel.relationship.peer_agent_id, bob_agent_id);
+        assert_eq!(host_daemon.list_peers().unwrap().len(), 1);
     }
 }

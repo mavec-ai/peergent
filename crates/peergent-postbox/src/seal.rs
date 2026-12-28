@@ -42,11 +42,12 @@ pub enum PostboxOpenError {
 
 impl PostboxOpenError {
     /// Stable audit reason code: one of `routing_mismatch`, `invalid_record`,
-    /// `decrypt_failed`, `expired`.
+    /// `invalid_plaintext`, `decrypt_failed`, `expired`.
     pub const fn code(&self) -> &'static str {
         match self {
             Self::RoutingMismatch => "routing_mismatch",
-            Self::InvalidRecord(_) | Self::InvalidPlaintext => "invalid_record",
+            Self::InvalidRecord(_) => "invalid_record",
+            Self::InvalidPlaintext => "invalid_plaintext",
             Self::DecryptFailed => "decrypt_failed",
             Self::Expired => "expired",
         }
@@ -102,7 +103,7 @@ pub fn routing_window(
     Ok(ids)
 }
 
-/// Seal a signed v1 envelope into an opaque [`PostboxRecord`] for the recipient.
+/// Seal a signed v3 envelope into an opaque [`PostboxRecord`] for the recipient.
 ///
 /// Sender context (`from`, `to`, relationship ID, generation) must match the
 /// caller-supplied relationship/recipient context; the sender agent ID in the
@@ -121,7 +122,8 @@ pub fn seal_envelope(
     envelope: &MessageEnvelope,
     now_ms: u64,
 ) -> Result<PostboxRecord, PostboxError> {
-    if envelope.from != sender_identity.agent_id()
+    if envelope.v != 3
+        || envelope.from != sender_identity.agent_id()
         || envelope.to != recipient_agent_id
         || envelope.rel != relationship_id
         || envelope.generation != generation
@@ -269,9 +271,24 @@ pub fn open_record(
         _ => DecryptFailed,
     })?;
 
-    let plaintext: PostboxPlaintext =
+    // Pre-check plaintext and inner envelope versions before strict typed
+    // parsing so legacy v1 envelopes (string sig) and any non-v3 envelope are
+    // rejected with the same InvalidPlaintext error without verification.
+    let value: serde_json::Value =
         serde_json::from_slice(&plaintext_bytes).map_err(|_| InvalidPlaintext)?;
-    if plaintext.v != POSTBOX_PROTOCOL_VERSION {
+    if value.get("v").and_then(serde_json::Value::as_u64)
+        != Some(u64::from(POSTBOX_PROTOCOL_VERSION))
+        || value
+            .get("envelope")
+            .and_then(|env| env.get("v"))
+            .and_then(serde_json::Value::as_u64)
+            != Some(3)
+    {
+        return Err(InvalidPlaintext);
+    }
+    let plaintext: PostboxPlaintext =
+        serde_json::from_value(value).map_err(|_| InvalidPlaintext)?;
+    if plaintext.v != POSTBOX_PROTOCOL_VERSION || plaintext.envelope.v != 3 {
         return Err(InvalidPlaintext);
     }
     if plaintext.expires_at_ms != record.expires_at_ms {

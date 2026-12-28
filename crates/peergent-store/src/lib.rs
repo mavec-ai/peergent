@@ -13,8 +13,9 @@ use std::{
 };
 
 use peergent_core::{
-    Approval, ApprovalStatus, Capability, CoreError, EndpointDescriptor, MessageEnvelope,
-    Relationship, RelationshipMode, RelationshipState, Rule, TrustPreset, validate_endpoint_set,
+    Approval, ApprovalStatus, Capability, CoreError, EndpointDescriptor, LegacyMessageEnvelope,
+    MessageEnvelope, MessageKind, Part, Relationship, RelationshipMode, RelationshipState, Rule,
+    TrustPreset, validate_endpoint_set,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde::Serialize;
@@ -22,7 +23,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Errors produced by peergent-store.
@@ -49,6 +50,8 @@ pub struct StoredIdentity {
     pub display_name: String,
     pub ed25519_pub: String,
     pub x25519_pub: String,
+    pub ml_dsa_pub: String,
+    pub ml_kem_pub: String,
     pub created_at_ms: u64,
 }
 
@@ -58,6 +61,8 @@ pub struct StoredRelationship {
     pub relationship: Relationship,
     pub peer_ed25519_pub: String,
     pub peer_x25519_pub: String,
+    pub peer_ml_dsa_pub: String,
+    pub peer_ml_kem_pub: String,
     pub peer_endpoints: Vec<EndpointDescriptor>,
 }
 
@@ -70,6 +75,12 @@ impl StoredRelationship {
                 EndpointDescriptor::Tcp { addr } => Some(addr.as_str()),
                 EndpointDescriptor::Iroh { .. } => None,
             })
+    }
+
+    /// Raw display predicate: both peer PQ columns are empty (legacy v2 row).
+    /// Authoritative validation/classification lives in `peergent-crypto`.
+    pub fn is_legacy_v2(&self) -> bool {
+        self.peer_ml_dsa_pub.is_empty() && self.peer_ml_kem_pub.is_empty()
     }
 }
 
@@ -141,12 +152,111 @@ impl MessageDirection {
     }
 }
 
-/// A stored, verified envelope.
+/// A stored envelope: active v3 messages or display-only legacy v1 history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredEnvelope {
+    V3(MessageEnvelope),
+    LegacyV1(LegacyMessageEnvelope),
+}
+
+impl StoredEnvelope {
+    /// True for pre-v3 (protocol v2) historical messages (display-only).
+    pub fn is_legacy_v2(&self) -> bool {
+        matches!(self, Self::LegacyV1(_))
+    }
+
+    /// Active v3 envelope, if this is not legacy history.
+    pub fn as_v3(&self) -> Option<&MessageEnvelope> {
+        match self {
+            Self::V3(envelope) => Some(envelope),
+            Self::LegacyV1(_) => None,
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        match self {
+            Self::V3(e) => &e.id,
+            Self::LegacyV1(e) => &e.id,
+        }
+    }
+
+    pub fn rel(&self) -> &str {
+        match self {
+            Self::V3(e) => &e.rel,
+            Self::LegacyV1(e) => &e.rel,
+        }
+    }
+
+    pub fn conv(&self) -> &str {
+        match self {
+            Self::V3(e) => &e.conv,
+            Self::LegacyV1(e) => &e.conv,
+        }
+    }
+
+    pub fn from(&self) -> &str {
+        match self {
+            Self::V3(e) => &e.from,
+            Self::LegacyV1(e) => &e.from,
+        }
+    }
+
+    pub fn to(&self) -> &str {
+        match self {
+            Self::V3(e) => &e.to,
+            Self::LegacyV1(e) => &e.to,
+        }
+    }
+
+    pub fn ts_ms(&self) -> u64 {
+        match self {
+            Self::V3(e) => e.ts_ms,
+            Self::LegacyV1(e) => e.ts_ms,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        match self {
+            Self::V3(e) => e.generation,
+            Self::LegacyV1(e) => e.generation,
+        }
+    }
+
+    pub fn kind(&self) -> MessageKind {
+        match self {
+            Self::V3(e) => e.kind,
+            Self::LegacyV1(e) => e.kind,
+        }
+    }
+
+    pub fn parts(&self) -> &[Part] {
+        match self {
+            Self::V3(e) => &e.parts,
+            Self::LegacyV1(e) => &e.parts,
+        }
+    }
+
+    pub fn in_reply_to(&self) -> Option<&str> {
+        match self {
+            Self::V3(e) => e.in_reply_to.as_deref(),
+            Self::LegacyV1(e) => e.in_reply_to.as_deref(),
+        }
+    }
+
+    pub fn expires_at_ms(&self) -> Option<u64> {
+        match self {
+            Self::V3(e) => e.expires_at_ms,
+            Self::LegacyV1(e) => e.expires_at_ms,
+        }
+    }
+}
+
+/// A stored envelope row (active v3 or legacy v1 display history).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredMessage {
     pub relationship_id: String,
     pub direction: MessageDirection,
-    pub envelope: MessageEnvelope,
+    pub envelope: StoredEnvelope,
     pub created_at_ms: u64,
 }
 
@@ -277,6 +387,7 @@ pub enum PostboxCancelReason {
     RelationshipInactive,
     GenerationMismatch,
     CapabilityMissing,
+    LegacyRelationship,
 }
 
 impl PostboxCancelReason {
@@ -285,6 +396,7 @@ impl PostboxCancelReason {
             Self::RelationshipInactive => "relationship_inactive",
             Self::GenerationMismatch => "generation_mismatch",
             Self::CapabilityMissing => "capability_missing",
+            Self::LegacyRelationship => "legacy_relationship",
         }
     }
 }
@@ -313,6 +425,8 @@ CREATE TABLE identity (
     display_name TEXT NOT NULL,
     ed25519_pub TEXT NOT NULL,
     x25519_pub TEXT NOT NULL,
+    ml_dsa_pub TEXT NOT NULL DEFAULT '',
+    ml_kem_pub TEXT NOT NULL DEFAULT '',
     created_at_ms INTEGER NOT NULL
 );
 
@@ -322,6 +436,8 @@ CREATE TABLE relationships (
     peer_display_name TEXT NOT NULL,
     peer_ed25519_pub TEXT NOT NULL,
     peer_x25519_pub TEXT NOT NULL,
+    peer_ml_dsa_pub TEXT NOT NULL DEFAULT '',
+    peer_ml_kem_pub TEXT NOT NULL DEFAULT '',
     peer_endpoints_json TEXT NOT NULL DEFAULT '[]',
     preset TEXT NOT NULL,
     mode TEXT NOT NULL DEFAULT 'mediated',
@@ -518,6 +634,7 @@ impl Store {
                 Self::migrate_v2_to_v3(&tx)?;
                 Self::migrate_v3_to_v4(&tx)?;
                 Self::migrate_v4_to_v5(&tx)?;
+                Self::migrate_v5_to_v6(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -525,17 +642,25 @@ impl Store {
                 Self::migrate_v2_to_v3(&tx)?;
                 Self::migrate_v3_to_v4(&tx)?;
                 Self::migrate_v4_to_v5(&tx)?;
+                Self::migrate_v5_to_v6(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
             3 => {
                 Self::migrate_v3_to_v4(&tx)?;
                 Self::migrate_v4_to_v5(&tx)?;
+                Self::migrate_v5_to_v6(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
             4 => {
                 Self::migrate_v4_to_v5(&tx)?;
+                Self::migrate_v5_to_v6(&tx)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.commit()?;
+            }
+            5 => {
+                Self::migrate_v5_to_v6(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -623,24 +748,41 @@ impl Store {
         Ok(())
     }
 
+    /// v5 -> v6: add hybrid PQ pinned public key columns (empty for migrated
+    /// rows, which are classified as legacy v2 or corrupt by the daemon).
+    fn migrate_v5_to_v6(tx: &Connection) -> Result<(), StoreError> {
+        tx.execute_batch(
+            "ALTER TABLE identity ADD COLUMN ml_dsa_pub TEXT NOT NULL DEFAULT '';
+             ALTER TABLE identity ADD COLUMN ml_kem_pub TEXT NOT NULL DEFAULT '';
+             ALTER TABLE relationships ADD COLUMN peer_ml_dsa_pub TEXT NOT NULL DEFAULT '';
+             ALTER TABLE relationships ADD COLUMN peer_ml_kem_pub TEXT NOT NULL DEFAULT '';",
+        )?;
+        Ok(())
+    }
+
     // ----- identity -----
 
     /// Insert or replace the single local identity row.
     pub fn set_identity(&mut self, identity: &StoredIdentity) -> Result<(), StoreError> {
         self.conn.execute(
-            "INSERT INTO identity (id, agent_id, display_name, ed25519_pub, x25519_pub, created_at_ms)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO identity (id, agent_id, display_name, ed25519_pub, x25519_pub,
+                                   ml_dsa_pub, ml_kem_pub, created_at_ms)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(id) DO UPDATE SET
                 agent_id = excluded.agent_id,
                 display_name = excluded.display_name,
                 ed25519_pub = excluded.ed25519_pub,
                 x25519_pub = excluded.x25519_pub,
+                ml_dsa_pub = excluded.ml_dsa_pub,
+                ml_kem_pub = excluded.ml_kem_pub,
                 created_at_ms = excluded.created_at_ms",
             params![
                 identity.agent_id,
                 identity.display_name,
                 identity.ed25519_pub,
                 identity.x25519_pub,
+                identity.ml_dsa_pub,
+                identity.ml_kem_pub,
                 u64_to_i64(identity.created_at_ms)?,
             ],
         )?;
@@ -652,7 +794,7 @@ impl Store {
         let row = self
             .conn
             .query_row(
-                "SELECT agent_id, display_name, ed25519_pub, x25519_pub, created_at_ms FROM identity WHERE id = 1",
+                "SELECT agent_id, display_name, ed25519_pub, x25519_pub, ml_dsa_pub, ml_kem_pub, created_at_ms FROM identity WHERE id = 1",
                 [],
                 |row| {
                     Ok((
@@ -660,23 +802,103 @@ impl Store {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
-                        row.get::<_, i64>(4)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, i64>(6)?,
                     ))
                 },
             )
             .optional()?;
         match row {
             None => Ok(None),
-            Some((agent_id, display_name, ed25519_pub, x25519_pub, created_at_ms)) => {
-                Ok(Some(StoredIdentity {
-                    agent_id,
-                    display_name,
-                    ed25519_pub,
-                    x25519_pub,
-                    created_at_ms: i64_to_u64(created_at_ms)?,
-                }))
-            }
+            Some((
+                agent_id,
+                display_name,
+                ed25519_pub,
+                x25519_pub,
+                ml_dsa_pub,
+                ml_kem_pub,
+                created_at_ms,
+            )) => Ok(Some(StoredIdentity {
+                agent_id,
+                display_name,
+                ed25519_pub,
+                x25519_pub,
+                ml_dsa_pub,
+                ml_kem_pub,
+                created_at_ms: i64_to_u64(created_at_ms)?,
+            })),
         }
+    }
+
+    /// Transactionally backfill the local identity row's PQ public keys on
+    /// daemon-open migration from a legacy schema-v5 database, appending the
+    /// `identity_pq_migrated` audit entry in the same transaction.
+    ///
+    /// - Both columns empty → update row + audit once, return `Ok(true)`.
+    /// - Both columns already equal `ml_dsa_pub`/`ml_kem_pub` → no-op `Ok(false)`.
+    /// - Partial, mismatched, or missing/wrong-agent rows → `StoreError::Corrupt`.
+    pub fn migrate_identity_pq(
+        &mut self,
+        agent_id: &str,
+        ml_dsa_pub: &str,
+        ml_kem_pub: &str,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = tx
+            .query_row(
+                "SELECT agent_id, ml_dsa_pub, ml_kem_pub FROM identity WHERE id = 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((stored_agent, stored_dsa, stored_kem)) = row else {
+            return Err(StoreError::Corrupt(
+                "identity row missing during PQ migration".to_string(),
+            ));
+        };
+        if stored_agent != agent_id {
+            return Err(StoreError::Corrupt(
+                "identity agent_id mismatch during PQ migration".to_string(),
+            ));
+        }
+        if stored_dsa.is_empty() && stored_kem.is_empty() {
+            let changed = tx.execute(
+                "UPDATE identity SET ml_dsa_pub = ?1, ml_kem_pub = ?2
+                 WHERE id = 1 AND ml_dsa_pub = '' AND ml_kem_pub = ''",
+                params![ml_dsa_pub, ml_kem_pub],
+            )?;
+            if changed != 1 {
+                return Err(StoreError::Corrupt(
+                    "identity PQ migration raced with another writer".to_string(),
+                ));
+            }
+            Self::append_audit_conn(
+                &tx,
+                agent_id,
+                "identity_pq_migrated",
+                &serde_json::json!({"agent_id": agent_id, "count": 1}).to_string(),
+                now_ms,
+            )?;
+            tx.commit()?;
+            return Ok(true);
+        }
+        if stored_dsa == ml_dsa_pub && stored_kem == ml_kem_pub {
+            tx.commit()?;
+            return Ok(false);
+        }
+        Err(StoreError::Corrupt(
+            "identity PQ columns are partial or mismatched".to_string(),
+        ))
     }
 
     // ----- relationships -----
@@ -694,14 +916,16 @@ impl Store {
         conn.execute(
             "INSERT INTO relationships (
                 id, peer_agent_id, peer_display_name, peer_ed25519_pub, peer_x25519_pub,
-                peer_endpoints_json, preset, mode, state, space_only, generation, revision,
-                started_at_ms, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                peer_ml_dsa_pub, peer_ml_kem_pub, peer_endpoints_json, preset, mode, state,
+                space_only, generation, revision, started_at_ms, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(id) DO UPDATE SET
                 peer_agent_id = excluded.peer_agent_id,
                 peer_display_name = excluded.peer_display_name,
                 peer_ed25519_pub = excluded.peer_ed25519_pub,
                 peer_x25519_pub = excluded.peer_x25519_pub,
+                peer_ml_dsa_pub = excluded.peer_ml_dsa_pub,
+                peer_ml_kem_pub = excluded.peer_ml_kem_pub,
                 peer_endpoints_json = excluded.peer_endpoints_json,
                 preset = excluded.preset,
                 mode = excluded.mode,
@@ -718,6 +942,8 @@ impl Store {
                 rel.peer_display_name,
                 stored.peer_ed25519_pub,
                 stored.peer_x25519_pub,
+                stored.peer_ml_dsa_pub,
+                stored.peer_ml_kem_pub,
                 serde_json::to_string(&stored.peer_endpoints)?,
                 rel.preset.as_str(),
                 rel.mode.as_str(),
@@ -912,20 +1138,22 @@ impl Store {
             peer_display_name: row.get(2)?,
             peer_ed25519_pub: row.get(3)?,
             peer_x25519_pub: row.get(4)?,
-            peer_endpoints_json: row.get(5)?,
-            preset: row.get(6)?,
-            mode: row.get(7)?,
-            state: row.get(8)?,
-            space_only: row.get::<_, i64>(9)?,
-            generation: row.get::<_, i64>(10)?,
-            revision: row.get::<_, i64>(11)?,
-            started_at_ms: row.get::<_, i64>(12)?,
-            created_at_ms: row.get::<_, i64>(13)?,
-            updated_at_ms: row.get::<_, i64>(14)?,
+            peer_ml_dsa_pub: row.get(5)?,
+            peer_ml_kem_pub: row.get(6)?,
+            peer_endpoints_json: row.get(7)?,
+            preset: row.get(8)?,
+            mode: row.get(9)?,
+            state: row.get(10)?,
+            space_only: row.get::<_, i64>(11)?,
+            generation: row.get::<_, i64>(12)?,
+            revision: row.get::<_, i64>(13)?,
+            started_at_ms: row.get::<_, i64>(14)?,
+            created_at_ms: row.get::<_, i64>(15)?,
+            updated_at_ms: row.get::<_, i64>(16)?,
         })
     }
 
-    const RELATIONSHIP_COLUMNS: &'static str = "id, peer_agent_id, peer_display_name, peer_ed25519_pub, peer_x25519_pub, peer_endpoints_json, preset, mode, state, space_only, generation, revision, started_at_ms, created_at_ms, updated_at_ms";
+    const RELATIONSHIP_COLUMNS: &'static str = "id, peer_agent_id, peer_display_name, peer_ed25519_pub, peer_x25519_pub, peer_ml_dsa_pub, peer_ml_kem_pub, peer_endpoints_json, preset, mode, state, space_only, generation, revision, started_at_ms, created_at_ms, updated_at_ms";
 
     /// Get a relationship by its id.
     pub fn get_relationship(&self, id: &str) -> Result<Option<StoredRelationship>, StoreError> {
@@ -1045,7 +1273,17 @@ impl Store {
 
     // ----- messages -----
 
-    /// Insert a verified envelope. Returns `false` for a duplicate message id.
+    fn ensure_v3_envelope_for_storage(envelope: &MessageEnvelope) -> Result<(), StoreError> {
+        if envelope.v != 3 {
+            return Err(StoreError::Core(CoreError::InvalidEnvelope(format!(
+                "unsupported envelope version {}; protocol v3 requires v=3",
+                envelope.v
+            ))));
+        }
+        Ok(())
+    }
+
+    /// Insert a verified v3 envelope. Returns `false` for a duplicate message id.
     pub fn insert_message(
         &mut self,
         relationship_id: &str,
@@ -1053,6 +1291,7 @@ impl Store {
         envelope: &MessageEnvelope,
         created_at_ms: u64,
     ) -> Result<bool, StoreError> {
+        Self::ensure_v3_envelope_for_storage(envelope)?;
         let envelope_json = serde_json::to_string(envelope)?;
         let changed = self.conn.execute(
             "INSERT OR IGNORE INTO messages (id, relationship_id, direction, envelope_json, created_at_ms)
@@ -1081,8 +1320,39 @@ impl Store {
         created_at_ms: i64,
     ) -> Result<StoredMessage, StoreError> {
         let direction = MessageDirection::parse(&direction)?;
-        let envelope: MessageEnvelope = serde_json::from_str(&envelope_json)
+        let value: Value = serde_json::from_str(&envelope_json)
             .map_err(|e| StoreError::Corrupt(format!("stored envelope is invalid JSON: {e}")))?;
+        let version = value.get("v").and_then(Value::as_u64);
+        let envelope = match version {
+            Some(3) => {
+                let envelope: MessageEnvelope = serde_json::from_value(value).map_err(|e| {
+                    StoreError::Corrupt(format!("stored v3 envelope is invalid: {e}"))
+                })?;
+                StoredEnvelope::V3(envelope)
+            }
+            Some(1) => {
+                let legacy: LegacyMessageEnvelope = serde_json::from_value(value).map_err(|e| {
+                    StoreError::Corrupt(format!("stored legacy envelope is invalid: {e}"))
+                })?;
+                if legacy.v != 1 {
+                    return Err(StoreError::Corrupt(format!(
+                        "stored legacy envelope has unexpected version {}",
+                        legacy.v
+                    )));
+                }
+                StoredEnvelope::LegacyV1(legacy)
+            }
+            Some(other) => {
+                return Err(StoreError::Corrupt(format!(
+                    "unsupported stored envelope version {other}"
+                )));
+            }
+            None => {
+                return Err(StoreError::Corrupt(
+                    "stored envelope is missing version".to_string(),
+                ));
+            }
+        };
         Ok(StoredMessage {
             relationship_id,
             direction,
@@ -1564,13 +1834,25 @@ impl Store {
         detail_json: &str,
         now_ms: u64,
     ) -> Result<AuditEntry, StoreError> {
-        let _: Value = serde_json::from_str(detail_json).map_err(|e| {
-            StoreError::Corrupt(format!("audit detail_json must be valid JSON: {e}"))
-        })?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let prev_hash: Option<String> = tx
+        let entry = Self::append_audit_conn(&tx, actor, event, detail_json, now_ms)?;
+        tx.commit()?;
+        Ok(entry)
+    }
+
+    fn append_audit_conn(
+        conn: &Connection,
+        actor: &str,
+        event: &str,
+        detail_json: &str,
+        now_ms: u64,
+    ) -> Result<AuditEntry, StoreError> {
+        let _: Value = serde_json::from_str(detail_json).map_err(|e| {
+            StoreError::Corrupt(format!("audit detail_json must be valid JSON: {e}"))
+        })?;
+        let prev_hash: Option<String> = conn
             .query_row(
                 "SELECT hash FROM audit_log ORDER BY seq DESC LIMIT 1",
                 [],
@@ -1588,7 +1870,7 @@ impl Store {
             hash: String::new(),
         };
         entry.hash = Self::audit_hash(&prev_hash, &entry);
-        tx.execute(
+        conn.execute(
             "INSERT INTO audit_log (ts_ms, actor, event, detail_json, prev_hash, hash)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
@@ -1600,8 +1882,7 @@ impl Store {
                 entry.hash,
             ],
         )?;
-        entry.seq = tx.last_insert_rowid();
-        tx.commit()?;
+        entry.seq = conn.last_insert_rowid();
         Ok(entry)
     }
 
@@ -1953,6 +2234,7 @@ impl Store {
             return Ok(Rejected(QuotaExceeded));
         }
 
+        Self::ensure_v3_envelope_for_storage(&item.envelope)?;
         let envelope_json = serde_json::to_string(&item.envelope)?;
         let existing_message: Option<(String, String, String)> = tx
             .query_row(
@@ -2361,6 +2643,17 @@ impl Store {
         Ok(changed == 1)
     }
 
+    /// Delete a `Pending` outbox row locally (used when daemon pin
+    /// classification finds corrupt/legacy keys before deposit). Returns
+    /// whether the row was still pending and deleted.
+    pub fn cancel_pending_postbox_outbox(&mut self, message_id: &str) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "DELETE FROM postbox_outbox WHERE message_id = ?1 AND state = 'pending'",
+            params![message_id],
+        )?;
+        Ok(changed == 1)
+    }
+
     /// Delete all outbox rows expired at `now_ms` (any state) and return refs
     /// for audit emission. Local message rows remain as history.
     pub fn expire_postbox_outbox(
@@ -2425,8 +2718,10 @@ impl Store {
         };
         let mut cancels = Vec::new();
         for row in rows {
-            let reason = match Self::get_relationship_conn(&tx, &row.relationship_id)? {
+            let rel = Self::get_relationship_conn(&tx, &row.relationship_id)?;
+            let reason = match &rel {
                 None => Some(PostboxCancelReason::RelationshipInactive),
+                Some(rel) if rel.is_legacy_v2() => Some(PostboxCancelReason::LegacyRelationship),
                 Some(rel) => {
                     if rel.relationship.state == RelationshipState::Paused {
                         None
@@ -2441,9 +2736,26 @@ impl Store {
                     }
                 }
             };
-            if let Some(reason) = reason
-                && Self::mark_postbox_withdraw_pending_conn(&tx, &row.message_id, now_ms)?
+            let Some(reason) = reason else {
+                continue;
+            };
+            if reason == PostboxCancelReason::LegacyRelationship
+                && row.state == PostboxOutboxState::Pending
             {
+                // Never-deposited legacy rows are cancelled/deleted locally with
+                // no relay/withdraw dependency (offline-safe).
+                let changed = tx.execute(
+                    "DELETE FROM postbox_outbox WHERE message_id = ?1 AND state = 'pending'",
+                    params![row.message_id],
+                )?;
+                if changed == 1 {
+                    cancels.push(PostboxOutboxCancel {
+                        message_id: row.message_id,
+                        relationship_id: row.relationship_id,
+                        reason,
+                    });
+                }
+            } else if Self::mark_postbox_withdraw_pending_conn(&tx, &row.message_id, now_ms)? {
                 cancels.push(PostboxOutboxCancel {
                     message_id: row.message_id,
                     relationship_id: row.relationship_id,
@@ -2462,6 +2774,8 @@ struct RelationshipRow {
     peer_display_name: String,
     peer_ed25519_pub: String,
     peer_x25519_pub: String,
+    peer_ml_dsa_pub: String,
+    peer_ml_kem_pub: String,
     peer_endpoints_json: String,
     preset: String,
     mode: String,
@@ -2505,6 +2819,8 @@ impl RelationshipRow {
             },
             peer_ed25519_pub: self.peer_ed25519_pub,
             peer_x25519_pub: self.peer_x25519_pub,
+            peer_ml_dsa_pub: self.peer_ml_dsa_pub,
+            peer_ml_kem_pub: self.peer_ml_kem_pub,
             peer_endpoints,
         })
     }

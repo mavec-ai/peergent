@@ -139,12 +139,12 @@ async fn pair_and_deliver_over_iroh_relay_only_simulated_nat() {
     let host_sas_cb = host_sas.clone();
     let join_sas_cb = join_sas.clone();
     let (host_result, join_result) = tokio::join!(
-        host.wait_for_peer(move |sas| {
-            *host_sas_cb.lock().unwrap() = Some(sas.display());
+        host.wait_for_peer(move |prompt| {
+            *host_sas_cb.lock().unwrap() = Some(prompt.sas.display());
             true
         }),
-        b.join_invite_with_endpoints(&code, &b_endpoints, move |sas| {
-            *join_sas_cb.lock().unwrap() = Some(sas.display());
+        b.join_invite_with_endpoints(&code, &b_endpoints, move |prompt| {
+            *join_sas_cb.lock().unwrap() = Some(prompt.sas.display());
             true
         })
     );
@@ -613,4 +613,212 @@ async fn concurrent_inbound_deliveries_are_both_accepted_over_iroh() {
     assert_eq!(parts[1], vec![text("from carol")]);
     assert_eq!(a.messages(b.agent_id()).unwrap().len(), 1);
     assert_eq!(a.messages(c.agent_id()).unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "release-mode performance measurement"]
+async fn measure_iroh_local_relay_pairing_with_channel_auth() {
+    use std::time::Instant;
+    const N: u32 = 3;
+    let relay = start_relay(None).await;
+    let mut total = Duration::ZERO;
+    for _ in 0..N {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let a = daemon_with_iroh(dir_a.path(), "Alice", iroh_config(&relay));
+        let b = daemon_with_iroh(dir_b.path(), "Bob", iroh_config(&relay));
+        let a_listener = a.transport_listener(None, true).await.unwrap();
+        let host = PairingHost::start_with_listener(
+            &a,
+            a_listener,
+            "Alice",
+            60_000,
+            peergent::util::now_ms(),
+            false,
+        )
+        .await
+        .unwrap();
+        let code = host.invite_code().to_string();
+        let b_listener = b.transport_listener(None, true).await.unwrap();
+        let b_endpoints = b_listener.descriptors();
+        let started = Instant::now();
+        let (host_res, join_res) = tokio::join!(
+            host.wait_for_peer(|_| true),
+            b.join_invite_with_endpoints(&code, &b_endpoints, |_| true)
+        );
+        host_res.unwrap();
+        join_res.unwrap();
+        total += started.elapsed();
+    }
+    let avg = total.as_secs_f64() * 1000.0 / f64::from(N);
+    println!(
+        "iroh local-relay full pairing incl. channel auth ({N} fresh pairs): {total:?} total, {avg:.3} ms/pair"
+    );
+    if !cfg!(debug_assertions) {
+        assert!(avg < 5000.0, "iroh pairing too slow: {avg} ms");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iroh_pairing_join_rejects_bad_ml_dsa_channel_auth_before_invite_secret() {
+    use peergent::DaemonError;
+    use peergent_crypto::{Identity, SignatureDomain, channel_auth_responder_bytes, create_invite};
+    use peergent_transport::IrohTransport;
+
+    let relay = start_relay(None).await;
+    let cfg = iroh_config(&relay);
+    let host_identity =
+        Identity::from_secret_material(&[0x61; 32], &[0x62; 32], &[0x63; 32], &[0x64; 64]).unwrap();
+    let fake_host = IrohTransport::bind(&[0x61; 32], cfg.clone()).await.unwrap();
+    let host_desc = fake_host.descriptor().unwrap();
+    let (code, _) = create_invite(
+        &host_identity,
+        "FakeHost",
+        std::slice::from_ref(&host_desc),
+        "rel-fake-iroh-pair",
+        60_000,
+        peergent::util::now_ms(),
+        false,
+    )
+    .unwrap();
+
+    let dir_b = tempfile::tempdir().unwrap();
+    let bob = daemon_with_iroh(dir_b.path(), "Bob", cfg);
+    let bob_listener = bob.transport_listener(None, true).await.unwrap();
+    let bob_endpoints = bob_listener.descriptors();
+
+    let host_task = tokio::spawn(async move {
+        let mut conn = fake_host
+            .accept_timeout(Duration::from_secs(10))
+            .await
+            .unwrap();
+        let hello: serde_json::Value = conn.recv_json().await.unwrap();
+        assert_eq!(hello["v"], 3);
+        assert_eq!(hello["message"]["type"], "channel_hello");
+        let transcript = channel_auth_responder_bytes(&conn.channel_binding());
+        let mut sig = host_identity.sign(SignatureDomain::ChannelAuth, &transcript);
+        // Valid Ed25519 half (same endpoint id/TLS key), broken ML-DSA half:
+        // models an attacker who forges only the classical identity.
+        sig.ml_dsa.truncate(sig.ml_dsa.len() - 8);
+        conn.send_json(&serde_json::json!({
+            "v": 3,
+            "message": {"type": "channel_auth", "signature": sig}
+        }))
+        .await
+        .unwrap();
+        let next = tokio::time::timeout(
+            Duration::from_millis(800),
+            conn.recv_json::<serde_json::Value>(),
+        )
+        .await;
+        assert!(
+            next.is_err() || next.unwrap().is_err(),
+            "invitee must not send InviteOpen after failed iroh ChannelAuth"
+        );
+        fake_host.close().await;
+    });
+
+    let err = bob
+        .join_invite_with_endpoints(&code, &bob_endpoints, |_| true)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, DaemonError::Protocol(msg) if msg.contains("channel authentication failed")),
+        "unexpected error: {err:?}"
+    );
+    host_task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iroh_direct_delivery_rejects_bad_ml_dsa_channel_auth_before_envelope() {
+    use peergent::DaemonError;
+    use peergent_core::{Relationship, RelationshipMode, RelationshipState, TrustPreset};
+    use peergent_crypto::{Identity, SignatureDomain, b64url_encode, channel_auth_responder_bytes};
+    use peergent_store::{Store, StoredRelationship};
+    use peergent_transport::IrohTransport;
+
+    let relay = start_relay(None).await;
+    let cfg = iroh_config(&relay);
+    let bob =
+        Identity::from_secret_material(&[0x71; 32], &[0x72; 32], &[0x73; 32], &[0x74; 64]).unwrap();
+    let bob_agent_id = bob.agent_id().to_string();
+    let fake_recipient = IrohTransport::bind(&[0x71; 32], cfg.clone()).await.unwrap();
+    let recipient_desc = fake_recipient.descriptor().unwrap();
+    let now = peergent::util::now_ms();
+
+    let mut rel = Relationship::new(
+        "rel-iroh-fake",
+        bob_agent_id.clone(),
+        "Bob",
+        TrustPreset::Restricted,
+        now,
+    );
+    rel.mode = RelationshipMode::Direct;
+    rel.transition(RelationshipState::Accepted, now).unwrap();
+    rel.transition(RelationshipState::Connecting, now).unwrap();
+    rel.transition(RelationshipState::Active, now).unwrap();
+    let stored = StoredRelationship {
+        relationship: rel,
+        peer_ed25519_pub: b64url_encode(bob.ed25519_public()),
+        peer_x25519_pub: b64url_encode(bob.x25519_public()),
+        peer_ml_dsa_pub: b64url_encode(bob.ml_dsa_public()),
+        peer_ml_kem_pub: b64url_encode(bob.ml_kem_public()),
+        peer_endpoints: vec![recipient_desc.clone()],
+    };
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let alice = daemon_with_iroh(dir_a.path(), "Alice", cfg.clone());
+    drop(alice);
+    {
+        let mut store = Store::open(&dir_a.path().join("peergent.sqlite")).unwrap();
+        store.upsert_relationship(&stored).unwrap();
+    }
+    let alice = daemon_open_with_iroh(dir_a.path(), cfg);
+
+    let recipient_task = tokio::spawn(async move {
+        let mut conn = fake_recipient
+            .accept_timeout(Duration::from_secs(10))
+            .await
+            .unwrap();
+        let hello: serde_json::Value = conn.recv_json().await.unwrap();
+        assert_eq!(hello["message"]["type"], "channel_hello");
+        let transcript = channel_auth_responder_bytes(&conn.channel_binding());
+        let mut sig = bob.sign(SignatureDomain::ChannelAuth, &transcript);
+        // Valid Ed25519 half (same endpoint id/TLS key), broken ML-DSA half.
+        sig.ml_dsa.truncate(sig.ml_dsa.len() - 8);
+        conn.send_json(&serde_json::json!({
+            "v": 3,
+            "message": {"type": "channel_auth", "signature": sig}
+        }))
+        .await
+        .unwrap();
+        let next = tokio::time::timeout(
+            Duration::from_millis(800),
+            conn.recv_json::<serde_json::Value>(),
+        )
+        .await;
+        assert!(
+            next.is_err() || next.unwrap().is_err(),
+            "sender must not send Envelope after failed iroh ChannelAuth"
+        );
+        fake_recipient.close().await;
+    });
+
+    let err = alice
+        .submit_draft(
+            &bob_agent_id,
+            vec![Part::Text {
+                text: "hello".to_string(),
+            }],
+            "req",
+            peergent::util::now_ms(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, DaemonError::Protocol(msg) if msg.contains("channel authentication failed")),
+        "unexpected error: {err:?}"
+    );
+    assert!(alice.messages(&bob_agent_id).unwrap().is_empty());
+    recipient_task.await.unwrap();
 }

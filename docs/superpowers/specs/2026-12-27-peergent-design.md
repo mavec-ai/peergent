@@ -1,6 +1,6 @@
 # Peergent — Design Document
 
-- **Status:** Peergent `v0.1.0-alpha.2` (M1 + M2 Tasks 1–6 delivered — iroh transport backend, broker wiring, ACP runtime adapter, Direct mode, deterministic inbound prompt-injection defenses, and Postbox offline store-and-forward; M2 exit gate met and tagged; M3–M7 planned)
+- **Status:** Peergent `v0.1.0-alpha.2` release (M1 + M2 Tasks 1–6 delivered; M2 exit gate met and tagged) plus **M3 Task 1 protocol v3 hybrid post-quantum cryptography on `main`** (hybrid PQNoise TCP, iroh `X25519MLKEM768`, mandatory hybrid channel auth, hybrid Ed25519+ML-DSA-65 signatures, `prg3` invites, keystore v2, schema v6, legacy fail-closed/re-pair/display history; see `2026-12-28-peergent-m3-crypto-v3-design.md`). M3 Tasks 2–5 and M3–M7 are in progress/planned; the M3 milestone tag `v0.1.0-alpha.3` is pending.
 - **Project:** Peergent (Peer + Agent; independent open-source project, Apache-2.0)
 - **Org:** `mavec-ai`
 - **Tagline:** *Connect your AI. Get things done together.*
@@ -77,9 +77,8 @@ personal agents collaborate on behalf of people who trust each other — for wor
 | Modes | **Mediated** (default: reviewer + hold/approval for outbound drafts, including broker and ACP draft proposals) and **Direct** (M2 Task 4: explicit human opt-in per relationship, lower security tier; bypasses reviewer/rule lookup and hold/approval for benign turns only; deterministic precheck, signing, E2EE, audit, revocation/pinning and `chat.send` capability remain; automatic broker auto-draft is suppressed, and M2 Task 5 flagged inbound turns hold model-origin drafts as `flagged_inbound`; MCP/agents cannot change mode) |
 | Security default | Mediated = **Strict when no reviewer configured (always hold)**; Balanced via configured reviewer |
 | Transport (M1) | Noise_XX (`Noise_XX_25519_ChaChaPoly_BLAKE2s`) over TCP; direct dial with pinned static keys; no relay/NAT traversal yet |
-| Transport (M2) | **Delivered (Task 1):** iroh QUIC transport backend (hole punching + blind relay + discovery) while keeping Noise/TCP for LAN/local/tests; multi-endpoint invites (protocol v2, schema v3; schema v4 adds per-relationship `mode` in Task 4) |
-| Crypto (M1) | Ed25519 + X25519 + ChaCha20-Poly1305/AES-GCM (Noise) + Argon2id keystore |
-| Crypto (M3 planned) | Hybrid PQ protocol v3 (ML-KEM-768 + X25519 key exchange; ML-DSA-65 + Ed25519 signatures), domain/version bump, test vectors, review |
+| Transport (M2 + M3 Task 1) | **Delivered:** iroh QUIC transport backend (hole punching + blind relay + discovery) while keeping TCP for LAN/local/tests; multi-endpoint invites. Protocol **v3** replaces TCP Noise_XX with hybrid PQNoise `Noise_hybridXX_25519+MLKEM768_ChaChaPoly_SHA256`, requires iroh TLS group `X25519MLKEM768` immediately after handshake, uses ALPN/exporter `/3`, and adds mandatory responder hybrid channel auth on both transports. No v2 fallback/downgrade. |
+| Crypto (M1 → M3 Task 1) | **Delivered protocol v3:** hybrid key exchange ML-KEM-768 + X25519 (TCP PQNoise via clatter + ML-KEM adapter; iroh TLS hybrid group) and hybrid signatures Ed25519 + ML-DSA-65 (both required, purpose-separated domains); `prg3` invites, v3 envelope/wire/SAS/transcripts, keystore v2 (v1 read/migration), schema v6 PQ pins, ACVP KATs/pinned vectors/OpenSSL cross-check. Dependencies `clatter`/`ml-kem`/`ml-dsa`/iroh are unaudited and documented residuals in THREAT_MODEL |
 | Stack | Rust workspace; CLI (`peergent`), MCP stdio server; TypeScript integrations live in `integrations/` as MCP configs |
 | License | Apache-2.0 |
 
@@ -95,7 +94,7 @@ Together*). `peergent` positions as a **collaboration network** for work and lif
   plans, projects and follow-ups get done together, under rules you control.*
 - CTA: **Connect your AI**
 
-## 3. Architecture (as-built M1)
+## 3. Architecture (as-built M1; M2 + M3 Task 1 extensions noted below)
 
 ```
 Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
@@ -105,7 +104,7 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
  │ Daemon: identity · keystore · SQLite store · policy/verdict validation · approvals │
  │         inbound envelope verification · audit hash chain · pairing state machine   │
  └───────────────┬───────────────────────────────────────────┬────────────────────────┘
-                 │ peergent-llm (reviewer/broker) · peergent-acp │ peergent-transport (Noise_XX/TCP + iroh QUIC)
+                 │ peergent-llm (reviewer/broker) · peergent-acp │ peergent-transport (hybrid PQNoise/TCP + iroh QUIC)
                  ▼                                            ▼
         OpenAI-compatible endpoint(s)              Peer daemon (same stack)
         (optional reviewer/broker; absent reviewer => Strict, absent broker => no broker)
@@ -121,13 +120,14 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
   reviewer verdict parsing/validation (rule citations, `says_nothing_about_user`,
   redactions → ask), draft hash (canonical, binds capability + data classes + parts),
   deterministic precheck (secrets, links, size, file parts), rate guard.
-- **peergent-crypto** — identity (Ed25519 signing + X25519 Noise static key, `agent_id =
-  prg_ + base32(sha256(ed25519_pub || x25519_pub))[..26]`), encrypted keystore (Argon2id
-  19 MiB t=2 p=1 + XChaCha20-Poly1305, header bound as AAD, parameter caps), signed
-  single-use invites (`prg1.<payload>.<secret>`), SAS derivation (6 digits + 2 words),
-  and Postbox primitives (static-DH rotating routing IDs, per-message ephemeral X25519 +
-  XChaCha20Poly1305 sealing/opening with pinned key/AAD byte layouts and vectors; M2
-  Task 6).
+- **peergent-crypto** — v3 identity (Ed25519 + X25519 + ML-DSA-65 + ML-KEM-768; same
+  `agent_id = prg_ + base32(sha256(ed25519_pub || x25519_pub))[..26]`), hybrid signatures
+  with purpose/algorithm domain separation, tri-state pin classifier, encrypted keystore
+  v2/v1-migration (Argon2id 19 MiB t=2 p=1 + XChaCha20-Poly1305, header bound as AAD,
+  parameter caps), hybrid-signed single-use `prg3` invites (max 32 KiB), SAS v3,
+  transcripts/channel-auth helpers, and Postbox primitives (static-DH rotating routing
+  IDs, per-message ephemeral X25519 + XChaCha20Poly1305 sealing/opening with pinned
+  key/AAD byte layouts and vectors; M2 Task 6, sealing still classical).
 - **peergent-postbox** — blind store-and-forward protocol crate (M2 Task 6): strict
   framed-JSON Deposit/Fetch/Ack wire protocol over TCP, constants/canonical validation,
   high-level seal/open/routing-window helpers, `PostboxApi` trait + `TcpPostboxClient`
@@ -135,10 +135,12 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
   in-memory `PostboxQueue` + `PostboxServer` reference relay (quotas, tombstones,
   expiry, DoS bounds, injectable clock). No keys/crypto in the relay; durable/TLS/QUIC/
   admission-controlled Concierge is M6 on the same protocol.
-- **peergent-store** — SQLite (WAL, foreign keys, 5 s busy timeout; schema v5 adds
-  `postbox_outbox` in M2 Task 6 after schema v4 added `relationships.mode` in M2 Task 4
-  and schema v3 added `peer_endpoints_json` in M2 Task 1; transactional v1/v2/v3/v4
-  migrations): identity,
+- **peergent-store** — SQLite (WAL, foreign keys, 5 s busy timeout; **schema v6** adds
+  identity/relationship PQ pin columns in M3 Task 1, after schema v5 added
+  `postbox_outbox` in M2 Task 6, schema v4 added `relationships.mode`, and schema v3
+  added `peer_endpoints_json`; transactional v1–v5 migrations preserve rows, with
+  display-only `StoredEnvelope::LegacyV1` for v1 history and transactional
+  `migrate_identity_pq` audit-once): identity,
   relationships with pinned peer keys and a partial unique index enforcing at most one
   live link per peer, invites (atomic conditional consume), messages (dedupe by id),
   rules, approvals (single-resolution transaction; `claimed_at_ms` lease timestamp and
@@ -149,15 +151,20 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
   Relationship supersede/revoke use single store transactions. Schema v5 adds the durable
   sender `postbox_outbox` (32/relationship, 256 total, atomic queued-message/approval
   commits, rollback, CAS transitions, expiry, reconciliation with `Paused` suspension,
-  withdraw tombstones; see `2026-12-28-peergent-m2-postbox-design.md` and PROTOCOL §10).
+  withdraw tombstones, v3 legacy/corrupt-pin outbox handling; see
+  `2026-12-28-peergent-m2-postbox-design.md` and PROTOCOL §10).
 - **peergent-transport** — unified `Connection`/`TransportListener` over two backends:
-  `Noise_XX_25519_ChaChaPoly_BLAKE2s` over TCP (below) and the iroh 1.7 QUIC backend
-  (relay fallback, hole punching, optional n0 discovery, TLS-exporter channel binding,
-  Ed25519 `EndpointId == ed25519_pub`; detailed in `2026-12-27-peergent-m2-iroh-design.md`).
-  TCP: initiator verifies
-  the responder static key **before** sending handshake message 3. Application frames:
-  4-byte BE plaintext length + Noise ciphertext; plaintext cap **65,519 bytes**. Handshake
-  and accept timeouts. Pinned key mismatch aborts.
+  **hybrid PQNoise** `Noise_hybridXX_25519+MLKEM768_ChaChaPoly_SHA256` over TCP
+  (`clatter` 2.3.0 PQNoise + seed-based RustCrypto `ml-kem` 0.3.8 adapter; 4 messages;
+  prologue `peergent/transport/v3\0`; handshake frames 4-byte prefixed, cap 65,535;
+  catch_unwind panic boundary; hybrid static-key pin check before msg3) and the iroh 1.7
+  QUIC backend (relay fallback, hole punching, optional n0 discovery; ALPN/exporter `/3`;
+  required `X25519MLKEM768` TLS group enforced immediately after handshake before
+  streams/exporter; Ed25519 `EndpointId == ed25519_pub`; detailed in
+  `2026-12-28-peergent-m3-crypto-v3-design.md` §8). Application frames: 4-byte BE
+  plaintext length + AEAD ciphertext; plaintext cap **65,519 bytes**. Handshake/accept
+  timeouts; pinned-key mismatch aborts. Mandatory channel auth (`ChannelHello`/`ChannelAuth`)
+  runs above both transports before invite secrets/envelopes.
 - **peergent-llm** — `ChatModel` trait + `OpenAiCompatClient` (ureq, https-only except
   loopback, explicit timeouts, non-2xx errors), `Reviewer` (verdict-only, strict schema,
   untrusted contents labelled, receives peer message + `draft_origin`), `BrokerAgent`
@@ -240,16 +247,23 @@ Host agents (OpenCode / Claude Code / Codex / Gemini / any MCP client)
 11. Advertised listen addresses must be reachable by peers: wildcard binds (`0.0.0.0`,
     `[::]`) are rejected unless an explicit advertised `host:port` is supplied.
 
-## 4. Protocol (v2 after M2 Task 1; M1 v1 below is superseded where noted)
+## 4. Protocol (protocol v3 after M3 Task 1; M1/M2 text below is superseded where noted)
 
-> As-built protocol details are in `docs/PROTOCOL.md`. M2 Task 1 upgrades the invite to
-> v2 (`endpoints` descriptors replacing `listen_addr`, iroh endpoint id bound to
-> `ed25519_pub`), makes `invite_open` transport-agnostic (endpoints in `identity`,
-> channel authentication per transport), replaces `handshake_hash_b64` with
-> `binding_b64` (channel binding: Noise handshake hash or iroh TLS exporter), bumps
-> transcript domains to `/v2`, and adds `pairing_complete` so the invitee persists only
-> after the host persisted. v1 invites are rejected. The M1 signature, envelope, draft,
-> verdict, approval, rule, audit and revocation invariants below remain binding.
+> **Protocol v3 (M3 Task 1) supersedes the transport/invite/envelope/signature details
+> in this section.** As-built v3 details are in `docs/PROTOCOL.md` §1–§5 and the binding
+> design in `2026-12-28-peergent-m3-crypto-v3-design.md`: hybrid PQNoise TCP
+> (`Noise_hybridXX_25519+MLKEM768_ChaChaPoly_SHA256`), iroh ALPN `/3` + required
+> `X25519MLKEM768` group, mandatory responder hybrid channel auth (`ChannelHello` →
+> `ChannelAuth` Ed25519+ML-DSA-65 over channel binding) before any invite secret/envelope,
+> `prg3`/payload v3 invites (hybrid Ed25519+ML-DSA-65 signature, ~12.1 KiB, max 32 KiB),
+> strict `WireFrame {v:3}`, hybrid-signed pairing transcripts (`/v3`) and SAS
+> (`peergent/sas/v3\0`), envelope `v=3` with hybrid `sig` (both halves required), hybrid
+> inbound verification/pin tri-state, keystore v2 (v1 read/migration), schema v6 PQ pins,
+> legacy fail-closed/re-pair and display-only v1 history. v2 invites/peers/envelopes are
+> rejected with clear errors; no downgrade. The M1/M2 narrative immediately below is
+> retained as historical design rationale; draft/verdict/approval/rule/audit/revocation
+> invariants remain binding. M2 Task 1 had previously upgraded invites to v2
+> (`endpoints`, `binding_b64`, `/v2` transcript domains, `pairing_complete`).
 
 ### Pairing
 
@@ -430,21 +444,31 @@ Threat model summary:
   headers, JWTs, Slack tokens), reviewer strict schema, citations checked by code,
   redactions/ambiguous output → hold. No auto-send without a configured reviewer and a
   valid allow rule.
-- **Network attacker**: Noise_XX (mutual auth, forward secrecy), iroh QUIC/TLS 1.3
-  with Ed25519 endpoint identity (M2 Task 1), pinned keys checked before application
-  data, channel-bound pairing transcripts/SAS, Ed25519 signed envelopes, replay dedupe;
-  relays see ciphertext and metadata only. Postbox (M2 Task 6) seals records end-to-end
-  (ephemeral X25519 + XChaCha20Poly1305, key context agent/rel/generation, binary AAD
-  routing/deposit/expiry/ephemeral) with rotating 24 h routing IDs, max 72 h TTL, 5 min
-  skew, relay quotas/tombstones/DoS bounds, durable 32/256 outbox, CAS/reconcile/withdraw,
-  shared inbound verification/dedupe/auto-draft parity; plain TCP metadata/epoch
-  linkability, unauthenticated reference relay, recipient-static-key FS residual, and
-  best-effort revocation withdrawal are explicit residuals in THREAT_MODEL.
-- **Local attacker**: keystore encrypted at rest (Argon2id + XChaCha20-Poly1305; KDF header
-  authenticated as AAD; KDF params bounds checked), dir 0700 / keystore 0600, atomic
-  rename; `Identity` Debug redacts secrets; decrypted payload/hex/derived keys use
-  `zeroize::Zeroizing` (best effort); passphrases never logged. Approval claims hold an
-  OS file lock and fencing token as described in invariant 6.
+- **Network attacker (v3 hybrid PQ):** TCP hybrid PQNoise (X25519 + ML-KEM-768) and iroh
+  QUIC/TLS 1.3 with required `X25519MLKEM768` group + Ed25519 endpoint identity; pinned
+  four-key identities/static keys checked before application data; mandatory responder
+  hybrid channel auth (`ChannelAuth`, Ed25519 + ML-DSA-65) over the per-connection
+  channel binding before any invite secret/envelope (per-endpoint dial race preserves
+  fallback); hybrid-signed `prg3` invites/pairing transcripts/envelopes (both halves
+  required); v2 peers/invites/envelopes and classical TLS groups rejected without
+  downgrade; replay dedupe; relays see ciphertext and metadata only. Postbox (M2 Task 6)
+  seals records end-to-end with **classical** X25519 + XChaCha20Poly1305 and binary AAD,
+  rotating 24 h routing IDs, max 72 h TTL, 5 min skew, quotas/tombstones/DoS bounds,
+  durable outbox, CAS/reconcile/withdraw, shared hybrid inbound verification/dedupe/
+  auto-draft parity; legacy v1/v2 ingress and corrupt/legacy pins fail closed. Residuals:
+  hybrid PQ Postbox sealing not yet implemented; `clatter`/`ml-kem`/`ml-dsa`/iroh
+  unaudited; clatter lacks SEEC bad-RNG hardening; no independent exact-suite PQNoise
+  executable interop; v1 keystore migration derives PQ seeds from Ed25519; plain TCP
+  metadata/linkability, unauthenticated reference relay, recipient-static-key FS, and
+  best-effort revocation withdrawal are explicit in THREAT_MODEL.
+- **Local attacker**: keystore v2 encrypted at rest (Argon2id + XChaCha20-Poly1305; KDF
+  header authenticated as AAD; KDF params bounds checked; four independent seeds for
+  fresh identities), dir 0700 / keystore 0600, atomic rename; v1 keystore readable only
+  through the deterministic migration KDF (documented residual; old v1 backup +
+  passphrase equals migrated identity); `Identity` Debug redacts secrets; decrypted
+  payload/hex/derived keys use `zeroize::Zeroizing` (best effort); passphrases never
+  logged. Approval claims hold an OS file lock and fencing token as described in
+  invariant 6.
 - **Revocation**: `revoke` transitions every live relationship with that peer to
   `revoked`, persisted; pending approvals for a revoked relationship refuse delivery;
   inbound envelopes (including `rel_old` superseded links) rejected; outbound drafts
@@ -534,9 +558,15 @@ competitive bar, and versioning policy; competitive research lives in
   background poll/status + MCP status/queued fields keeping the six-tool cap; reference
   relay in-memory plain TCP, deployable durable/TLS/QUIC/admission-controlled Concierge
   M6 on the same protocol; M2 exit gate met, no per-task tag).
-- **M3 — Crypto v3, identity & trust lifecycle, adapters & UX:** hybrid PQ protocol v3
-  (ML-KEM-768 + X25519; ML-DSA-65 + Ed25519) designed/reviewed first; multi-device
-  enrollment, encrypted backup/recovery codes, key rotation/device revocation;
+- **M3 — Crypto v3, identity & trust lifecycle, adapters & UX:** **Task 1 protocol v3
+  hybrid PQ delivered on `main` after `v0.1.0-alpha.2`** (see
+  `2026-12-28-peergent-m3-crypto-v3-design.md`; hybrid PQNoise + iroh
+  `X25519MLKEM768`, channel auth, hybrid Ed25519+ML-DSA-65 signatures, `prg3` invites,
+  v3 envelopes/SAS/transcripts, keystore v2 + v1 read, schema v6, legacy
+  fail-closed/display history, CLI/MCP fields, ACVP/OpenSSL/PQNoise vectors, fuzz/perf,
+  independent review clean; no milestone tag until M3 exit gate). Remaining M3 tasks:
+  multi-device enrollment, encrypted backup/recovery codes, key rotation/device revocation
+  (Task 2 must re-randomize PQ seeds for v1-migrated identities);
   natural-language rule authoring → validated structured rule preview + confirmation;
   chat-native approvals with daemon-verified citation of user messages; local web UI
   (Connections/Settings/Conversation transcript, Ask-your-agent, approval center, audit);
@@ -563,5 +593,7 @@ competitive bar, and versioning policy; competitive research lives in
 
 Current repository state: **Peergent `v0.1.0-alpha.2`** (bundles Milestone 1 with M2
 Tasks 1–3 from `v0.1.0-alpha.1` plus M2 Tasks 4–6: Direct mode, deterministic inbound
-prompt-injection defenses, and Postbox; M2 exit gate met and tagged). Not the full v0.1
+prompt-injection defenses, and Postbox; M2 exit gate met and tagged), plus **M3 Task 1
+protocol v3 hybrid post-quantum cryptography delivered on `main`** after that tag (no
+new milestone tag yet; `v0.1.0-alpha.3` waits for the rest of M3). Not the full v0.1
 release.

@@ -510,12 +510,36 @@ fn confirm_human(action: &str) -> CliResult<()> {
     }
 }
 
-fn prompt_sas(sas: &peergent_crypto::Sas) -> bool {
+fn replacement_warning_lines(prompt: &peergent::PairingPrompt) -> Vec<String> {
+    let Some(replacement) = &prompt.replacement else {
+        return Vec::new();
+    };
+    let key_state = if replacement.pq_keys_changed {
+        "changed"
+    } else {
+        "unchanged"
+    };
+    vec![
+        format!(
+            "warning: pairing will replace existing live relationship {} with {}",
+            replacement.old_rel_id, replacement.new_rel_id
+        ),
+        format!(
+            "warning: pinned ML-DSA fingerprint {} -> {} (post-quantum keys {key_state})",
+            replacement.old_ml_dsa_fingerprint, replacement.new_ml_dsa_fingerprint
+        ),
+    ]
+}
+
+fn prompt_sas(prompt: &peergent::PairingPrompt) -> bool {
     if !std::io::stdin().is_terminal() {
         eprintln!("SAS confirmation requires an interactive terminal");
         return false;
     }
-    println!("SAS: {}", sas.display());
+    for line in replacement_warning_lines(prompt) {
+        println!("{line}");
+    }
+    println!("SAS: {}", prompt.sas.display());
     print!("Do both sides show the same code? Type 'yes' to confirm: ");
     let _ = std::io::stdout().flush();
     let mut line = String::new();
@@ -530,22 +554,25 @@ fn inbox_message_json(daemon: &Daemon, message: &StoredMessage) -> serde_json::V
         MessageDirection::Inbound => "inbound",
         MessageDirection::Outbound => "outbound",
     };
+    let parts = message.envelope.parts();
     let inbound_flags = if message.direction == MessageDirection::Inbound {
-        daemon.assess_inbound(&message.envelope.parts).codes()
+        daemon.assess_inbound(parts).codes()
     } else {
         Vec::new()
     };
     serde_json::json!({
         "direction": direction,
-        "message_id": message.envelope.id,
-        "ts_ms": message.envelope.ts_ms,
-        "from": message.envelope.from,
-        "parts": message.envelope.parts,
+        "message_id": message.envelope.id(),
+        "ts_ms": message.envelope.ts_ms(),
+        "from": message.envelope.from(),
+        "parts": parts,
         "inbound_flags": inbound_flags,
+        "legacy_v2": message.envelope.is_legacy_v2(),
     })
 }
 
 fn peer_json(peer: &peergent::StoredRelationship) -> serde_json::Value {
+    let key_state = peergent::relationship_key_state(peer);
     serde_json::json!({
         "agent_id": peer.relationship.peer_agent_id,
         "display_name": peer.relationship.peer_display_name,
@@ -554,6 +581,8 @@ fn peer_json(peer: &peergent::StoredRelationship) -> serde_json::Value {
         "preset": peer.relationship.preset.as_str(),
         "mode": peer.relationship.mode.as_str(),
         "lower_security_tier": peer.relationship.mode == RelationshipMode::Direct,
+        "key_state": key_state,
+        "legacy_v2": key_state == "legacy_v2",
         "endpoints": peer.peer_endpoints,
         // Legacy M1 display field: first TCP endpoint, if any.
         "listen_addr": peer.primary_tcp_addr(),
@@ -599,6 +628,7 @@ fn status_json(daemon: &Daemon) -> CliResult<serde_json::Value> {
     Ok(serde_json::json!({
         "agent_id": daemon.agent_id(),
         "display_name": daemon.display_name(),
+        "protocol_version": peergent::PROTOCOL_VERSION,
         "data_dir": daemon.data_dir().display().to_string(),
         "review_mode": if daemon.has_reviewer() { "reviewer" } else { "strict" },
         "broker_mode": daemon.broker_mode(),
@@ -1464,7 +1494,7 @@ mod tests {
     }
     #[test]
     fn inbox_message_json_labels_flagged_inbound_and_empty_for_outbound_or_benign() {
-        use peergent::{MessageDirection, StoredMessage};
+        use peergent::{MessageDirection, StoredEnvelope, StoredMessage};
         use peergent_core::{MessageEnvelope, MessageKind};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1472,7 +1502,7 @@ mod tests {
         let make = |direction: MessageDirection, body: &str| StoredMessage {
             relationship_id: "rel-1".to_string(),
             direction,
-            envelope: MessageEnvelope::new(
+            envelope: StoredEnvelope::V3(MessageEnvelope::new(
                 "rel-1",
                 1,
                 "rel-1",
@@ -1483,7 +1513,7 @@ mod tests {
                 vec![Part::Text {
                     text: body.to_string(),
                 }],
-            ),
+            )),
             created_at_ms: 100,
         };
         let flagged = inbox_message_json(
@@ -1621,5 +1651,124 @@ mod tests {
         );
         poll_task.abort();
         drop(host);
+    }
+
+    #[test]
+    fn inbox_message_json_marks_legacy_v2_and_peer_json_reports_key_state() {
+        use peergent::{StoredEnvelope, StoredRelationship};
+        use peergent_core::{LegacyMessageEnvelope, MessageKind, Relationship, TrustPreset};
+        use peergent_crypto::{Identity, b64url_encode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::init(dir.path(), "Test", "cli-passphrase-2").unwrap();
+        let legacy = StoredMessage {
+            relationship_id: "rel-legacy".to_string(),
+            direction: MessageDirection::Inbound,
+            envelope: StoredEnvelope::LegacyV1(LegacyMessageEnvelope {
+                v: 1,
+                id: "m-old".to_string(),
+                rel: "rel-legacy".to_string(),
+                generation: 1,
+                conv: "rel-legacy".to_string(),
+                from: "prg_bob".to_string(),
+                to: "prg_alice".to_string(),
+                ts_ms: 50,
+                kind: MessageKind::Message,
+                parts: vec![Part::Text {
+                    text: "old message".to_string(),
+                }],
+                in_reply_to: None,
+                expires_at_ms: None,
+                sig: "bGVnYWN5".to_string(),
+            }),
+            created_at_ms: 50,
+        };
+        let json = inbox_message_json(&daemon, &legacy);
+        assert_eq!(json["legacy_v2"], true);
+        assert_eq!(json["message_id"], "m-old");
+        assert_eq!(
+            json["parts"],
+            serde_json::json!([{"type":"text","text":"old message"}])
+        );
+
+        let peer = Identity::generate();
+        let rel = Relationship::new(
+            "rel-x",
+            peer.agent_id(),
+            "Peer",
+            TrustPreset::Collaborator,
+            100,
+        );
+        let make = |with_dsa: bool, with_kem: bool| StoredRelationship {
+            relationship: rel.clone(),
+            peer_ed25519_pub: b64url_encode(peer.ed25519_public()),
+            peer_x25519_pub: b64url_encode(peer.x25519_public()),
+            peer_ml_dsa_pub: if with_dsa {
+                b64url_encode(peer.ml_dsa_public())
+            } else {
+                String::new()
+            },
+            peer_ml_kem_pub: if with_kem {
+                b64url_encode(peer.ml_kem_public())
+            } else {
+                String::new()
+            },
+            peer_endpoints: Vec::new(),
+        };
+        let v3 = peer_json(&make(true, true));
+        assert_eq!(v3["key_state"], "v3");
+        assert_eq!(v3["legacy_v2"], false);
+        let legacy_peer = peer_json(&make(false, false));
+        assert_eq!(legacy_peer["key_state"], "legacy_v2");
+        assert_eq!(legacy_peer["legacy_v2"], true);
+        let corrupt = peer_json(&make(true, false));
+        assert_eq!(corrupt["key_state"], "corrupt");
+        assert_eq!(corrupt["legacy_v2"], false);
+    }
+
+    #[test]
+    fn replacement_warning_lines_describe_supersession_and_key_change() {
+        use peergent::{PairingPrompt, RelationshipReplacement};
+        use peergent_crypto::derive_sas;
+
+        let sas = derive_sas(&[1u8; 32]);
+        assert!(
+            replacement_warning_lines(&PairingPrompt {
+                sas: sas.clone(),
+                replacement: None
+            })
+            .is_empty()
+        );
+
+        let unchanged = PairingPrompt {
+            sas: sas.clone(),
+            replacement: Some(RelationshipReplacement {
+                old_rel_id: "rel-old".to_string(),
+                new_rel_id: "rel-new".to_string(),
+                pq_keys_changed: false,
+                old_ml_dsa_fingerprint: "sha256:old".to_string(),
+                new_ml_dsa_fingerprint: "sha256:new".to_string(),
+            }),
+        };
+        let lines = replacement_warning_lines(&unchanged);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("rel-old") && lines[0].contains("rel-new"));
+        assert!(lines[1].contains("post-quantum keys unchanged"));
+        assert!(lines[1].contains("sha256:old") && lines[1].contains("sha256:new"));
+
+        let changed = PairingPrompt {
+            sas,
+            replacement: Some(RelationshipReplacement {
+                old_rel_id: "rel-old".to_string(),
+                new_rel_id: "rel-new".to_string(),
+                pq_keys_changed: true,
+                old_ml_dsa_fingerprint: "sha256:old".to_string(),
+                new_ml_dsa_fingerprint: "sha256:new".to_string(),
+            }),
+        };
+        let lines = replacement_warning_lines(&changed);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].contains("post-quantum keys changed"));
+        assert!(lines[1].contains("sha256:old") && lines[1].contains("sha256:new"));
     }
 }

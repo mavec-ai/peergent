@@ -37,13 +37,13 @@ use zeroize::Zeroizing;
 
 use crate::{AuthenticatedPeer, MAX_FRAME_LEN, TransportError};
 
-/// ALPN protocol identifier for peergent connections over iroh.
-pub const IROH_ALPN: &[u8] = b"peergent/transport/1";
+/// ALPN protocol identifier for peergent v3 connections over iroh.
+pub const IROH_ALPN: &[u8] = b"peergent/transport/3";
 
 // RFC 8446 §7.5: exporter labels must not start with "EXPORTER-".
-const CHANNEL_BINDING_LABEL: &[u8] = b"peergent/iroh/channel-binding/v1";
-const CHANNEL_BINDING_CONTEXT: &[u8] = b"peergent/iroh/v1";
-const CHANNEL_BINDING_DOMAIN: &[u8] = b"peergent/iroh/channel-binding/v1\0";
+const CHANNEL_BINDING_LABEL: &[u8] = b"peergent/iroh/channel-binding/v3";
+const CHANNEL_BINDING_CONTEXT: &[u8] = b"peergent/iroh/v3";
+const CHANNEL_BINDING_DOMAIN: &[u8] = b"peergent/iroh/channel-binding/v3\0";
 const ACCEPT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const LINGER_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PENDING_ACCEPTS: usize = 16;
@@ -281,6 +281,7 @@ impl IrohTransport {
                 .connect(endpoint_addr, IROH_ALPN)
                 .await
                 .map_err(|e| TransportError::Iroh(e.to_string()))?;
+            ensure_hybrid_tls_group(&conn)?;
             if conn.remote_id().as_bytes() != expected_ed25519 {
                 conn.close(0u8.into(), b"identity mismatch");
                 return Err(TransportError::RemoteKeyMismatch);
@@ -356,6 +357,7 @@ async fn iroh_accept_loop(endpoint: Endpoint, tx: mpsc::Sender<IrohConnection>) 
                         let conn = accepting
                             .await
                             .map_err(|e| TransportError::Iroh(e.to_string()))?;
+                        ensure_hybrid_tls_group(&conn)?;
                         if conn.alpn() != IROH_ALPN {
                             conn.close(0u8.into(), b"unsupported alpn");
                             return Err(TransportError::Protocol(
@@ -414,6 +416,7 @@ impl IrohConnection {
         send: SendStream,
         recv: RecvStream,
     ) -> Result<Self, TransportError> {
+        ensure_hybrid_tls_group(&conn)?;
         let remote_ed25519 = *conn.remote_id().as_bytes();
         let channel_binding = iroh_channel_binding(&conn)?;
         Ok(Self {
@@ -610,6 +613,32 @@ fn ip_is_wildcard(ip: std::net::IpAddr) -> bool {
     }
 }
 
+fn validate_hybrid_group(group: Option<noq::rustls::NamedGroup>) -> Result<(), TransportError> {
+    if group == Some(noq::rustls::NamedGroup::X25519MLKEM768) {
+        Ok(())
+    } else {
+        Err(TransportError::Protocol(
+            "iroh TLS peer did not negotiate X25519MLKEM768 (protocol v3 downgrade rejected)"
+                .to_string(),
+        ))
+    }
+}
+
+/// Enforce the TLS 1.3 hybrid group on a completed QUIC/TLS handshake.
+/// Must run immediately after handshake completion and before any stream
+/// creation/data; closes the connection on failure.
+fn ensure_hybrid_tls_group(conn: &Connection) -> Result<(), TransportError> {
+    let group = conn
+        .handshake_data()
+        .and_then(|data| data.downcast::<noq::crypto::rustls::HandshakeData>().ok())
+        .and_then(|data| data.negotiated_key_exchange_group);
+    let result = validate_hybrid_group(group);
+    if result.is_err() {
+        conn.close(0u8.into(), b"x25519mlkem768 required");
+    }
+    result
+}
+
 fn iroh_channel_binding(conn: &Connection) -> Result<[u8; 32], TransportError> {
     let mut exported = [0u8; 32];
     conn.export_keying_material(
@@ -630,6 +659,17 @@ fn iroh_channel_binding(conn: &Connection) -> Result<[u8; 32], TransportError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hybrid_group_validation_requires_x25519mlkem768() {
+        assert!(validate_hybrid_group(Some(noq::rustls::NamedGroup::X25519MLKEM768)).is_ok());
+        let err = validate_hybrid_group(Some(noq::rustls::NamedGroup::X25519)).unwrap_err();
+        assert!(
+            matches!(&err, TransportError::Protocol(msg) if msg.contains("did not negotiate X25519MLKEM768")),
+            "unexpected error: {err:?}"
+        );
+        assert!(validate_hybrid_group(None).is_err());
+    }
 
     #[tokio::test]
     async fn framing_rejects_oversize_send_and_receive_before_payload_read() {

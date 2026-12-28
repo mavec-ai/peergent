@@ -456,3 +456,128 @@ async fn iroh_serves_concurrent_connections_without_dropping_later_ones() {
     c2.close().await;
     server.close().await;
 }
+
+#[tokio::test]
+async fn iroh_rejects_classical_tls_group_and_old_alpn() {
+    use common::{classical_only_provider, raw_endpoint_with};
+
+    let relay = start_relay(None).await;
+    let relay_cfg = config(&relay.relay_url, &relay.tls_roots_der);
+    let client_seed = [21u8; 32];
+    let client = IrohTransport::bind(&client_seed, relay_cfg.clone())
+        .await
+        .unwrap();
+
+    // 1) Classical-only raw server (ALPN /3): the peergent dialer must reject
+    //    the negotiated classical group after the TLS handshake.
+    let classical_seed = [22u8; 32];
+    let classical = raw_endpoint_with(
+        &classical_seed,
+        &relay.relay_url,
+        &relay.tls_roots_der,
+        true,
+        IROH_ALPN,
+        Some(classical_only_provider()),
+    )
+    .await;
+    let classical_server = tokio::spawn(async move {
+        if let Ok(Some(incoming)) =
+            tokio::time::timeout(Duration::from_secs(3), classical.accept()).await
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(2), incoming).await;
+        }
+        classical
+    });
+    let classical_desc = EndpointDescriptor::iroh(
+        b64_id(&ed25519_public(&classical_seed)),
+        Some(relay.relay_url.clone()),
+        vec![],
+    );
+    let err = client
+        .connect(
+            &classical_desc,
+            &ed25519_public(&classical_seed),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, TransportError::Protocol(msg) if msg.contains("did not negotiate X25519MLKEM768")),
+        "unexpected error: {err:?}"
+    );
+    let classical = classical_server.await.unwrap();
+    classical.close().await;
+
+    // 2) Classical-only raw client dialing the peergent server with ALPN /3:
+    //    the server accept loop rejects it before any stream/data is accepted.
+    let server_seed = [23u8; 32];
+    let server = IrohTransport::bind(&server_seed, relay_cfg.clone())
+        .await
+        .unwrap();
+    let server_addr = iroh::EndpointAddr::from_parts(
+        iroh::EndpointId::from_bytes(&ed25519_public(&server_seed)).unwrap(),
+        [iroh::TransportAddr::Relay(relay.relay_url.parse().unwrap())],
+    );
+    let classical_client = raw_endpoint_with(
+        &[24u8; 32],
+        &relay.relay_url,
+        &relay.tls_roots_der,
+        true,
+        IROH_ALPN,
+        Some(classical_only_provider()),
+    )
+    .await;
+    if let Ok(conn) = classical_client.connect(server_addr, IROH_ALPN).await {
+        let _ = conn.open_bi().await;
+    }
+    let accepted = server.accept_timeout(Duration::from_millis(800)).await;
+    assert!(
+        matches!(accepted, Err(TransportError::Timeout)),
+        "classical-only client must not be accepted: {accepted:?}"
+    );
+    classical_client.close().await;
+    server.close().await;
+
+    // 3) Old ALPN /1 raw server: the peergent dialer cannot negotiate the old
+    //    ALPN and never falls back.
+    let old_seed = [25u8; 32];
+    let old = raw_endpoint_with(
+        &old_seed,
+        &relay.relay_url,
+        &relay.tls_roots_der,
+        true,
+        b"peergent/transport/1",
+        None,
+    )
+    .await;
+    let old_server = tokio::spawn(async move {
+        if let Ok(Some(incoming)) = tokio::time::timeout(Duration::from_secs(2), old.accept()).await
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(2), incoming).await;
+        }
+        old
+    });
+    let old_desc = EndpointDescriptor::iroh(
+        b64_id(&ed25519_public(&old_seed)),
+        Some(relay.relay_url.clone()),
+        vec![],
+    );
+    let err = client
+        .connect(
+            &old_desc,
+            &ed25519_public(&old_seed),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TransportError::Iroh(_) | TransportError::Protocol(_) | TransportError::Timeout
+        ),
+        "unexpected old-ALPN error: {err:?}"
+    );
+    let old = old_server.await.unwrap();
+    old.close().await;
+    client.close().await;
+}

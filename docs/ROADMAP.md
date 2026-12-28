@@ -41,11 +41,11 @@ Peergent's principles:
 
 | Capability bar | Muse Network (public claims/observations) | Peergent target | Milestone |
 |---|---|---|---|
-| Transport privacy | VM-to-VM E2E; outer TLS + inner hybrid Noise (ML-KEM-768 + P-521); hybrid ML-DSA-65 + Ed25519 signatures; no messaging relay | Noise/TCP + iroh QUIC with Ed25519/X25519 and pinned keys today; **hybrid PQ protocol v3** (ML-KEM-768 + X25519, ML-DSA-65 + Ed25519) designed and shipped before UX/Spaces depend on v2 | M3 (first task) |
+| Transport privacy | VM-to-VM E2E; outer TLS + inner hybrid Noise (ML-KEM-768 + P-521); hybrid ML-DSA-65 + Ed25519 signatures; no messaging relay | **Protocol v3 delivered on `main`** (M3 Task 1): hybrid PQNoise TCP (ML-KEM-768 + X25519) + iroh required `X25519MLKEM768`, mandatory responder hybrid channel auth, hybrid ML-DSA-65 + Ed25519 signatures, `prg3` invites, keystore v2/schema v6; no v2 fallback/downgrade (Postbox record sealing still classical) | M3 Task 1 delivered; gate tag pending |
 | Prompt-injection defense in depth | Separate per-conversation agent/container; reading separated from sending; inbound injection classifier; reviewer with rule citations + deterministic checks; untrusted labels | Broker/ACP + reviewer + deterministic precheck/verdict checks + pinned pipeline exist; deterministic inbound defenses + flag-tightened turns (Task 5), classifier model + sandbox/egress mediation + eval/red-team (M4) | M2 Task 5, M4 |
 | Approval & rule UX | In-chat approval by citing the user's own words (daemon verifies), standing-rule promotion, per-connection setup questions, plain-language rule cards, rules as ongoing jobs | Structured rules/presets + human TTY approvals exist; chat-native cited approval, rule authoring → validated structured rule preview, per-connection setup, and rule-as-job UX | M3 |
 | Connection surface | Network/Connections page: Settings + Conversation tabs, full transcript, "Ask your Muse about this", activity, permissions list | Local web UI with Connections/settings, transcript, ask-your-agent, approval center, rule cards, audit view | M3 |
-| Invites & pairing | Bearer link with secret in URL fragment, single-use, 7-day expiry, mutual approval, profile; gated by Meta social graph | `peergent://pair#prg1.…` (fragment secret), single-use, default 168 h TTL, mutual SAS + `pairing_final`; no social graph (deliberate) | Delivered M1/M2 |
+| Invites & pairing | Bearer link with secret in URL fragment, single-use, 7-day expiry, mutual approval, profile; gated by Meta social graph | `peergent://pair#prg3.…` (fragment secret, v3 hybrid signature, ~12.1 KiB/max 32 KiB), single-use, default 168 h TTL, mutual SAS + `pairing_final`, hybrid channel auth, pre-SAS replacement warning; no social graph (deliberate) | Delivered M1/M2 + M3 Task 1 |
 | Shared Spaces | Shared mini-apps (doc/page/app), live-object vs copy semantics, view/use/edit roles, per-action permission for acting as owner | Owner-authoritative Shared Spaces with explicit copy-vs-live semantics, roles, per-action consent, hardened public sharing | M5 |
 | Connectors & credentials | 50+ connectors, separate credential store/authd + privsep workers + Sentinel egress/taint mediation + per-action consent | Calendar free/busy stub today; credential vault/privsep + egress policy (M4), real calendar/files connectors (M5) | M4, M5 |
 | Offline/wake delivery | Waking sleeping VMs; durable sender outbox up to 1 day; claims exactly-once | Ciphertext-only Postbox protocol with explicit expiry/retry/dedupe/revocation semantics; optional Concierge/relay service later | M2 Task 6, M6 |
@@ -76,7 +76,7 @@ Peergent's principles:
 |---|---|---|---|
 | **M1** | Core + safety foundation | **Delivered** (`v0.1.0-alpha.1`) | Met |
 | **M2** | Reachability + mediated runtime | **Delivered** (`v0.1.0-alpha.2`; Tasks 1–3 in `v0.1.0-alpha.1`) | Met |
-| **M3** | Crypto v3 (hybrid PQ), identity & trust lifecycle, adapters & UX | Planned | Specs + crypto identity/UX exit evidence |
+| **M3** | Crypto v3 (hybrid PQ), identity & trust lifecycle, adapters & UX | **In progress** — Task 1 (protocol v3 hybrid PQ) delivered on `main` after `v0.1.0-alpha.2`; Tasks 2–5 pending; gate tag `v0.1.0-alpha.3` | Crypto v3 review + vectors + migration tests (met for Task 1); identity/UX/adapter exit evidence pending |
 | **M4** | Reviewer/classifier, sandbox, connector security, audit & hardening | Planned | Eval + sandbox/egress tests + audit findings closed |
 | **M5** | Shared Spaces, real connectors, packaging, v0.1 launch | Planned | Security tests + audit + release checklist |
 | **M6** | Ecosystem (adapters, A2A/business agents, Concierge/relay, groups/MLS) | Planned | Interop tests + MLS design/review |
@@ -88,7 +88,9 @@ Peergent's principles:
   composition is still being discovered, provided each change is documented in
   `CHANGELOG.md` + affected specs, covered by tests, and includes migration handling for
   any persisted keystore/store schema once real data exists. Do not break user data
-  silently.
+  silently. M3 Task 1 (protocol v3, keystore v2, schema v6) follows this policy: v2
+  peers/invites/envelopes are rejected without cryptographic fallback, while v1 keystore
+  and schema v1–v5 data migrate/read with explicit legacy fail-closed/re-pair semantics.
 - **Experimental alpha tags:** tag only commits with green CI, clean
   fmt/clippy/tests (debug + release), updated docs, and closed review findings. Version
   bumps happen at milestone gates, not per task; milestone tags stay on the
@@ -666,22 +668,38 @@ CLI/MCP/status); fmt/clippy/tests debug + release clean; docs and threat model s
 independent review findings closed. Milestone tag `v0.1.0-alpha.2` placed after green CI
 (`v0.1.0-alpha.1` remains on `8372284`).
 
-## M3 — Crypto v3, identity & trust lifecycle, adapters & UX (planned)
+## M3 — Crypto v3, identity & trust lifecycle, adapters & UX (in progress; Task 1 delivered on `main`)
 
 Theme: reach parity in cryptography, identity usability, and product surface before
 Shared Spaces and connectors make protocol/UX changes expensive. Ordered tasks:
 
-1. **Crypto v3 — hybrid post-quantum handshake and signatures.**
-   - Design spec + independent crypto review first. Target primitives: hybrid key
-     exchange **ML-KEM-768 + X25519** (evaluate P-521 only if needed for parity; keep
-     existing Ed25519/X25519 identity model), hybrid signatures **ML-DSA-65 + Ed25519**
-     (both required to verify), domain separation updates, transcript/channel-binding
-     binding for both Noise/TCP and iroh QUIC.
-   - Protocol/invite/envelope version bump (v3) with explicit downgrade resistance,
-     old-version rejection/migration path, and re-pair semantics; test vectors; fuzz/
-     property tests on parsing; performance bounds measured on local + iroh paths.
-   - Exit evidence: spec + review; v2 peers/invites rejected with clear errors; new
-     vectors and interop tests; full suite debug + release; threat model updated.
+1. **Crypto v3 — hybrid post-quantum handshake and signatures — DELIVERED on `main`**
+   (design `2026-12-28-peergent-m3-crypto-v3-design.md`; plan
+   `2026-12-28-peergent-m3-crypto-v3.md`).
+   - Delivered: hybrid key exchange **ML-KEM-768 + X25519** (clatter PQNoise
+     `Noise_hybridXX_25519+MLKEM768_ChaChaPoly_SHA256` over TCP; iroh TLS group
+     `X25519MLKEM768` enforced immediately after handshake), hybrid signatures
+     **ML-DSA-65 + Ed25519** (both required, purpose domains), mandatory responder hybrid
+     channel authentication on every connection before invite secrets or envelopes, v3
+     invites/wire frames/envelopes/SAS/transcripts, keystore v2 + v1 read, schema v6 PQ
+     pins, legacy fail-closed relationships + display-only v1 history, legacy/corrupt
+     Postbox outbox handling, CLI/MCP `protocol_version`/`key_state`/`legacy_v2`/
+     `legacy_skipped`/replacement warnings.
+   - Evidence: independent design/crypto review #1 (1 Critical + 4 Important + 10 Minor
+     resolved) and focused re-review #2 CLEAN; FIPS 203/204 ACVP KATs with provenance;
+     pinned identity/signature/transcript/SAS/invite-size vectors; deterministic PQNoise
+     transcript vector; independent OpenSSL 4.1.0 script (12/12); fuzz targets + bounded
+     sessions; release performance numbers/bounds; full workspace tests debug + release;
+     independent implementation/security review closed; docs/threat model/PROTOCOL §11–§12
+     synced (see M3 crypto spec §15).
+   - Residuals recorded: `clatter`/`ml-kem`/`ml-dsa`/iroh unaudited; clatter lacks SEEC
+     bad-RNG hardening; no independent exact-suite PQNoise executable interop (herrie
+     BLAKE2s only); v1 keystore migration derives PQ seeds deterministically (Task 2 must
+     re-randomize on rotation/re-encryption); Postbox record sealing remains classical
+     X25519/XChaCha20Poly1305 over v3 hybrid-signed envelopes; v3 invites (~12.1 KiB)
+     exceed single-QR capacity (Task 4 UI must use multi-frame transfer).
+   - No milestone tag: `v0.1.0-alpha.3` is placed only after the remaining M3 tasks and
+     exit gate + green CI.
 
 2. **Identity & trust lifecycle (new gap vs Muse Network's Meta account recovery).**
    - Multi-device enrollment (new device added via explicit human approval on an existing
@@ -865,7 +883,9 @@ compatibility promise published.
 ## Current state
 
 - Version: **`v0.1.0-alpha.2`** (bundles M1 + M2 Tasks 1–6). M2 exit gate met;
-  `v0.1.0-alpha.1` remains at `8372284`. Next milestone gate: M3 (`v0.1.0-alpha.3`).
+  `v0.1.0-alpha.1` remains at `8372284`. `main` after `v0.1.0-alpha.2` delivers M3
+  Task 1 (protocol v3 hybrid PQ) without a new tag; next milestone gate: M3
+  (`v0.1.0-alpha.3`) after Tasks 2–5.
 - M1 complete; M2 Tasks 1–3 delivered: iroh transport backend (protocol v2, schema v3),
   broker wiring (`peergent ask`, optional auto-draft, consent-aware free/busy stub,
   trust-preset consent), optional ACP runtime adapter (`peergent ask --runtime acp`,
@@ -892,7 +912,19 @@ compatibility promise published.
   status/queued fields (six-tool cap unchanged), docs/threat model/roadmap synced;
   317 workspace tests debug + release; independent implementation/security review round 1
   (no Critical/Important; 8 Minor fixed) + clean focused re-review (see Postbox spec
-  §8). M2 exit gate met and tagged `v0.1.0-alpha.2`; next: M3 Task 1 Crypto v3.
+  §8). M2 exit gate met and tagged `v0.1.0-alpha.2`.
+- **M3 Task 1 Crypto v3 delivered on `main` after `v0.1.0-alpha.2`**: protocol v3
+  hybrid PQNoise TCP + iroh `X25519MLKEM768` enforcement, mandatory hybrid channel
+  authentication, hybrid Ed25519+ML-DSA-65 signatures, `prg3` invites, v3 envelopes/
+  transcripts/SAS, keystore v2 + v1 migration, schema v6 PQ pins + legacy history,
+  fail-closed legacy relationships + pre-SAS replacement warnings, legacy/corrupt Postbox
+  outbox handling, CLI/MCP fields, ACVP KATs/OpenSSL cross-check/PQNoise vector, fuzz
+  targets/sessions, release perf bounds, docs synced; full tests debug + release and
+  implementation/security review closed. Residuals (unaudited deps, no independent
+  PQNoise interop executable, v1 migration KDF, classical Postbox sealing, QR size) are
+  recorded in the M3 spec §15/PROTOCOL §11–§12. Next: M3 Task 2 Identity & trust
+  lifecycle (must re-randomize PQ seeds when rotating/re-encrypting v1-migrated
+  identities), then UX/UI/adapters and the `v0.1.0-alpha.3` gate.
 - M3–M7 as above; competitive research baseline:
   [`research/2026-12-27-muse-network-deep-dive.md`](research/2026-12-27-muse-network-deep-dive.md).
 - CI: `ubuntu-latest` on push/PR (fmt + clippy `-D warnings` + workspace tests);

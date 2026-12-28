@@ -135,7 +135,7 @@ impl McpServer {
                         )
                 })
                 .count(),
-            "protocol_version": 2,
+            "protocol_version": peergent::PROTOCOL_VERSION,
         }))
     }
 
@@ -144,6 +144,7 @@ impl McpServer {
         let items: Vec<Value> = peers
             .iter()
             .map(|peer| {
+                let key_state = peergent::relationship_key_state(peer);
                 json!({
                     "agent_id": peer.relationship.peer_agent_id,
                     "display_name": peer.relationship.peer_display_name,
@@ -152,6 +153,8 @@ impl McpServer {
                     "preset": peer.relationship.preset.as_str(),
                     "mode": peer.relationship.mode.as_str(),
                     "lower_security_tier": peer.relationship.mode == RelationshipMode::Direct,
+                    "key_state": key_state,
+                    "legacy_v2": key_state == "legacy_v2",
                     "endpoints": peer.peer_endpoints,
                     // Legacy M1 display field: first TCP endpoint, if any.
                     "listen_addr": peer.primary_tcp_addr(),

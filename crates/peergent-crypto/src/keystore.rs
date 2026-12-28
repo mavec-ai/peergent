@@ -13,7 +13,8 @@ use crate::{
     identity::Identity,
 };
 
-const KEYSTORE_VERSION: u8 = 1;
+const KEYSTORE_VERSION_V1: u8 = 1;
+const KEYSTORE_VERSION_V2: u8 = 2;
 const KDF_NAME: &str = "argon2id";
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
@@ -39,13 +40,22 @@ struct KeystoreFile {
 
 #[derive(Serialize, Deserialize, Zeroize)]
 #[serde(deny_unknown_fields)]
-struct SecretPayload {
+struct SecretPayloadV1 {
     ed25519_secret_hex: String,
     x25519_secret_hex: String,
 }
 
-fn aad_for(m_cost_kib: u32, t_cost: u32, p_cost: u32) -> String {
-    format!("peergent-keystore-v1|{KDF_NAME}|{m_cost_kib}|{t_cost}|{p_cost}")
+#[derive(Serialize, Deserialize, Zeroize)]
+#[serde(deny_unknown_fields)]
+struct SecretPayloadV2 {
+    ed25519_secret_hex: String,
+    x25519_secret_hex: String,
+    ml_dsa_seed_hex: String,
+    ml_kem_seed_hex: String,
+}
+
+fn aad_for(version: u8, m_cost_kib: u32, t_cost: u32, p_cost: u32) -> String {
+    format!("peergent-keystore-v{version}|{KDF_NAME}|{m_cost_kib}|{t_cost}|{p_cost}")
 }
 
 fn derive_key(
@@ -65,7 +75,7 @@ fn derive_key(
     Ok(key)
 }
 
-/// Encrypt an identity into a JSON keystore document.
+/// Encrypt an identity into a JSON keystore document (version 2).
 ///
 /// Uses Argon2id (19 MiB, t=2, p=1) and XChaCha20-Poly1305 with a random salt
 /// and nonce. The resulting JSON contains no plaintext key material.
@@ -75,13 +85,11 @@ pub fn encrypt_keystore(identity: &Identity, passphrase: &str) -> Result<String,
     let mut nonce_bytes = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut nonce_bytes);
 
-    let ed_secret = Zeroizing::new(*identity.ed25519_secret_bytes());
-    let x_secret = Zeroizing::new(*identity.x25519_secret_bytes());
-    let ed_hex = Zeroizing::new(hex::encode(ed_secret.as_slice()));
-    let x_hex = Zeroizing::new(hex::encode(x_secret.as_slice()));
-    let payload = Zeroizing::new(SecretPayload {
-        ed25519_secret_hex: ed_hex.to_string(),
-        x25519_secret_hex: x_hex.to_string(),
+    let payload = Zeroizing::new(SecretPayloadV2 {
+        ed25519_secret_hex: hex::encode(identity.ed25519_secret_bytes().as_slice()),
+        x25519_secret_hex: hex::encode(identity.x25519_secret_bytes().as_slice()),
+        ml_dsa_seed_hex: hex::encode(identity.ml_dsa_seed_bytes().as_slice()),
+        ml_kem_seed_hex: hex::encode(identity.ml_kem_seed_bytes().as_slice()),
     });
     let plaintext = Zeroizing::new(
         serde_json::to_vec(&*payload).map_err(|e| CryptoError::Serialization(e.to_string()))?,
@@ -96,7 +104,12 @@ pub fn encrypt_keystore(identity: &Identity, passphrase: &str) -> Result<String,
     )?;
     let cipher = XChaCha20Poly1305::new_from_slice(&*key)
         .map_err(|e| CryptoError::Keystore(e.to_string()))?;
-    let aad = aad_for(DEFAULT_M_COST_KIB, DEFAULT_T_COST, DEFAULT_P_COST);
+    let aad = aad_for(
+        KEYSTORE_VERSION_V2,
+        DEFAULT_M_COST_KIB,
+        DEFAULT_T_COST,
+        DEFAULT_P_COST,
+    );
     let ciphertext = cipher
         .encrypt(
             XNonce::from_slice(&nonce_bytes),
@@ -108,7 +121,7 @@ pub fn encrypt_keystore(identity: &Identity, passphrase: &str) -> Result<String,
         .map_err(|_| CryptoError::Keystore("encryption failed".to_string()))?;
 
     let file = KeystoreFile {
-        version: KEYSTORE_VERSION,
+        version: KEYSTORE_VERSION_V2,
         kdf: KDF_NAME.to_string(),
         m_cost_kib: DEFAULT_M_COST_KIB,
         t_cost: DEFAULT_T_COST,
@@ -120,13 +133,15 @@ pub fn encrypt_keystore(identity: &Identity, passphrase: &str) -> Result<String,
     serde_json::to_string(&file).map_err(|e| CryptoError::Serialization(e.to_string()))
 }
 
-/// Decrypt a keystore document produced by [`encrypt_keystore`].
+/// Decrypt a keystore document produced by [`encrypt_keystore`] (v2) or a
+/// legacy v1 keystore. A v1 document derives migration-only PQ seeds from the
+/// legacy Ed25519 seed and is never rewritten here.
 ///
 /// Wrong passphrases and tampered documents return [`CryptoError::DecryptionFailed`].
 pub fn decrypt_keystore(json: &str, passphrase: &str) -> Result<Identity, CryptoError> {
     let file: KeystoreFile = serde_json::from_str(json)
         .map_err(|e| CryptoError::Keystore(format!("invalid keystore JSON: {e}")))?;
-    if file.version != KEYSTORE_VERSION {
+    if file.version != KEYSTORE_VERSION_V1 && file.version != KEYSTORE_VERSION_V2 {
         return Err(CryptoError::Keystore(format!(
             "unsupported keystore version {}",
             file.version
@@ -165,7 +180,7 @@ pub fn decrypt_keystore(json: &str, passphrase: &str) -> Result<Identity, Crypto
     let key = derive_key(passphrase, &salt, file.m_cost_kib, file.t_cost, file.p_cost)?;
     let cipher = XChaCha20Poly1305::new_from_slice(&*key)
         .map_err(|e| CryptoError::Keystore(e.to_string()))?;
-    let aad = aad_for(file.m_cost_kib, file.t_cost, file.p_cost);
+    let aad = aad_for(file.version, file.m_cost_kib, file.t_cost, file.p_cost);
     let plaintext = Zeroizing::new(
         cipher
             .decrypt(
@@ -178,19 +193,33 @@ pub fn decrypt_keystore(json: &str, passphrase: &str) -> Result<Identity, Crypto
             .map_err(|_| CryptoError::DecryptionFailed)?,
     );
 
-    let payload: Zeroizing<SecretPayload> = Zeroizing::new(
-        serde_json::from_slice(&plaintext).map_err(|_| CryptoError::DecryptionFailed)?,
-    );
-    let ed = Zeroizing::new(decode_secret_hex(&payload.ed25519_secret_hex)?);
-    let x = Zeroizing::new(decode_secret_hex(&payload.x25519_secret_hex)?);
-    Identity::from_secret_bytes(&ed, &x)
+    match file.version {
+        KEYSTORE_VERSION_V2 => {
+            let payload: Zeroizing<SecretPayloadV2> = Zeroizing::new(
+                serde_json::from_slice(&plaintext).map_err(|_| CryptoError::DecryptionFailed)?,
+            );
+            let ed = Zeroizing::new(decode_secret_hex::<32>(&payload.ed25519_secret_hex)?);
+            let x = Zeroizing::new(decode_secret_hex::<32>(&payload.x25519_secret_hex)?);
+            let dsa = Zeroizing::new(decode_secret_hex::<32>(&payload.ml_dsa_seed_hex)?);
+            let kem = Zeroizing::new(decode_secret_hex::<64>(&payload.ml_kem_seed_hex)?);
+            Identity::from_secret_material(&ed, &x, &dsa, &kem)
+        }
+        KEYSTORE_VERSION_V1 => {
+            let payload: Zeroizing<SecretPayloadV1> = Zeroizing::new(
+                serde_json::from_slice(&plaintext).map_err(|_| CryptoError::DecryptionFailed)?,
+            );
+            let ed = Zeroizing::new(decode_secret_hex::<32>(&payload.ed25519_secret_hex)?);
+            let x = Zeroizing::new(decode_secret_hex::<32>(&payload.x25519_secret_hex)?);
+            Identity::from_legacy_secret_bytes(&ed, &x)
+        }
+        _ => unreachable!("keystore version checked above"),
+    }
 }
 
-fn decode_secret_hex(value: &str) -> Result<[u8; 32], CryptoError> {
+fn decode_secret_hex<const N: usize>(value: &str) -> Result<[u8; N], CryptoError> {
     let bytes = Zeroizing::new(hex::decode(value).map_err(|_| CryptoError::DecryptionFailed)?);
-    let out: [u8; 32] = bytes
+    bytes
         .as_slice()
         .try_into()
-        .map_err(|_| CryptoError::DecryptionFailed)?;
-    Ok(out)
+        .map_err(|_| CryptoError::DecryptionFailed)
 }

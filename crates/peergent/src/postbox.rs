@@ -17,6 +17,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 use std::sync::Arc;
 
+use peergent_crypto::{PeerKeyState, classify_peer_pins};
 use peergent_postbox::{
     PostboxApi, PostboxError, PostboxErrorCode, PostboxRecord, open_record, routing_window,
     seal_envelope,
@@ -29,7 +30,9 @@ use peergent_transport::TransportError;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::daemon::{Daemon, DeliveryOutcome, InboundVerifyError, verify_inbound_postbox_envelope};
+use crate::daemon::{
+    Daemon, DeliveryOutcome, InboundVerifyError, peer_keys_for_v3, verify_inbound_postbox_envelope,
+};
 use crate::error::DaemonError;
 use crate::wire::decode_b64_32;
 
@@ -60,6 +63,8 @@ pub struct PostboxFetchReport {
     pub acked: usize,
     pub ack_failed: usize,
     pub fetch_failed: usize,
+    /// Active legacy-v2 relationships skipped before any network fetch.
+    pub legacy_skipped: usize,
 }
 
 /// Combined one-shot poll report (`peergent postbox poll`).
@@ -224,6 +229,8 @@ impl Daemon {
         now: u64,
         approval: Option<(&str, &str)>,
     ) -> Result<DeliveryOutcome, DaemonError> {
+        // Legacy/corrupt pins fail closed before direct delivery or queueing.
+        let _ = peer_keys_for_v3(peer)?;
         match self.deliver_envelope(peer, envelope).await {
             Ok(ack) => {
                 return Ok(DeliveryOutcome::Direct {
@@ -674,6 +681,42 @@ impl Daemon {
                 if network_stopped {
                     break;
                 }
+                // Re-classify stored pins before depositing: a corrupt (or
+                // leftover legacy) pending row is deleted locally and counted
+                // as cancelled; unrelated due rows continue to process.
+                let peer = { self.lock_store()?.get_relationship(&row.relationship_id)? };
+                let pin_state = peer.as_ref().map(|peer| {
+                    classify_peer_pins(
+                        &peer.peer_ed25519_pub,
+                        &peer.peer_x25519_pub,
+                        &peer.peer_ml_dsa_pub,
+                        &peer.peer_ml_kem_pub,
+                    )
+                });
+                if !matches!(pin_state, Some(PeerKeyState::Complete(_))) {
+                    let reason = if matches!(pin_state, Some(PeerKeyState::LegacyV2)) {
+                        "legacy_relationship"
+                    } else {
+                        "corrupt_peer_keys"
+                    };
+                    let deleted = {
+                        self.lock_store()?
+                            .cancel_pending_postbox_outbox(&row.message_id)?
+                    };
+                    if deleted {
+                        self.audit(
+                            "postbox_outbox_cancelled",
+                            json!({
+                                "rel_id": row.relationship_id,
+                                "message_id": row.message_id,
+                                "reason": reason,
+                            }),
+                            now,
+                        )?;
+                        report.cancelled += 1;
+                    }
+                    continue;
+                }
                 let record: PostboxRecord = match serde_json::from_str(&row.record_json) {
                     Ok(record) => record,
                     Err(_) => {
@@ -843,16 +886,29 @@ impl Daemon {
             if peer.relationship.state != peergent_core::RelationshipState::Active {
                 continue;
             }
-            report.relationships += 1;
             let rel_id = peer.relationship.id.clone();
-            let peer_x25519 = match decode_b64_32(&peer.peer_x25519_pub, "peer x25519 key") {
-                Ok(key) => key,
-                Err(_) => {
-                    self.audit("postbox_fetch_failed", json!({"rel_id": rel_id}), now)?;
+            let peer_x25519 = match classify_peer_pins(
+                &peer.peer_ed25519_pub,
+                &peer.peer_x25519_pub,
+                &peer.peer_ml_dsa_pub,
+                &peer.peer_ml_kem_pub,
+            ) {
+                PeerKeyState::Complete(keys) => keys.x25519,
+                PeerKeyState::LegacyV2 => {
+                    report.legacy_skipped += 1;
+                    continue;
+                }
+                PeerKeyState::Corrupt(_) => {
+                    self.audit(
+                        "postbox_fetch_failed",
+                        json!({"rel_id": rel_id, "reason": "corrupt_peer_keys"}),
+                        now,
+                    )?;
                     report.fetch_failed += 1;
                     continue;
                 }
             };
+            report.relationships += 1;
             let routing_ids = match routing_window(
                 &self.inner.identity,
                 &peer_x25519,
@@ -1044,7 +1100,7 @@ mod tests {
         for err in [
             DaemonError::Transport(TransportError::RemoteKeyMismatch),
             DaemonError::Transport(TransportError::Protocol("peer rejected".to_string())),
-            DaemonError::Transport(TransportError::Snow("noise".to_string())),
+            DaemonError::Transport(TransportError::Noise("noise".to_string())),
             DaemonError::Transport(TransportError::Json(
                 serde_json::from_str::<u8>("x").unwrap_err(),
             )),
@@ -1056,6 +1112,7 @@ mod tests {
             DaemonError::Json(serde_json::from_str::<u8>("x").unwrap_err()),
             DaemonError::InvalidRequest("bad".to_string()),
             DaemonError::RelationshipNotActive,
+            DaemonError::LegacyRelationship,
             DaemonError::Postbox(PostboxError::Server(PostboxErrorCode::Conflict)),
             DaemonError::Io(std::io::Error::other("direct io")),
         ] {
@@ -1123,6 +1180,8 @@ mod tests {
             relationship: rel,
             peer_ed25519_pub: peergent_crypto::b64url_encode(bob.ed25519_public()),
             peer_x25519_pub: peergent_crypto::b64url_encode(bob.x25519_public()),
+            peer_ml_dsa_pub: peergent_crypto::b64url_encode(bob.ml_dsa_public()),
+            peer_ml_kem_pub: peergent_crypto::b64url_encode(bob.ml_kem_public()),
             peer_endpoints: Vec::new(),
         };
         daemon
@@ -1142,10 +1201,10 @@ mod tests {
                 text: "a".repeat(70_000),
             }],
         );
-        envelope.sig = daemon
-            .inner
-            .identity
-            .sign(&envelope.signing_bytes().unwrap());
+        envelope.sig = daemon.inner.identity.sign(
+            peergent_crypto::SignatureDomain::Envelope,
+            &envelope.signing_bytes().unwrap(),
+        );
 
         let err = daemon
             .deliver_with_postbox(&stored, &envelope, 1_000, None)

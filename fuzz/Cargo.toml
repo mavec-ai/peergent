@@ -1,0 +1,45 @@
+[package]
+name = "peergent-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+peergent = { path = "../crates/peergent" }
+peergent-core = { path = "../crates/peergent-core" }
+peergent-crypto = { path = "../crates/peergent-crypto" }
+peergent-postbox = { path = "../crates/peergent-postbox" }
+peergent-transport = { path = "../crates/peergent-transport" }
+serde_json = "1"
+
+[[bin]]
+name = "decode_invite"
+path = "fuzz_targets/decode_invite.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_frame"
+path = "fuzz_targets/wire_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "postbox_plaintext"
+path = "fuzz_targets/postbox_plaintext.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "noise_handshake_frames"
+path = "fuzz_targets/noise_handshake_frames.rs"
+test = false
+doc = false
+bench = false

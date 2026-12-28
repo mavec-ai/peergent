@@ -273,7 +273,7 @@ pub(crate) fn auto_draft_suppressed_reason(
         .filter(|message| message.direction == MessageDirection::Outbound)
         .collect();
     if let Some(last) = outbound.last() {
-        let last_id = last.envelope.id.as_str();
+        let last_id = last.envelope.id();
         let auto_sent = audits.iter().any(|entry| {
             if entry.event != "broker_drafted" {
                 return false;
@@ -556,10 +556,10 @@ impl Daemon {
         };
         Ok(InboundContext {
             peer_message: render_parts_for_prompt(
-                &message.envelope.parts,
+                message.envelope.parts(),
                 MAX_BROKER_PEER_MESSAGE_CHARS,
             ),
-            assessment: self.assess_inbound(&message.envelope.parts),
+            assessment: self.assess_inbound(message.envelope.parts()),
         })
     }
 
@@ -880,7 +880,7 @@ impl Daemon {
 mod tests {
     use super::*;
     use peergent_core::MessageKind;
-    use peergent_store::StoredMessage;
+    use peergent_store::{StoredEnvelope, StoredMessage};
 
     #[test]
     fn auto_draft_suppression_for_turn_prioritizes_direct_then_flags() {
@@ -920,7 +920,7 @@ mod tests {
         assert_eq!(mapped.status(), "queued");
 
         let outbound = stored_message(MessageDirection::Outbound, 1_000);
-        let msg_id = outbound.envelope.id.clone();
+        let msg_id = outbound.envelope.id().to_string();
         let queued_audit = audit_entry(
             "broker_drafted",
             json!({
@@ -1000,7 +1000,7 @@ mod tests {
         StoredMessage {
             relationship_id: "rel-1".to_string(),
             direction,
-            envelope,
+            envelope: StoredEnvelope::V3(envelope),
             created_at_ms,
         }
     }
@@ -1127,7 +1127,7 @@ mod tests {
         // The most recent outbound message being an automatic broker reply
         // suppresses the next auto-draft (stops two-sided ping-pong chains).
         let last = stored_message(MessageDirection::Outbound, now - 100);
-        let last_id = last.envelope.id.clone();
+        let last_id = last.envelope.id().to_string();
         let auto_sent = audit_entry(
             "broker_drafted",
             json!({
@@ -1163,7 +1163,7 @@ mod tests {
         // does not break the chain guard.
         let human_sent = audit_entry(
             "draft_sent",
-            json!({"message_id": last.envelope.id, "trigger": "approval"}),
+            json!({"message_id": last.envelope.id(), "trigger": "approval"}),
             now - 80,
         );
         assert_eq!(
@@ -1253,7 +1253,7 @@ mod tests {
             Daemon, DaemonOptions, ResolveOutcome, SubmitOutcome, TransportOptions,
         };
         use crate::pairing::PairingHost;
-        use crate::wire::{WireMessage, decode_b64_32, recv_wire, send_wire};
+        use crate::wire::{WireMessage, recv_wire, send_wire};
 
         const PASS: &str = "duplicate-inbound-passphrase";
         let dir_a = tempfile::tempdir().unwrap();
@@ -1335,16 +1335,28 @@ mod tests {
         assert_eq!(b.pending_approvals().unwrap().len(), 1);
 
         // Re-deliver the exact same signed envelope from Alice's real channel.
-        let alice_stored = a.peer(b.agent_id()).unwrap();
-        let expected_remote = decode_b64_32(&alice_stored.peer_x25519_pub, "bob x25519").unwrap();
-        let secret = *a.inner.identity.x25519_secret_bytes();
+        let alice_keys = a.noise_static_keys();
+        let expected_bob = peergent_transport::ExpectedTcpPeer::new(
+            b.inner.identity.x25519_public(),
+            b.inner.identity.ml_kem_public(),
+        );
+        let bob_ed = b.inner.identity.ed25519_public();
+        let bob_dsa = b.inner.identity.ml_dsa_public();
         let addr = b_listener.tcp_local_addr().unwrap();
         let accept = b.accept_inbound(&b_listener, Duration::from_secs(10));
         let resend = async move {
-            let noise = connect_tcp(addr, &secret, &expected_remote, Duration::from_secs(5))
+            let noise = connect_tcp(addr, &alice_keys, &expected_bob, Duration::from_secs(5))
                 .await
                 .unwrap();
             let mut conn = Connection::Tcp(noise);
+            crate::wire::initiator_channel_auth(
+                &mut conn,
+                &bob_ed,
+                &bob_dsa,
+                crate::wire::IO_TIMEOUT,
+            )
+            .await
+            .unwrap();
             send_wire(
                 &mut conn,
                 &WireMessage::Envelope {

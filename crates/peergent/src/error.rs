@@ -37,6 +37,8 @@ pub enum DaemonError {
     RelationshipNotFound(String),
     #[error("relationship is not active")]
     RelationshipNotActive,
+    #[error("relationship uses legacy protocol v2; re-pair both sides to upgrade to protocol v3")]
+    LegacyRelationship,
     #[error("invite is unavailable, expired, or already consumed")]
     InviteUnavailable,
     #[error("invite expired")]

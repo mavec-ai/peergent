@@ -4,6 +4,197 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project follows semantic
 versioning once 1.0 is reached.
 
+## [Unreleased]
+
+### M3 Task 1 — Protocol v3 hybrid post-quantum cryptography
+
+Protocol v3 makes peer-to-peer key exchange hybrid **X25519 + ML-KEM-768** and peer
+authentication hybrid **Ed25519 + ML-DSA-65** (both signature halves required on every
+active path), with mandatory responder hybrid channel authentication on both transports.
+This is a breaking pre-1.0 protocol/data-format change: there is **no protocol v2
+compatibility or cryptographic downgrade** — v2 invites/peers/envelopes are rejected with
+clear errors — while local data is preserved via explicit migrations and display-only
+legacy history. Implemented on `main` after `v0.1.0-alpha.2`; the M3 milestone tag
+`v0.1.0-alpha.3` remains reserved until the remaining M3 tasks/exit gate complete.
+
+#### Added
+
+- **Core v3 types (`peergent-core`):** `PROTOCOL_VERSION = 3`; strict
+  `HybridSignature { ed25519, ml_dsa }` (canonical base64url, `deny_unknown_fields`,
+  default-empty unsigned construction); v3 `MessageEnvelope` (`v = 3`, hybrid `sig`,
+  `signing_bytes` clears both halves, `validate_basic` rejects non-v3 with
+  `unsupported envelope version {v}; protocol v3 requires v=3`); read-only strict
+  `LegacyMessageEnvelope` (v1 schema, string `sig`) for display-only history.
+- **Crypto v3 (`peergent-crypto`):**
+  - Four-key `Identity` (Ed25519, X25519, ML-DSA-65, ML-KEM-768); `generate()` draws four
+    independent OS-random seeds; `from_secret_material`; migration-only
+    `from_legacy_secret_bytes` (documented residual, Task 2 must re-randomize on
+    rotation). Redacted `Debug`, zeroizing secret seeds/drop hygiene.
+  - `SignatureDomain::{Invite, PairOpen, PairConfirm, Envelope, ChannelAuth}` with exact
+    `peergent/sig/v3/{purpose}/{ed25519|ml-dsa-65}\0` prefixes; `Identity::sign` and
+    `verify_hybrid_signature` (canonical encoding + lengths, Ed25519 `verify_strict`,
+    strict ML-DSA-65 decode/verify, both required, `InvalidSignature` without per-half
+    oracle); old Ed25519-only `verify_signature` removed from protocol paths.
+  - Strict v3 `PublicIdentity` (`ml_dsa_pub`, `ml_kem_pub`, `deny_unknown_fields`, Ed25519
+    point check, X25519 contributory-key check, ML-KEM encapsulation-key validation,
+    shared strict decode helpers).
+  - Tri-state pin classifier `classify_peer_pins(ed, x, ml_dsa, ml_kem) ->
+    PeerKeyState::{Complete(PeerPublicKeys), LegacyV2, Corrupt(reason)}` (both PQ empty +
+    valid classical → legacy; all valid → complete; partial/malformed → corrupt).
+  - `prg3` invite v3 (`v = 3`, hybrid `sig` over payload with both halves cleared,
+    `Invite` domain, `MAX_INVITE_CODE_BYTES = 32 KiB` before decode and on creation, clear
+    `prg1`/v1/v2 payload rejection, measured 12,281-byte code / 12,232-char payload part
+  encoding a 9,174-byte JSON payload).
+  - Transcript builders `pair_open_signing_bytes`/`pair_confirm_signing_bytes` (`/v3`
+    prefixes), `channel_auth_responder_bytes` (`peergent/channel-auth/v3/responder\0 ||
+    binding`), SAS domain `peergent/sas/v3\0` (pinned vector `[0x42;32]` → `427126` /
+    `opal,baker`, asserted different from v2).
+  - Keystore v2 writes four secret seeds (Argon2id bounds/AAD updated to v2); v1 remains
+    readable and derives PQ seeds via `peergent/pq/v3/{mldsa,mlkem}-seed\0` (same
+    `agent_id`); unknown versions/KDF/params/fields fail closed; plaintext payload
+    zeroized.
+  - Pinned vectors (`tests/vectors/peergent_v3.rs`), mandatory FIPS 203 ML-KEM-768 and
+    FIPS 204 ML-DSA-65 ACVP KATs with upstream provenance
+    (`tests/vectors/fips_acvp.rs`), negative/domain/malformed loops, and
+    `scripts/verify-v3-interop.sh` independently verifying all 12 published
+    Ed25519/ML-DSA-65 signature halves with OpenSSL 4.1.0.
+- **Transport v3 (`peergent-transport`):** `snow` removed; `clatter 2.3.0` PQNoise
+  `Noise_hybridXX_25519+MLKEM768_ChaChaPoly_SHA256` (features `std`,
+  `use-chacha20poly1305`, `use-sha`, `use-25519`; no legacy ML-KEM) with our seed-based
+  `MlKem768` adapter over RustCrypto `ml-kem 0.3.8` (single ML-KEM dependency in the
+  build graph), prologue `peergent/transport/v3\0`, 4-message handshake
+  (`1,216/3,568/2,368/1,120` bytes pinned; handshake hash
+  `f5f78863…a46c`), 4-byte handshake framing cap 65,535, hybrid static-key pinning
+  (X25519 + full 1,184-byte ML-KEM key) before msg3, `RemoteKeyMismatch`, empty-payload
+  enforcement, `catch_unwind` panic boundary → `TransportError::Noise`, const cap
+  invariant, `NoiseStaticKeys`/`ExpectedTcpPeer`/`AuthenticatedPeer::NoiseHybrid`.
+  iroh: ALPN/exporter labels bumped to `/3`; `ensure_hybrid_tls_group` via `noq 1.7`
+  `HandshakeData` requires `X25519MLKEM768` immediately after handshake before
+  `open_bi`/`accept_bi` and before exporter binding; missing/classical groups fail closed
+  (raw classical-only endpoint test); old ALPN `/1` rejected.
+- **Wire/channel authentication (`peergent`):** strict `WireFrame {v:3, message}`
+  (missing/wrong/non-integer version and envelope version prechecks with clear
+  `Protocol` errors; bare v2 frames rejected before state); `ChannelHello {}` /
+  `ChannelAuth { signature }`; `responder_channel_auth` and `initiator_channel_auth`
+  helpers (fixed-purpose responder signature over channel binding; dialer verifies
+  Ed25519 + ML-DSA-65 before sending any secret/envelope); per-endpoint channel-auth
+  dial race so an impostor endpoint failing auth only fails that attempt and fallback
+  continues; `DaemonError::LegacyRelationship`.
+- **Daemon/pairing/Postbox v3 (`peergent`):** v3 channel-key checks and pairing
+  transcripts with hybrid signatures; `PairingPrompt { sas, replacement:
+  Option<RelationshipReplacement> }` with old/new relationship ids, `pq_keys_changed`,
+  short ML-DSA fingerprints computed before SAS confirmation on both host and join;
+  `relationship_superseded` audit gains `pq_keys_changed`; pin-state guards at
+  submit/draft/approve/deliver/dial/Postbox queue/drain/fetch/inbound; v3 envelope
+  build/verify with hybrid signature; inbound legacy/corrupt pin audit reasons;
+  transactional identity PQ migration on daemon open with `identity_pq_migrated` audit
+  once; partial/mismatched identity PQ columns → `IdentityMismatch`; legacy v1 message
+  history stays display-only; Postbox fetch skips legacy rows (`legacy_skipped`) and
+  audits/refuses corrupt pins without network access, drain cancels pending legacy rows
+  locally (`legacy_relationship`), withdraws deposited legacy rows normally, and
+  cancels pending corrupt-pin rows locally (`corrupt_peer_keys`, no deposit) while
+  continuing other due rows; sealed plaintext envelope-version precheck
+  (`InvalidPlaintext`); forged hybrid signature rejection in Postbox tests.
+- **Store schema v6 (`peergent-store`):** `SCHEMA_VERSION = 6`; `identity.ml_dsa_pub`,
+  `identity.ml_kem_pub`, `relationships.peer_ml_dsa_pub`,
+  `relationships.peer_ml_kem_pub` (`TEXT NOT NULL DEFAULT ''`); in-place v1–v5 → v6
+  migrations preserving rows; `StoredEnvelope::{V3, LegacyV1}` accessors and v3-only
+  message inserts; transactional/idempotent `migrate_identity_pq` (audit-once, rejects
+  partial/mismatched columns); `PostboxCancelReason::LegacyRelationship`;
+  `reconcile_postbox_outbox` legacy pending delete/deposited withdraw-pending behavior;
+  `cancel_pending_postbox_outbox` for corrupt-pin local cancellation (store stays
+  crypto-free).
+- **CLI/MCP surfacing:** `protocol_version: 3` in status/doctor/MCP status; `key_state`
+  (`v3`/`legacy_v2`/`corrupt`) + `legacy_v2` peer fields; CLI `inbox` message JSON adds
+  `legacy_v2` (MCP has no inbox/poll tool); `legacy_skipped` in CLI Postbox fetch/poll
+  reports (`PostboxFetchReport`); pre-SAS replacement warning lines (old/new relationship
+  ids, `pq_keys_changed`, old/new short ML-DSA fingerprints) on `pair host`/`pair join`;
+  six MCP tools unchanged.
+- **Fuzzing/performance evidence:** workspace-excluded `fuzz/` cargo-fuzz crate with
+  `decode_invite`, `wire_frame`, `postbox_plaintext`, and `noise_handshake_frames`
+  targets (bounded local sessions recorded in `docs/PROTOCOL.md` §12 and design spec
+  §15); ignored release-mode perf tests (`perf_v3` in crypto/transport and
+  `iroh_flow::measure_iroh_local_relay_pairing_with_channel_auth`) with regression
+  bounds and recorded numbers (~1.57 ms hybrid sign, ~0.63 ms verify, ~0.65 ms
+  TCP hybrid handshake, ~0.98 ms iroh connection, ~5.21 ms full iroh local-relay
+  pairing on the development host).
+- **Tests/docs:** new `legacy_v3_flow` integration tests, channel-auth negative/replay
+  tests, v2 rejection tests, migration/pin-state/outbox-skip tests; `docs/PROTOCOL.md`
+  rewritten for v3 with §11 vectors/KAT/interop evidence and §12 performance/fuzz/
+  migration matrix; threat model, README, SECURITY, ROADMAP, ADAPTERS, design specs and
+  plan synchronized.
+
+#### Changed
+
+- Wire protocol version `3` (`WireFrame` wrapper, `prg3` invites, envelope `v = 3`);
+  SAS uses `peergent/sas/v3\0` (v2 SAS codes are not comparable); pairing transcript
+  domains `/v3` and hybrid signatures.
+- Keystore written as v2; SQLite schema written as v6. Existing keystore v1 / schema
+  v1–v5 data are migrated/read as above; a v2 store is not readable by alpha.2 and
+  v3 peers are not compatible with alpha.2/v2 peers.
+- TCP Noise pattern changed from `Noise_XX_25519_ChaChaPoly_BLAKE2s` (3 messages) to
+  `Noise_hybridXX_25519+MLKEM768_ChaChaPoly_SHA256` (4 messages); iroh ALPN/exporter
+  `/1` → `/3` with required `X25519MLKEM768` group.
+- Every connection now starts with `channel_hello`/`channel_auth` before
+  `invite_open`/`envelope`; dialers send `channel_hello` immediately after connecting.
+- Peer pin storage/status adds ML-DSA + ML-KEM keys and `key_state`; legacy v2
+  relationships are read-only status rows requiring v3 re-pairing; legacy v1 messages
+  display with `legacy_v2: true`.
+- Invite code is ~12.1 KiB for a short identity/one TCP endpoint (max 32 KiB), larger
+  than a single QR frame; UI/QR flows must use multi-frame transfer or a shorter
+  presentation, never a protocol downgrade.
+- `PostboxPlaintext` still `v = 1` and Postbox wire protocol is unchanged, but its
+  sealed inner envelope must be v3; Postbox record sealing itself remains classical
+  X25519 + XChaCha20Poly1305 (documented residual; not hybrid PQ yet).
+- Dependencies: added `ml-kem 0.3.8`, `ml-dsa 0.1.3`, `clatter 2.3.0`,
+  `noq 1.7.0` (direct, unified with iroh); removed `snow`.
+
+#### Security / residuals documented
+
+- Mandatory responder hybrid channel authentication closes active Ed25519-only iroh
+  impersonation for invite secrets/envelopes; per-endpoint channel auth prevents an
+  impostor endpoint from blocking fallback. Both Ed25519 and ML-DSA-65 (and both X25519
+  and ML-KEM-768) must be broken to defeat v3 peer security; no downgrade path exists.
+- `clatter`, `ml-kem`, `ml-dsa`, and iroh/noq/rustls are unaudited third-party crates;
+  clatter lacks SEEC bad-RNG hardening (RNG panic caught fail-closed); no independent
+  executable exact-suite PQNoise interop (`herrie` only publishes BLAKE2s vectors);
+  FIPS ACVP KATs + deterministic transcript + OpenSSL hybrid-composition verification
+  are the recorded evidence.
+- Keystore v1 migration derives PQ seeds deterministically from the legacy Ed25519 seed
+  (old v1 backup + passphrase ≡ migrated identity); fresh v2 identities are independent;
+  Task 2 must re-randomize on rotation/re-encryption.
+- Postbox sealing remains classical (harvest-now-decrypt-later applies to queued Postbox
+  records if X25519 breaks); invites exceed single-QR capacity; v2-era traffic is not
+  retroactively protected; metadata visibility is unchanged.
+
+### Verification (M3 Task 1)
+
+- `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets --
+  -D warnings` clean.
+- `cargo test --workspace` debug and `cargo test --workspace --release` green: **368
+  passed, 0 failed, 4 ignored** per profile (the 4 ignored tests are release-only
+  performance measurements, run separately with `--ignored --nocapture`).
+- `cargo build --release --workspace` green; release CLI smoke (`--version` =
+  0.1.0-alpha.2, `status` has `protocol_version: 3`) and MCP stdio smoke
+  (`initialize` + `tools/list`, six tools) green.
+- Independent OpenSSL 4.1.0 script `scripts/verify-v3-interop.sh`: all 12 published
+  Ed25519/ML-DSA-65 signatures over the exact domain-separated messages verified.
+- cargo-fuzz 0.13.2/nightly, 60 s per target: `decode_invite` 1,162,184 runs;
+  `wire_frame` 115,379; `postbox_plaintext` 1,013,365; `noise_handshake_frames`
+  151,412; 0 crashes/hangs/OOMs; table in `docs/PROTOCOL.md` §12.2.
+- Release perf (ignored tests, dev host): hybrid sign ~1.57 ms, verify ~0.63 ms,
+  identity keygen ~0.35 ms, ML-KEM keygen/encap/decap ~0.014/0.006/0.009 ms, SAS
+  ~0.0006 ms; TCP hybridXX handshake + 2 JSON frames ~0.65 ms/conn (20 loopback);
+  iroh local-relay connection + 2 JSON frames ~0.98 ms/conn (5); iroh local-relay full
+  pairing incl. channel auth ~5.21 ms/pair (3 fresh pairs). Numbers/commands/bounds in
+  `docs/PROTOCOL.md` §12.1 and design spec §15.
+- Local Markdown links 0 broken; tracked old-token grep 0; `git diff --check` clean.
+- Independent implementation/security review #1 (fresh reviewer): **0 Critical, 2
+  Important, 10 Minor** — all fixed (Iroh/TCP/wrong-key/missing/short/non-hello/host-retry
+  channel-auth negative tests; always-on seeded malformed-input loops; doc/test precision
+  and API tightening listed in the M3 design spec §15). Focused re-review: **CLEAN** (no
+  remaining/new Critical or Important; 2 doc-precision Minors fixed).
+
 ## [0.1.0-alpha.2] — 2026-12-28
 
 Milestone 2 release of **Peergent** (Peer + Agent): M2 Tasks 4–6 — explicit

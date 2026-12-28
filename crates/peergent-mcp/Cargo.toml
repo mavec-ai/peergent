@@ -16,6 +16,8 @@ peergent-core.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+peergent-crypto.workspace = true
+peergent-store.workspace = true
 tempfile.workspace = true
 
 [lints]

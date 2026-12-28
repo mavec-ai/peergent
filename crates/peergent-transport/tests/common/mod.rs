@@ -180,6 +180,27 @@ pub async fn raw_endpoint(
     tls_roots_der: &[Vec<u8>],
     relay_only: bool,
 ) -> iroh::Endpoint {
+    raw_endpoint_with(
+        seed,
+        relay_url,
+        tls_roots_der,
+        relay_only,
+        peergent_transport::IROH_ALPN,
+        None,
+    )
+    .await
+}
+
+/// Raw iroh endpoint with explicit ALPN and optional TLS crypto provider
+/// (used to build classical-only TLS and old-ALPN peers for downgrade tests).
+pub async fn raw_endpoint_with(
+    seed: &[u8; 32],
+    relay_url: &str,
+    tls_roots_der: &[Vec<u8>],
+    relay_only: bool,
+    alpn: &[u8],
+    provider: Option<Arc<noq::rustls::crypto::CryptoProvider>>,
+) -> iroh::Endpoint {
     use iroh::{SecretKey, endpoint::presets, tls::CaTlsConfig};
     use rustls_pki_types::CertificateDer;
 
@@ -189,11 +210,14 @@ pub async fn raw_endpoint(
         .collect();
     let mut builder = iroh::Endpoint::builder(presets::Minimal)
         .secret_key(SecretKey::from_bytes(seed))
-        .alpns(vec![peergent_transport::IROH_ALPN.to_vec()])
+        .alpns(vec![alpn.to_vec()])
         .relay_mode(iroh::RelayMode::custom([relay_url
             .parse::<RelayUrl>()
             .expect("relay url")]))
         .ca_tls_config(CaTlsConfig::custom_roots(roots));
+    if let Some(provider) = provider {
+        builder = builder.crypto_provider(provider);
+    }
     if relay_only {
         builder = builder.clear_ip_transports();
     }
@@ -202,4 +226,12 @@ pub async fn raw_endpoint(
         .await
         .expect("raw endpoint online timeout");
     endpoint
+}
+
+/// Crypto provider restricted to the classical X25519 TLS group.
+#[allow(deprecated)] // intentionally classical-only for downgrade tests
+pub fn classical_only_provider() -> Arc<noq::rustls::crypto::CryptoProvider> {
+    let mut provider = noq::rustls::crypto::ring::default_provider();
+    provider.kx_groups = vec![noq::rustls::crypto::ring::kx_group::X25519];
+    Arc::new(provider)
 }

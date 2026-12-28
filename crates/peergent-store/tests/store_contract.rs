@@ -9,7 +9,7 @@ use peergent_store::{
     MAX_POSTBOX_OUTBOX_PER_RELATIONSHIP, MAX_POSTBOX_OUTBOX_TOTAL, MessageDirection,
     ModeUpdateOutcome, NewPostboxOutbox, PostboxCancelReason, PostboxCommitOutcome,
     PostboxCommitRejection, PostboxOutboxCounts, PostboxOutboxState, Store, StoreError,
-    StoredIdentity, StoredRelationship,
+    StoredEnvelope, StoredIdentity, StoredRelationship,
 };
 
 fn text(body: &str) -> Part {
@@ -23,6 +23,8 @@ fn stored_relationship(id: &str, peer: &str) -> StoredRelationship {
         relationship: Relationship::new(id, peer, "Peer", TrustPreset::Collaborator, 100),
         peer_ed25519_pub: "peer-ed-pub".to_string(),
         peer_x25519_pub: "peer-x-pub".to_string(),
+        peer_ml_dsa_pub: "peer-dsa-pub".to_string(),
+        peer_ml_kem_pub: "peer-kem-pub".to_string(),
         peer_endpoints: vec![EndpointDescriptor::tcp("127.0.0.1:7000")],
     }
 }
@@ -71,6 +73,8 @@ fn identity_roundtrip_and_replace() {
         display_name: "Alice".to_string(),
         ed25519_pub: "ed".to_string(),
         x25519_pub: "x".to_string(),
+        ml_dsa_pub: "dsa".to_string(),
+        ml_kem_pub: "kem".to_string(),
         created_at_ms: 10,
     };
     store.set_identity(&alice).unwrap();
@@ -277,11 +281,14 @@ fn messages_dedupe_and_preserve_order() {
 
     let msgs = store.list_messages("rel-1").unwrap();
     assert_eq!(msgs.len(), 3);
-    assert_eq!(msgs[0].envelope.id, "m-1");
+    assert_eq!(msgs[0].envelope.id(), "m-1");
     assert_eq!(msgs[0].direction, MessageDirection::Outbound);
-    assert_eq!(msgs[1].envelope.id, "m-2");
-    assert_eq!(msgs[2].envelope.id, "m-3");
-    assert_eq!(store.get_message("m-2").unwrap().unwrap().envelope, env2);
+    assert_eq!(msgs[1].envelope.id(), "m-2");
+    assert_eq!(msgs[2].envelope.id(), "m-3");
+    assert_eq!(
+        store.get_message("m-2").unwrap().unwrap().envelope,
+        StoredEnvelope::V3(env2)
+    );
     assert!(store.get_message("missing").unwrap().is_none());
 }
 
@@ -1112,8 +1119,8 @@ fn rejected(outcome: PostboxCommitOutcome) -> PostboxCommitRejection {
 }
 
 #[test]
-fn fresh_store_and_v4_database_migrate_to_schema_v5_with_outbox_table() {
-    // Fresh store uses schema v5 and creates the outbox table/indexes.
+fn fresh_store_and_v4_database_migrate_to_schema_v6_with_outbox_and_pq_columns() {
+    // Fresh store uses schema v6 and creates the outbox table/indexes.
     let dir = tempfile::tempdir().unwrap();
     let fresh_path = dir.path().join("fresh.sqlite");
     drop(Store::open(&fresh_path).unwrap());
@@ -1122,7 +1129,22 @@ fn fresh_store_and_v4_database_migrate_to_schema_v5_with_outbox_table() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
+        for (table, cols) in [
+            ("identity", "('ml_dsa_pub','ml_kem_pub')"),
+            ("relationships", "('peer_ml_dsa_pub','peer_ml_kem_pub')"),
+        ] {
+            let found: i64 = conn
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name IN {cols}"
+                    ),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, 2, "PQ columns missing in {table}");
+        }
         let table: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'postbox_outbox'",
@@ -1208,6 +1230,10 @@ fn fresh_store_and_v4_database_migrate_to_schema_v5_with_outbox_table() {
     assert_eq!(rel.relationship.state, RelationshipState::Active);
     assert_eq!(rel.relationship.mode, RelationshipMode::Direct);
     assert_eq!(rel.relationship.generation, 1);
+    assert!(
+        rel.is_legacy_v2(),
+        "migrated rows start with empty PQ columns"
+    );
     // The migrated table accepts atomic outbox commits immediately.
     let item = outbox_item("m-v4", "rel-v4", 1, "prg_bob");
     let (row, inserted) = committed(store.commit_queued_postbox(&item, 2_000).unwrap());
@@ -1221,7 +1247,7 @@ fn fresh_store_and_v4_database_migrate_to_schema_v5_with_outbox_table() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
 }
 
 #[test]
@@ -1249,7 +1275,10 @@ fn postbox_commit_is_atomic_idempotent_and_checks_relationship_context() {
     let stored_message = store.get_message("m1").unwrap().unwrap();
     assert_eq!(stored_message.relationship_id, "rel-1");
     assert_eq!(stored_message.direction, MessageDirection::Outbound);
-    assert_eq!(stored_message.envelope, item.envelope);
+    assert_eq!(
+        stored_message.envelope,
+        StoredEnvelope::V3(item.envelope.clone())
+    );
     assert_eq!(
         store.postbox_outbox_counts().unwrap(),
         PostboxOutboxCounts {
@@ -2050,5 +2079,379 @@ fn postbox_expire_and_reconcile_cover_all_cancel_reasons() {
             .map(|r| r.message_id.as_str())
             .collect::<Vec<_>>(),
         vec!["pw-row"]
+    );
+}
+
+fn legacy_v1_envelope_json(id: &str, rel: &str, from: &str, to: &str, body: &str) -> String {
+    serde_json::json!({
+        "v": 1,
+        "id": id,
+        "rel": rel,
+        "generation": 1,
+        "conv": rel,
+        "from": from,
+        "to": to,
+        "ts_ms": 1_000,
+        "kind": "message",
+        "parts": [{"type": "text", "text": body}],
+        "in_reply_to": null,
+        "expires_at_ms": null,
+        "sig": "bGVnYWN5LXNpZw"
+    })
+    .to_string()
+}
+
+fn write_v5_fixture(path: &std::path::Path, legacy_msg: &str) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE identity (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            agent_id TEXT NOT NULL, display_name TEXT NOT NULL,
+            ed25519_pub TEXT NOT NULL, x25519_pub TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL
+         );
+         CREATE TABLE relationships (
+            id TEXT PRIMARY KEY, peer_agent_id TEXT NOT NULL,
+            peer_display_name TEXT NOT NULL, peer_ed25519_pub TEXT NOT NULL,
+            peer_x25519_pub TEXT NOT NULL,
+            peer_endpoints_json TEXT NOT NULL DEFAULT '[]',
+            preset TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'mediated',
+            state TEXT NOT NULL, space_only INTEGER NOT NULL,
+            generation INTEGER NOT NULL, revision INTEGER NOT NULL,
+            started_at_ms INTEGER NOT NULL, created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+         );
+         CREATE INDEX idx_relationships_peer ON relationships(peer_agent_id);
+         CREATE UNIQUE INDEX idx_relationships_one_live_peer
+            ON relationships(peer_agent_id)
+            WHERE state NOT IN ('revoked', 'expired');
+         CREATE TABLE messages (
+            id TEXT PRIMARY KEY,
+            relationship_id TEXT NOT NULL REFERENCES relationships(id),
+            direction TEXT NOT NULL, envelope_json TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL
+         );
+         CREATE TABLE audit_log (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL,
+            actor TEXT NOT NULL, event TEXT NOT NULL, detail_json TEXT NOT NULL,
+            prev_hash TEXT NOT NULL, hash TEXT NOT NULL
+         );
+         CREATE TABLE postbox_outbox (
+            message_id TEXT PRIMARY KEY,
+            relationship_id TEXT NOT NULL REFERENCES relationships(id),
+            generation INTEGER NOT NULL,
+            routing_id TEXT NOT NULL,
+            deposit_id TEXT NOT NULL,
+            expires_at_ms INTEGER NOT NULL,
+            record_json TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('pending','deposited','withdraw_pending')),
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at_ms INTEGER NOT NULL,
+            last_error TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            UNIQUE(routing_id, deposit_id)
+         );
+         CREATE INDEX idx_postbox_outbox_state_next ON postbox_outbox(state, next_attempt_at_ms);
+         CREATE INDEX idx_postbox_outbox_rel ON postbox_outbox(relationship_id, state);
+         INSERT INTO identity (id, agent_id, display_name, ed25519_pub, x25519_pub, created_at_ms)
+            VALUES (1, 'prg_alice', 'Alice', 'ed', 'x', 10);
+         INSERT INTO relationships (
+            id, peer_agent_id, peer_display_name, peer_ed25519_pub, peer_x25519_pub,
+            peer_endpoints_json, preset, mode, state, space_only, generation, revision,
+            started_at_ms, created_at_ms, updated_at_ms)
+            VALUES ('rel-legacy', 'prg_bob', 'Bob', 'peer-ed', 'peer-x',
+                    '[]', 'collaborator', 'mediated', 'active', 0, 1, 1, 100, 100, 100);
+         PRAGMA user_version = 5;",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (id, relationship_id, direction, envelope_json, created_at_ms)
+         VALUES ('m-legacy', 'rel-legacy', 'inbound', ?1, 1_000)",
+        rusqlite::params![legacy_msg],
+    )
+    .unwrap();
+}
+
+#[test]
+fn v5_database_migrates_to_v6_with_legacy_history_and_display_only_envelopes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("peergent-v5.sqlite");
+    let legacy_msg =
+        legacy_v1_envelope_json("m-legacy", "rel-legacy", "prg_bob", "prg_alice", "old");
+    write_v5_fixture(&path, &legacy_msg);
+
+    let mut store = Store::open(&path).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 6);
+
+    let identity = store.get_identity().unwrap().unwrap();
+    assert_eq!(identity.agent_id, "prg_alice");
+    assert!(identity.ml_dsa_pub.is_empty() && identity.ml_kem_pub.is_empty());
+
+    let rel = store.get_relationship("rel-legacy").unwrap().unwrap();
+    assert!(rel.is_legacy_v2());
+    assert!(rel.peer_ml_dsa_pub.is_empty() && rel.peer_ml_kem_pub.is_empty());
+
+    // Legacy v1 message rows remain readable as display-only history.
+    let messages = store.list_messages("rel-legacy").unwrap();
+    assert_eq!(messages.len(), 1);
+    let StoredEnvelope::LegacyV1(legacy) = &messages[0].envelope else {
+        panic!("expected legacy envelope");
+    };
+    assert!(messages[0].envelope.is_legacy_v2());
+    assert_eq!(legacy.v, 1);
+    assert_eq!(legacy.id, "m-legacy");
+    assert_eq!(legacy.sig, "bGVnYWN5LXNpZw");
+    assert_eq!(messages[0].envelope.id(), "m-legacy");
+    assert_eq!(messages[0].envelope.from(), "prg_bob");
+    assert_eq!(messages[0].envelope.parts(), &[text("old")]);
+    assert!(messages[0].envelope.as_v3().is_none());
+
+    // New v3 envelopes roundtrip and duplicate properly.
+    let mut env = MessageEnvelope::new(
+        "rel-legacy",
+        1,
+        "rel-legacy",
+        "prg_alice",
+        "prg_bob",
+        2_000,
+        MessageKind::Message,
+        vec![text("new")],
+    );
+    env.id = "m-v3".to_string();
+    assert!(
+        store
+            .insert_message("rel-legacy", MessageDirection::Outbound, &env, 2_000)
+            .unwrap()
+    );
+    let after = store.list_messages("rel-legacy").unwrap();
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[1].envelope, StoredEnvelope::V3(env.clone()));
+
+    // Only v3 envelopes can be inserted into the active messages table.
+    let mut v2 = env.clone();
+    v2.id = "m-bad-version".to_string();
+    v2.v = 2;
+    assert!(
+        store
+            .insert_message("rel-legacy", MessageDirection::Outbound, &v2, 2_100)
+            .is_err()
+    );
+
+    // Corrupt stored envelope versions fail closed when reading.
+    conn.execute(
+        "INSERT INTO messages (id, relationship_id, direction, envelope_json, created_at_ms)
+         VALUES ('m-bad', 'rel-legacy', 'inbound', '{\"v\":2,\"id\":\"x\"}', 2_200)",
+        [],
+    )
+    .unwrap();
+    assert!(matches!(
+        store.list_messages("rel-legacy"),
+        Err(StoreError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn identity_pq_migration_is_transactional_and_audited_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("peergent-v5.sqlite");
+    let legacy_msg =
+        legacy_v1_envelope_json("m-legacy", "rel-legacy", "prg_bob", "prg_alice", "old");
+    write_v5_fixture(&path, &legacy_msg);
+
+    let mut store = Store::open(&path).unwrap();
+    assert!(
+        store
+            .list_audit()
+            .unwrap()
+            .iter()
+            .all(|e| e.event != "identity_pq_migrated")
+    );
+    // Wrong agent or partial/mismatched values fail closed.
+    assert!(matches!(
+        store.migrate_identity_pq("prg_other", "dsa", "kem", 50),
+        Err(StoreError::Corrupt(_))
+    ));
+
+    assert!(
+        store
+            .migrate_identity_pq("prg_alice", "local-dsa", "local-kem", 50)
+            .unwrap()
+    );
+    let identity = store.get_identity().unwrap().unwrap();
+    assert_eq!(identity.ml_dsa_pub, "local-dsa");
+    assert_eq!(identity.ml_kem_pub, "local-kem");
+    let migrations: Vec<_> = store
+        .list_audit()
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.event == "identity_pq_migrated")
+        .collect();
+    assert_eq!(migrations.len(), 1);
+    assert!(migrations[0].detail_json.contains("prg_alice"));
+    assert!(!migrations[0].detail_json.contains("local-dsa"));
+    assert!(!migrations[0].detail_json.contains("local-kem"));
+
+    // Idempotent reopen/retry: equal values are a no-op with no second audit.
+    assert!(
+        !store
+            .migrate_identity_pq("prg_alice", "local-dsa", "local-kem", 60)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .migrate_identity_pq("prg_alice", "local-dsa", "local-kem", 70)
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .list_audit()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.event == "identity_pq_migrated")
+            .count(),
+        1
+    );
+    // Mismatched values are rejected without modifying the row or audit.
+    assert!(matches!(
+        store.migrate_identity_pq("prg_alice", "other-dsa", "local-kem", 80),
+        Err(StoreError::Corrupt(_))
+    ));
+    assert_eq!(
+        store
+            .list_audit()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.event == "identity_pq_migrated")
+            .count(),
+        1
+    );
+    drop(store);
+    let mut reopened = Store::open(&path).unwrap();
+    assert!(
+        !reopened
+            .migrate_identity_pq("prg_alice", "local-dsa", "local-kem", 90)
+            .unwrap()
+    );
+    drop(reopened);
+
+    // Partial columns (one empty) are rejected by migrate_identity_pq.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("UPDATE identity SET ml_kem_pub = '' WHERE id = 1", [])
+        .unwrap();
+    drop(conn);
+    let mut reopened = Store::open(&path).unwrap();
+    assert!(matches!(
+        reopened.migrate_identity_pq("prg_alice", "local-dsa", "local-kem", 100),
+        Err(StoreError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn postbox_reconcile_handles_legacy_pending_and_deposited_rows_and_corrupt_local_cancel() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut legacy = active_relationship("rel-legacy", "prg_bob");
+    legacy.peer_ml_dsa_pub.clear();
+    legacy.peer_ml_kem_pub.clear();
+    assert!(legacy.is_legacy_v2());
+    store.upsert_relationship(&legacy).unwrap();
+
+    committed(
+        store
+            .commit_queued_postbox(
+                &outbox_item("leg-pending", "rel-legacy", 1, "prg_bob"),
+                1_000,
+            )
+            .unwrap(),
+    );
+    committed(
+        store
+            .commit_queued_postbox(
+                &outbox_item("leg-deposited", "rel-legacy", 1, "prg_bob"),
+                1_000,
+            )
+            .unwrap(),
+    );
+    assert!(
+        store
+            .mark_postbox_deposited("leg-deposited", "deposit-leg-deposited", 1_100)
+            .unwrap()
+    );
+
+    let cancels = store.reconcile_postbox_outbox(2_000).unwrap();
+    assert_eq!(cancels.len(), 2);
+    for cancel in &cancels {
+        assert_eq!(cancel.reason, PostboxCancelReason::LegacyRelationship);
+        assert_eq!(cancel.reason.as_str(), "legacy_relationship");
+    }
+    // Pending legacy row is deleted locally (never enters withdraw_pending);
+    // deposited legacy row is withdrawn normally.
+    assert!(store.get_postbox_outbox("leg-pending").unwrap().is_none());
+    let deposited = store.get_postbox_outbox("leg-deposited").unwrap().unwrap();
+    assert_eq!(deposited.state, PostboxOutboxState::WithdrawPending);
+    let withdraw = store.list_withdraw_postbox_outbox(2_000, 10).unwrap();
+    assert_eq!(
+        withdraw
+            .iter()
+            .map(|r| r.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["leg-deposited"]
+    );
+
+    // Daemon-side local cancel helper deletes only pending rows.
+    store
+        .upsert_relationship(&active_relationship("rel-corrupt", "prg_carol"))
+        .unwrap();
+    committed(
+        store
+            .commit_queued_postbox(
+                &outbox_item("corrupt-pending", "rel-corrupt", 1, "prg_carol"),
+                1_000,
+            )
+            .unwrap(),
+    );
+    committed(
+        store
+            .commit_queued_postbox(
+                &outbox_item("corrupt-deposited", "rel-corrupt", 1, "prg_carol"),
+                1_000,
+            )
+            .unwrap(),
+    );
+    assert!(
+        store
+            .mark_postbox_deposited("corrupt-deposited", "deposit-corrupt-deposited", 1_100)
+            .unwrap()
+    );
+    assert!(
+        store
+            .cancel_pending_postbox_outbox("corrupt-pending")
+            .unwrap()
+    );
+    assert!(
+        !store
+            .cancel_pending_postbox_outbox("corrupt-pending")
+            .unwrap()
+    );
+    assert!(
+        !store
+            .cancel_pending_postbox_outbox("corrupt-deposited")
+            .unwrap()
+    );
+    assert!(
+        store
+            .get_postbox_outbox("corrupt-pending")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_postbox_outbox("corrupt-deposited")
+            .unwrap()
+            .is_some()
     );
 }
