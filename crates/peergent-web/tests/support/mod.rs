@@ -31,8 +31,15 @@ impl TestApp {
     }
 
     pub async fn start_with(mutate: impl FnOnce(&mut WebOptions)) -> Self {
+        Self::start_with_daemon_options(mutate, peergent::DaemonOptions::tcp_only()).await
+    }
+
+    pub async fn start_with_daemon_options(
+        mutate: impl FnOnce(&mut WebOptions),
+        daemon_options: peergent::DaemonOptions,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let daemon = Daemon::init(dir.path(), "Alice", PASS).unwrap();
+        let daemon = Daemon::init_with_options(dir.path(), "Alice", PASS, daemon_options).unwrap();
         let mut options = WebOptions::new("127.0.0.1:0".parse().unwrap());
         mutate(&mut options);
         let server = WebServer::bind(daemon.clone(), options).await.unwrap();

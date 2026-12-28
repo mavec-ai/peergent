@@ -4,9 +4,12 @@
 mod api;
 mod assets;
 mod auth;
+mod dto;
 mod error;
+mod events;
 mod security;
 mod util;
+mod views;
 
 pub use error::{ApiError, WebError};
 
@@ -44,6 +47,7 @@ pub struct WebOptions {
     pub pairing_max_active: usize,
     pub pairing_session_retention_ms: u64,
     pub event_poll_ms: u64,
+    pub sse_keepalive_ms: u64,
 }
 
 impl Default for WebOptions {
@@ -57,6 +61,7 @@ impl Default for WebOptions {
             pairing_max_active: 4,
             pairing_session_retention_ms: 10 * 60 * 1000,
             event_poll_ms: 750,
+            sse_keepalive_ms: 15_000,
         }
     }
 }
@@ -77,8 +82,10 @@ impl WebOptions {
 
 pub(crate) struct WebState {
     pub daemon: Daemon,
+    pub options: WebOptions,
     pub access: AccessPolicy,
     pub auth: AuthState,
+    pub events: Arc<events::RevisionBus>,
 }
 
 /// Running loopback web server. Dropping it aborts the server task.
@@ -88,6 +95,7 @@ pub struct RunningWebServer {
     state: Arc<WebState>,
     shutdown: Option<oneshot::Sender<()>>,
     join: Option<JoinHandle<()>>,
+    poller: Option<JoinHandle<()>>,
 }
 
 impl RunningWebServer {
@@ -112,6 +120,9 @@ impl RunningWebServer {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
+        if let Some(poller) = self.poller.take() {
+            poller.abort();
+        }
         if let Some(join) = self.join.take() {
             let _ = join.await;
         }
@@ -122,6 +133,9 @@ impl Drop for RunningWebServer {
     fn drop(&mut self) {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
+        }
+        if let Some(poller) = self.poller.take() {
+            poller.abort();
         }
         if let Some(join) = self.join.take() {
             join.abort();
@@ -162,11 +176,17 @@ impl WebServer {
         );
         let initial_token = auth.issue_bootstrap(peergent::util::now_ms());
         let bootstrap_url = access.bootstrap_url(&initial_token);
+        let initial_revision = daemon.latest_audit_seq().unwrap_or(0);
+        let events = Arc::new(events::RevisionBus::new(initial_revision));
         let state = Arc::new(WebState {
-            daemon,
+            daemon: daemon.clone(),
+            options: options.clone(),
             access,
             auth,
+            events,
         });
+        let poller =
+            events::spawn_audit_poller(daemon, state.events.clone(), options.event_poll_ms);
         let app = build_router(state.clone());
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let join = tokio::spawn(async move {
@@ -182,6 +202,7 @@ impl WebServer {
             state,
             shutdown: Some(shutdown_tx),
             join: Some(join),
+            poller: Some(poller),
         })
     }
 }
@@ -191,6 +212,22 @@ fn build_router(state: Arc<WebState>) -> Router {
         .route("/api/auth/bootstrap", post(api::bootstrap))
         .route("/api/session", get(api::session))
         .route("/api/auth/logout", post(api::logout))
+        .route("/api/status", get(api::status))
+        .route("/api/doctor", get(api::doctor))
+        .route("/api/peers", get(api::peers))
+        .route("/api/peers/{peer}", get(api::peer_detail))
+        .route("/api/peers/{peer}/messages", get(api::peer_messages))
+        .route("/api/peers/{peer}/rules", get(api::peer_rules))
+        .route(
+            "/api/peers/{peer}/user-messages",
+            get(api::peer_user_messages),
+        )
+        .route("/api/peers/{peer}/jobs", get(api::peer_jobs))
+        .route("/api/approvals", get(api::approvals))
+        .route("/api/approvals/{id}", get(api::approval_detail))
+        .route("/api/audit", get(api::audit))
+        .route("/api/audit/verify", get(api::audit_verify))
+        .route("/api/events", get(events::events))
         .fallback(assets::fallback_handler)
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(

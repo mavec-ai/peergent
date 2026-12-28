@@ -3147,6 +3147,8 @@ dependencies = [
  "base64 0.22.1",
  "peergent",
  "peergent-core",
+ "peergent-crypto",
+ "peergent-llm",
  "rand 0.8.8",
  "serde",
  "serde_json",
@@ -3154,6 +3156,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-stream",
  "url",
 ]
 
