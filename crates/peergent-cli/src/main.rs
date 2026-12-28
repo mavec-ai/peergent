@@ -5,7 +5,11 @@
 //! raw inbound messages, revoking peers) live here and are intentionally NOT
 //! exposed over the MCP server used by host agents.
 
+#[cfg(test)]
+mod ux_tests;
+
 use std::{
+    collections::HashSet,
     io::{IsTerminal, Read as _, Write as StdIoWrite},
     path::{Path, PathBuf},
     str::FromStr,
@@ -15,16 +19,22 @@ use std::{
 
 use clap::{Parser, Subcommand, ValueEnum};
 use peergent::{
-    AcpAgentSpec, AcpAsk, AcpRuntime, BrokerDraft, BrokerDraftOutcome, BrokerOptions, Daemon,
-    DaemonError, DaemonOptions, DeviceEnrollPrompt, DeviceJoinHost, DeviceJoinOptions,
+    AcpAgentSpec, AcpAsk, AcpRuntime, AuditEntry, BrokerDraft, BrokerDraftOutcome, BrokerOptions,
+    Daemon, DaemonError, DaemonOptions, DeviceEnrollPrompt, DeviceJoinHost, DeviceJoinOptions,
     DeviceJoinPrompt, EndpointDescriptor, IdentityRotationOutcome, IrohConfig,
     MAX_ACP_TIMEOUT_SECS, MessageDirection, PairingHost, PostboxApi, PostboxClientConfig,
-    PostboxEndpoint, ResolveOutcome, RuleExpiry, StoredMessage, SubmitOutcome, TcpPostboxClient,
-    TransportOptions, util::now_ms, write_backup_file_new,
+    PostboxEndpoint, ResolveOutcome, RuleExpiry, SetupOptionsView, StoredMessage, SubmitOutcome,
+    TcpPostboxClient, TransportOptions,
+    chat::{ChatCommand, ChatSession, parse_chat_command},
+    util::now_ms,
+    write_backup_file_new,
 };
 use peergent_core::{
-    ApprovalDecision, Capability, Part, RelationshipMode, RelationshipState, RuleEffect,
-    TrustPreset, UserMessageKind,
+    Approval, ApprovalDecision, ApprovalStatus, Capability, ExpiryBasis, JobPreview,
+    MAX_JOB_TTL_MS, MIN_JOB_TTL_MS, OngoingJob, OngoingJobKind, Part, RelationshipMode,
+    RelationshipState, RuleEffect, RuleProposal, RuleProposalStatus, TrustPreset, UserMessage,
+    UserMessageKind, VerifiedCitation, format_utc_ms, normalize_supported_data_classes,
+    validate_job_creation, validate_rule_fields, validate_rule_proposal, verify_approval_citations,
 };
 use peergent_crypto::{
     DEVICE_ENROLL_SCHEME_PREFIX, DEVICE_ENROLL_TTL_MS, MAX_BACKUP_FILE_BYTES,
@@ -97,10 +107,15 @@ enum Commands {
         #[command(subcommand)]
         command: PeersCommands,
     },
-    /// Manage per-peer sharing rules
+    /// Manage per-peer sharing rules (human-only; NL previews need explicit confirmation)
     Rules {
         #[command(subcommand)]
         command: RulesCommands,
+    },
+    /// Manage explicit bounded ongoing jobs (human-only)
+    Jobs {
+        #[command(subcommand)]
+        command: JobsCommands,
     },
     /// Submit a draft for mediated review/delivery
     Send {
@@ -127,11 +142,19 @@ enum Commands {
         #[arg(long)]
         peer: String,
     },
-    /// List drafts held for human approval
-    Pending,
-    /// Approve a held draft and deliver it (human only)
+    /// List drafts held for human approval as cards (use --json for legacy JSON)
+    Pending {
+        #[arg(long)]
+        peer: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Approve a held draft with a daemon-verified citation (human only)
     Approve {
         approval_id: String,
+        /// Cite a previously recorded human message; omit to record your typed confirmation
+        #[arg(long)]
+        cite: Option<String>,
         #[arg(long)]
         reason: Option<String>,
     },
@@ -140,6 +163,17 @@ enum Commands {
         approval_id: String,
         #[arg(long)]
         reason: Option<String>,
+    },
+    /// Drop/discard a held draft without delivery (human only)
+    Drop {
+        approval_id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Chat-native human control surface for approvals, rules, setup and jobs
+    Chat {
+        #[arg(long)]
+        peer: String,
     },
     /// Revoke a relationship immediately
     Revoke {
@@ -223,10 +257,12 @@ enum PeersCommands {
 
 #[derive(Subcommand)]
 enum RulesCommands {
+    /// List active rules as JSON
     List {
         #[arg(long)]
         peer: String,
     },
+    /// Create a structured rule with an exact TTY confirmation card (human only)
     Set {
         #[arg(long)]
         peer: String,
@@ -240,15 +276,104 @@ enum RulesCommands {
         text: String,
         #[arg(long)]
         expires_in_hours: Option<u64>,
+        #[arg(long)]
+        permanent: bool,
     },
-    Delete {
-        rule_id: String,
+    /// Delete a rule (human only)
+    Delete { rule_id: String },
+    /// Parse a natural-language request and print a pending confirmation card
+    Propose {
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        text: String,
+    },
+    /// Show a proposal confirmation card
+    Show { proposal_id: String },
+    /// List all proposals for a peer as JSON
+    Proposals {
+        #[arg(long)]
+        peer: String,
+    },
+    /// Edit a pending proposal (creates a new revision and supersedes the old one)
+    Edit {
+        proposal_id: String,
+        #[arg(long)]
+        text: String,
+    },
+    /// Reject a pending proposal preview
+    Reject { proposal_id: String },
+    /// Confirm a pending proposal with an exact TTY card (human only)
+    Confirm {
+        proposal_id: String,
+        #[arg(long)]
+        hash: Option<String>,
+    },
+    /// Show 2-3 tailored narrow opt-in setup options (nothing active until confirm)
+    Setup {
+        #[arg(long)]
+        peer: String,
+    },
+    /// Show standing-rule suggestions from repeated approvals as JSON
+    Suggestions {
+        #[arg(long)]
+        peer: String,
+    },
+    /// Promote a suggestion into a pending bounded rule preview
+    Promote {
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        suggestion: String,
     },
 }
 
 #[derive(Subcommand)]
 enum AuditCommands {
     Verify,
+    /// Human-readable sanitized audit history with filters
+    List {
+        #[arg(long)]
+        peer: Option<String>,
+        #[arg(long)]
+        event: Option<String>,
+        #[arg(long)]
+        job: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum JobKindArg {
+    ReplyWatch,
+}
+
+#[derive(Subcommand)]
+enum JobsCommands {
+    /// List jobs for a peer as JSON
+    List {
+        #[arg(long)]
+        peer: String,
+    },
+    /// Create a bounded Reply-watch job with an exact TTY card (human only)
+    Create {
+        #[arg(long)]
+        peer: String,
+        #[arg(long, value_enum, default_value = "reply-watch")]
+        kind: JobKindArg,
+        #[arg(long)]
+        max_triggers: u32,
+        #[arg(long)]
+        expires_in_hours: u64,
+        /// Preview only; no job is created and no TTY is required
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Cancel an active job (human only)
+    Cancel { job_id: String },
 }
 
 #[derive(Subcommand)]
@@ -769,17 +894,614 @@ fn require_tty(action: &str) -> CliResult<()> {
     Ok(())
 }
 
-fn confirm_human(action: &str) -> CliResult<()> {
+fn confirm_human_line(action: &str) -> CliResult<String> {
     require_tty(action)?;
     let action = sanitize_prompt(action);
     eprint!("{action}. Type 'yes' to confirm: ");
     let _ = std::io::stderr().flush();
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
-    if line.trim().eq_ignore_ascii_case("yes") {
-        Ok(())
+    let line = line.trim().to_string();
+    if line.eq_ignore_ascii_case("yes") {
+        Ok(line)
     } else {
         Err(Box::new(CliError(format!("{action} was not confirmed"))))
+    }
+}
+
+fn confirm_human(action: &str) -> CliResult<()> {
+    confirm_human_line(action).map(|_| ())
+}
+
+/// True for characters that must never reach a terminal card raw.
+fn is_unsafe_card_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
+                | '\u{E0100}'..='\u{E01EF}'
+        )
+}
+
+/// Escape unsafe Unicode/control characters as visible ASCII `\u{xxxx}` sequences.
+/// Never truncates; use for authoritative card text (draft, rule text, requests, quotes).
+fn escape_card_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if is_unsafe_card_char(ch) {
+            out.push_str(&format!("\\u{{{:x}}}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Escape and then bound non-authoritative metadata (names, reasons, audit lines).
+fn sanitize_card_text(input: &str, max_chars: usize) -> String {
+    let escaped = escape_card_text(input);
+    if escaped.chars().count() <= max_chars {
+        return escaped;
+    }
+    let mut truncated: String = escaped.chars().take(max_chars).collect();
+    truncated.push_str("[truncated]");
+    truncated
+}
+
+fn expiry_basis_label(basis: ExpiryBasis) -> &'static str {
+    match basis {
+        ExpiryBasis::Explicit => "explicit",
+        ExpiryBasis::Default24h => "24-hour default because no duration was given",
+        ExpiryBasis::Permanent => "explicit permanent",
+    }
+}
+
+fn format_expiry(expires_at_ms: Option<u64>, basis: ExpiryBasis) -> String {
+    match expires_at_ms {
+        Some(ms) => format!(
+            "{} (unix {} ms; {})",
+            format_utc_ms(ms),
+            ms,
+            expiry_basis_label(basis)
+        ),
+        None => "Never (explicit permanent)".to_string(),
+    }
+}
+
+fn effect_meaning(effect: RuleEffect) -> &'static str {
+    match effect {
+        RuleEffect::Allow => "reviewer may auto-send drafts within this exact scope",
+        RuleEffect::Deny => "reviewer should deny drafts in scope",
+        RuleEffect::Ask => "hold drafts for human approval",
+    }
+}
+
+fn capability_list(capabilities: &[Capability]) -> String {
+    capabilities
+        .iter()
+        .map(|capability| capability.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn data_class_line(data_classes: &[String]) -> String {
+    format!(
+        "Data classes: {} (message is always required; link/file rules also cover plain-text drafts)",
+        data_classes.join(", ")
+    )
+}
+
+fn render_rule_card(
+    proposal: &RuleProposal,
+    source: &UserMessage,
+    peer_display: &str,
+    direct_mode: bool,
+    existing_rule_covers: bool,
+    now_ms: u64,
+) -> Vec<String> {
+    let hash = proposal.proposal_hash();
+    let mut lines = vec![
+        format!("Rule preview {}", proposal.id),
+        format!("Proposal hash: {hash}"),
+        format!(
+            "Connection: {} ({}, {})",
+            sanitize_card_text(peer_display, 80),
+            proposal.peer_agent_id,
+            proposal.relationship_id
+        ),
+        format!(
+            "Requested: \"{}\"",
+            escape_card_text(&proposal.original_request)
+        ),
+        format!(
+            "Effect: {} — {}",
+            proposal.effect.as_str(),
+            effect_meaning(proposal.effect)
+        ),
+        format!("Capability: {}", capability_list(&proposal.capabilities)),
+        data_class_line(&proposal.data_classes),
+        format!(
+            "Expires: {}",
+            format_expiry(proposal.expires_at_ms, proposal.expiry_basis)
+        ),
+        format!(
+            "Exact rule text: \"{}\"",
+            escape_card_text(&proposal.rule_text)
+        ),
+        format!(
+            "Source: your message {} at {} (\"{}\")",
+            source.id,
+            format_utc_ms(source.created_at_ms),
+            escape_card_text(&source.text)
+        ),
+        format!("Source quote hash: {}", proposal.source_quote_hash),
+    ];
+    if direct_mode {
+        lines.push(
+            "WARNING: Direct mode is ON: outbound rules are not consulted in Direct mode."
+                .to_string(),
+        );
+    }
+    if proposal.expiry_basis == ExpiryBasis::Default24h {
+        lines.push(
+            "WARNING: Default 24-hour expiry was applied because no duration was given."
+                .to_string(),
+        );
+    }
+    if existing_rule_covers {
+        lines.push(
+            "WARNING: An existing rule already covers this scope; confirming creates a separate rule until it expires."
+                .to_string(),
+        );
+    }
+    if proposal.effect == RuleEffect::Ask {
+        lines.push("Ask rules hold drafts for human approval; they never auto-send.".to_string());
+    }
+    let expired = proposal
+        .expires_at_ms
+        .is_some_and(|expiry| expiry <= now_ms);
+    if expired {
+        lines.push(format!(
+            "EXPIRED at {} — cannot confirm.",
+            format_utc_ms(proposal.expires_at_ms.unwrap_or_default())
+        ));
+    }
+    lines.push("Nothing is active until you confirm this exact card.".to_string());
+    lines.push(format!(
+        "Confirm: peergent rules confirm {} --hash {hash} (or chat: confirm {}); edit: peergent rules edit {} --text \"...\" (chat: edit {} <request>); reject: peergent rules reject {} (chat: reject {})",
+        proposal.id, proposal.id, proposal.id, proposal.id, proposal.id, proposal.id
+    ));
+    lines
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_structured_rule_card(
+    effect: RuleEffect,
+    capabilities: &[Capability],
+    data_classes: &[String],
+    expires_at_ms: Option<u64>,
+    rule_text: &str,
+    peer_display: &str,
+    direct_mode: bool,
+    now_ms: u64,
+) -> Vec<String> {
+    let basis = if expires_at_ms.is_some() {
+        ExpiryBasis::Explicit
+    } else {
+        ExpiryBasis::Permanent
+    };
+    let mut lines = vec![
+        "Rule draft (not created yet)".to_string(),
+        format!("Connection: {}", sanitize_card_text(peer_display, 80)),
+        format!("Effect: {} — {}", effect.as_str(), effect_meaning(effect)),
+        format!("Capability: {}", capability_list(capabilities)),
+        data_class_line(data_classes),
+        format!("Expires: {}", format_expiry(expires_at_ms, basis)),
+        format!("Exact rule text: \"{}\"", escape_card_text(rule_text)),
+    ];
+    if direct_mode {
+        lines.push(
+            "WARNING: Direct mode is ON: outbound rules are not consulted in Direct mode."
+                .to_string(),
+        );
+    }
+    if effect == RuleEffect::Ask {
+        lines.push("Ask rules hold drafts for human approval; they never auto-send.".to_string());
+    }
+    if expires_at_ms.is_some_and(|expiry| expiry <= now_ms) {
+        lines.push("EXPIRED — cannot create.".to_string());
+    }
+    lines.push("No rule exists yet. Type yes to create this exact rule.".to_string());
+    lines
+}
+
+fn render_approval_card(approval: &Approval, peer_display: &str, now_ms: u64) -> Vec<String> {
+    let status = match approval.status {
+        ApprovalStatus::Pending => "pending",
+        ApprovalStatus::Sending => "sending",
+        ApprovalStatus::Approved => "approved",
+        ApprovalStatus::Denied => "denied",
+        ApprovalStatus::Dropped => "dropped",
+    };
+    let mut lines = vec![
+        format!("Held draft {}", approval.id),
+        format!("Status: {status}"),
+        format!(
+            "Connection: {} ({}, {})",
+            sanitize_card_text(peer_display, 80),
+            approval.peer_agent_id,
+            approval.relationship_id
+        ),
+        format!(
+            "Held since: {} (unix {} ms)",
+            format_utc_ms(approval.created_at_ms),
+            approval.created_at_ms
+        ),
+    ];
+    if let Some(resolved) = approval.resolved_at_ms {
+        lines.push(format!(
+            "Resolved at: {} (unix {} ms)",
+            format_utc_ms(resolved),
+            resolved
+        ));
+    }
+    lines.push(format!("Draft hash: {}", approval.draft_hash));
+    lines.push(format!(
+        "Capability: {}",
+        approval.draft.capability.as_str()
+    ));
+    lines.push(format!(
+        "Data classes: {}",
+        approval.draft.data_classes.join(", ")
+    ));
+    lines.push(format!(
+        "Trigger: {}",
+        sanitize_card_text(&approval.trigger, 120)
+    ));
+    lines.push(format!(
+        "Reason: {}",
+        approval
+            .reason
+            .as_deref()
+            .map(|reason| sanitize_card_text(reason, 1000))
+            .unwrap_or_else(|| "(none)".to_string())
+    ));
+    lines.push("Draft:".to_string());
+    for part in &approval.draft.parts {
+        match part {
+            Part::Text { text } => {
+                for text_line in text.split('\n') {
+                    lines.push(format!("  {}", escape_card_text(text_line)));
+                }
+            }
+            Part::File {
+                name,
+                sha256,
+                mime,
+                size,
+            } => {
+                lines.push(format!(
+                    "  [file: {} ({}, {} bytes, sha256 {})]",
+                    escape_card_text(name),
+                    escape_card_text(mime),
+                    size,
+                    sha256
+                ));
+            }
+        }
+    }
+    if approval.status == ApprovalStatus::Pending && approval.created_at_ms <= now_ms {
+        lines.push(format!(
+            "Approve once: reply \"approve {}\" in peergent chat --peer {}, or cite your own message with peergent approve {} --cite <user-message-id>.",
+            approval.id, approval.peer_agent_id, approval.id
+        ));
+        lines.push(format!("Reject: deny {} [note]", approval.id));
+        lines.push(format!("Drop: drop {} [note]", approval.id));
+        lines.push(
+            "Approving once never creates or widens a rule. Standing rules need a separate preview and confirmation."
+                .to_string(),
+        );
+    } else if approval.status == ApprovalStatus::Pending {
+        lines.push(format!(
+            "Approve once: reply \"approve {}\" in peergent chat --peer {}.",
+            approval.id, approval.peer_agent_id
+        ));
+    }
+    lines
+}
+
+fn render_setup_view(view: &SetupOptionsView, now_ms: u64) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "Connection: {} ({}, {})",
+            sanitize_card_text(&view.peer_display_name, 80),
+            view.peer_agent_id,
+            view.relationship_id
+        ),
+        format!("Mode: {}", view.mode.as_str()),
+        format!("Preset: {}", view.preset.as_str()),
+        format!("Existing rules: {}", view.existing_rule_count),
+        format!("Pending approvals: {}", view.pending_approval_count),
+        format!("Expired pending proposals: {}", view.expired_pending_count),
+    ];
+    if view.direct_mode_warning {
+        lines.push(
+            "WARNING: Direct mode is ON: outbound rules are not consulted in Direct mode."
+                .to_string(),
+        );
+    }
+    lines.push(
+        "No option is enabled. Pick at most one option or edit it to your own words; confirming one option closes the others. Every choice needs an explicit confirmation."
+            .to_string(),
+    );
+    for (index, option) in view.options.iter().enumerate() {
+        let proposal = &option.proposal;
+        let hash = proposal.proposal_hash();
+        lines.push(format!("Option {}: {}", index + 1, proposal.id));
+        lines.push(format!("  Proposal hash: {hash}"));
+        lines.push(format!(
+            "  Effect: {} — {}",
+            proposal.effect.as_str(),
+            effect_meaning(proposal.effect)
+        ));
+        lines.push(format!(
+            "  Capability: {}",
+            capability_list(&proposal.capabilities)
+        ));
+        lines.push(format!("  {}", data_class_line(&proposal.data_classes)));
+        lines.push(format!(
+            "  Expires: {}",
+            format_expiry(proposal.expires_at_ms, proposal.expiry_basis)
+        ));
+        lines.push(format!(
+            "  Requested: \"{}\"",
+            escape_card_text(&proposal.original_request)
+        ));
+        lines.push(format!(
+            "  Exact rule text: \"{}\"",
+            escape_card_text(&proposal.rule_text)
+        ));
+        if option.already_covered {
+            lines.push(
+                "  NOTE: already covered — an existing rule already covers this scope.".to_string(),
+            );
+        }
+        if proposal
+            .expires_at_ms
+            .is_some_and(|expiry| expiry <= now_ms)
+        {
+            lines.push("  EXPIRED — cannot confirm.".to_string());
+        }
+        lines.push(format!(
+            "  Confirm: peergent rules confirm {} --hash {hash} (or chat: confirm {})",
+            proposal.id, proposal.id
+        ));
+    }
+    lines.push("Nothing is active until you confirm one option.".to_string());
+    lines
+}
+
+fn render_job_card(job: &OngoingJob, peer_display: &str, now_ms: u64) -> Vec<String> {
+    vec![
+        format!("Job {}", job.id),
+        format!("Status: {}", job.effective_status(now_ms).as_str()),
+        format!(
+            "Connection: {} ({}, {})",
+            sanitize_card_text(peer_display, 80),
+            job.peer_agent_id,
+            job.relationship_id
+        ),
+        "Workflow: Reply-watch (fixed broker drafting task)".to_string(),
+        "Trigger: new inbound message from this peer only".to_string(),
+        format!(
+            "Trigger budget: {}/{} (max {})",
+            job.triggers_used, job.max_triggers, job.max_triggers
+        ),
+        format!(
+            "Expires: {} (unix {} ms)",
+            format_utc_ms(job.expires_at_ms),
+            job.expires_at_ms
+        ),
+        format!("Task: \"{}\"", escape_card_text(&job.task)),
+        "Each trigger still goes through precheck, reviewer, rules, and human approval holds; Direct mode and flagged inbound turns suppress it; it never sends directly."
+            .to_string(),
+        format!("Cancel: peergent jobs cancel {}", job.id),
+    ]
+}
+
+fn render_job_confirmation(
+    preview: &JobPreview,
+    peer_display: &str,
+    now_ms: u64,
+    dry_run: bool,
+) -> Vec<String> {
+    let mut lines = vec![
+        "Job preview (not created yet)".to_string(),
+        format!("Connection: {}", sanitize_card_text(peer_display, 80)),
+        "Workflow: Reply-watch (fixed broker drafting task)".to_string(),
+        format!("Trigger: {}", escape_card_text(&preview.trigger)),
+        format!(
+            "Trigger budget: 0/{} (max {})",
+            preview.max_triggers, preview.max_triggers
+        ),
+        format!(
+            "Expires: {} (unix {} ms)",
+            format_utc_ms(preview.expires_at_ms),
+            preview.expires_at_ms
+        ),
+        format!("Task: \"{}\"", escape_card_text(&preview.task)),
+        "Each trigger still goes through precheck, reviewer, rules, and human approval holds; Direct mode and flagged inbound turns suppress it; it never sends directly."
+            .to_string(),
+        "No job has been created yet.".to_string(),
+    ];
+    if dry_run {
+        lines.push("No job was created. (dry run)".to_string());
+    } else if preview.expires_at_ms <= now_ms {
+        lines.push("EXPIRED — cannot create.".to_string());
+    }
+    lines
+}
+
+fn render_citation_preview(citation: &VerifiedCitation) -> Vec<String> {
+    vec![
+        format!(
+            "Cited your message {} at {} (unix {} ms)",
+            citation.message_id,
+            format_utc_ms(citation.created_at_ms),
+            citation.created_at_ms
+        ),
+        format!("\"{}\"", escape_card_text(&citation.text)),
+        format!("Quote hash: {}", citation.quote_hash),
+    ]
+}
+
+struct AuditFilter {
+    peer: Option<(String, HashSet<String>)>,
+    event: Option<String>,
+    job: Option<String>,
+    limit: usize,
+}
+
+fn filter_audit_entries(entries: &[AuditEntry], filter: &AuditFilter) -> Vec<AuditEntry> {
+    let mut filtered: Vec<AuditEntry> = entries
+        .iter()
+        .filter(|entry| {
+            if let Some(event) = &filter.event
+                && &entry.event != event
+            {
+                return false;
+            }
+            let detail: Option<serde_json::Value> = serde_json::from_str(&entry.detail_json).ok();
+            if let Some(job) = &filter.job {
+                let matches_job = detail
+                    .as_ref()
+                    .and_then(|d| d.get("job_id"))
+                    .and_then(|v| v.as_str())
+                    == Some(job.as_str());
+                if !matches_job {
+                    return false;
+                }
+            }
+            if let Some((peer, rel_ids)) = &filter.peer {
+                let matches_peer = detail
+                    .as_ref()
+                    .and_then(|d| d.get("peer_agent_id"))
+                    .and_then(|v| v.as_str())
+                    == Some(peer.as_str());
+                let matches_rel = detail
+                    .as_ref()
+                    .and_then(|d| d.get("rel_id"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|rel| rel_ids.contains(rel));
+                if !matches_peer && !matches_rel {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+    if filter.limit == 0 {
+        return Vec::new();
+    }
+    if filtered.len() > filter.limit {
+        let skip = filtered.len() - filter.limit;
+        filtered.drain(0..skip);
+    }
+    filtered
+}
+
+fn render_audit_lines(entries: &[AuditEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .map(|entry| {
+            format!(
+                "#{} {} {} {}",
+                entry.seq,
+                format_utc_ms(entry.ts_ms),
+                entry.event,
+                sanitize_card_text(&entry.detail_json, 500)
+            )
+        })
+        .collect()
+}
+
+fn job_ttl_ms_from_hours(hours: u64) -> CliResult<u64> {
+    let hours_limit = MAX_JOB_TTL_MS / 3_600_000;
+    if !(1..=hours_limit).contains(&hours) {
+        return Err(Box::new(CliError(format!(
+            "--expires-in-hours must be within 1..={hours_limit}"
+        ))));
+    }
+    hours.checked_mul(3_600_000).ok_or_else(|| {
+        Box::new(CliError("job expiry overflow".to_string())) as Box<dyn std::error::Error>
+    })
+}
+
+fn cli_normalize_classes(input: &[String]) -> CliResult<Vec<String>> {
+    Ok(normalize_supported_data_classes(input)?)
+}
+
+fn cli_rule_expiry(
+    expires_in_hours: Option<u64>,
+    permanent: bool,
+    now: u64,
+) -> CliResult<RuleExpiry> {
+    match (expires_in_hours, permanent) {
+        (Some(hours), false) => {
+            if hours == 0 || hours > 8760 {
+                return Err(Box::new(CliError(
+                    "--expires-in-hours must be within 1..=8760".to_string(),
+                )));
+            }
+            let expires_at_ms = now
+                .checked_add(hours.saturating_mul(3_600_000))
+                .ok_or_else(|| CliError("rule expiry overflow".to_string()))?;
+            Ok(RuleExpiry::Temporary(expires_at_ms))
+        }
+        (None, true) => Ok(RuleExpiry::Permanent),
+        _ => Err(Box::new(CliError(
+            "exactly one of --expires-in-hours or --permanent is required".to_string(),
+        ))),
+    }
+}
+
+fn resolve_outcome_json(outcome: &ResolveOutcome) -> serde_json::Value {
+    match outcome {
+        ResolveOutcome::Sent { message_id } => {
+            serde_json::json!({"status": "sent", "message_id": message_id})
+        }
+        ResolveOutcome::Queued {
+            message_id,
+            expires_at_ms,
+        } => serde_json::json!({
+            "status": "queued",
+            "message_id": message_id,
+            "expires_at_ms": expires_at_ms,
+        }),
+        ResolveOutcome::Denied => serde_json::json!({"status": "denied"}),
+        ResolveOutcome::Dropped => serde_json::json!({"status": "dropped"}),
     }
 }
 
@@ -1424,12 +2146,16 @@ async fn run(cli: Cli) -> CliResult<()> {
                 data_classes,
                 text,
                 expires_in_hours,
+                permanent,
             } => {
                 if expires_in_hours == Some(0) {
                     return Err(Box::new(CliError(
                         "--expires-in-hours must be greater than 0".to_string(),
                     )));
                 }
+                require_tty("rules set (human-only structured rule confirmation)")?;
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let peer_record = daemon.peer(&peer)?;
                 let effect = match effect.to_ascii_lowercase().as_str() {
                     "allow" => RuleEffect::Allow,
                     "deny" => RuleEffect::Deny,
@@ -1445,33 +2171,57 @@ async fn run(cli: Cli) -> CliResult<()> {
                         "at least one --capability is required".to_string(),
                     )));
                 }
-                let mut parsed_capabilities = Vec::new();
-                for capability in capabilities {
-                    parsed_capabilities.push(Capability::from_str(&capability)?);
-                }
+                let parsed_capabilities: Vec<Capability> = capabilities
+                    .iter()
+                    .map(|capability| Capability::from_str(capability))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let classes = cli_normalize_classes(&data_classes)?;
+                let rule_text = text.trim().to_string();
                 let now = now_ms();
-                let expires_at_ms = match expires_in_hours {
-                    Some(hours) => Some(
-                        now.checked_add(hours.saturating_mul(3_600_000))
-                            .ok_or_else(|| CliError("expiry overflow".to_string()))?,
-                    ),
-                    None => None,
+                let expiry = cli_rule_expiry(expires_in_hours, permanent, now)?;
+                let expires_at_ms = match expiry {
+                    RuleExpiry::Temporary(expires_at_ms) => Some(expires_at_ms),
+                    RuleExpiry::Permanent => None,
                 };
-                confirm_human("Create sharing rule")?;
-                let daemon = open_daemon(&dir, no_iroh)?;
-                let expiry = match expires_at_ms {
-                    Some(expires_at_ms) => RuleExpiry::Temporary(expires_at_ms),
-                    None => RuleExpiry::Permanent,
-                };
+                validate_rule_fields(
+                    &parsed_capabilities,
+                    &classes,
+                    &peergent_core::RuleConstraints::default(),
+                    expires_at_ms,
+                    &rule_text,
+                    now,
+                )?;
+                let card = render_structured_rule_card(
+                    effect,
+                    &parsed_capabilities,
+                    &classes,
+                    expires_at_ms,
+                    &rule_text,
+                    &peer_record.relationship.peer_display_name,
+                    peer_record.relationship.mode == RelationshipMode::Direct,
+                    now,
+                );
+                for line in card {
+                    println!("{line}");
+                }
+                confirm_human_line("Create this exact rule card")?;
+                let fresh = now_ms();
+                if let RuleExpiry::Temporary(expires_at_ms) = expiry
+                    && expires_at_ms <= fresh
+                {
+                    return Err(Box::new(CliError(
+                        "rule expiry passed during confirmation; retry".to_string(),
+                    )));
+                }
                 let rule = daemon.set_rule(
                     &peer,
                     effect,
                     parsed_capabilities,
-                    data_classes,
-                    &text,
+                    classes,
+                    &rule_text,
                     None,
                     expiry,
-                    now,
+                    fresh,
                 )?;
                 println!("{}", serde_json::to_string_pretty(&rule)?);
             }
@@ -1483,6 +2233,231 @@ async fn run(cli: Cli) -> CliResult<()> {
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({"deleted": deleted}))?
                 );
+            }
+            RulesCommands::Propose { peer, text } => {
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let now = now_ms();
+                let message = daemon.record_user_message(
+                    &peer,
+                    text.trim(),
+                    UserMessageKind::RuleRequest,
+                    None,
+                    None,
+                    now,
+                )?;
+                let proposal = match daemon.propose_rule_from_message(&peer, &message.id, now) {
+                    Ok(proposal) => proposal,
+                    Err(DaemonError::RuleAuthoring(err)) => {
+                        return Err(Box::new(CliError(format!(
+                            "rule authoring rejected ({}): {err}. Supported examples: \"allow plain-text replies for 2 days\"; \"always ask me before links for 7 days\"; \"izinkan pesan selama 24 jam\"; \"tolak lampiran tanpa kedaluwarsa\".",
+                            err.code()
+                        ))));
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                for line in rule_card_lines(&daemon, &proposal, now)? {
+                    println!("{line}");
+                }
+            }
+            RulesCommands::Show { proposal_id } => {
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let proposal = daemon
+                    .rule_proposal(&proposal_id)?
+                    .ok_or_else(|| CliError(format!("proposal not found: {proposal_id}")))?;
+                for line in rule_card_lines(&daemon, &proposal, now_ms())? {
+                    println!("{line}");
+                }
+            }
+            RulesCommands::Proposals { peer } => {
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let proposals = daemon.rule_proposals(&peer)?;
+                println!("{}", serde_json::to_string_pretty(&proposals)?);
+            }
+            RulesCommands::Edit { proposal_id, text } => {
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let now = now_ms();
+                let target = daemon
+                    .rule_proposal(&proposal_id)?
+                    .ok_or_else(|| CliError(format!("proposal not found: {proposal_id}")))?;
+                let message = daemon.record_user_message(
+                    &target.peer_agent_id,
+                    text.trim(),
+                    UserMessageKind::RuleEditRequest,
+                    None,
+                    Some(&proposal_id),
+                    now,
+                )?;
+                let proposal = match daemon.edit_rule_proposal(&proposal_id, &message.id, now) {
+                    Ok(proposal) => proposal,
+                    Err(DaemonError::RuleAuthoring(err)) => {
+                        return Err(Box::new(CliError(format!(
+                            "rule authoring rejected ({}): {err}",
+                            err.code()
+                        ))));
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                for line in rule_card_lines(&daemon, &proposal, now)? {
+                    println!("{line}");
+                }
+            }
+            RulesCommands::Reject { proposal_id } => {
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let rejected = daemon.reject_rule_proposal(&proposal_id, now_ms())?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "rejected",
+                        "proposal_id": rejected.id,
+                    }))?
+                );
+            }
+            RulesCommands::Confirm { proposal_id, hash } => {
+                require_tty("rules confirm (human-only rule confirmation)")?;
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let now = now_ms();
+                let proposal = daemon
+                    .rule_proposal(&proposal_id)?
+                    .ok_or_else(|| CliError(format!("proposal not found: {proposal_id}")))?;
+                if proposal.status != RuleProposalStatus::Pending {
+                    return Err(Box::new(CliError(format!(
+                        "proposal {proposal_id} is not pending"
+                    ))));
+                }
+                let live_hash = proposal.proposal_hash();
+                if let Some(expected) = hash
+                    && expected != live_hash
+                {
+                    return Err(Box::new(CliError(format!(
+                        "stale confirmation card: expected hash {expected}, live proposal hash is {live_hash}"
+                    ))));
+                }
+                if let Err(err) = validate_rule_proposal(&proposal, now) {
+                    return Err(Box::new(CliError(format!(
+                        "proposal cannot be confirmed ({}): {err}",
+                        err.code()
+                    ))));
+                }
+                for line in rule_card_lines(&daemon, &proposal, now)? {
+                    println!("{line}");
+                }
+                let typed =
+                    confirm_human_line(&format!("Confirm this exact rule card for {proposal_id}"))?;
+                let fresh = now_ms();
+                let message = daemon.record_user_message(
+                    &proposal.peer_agent_id,
+                    &typed,
+                    UserMessageKind::RuleConfirmation,
+                    None,
+                    Some(&proposal.id),
+                    fresh,
+                )?;
+                let rule = daemon.confirm_rule_proposal(&proposal.id, &live_hash, &message.id)?;
+                println!("{}", serde_json::to_string_pretty(&rule)?);
+            }
+            RulesCommands::Setup { peer } => {
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let now = now_ms();
+                let message = daemon.record_user_message(
+                    &peer,
+                    "setup",
+                    UserMessageKind::SetupRequest,
+                    None,
+                    None,
+                    now,
+                )?;
+                let view = daemon.create_setup_options(&peer, &message.id, now)?;
+                for line in render_setup_view(&view, now) {
+                    println!("{line}");
+                }
+            }
+            RulesCommands::Suggestions { peer } => {
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let suggestions = daemon.standing_rule_suggestions(&peer, now_ms())?;
+                println!("{}", serde_json::to_string_pretty(&suggestions)?);
+            }
+            RulesCommands::Promote { peer, suggestion } => {
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let now = now_ms();
+                let message = daemon.record_user_message(
+                    &peer,
+                    &format!("promote {suggestion}"),
+                    UserMessageKind::PromotionRequest,
+                    None,
+                    None,
+                    now,
+                )?;
+                let proposal =
+                    daemon.propose_promoted_rule(&peer, &suggestion, &message.id, now)?;
+                for line in rule_card_lines(&daemon, &proposal, now)? {
+                    println!("{line}");
+                }
+            }
+        },
+        Commands::Jobs { command } => match command {
+            JobsCommands::List { peer } => {
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let jobs = daemon.list_ongoing_jobs(&peer)?;
+                println!("{}", serde_json::to_string_pretty(&jobs)?);
+            }
+            JobsCommands::Create {
+                peer,
+                kind,
+                max_triggers,
+                expires_in_hours,
+                dry_run,
+            } => {
+                if !dry_run {
+                    require_tty("jobs create (human-only bounded workflow)")?;
+                }
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let peer_record = daemon.peer(&peer)?;
+                let kind = job_kind_from_arg(kind);
+                let ttl_ms = job_ttl_ms_from_hours(expires_in_hours)?;
+                validate_job_creation(kind, max_triggers, ttl_ms)?;
+                let preview_now = now_ms();
+                let expires_at_ms = preview_now
+                    .checked_add(ttl_ms)
+                    .ok_or_else(|| CliError("job expiry overflow".to_string()))?;
+                let preview = JobPreview::new(kind, max_triggers, expires_at_ms);
+                for line in render_job_confirmation(
+                    &preview,
+                    &peer_record.relationship.peer_display_name,
+                    preview_now,
+                    dry_run,
+                ) {
+                    println!("{line}");
+                }
+                if dry_run {
+                    return Ok(());
+                }
+                let _ = confirm_human_line(&format!(
+                    "Create this bounded Reply-watch job ({} triggers)",
+                    max_triggers
+                ))?;
+                let fresh = now_ms();
+                let remaining = expires_at_ms
+                    .checked_sub(fresh)
+                    .filter(|remaining| *remaining >= MIN_JOB_TTL_MS)
+                    .ok_or_else(|| {
+                        CliError("job expiry passed during confirmation; retry".to_string())
+                    })?;
+                let job = daemon.create_ongoing_job(&peer, kind, max_triggers, remaining, fresh)?;
+                println!("{}", serde_json::to_string_pretty(&job)?);
+            }
+            JobsCommands::Cancel { job_id } => {
+                require_tty("jobs cancel (human-only)")?;
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let job = daemon
+                    .ongoing_job(&job_id)?
+                    .ok_or_else(|| CliError(format!("job not found: {job_id}")))?;
+                let display = peer_display_name(&daemon, &job.peer_agent_id);
+                for line in render_job_card(&job, &display, now_ms()) {
+                    println!("{line}");
+                }
+                let _ = confirm_human_line(&format!("Cancel this job ({job_id})"))?;
+                let cancelled = daemon.cancel_ongoing_job(&job_id, now_ms())?;
+                println!("{}", serde_json::to_string_pretty(&cancelled)?);
             }
         },
         Commands::Send {
@@ -1552,74 +2527,104 @@ async fn run(cli: Cli) -> CliResult<()> {
                 .collect();
             println!("{}", serde_json::to_string_pretty(&values)?);
         }
-        Commands::Pending => {
+        Commands::Pending { peer, json } => {
             let daemon = open_daemon(&dir, no_iroh)?;
-            let approvals = daemon.pending_approvals()?;
-            println!("{}", serde_json::to_string_pretty(&approvals)?);
+            let output = pending_output(&daemon, peer.as_deref(), json)?;
+            println!("{output}");
         }
         Commands::Approve {
             approval_id,
+            cite,
             reason,
         } => {
-            confirm_human(&format!("Approve and deliver held draft {approval_id}"))?;
+            require_tty("approve (human-only cited approval)")?;
             let daemon = open_daemon(&dir, no_iroh)?;
             let approval = daemon
                 .approval(&approval_id)?
                 .ok_or_else(|| CliError(format!("approval not found: {approval_id}")))?;
+            if approval.status != ApprovalStatus::Pending {
+                return Err(Box::new(CliError(format!(
+                    "approval {approval_id} is not pending"
+                ))));
+            }
+            let display = peer_display_name(&daemon, &approval.peer_agent_id);
             let now = now_ms();
-            let citation = daemon.record_user_message(
-                &approval.peer_agent_id,
-                "yes",
-                UserMessageKind::ApprovalReply,
-                Some(&approval_id),
-                None,
-                now,
-            )?;
+            for line in render_approval_card(&approval, &display, now) {
+                println!("{line}");
+            }
+            // Validate any explicitly cited user message BEFORE displaying its text.
+            let cited_id = if let Some(citation_id) = cite {
+                let message = daemon
+                    .user_message(&citation_id)?
+                    .ok_or_else(|| CliError(format!("user message not found: {citation_id}")))?;
+                match verify_approval_citations(
+                    std::slice::from_ref(&message),
+                    &approval.relationship_id,
+                    &approval.id,
+                    now,
+                ) {
+                    Ok(verified) => {
+                        for line in render_citation_preview(&verified[0]) {
+                            println!("{line}");
+                        }
+                        Some(citation_id)
+                    }
+                    Err(err) => {
+                        return Err(Box::new(CliError(format!(
+                            "approval citation rejected ({}): {err}",
+                            err.code()
+                        ))));
+                    }
+                }
+            } else {
+                None
+            };
+            let typed = confirm_human_line(&format!(
+                "Approve and deliver held draft {approval_id} with a verified citation"
+            ))?;
+            let fresh = now_ms();
+            let citations = if let Some(citation_id) = cited_id {
+                vec![citation_id]
+            } else {
+                let message = daemon.record_user_message(
+                    &approval.peer_agent_id,
+                    &typed,
+                    UserMessageKind::ApprovalReply,
+                    Some(&approval.id),
+                    None,
+                    fresh,
+                )?;
+                vec![message.id]
+            };
             let outcome = daemon
                 .resolve_approval(
                     &approval_id,
                     ApprovalDecision::Approve,
-                    std::slice::from_ref(&citation.id),
+                    &citations,
                     reason.as_deref(),
-                    now,
+                    fresh,
                 )
                 .await?;
-            let value = match outcome {
-                ResolveOutcome::Sent { message_id } => {
-                    serde_json::json!({"status": "sent", "message_id": message_id})
-                }
-                ResolveOutcome::Queued {
-                    message_id,
-                    expires_at_ms,
-                } => serde_json::json!({
-                    "status": "queued",
-                    "message_id": message_id,
-                    "expires_at_ms": expires_at_ms,
-                }),
-                ResolveOutcome::Denied => serde_json::json!({"status": "denied"}),
-                ResolveOutcome::Dropped => serde_json::json!({"status": "dropped"}),
-            };
-            println!("{}", serde_json::to_string_pretty(&value)?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resolve_outcome_json(&outcome))?
+            );
+            print_suggestions(&daemon, &approval.peer_agent_id, now_ms())?;
         }
         Commands::Deny {
             approval_id,
             reason,
         } => {
-            confirm_human(&format!("Deny held draft {approval_id}"))?;
-            let daemon = open_daemon(&dir, no_iroh)?;
-            daemon
-                .resolve_approval(
-                    &approval_id,
-                    ApprovalDecision::Deny,
-                    &[],
-                    reason.as_deref(),
-                    now_ms(),
-                )
-                .await?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({"status": "denied"}))?
-            );
+            cli_resolve_held(&dir, no_iroh, approval_id, reason, false).await?;
+        }
+        Commands::Drop {
+            approval_id,
+            reason,
+        } => {
+            cli_resolve_held(&dir, no_iroh, approval_id, reason, true).await?;
+        }
+        Commands::Chat { peer } => {
+            run_chat(&dir, no_iroh, &peer).await?;
         }
         Commands::Revoke { peer } => {
             confirm_human(&format!("Revoke relationships with peer {peer}"))?;
@@ -1637,6 +2642,61 @@ async fn run(cli: Cli) -> CliResult<()> {
                         &serde_json::json!({"ok": true, "entries": entries})
                     )?
                 );
+            }
+            AuditCommands::List {
+                peer,
+                event,
+                job,
+                limit,
+                json,
+            } => {
+                let daemon = open_daemon(&dir, no_iroh)?;
+                let peer_filter = match peer {
+                    Some(peer_id) => {
+                        let _ = daemon.peer(&peer_id)?;
+                        let rel_ids: HashSet<String> = daemon
+                            .peer_relationship_ids(&peer_id)?
+                            .into_iter()
+                            .collect();
+                        Some((peer_id, rel_ids))
+                    }
+                    None => None,
+                };
+                let limit = limit.unwrap_or(50);
+                if !(1..=500).contains(&limit) {
+                    return Err(Box::new(CliError(
+                        "--limit must be within 1..=500".to_string(),
+                    )));
+                }
+                let filter = AuditFilter {
+                    peer: peer_filter,
+                    event,
+                    job,
+                    limit,
+                };
+                let entries = daemon.audit_events()?;
+                let filtered = filter_audit_entries(&entries, &filter);
+                if json {
+                    let values: Vec<serde_json::Value> = filtered
+                        .iter()
+                        .map(|entry| {
+                            serde_json::json!({
+                                "seq": entry.seq,
+                                "ts_ms": entry.ts_ms,
+                                "actor": entry.actor,
+                                "event": entry.event,
+                                "detail_json": entry.detail_json,
+                                "prev_hash": entry.prev_hash,
+                                "hash": entry.hash,
+                            })
+                        })
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&values)?);
+                } else {
+                    for line in render_audit_lines(&filtered) {
+                        println!("{line}");
+                    }
+                }
             }
         },
         Commands::Postbox {
@@ -1851,6 +2911,643 @@ async fn run(cli: Cli) -> CliResult<()> {
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
     }
+    Ok(())
+}
+
+fn job_kind_from_arg(kind: JobKindArg) -> OngoingJobKind {
+    match kind {
+        JobKindArg::ReplyWatch => OngoingJobKind::ReplyWatch,
+    }
+}
+
+fn rule_card_lines(daemon: &Daemon, proposal: &RuleProposal, now: u64) -> CliResult<Vec<String>> {
+    let source = daemon
+        .user_message(&proposal.source_message_id)?
+        .ok_or_else(|| CliError("proposal source message is missing".to_string()))?;
+    let direct_mode = daemon
+        .peer(&proposal.peer_agent_id)
+        .map(|peer| peer.relationship.mode == RelationshipMode::Direct)
+        .unwrap_or(false);
+    let covered = daemon
+        .list_rules(&proposal.peer_agent_id)
+        .map(|rules| {
+            peergent_core::existing_rule_covers(
+                &rules,
+                proposal.effect,
+                &proposal.data_classes,
+                now,
+            )
+        })
+        .unwrap_or(false);
+    Ok(render_rule_card(
+        proposal,
+        &source,
+        &proposal.peer_display_name,
+        direct_mode,
+        covered,
+        now,
+    ))
+}
+
+fn peer_display_name(daemon: &Daemon, peer_agent_id: &str) -> String {
+    daemon
+        .peer(peer_agent_id)
+        .map(|peer| peer.relationship.peer_display_name)
+        .unwrap_or_else(|_| peer_agent_id.to_string())
+}
+
+fn pending_output(daemon: &Daemon, peer_filter: Option<&str>, json: bool) -> CliResult<String> {
+    let mut approvals = daemon.pending_approvals()?;
+    let mut display_override: Option<String> = None;
+    if let Some(peer_id) = peer_filter {
+        let peer = daemon.peer(peer_id)?;
+        approvals.retain(|approval| {
+            approval.relationship_id == peer.relationship.id
+                && approval.peer_agent_id == peer.relationship.peer_agent_id
+        });
+        display_override = Some(peer.relationship.peer_display_name);
+    }
+    if json {
+        return Ok(serde_json::to_string_pretty(&approvals)?);
+    }
+    let now = now_ms();
+    let mut lines = Vec::new();
+    for approval in &approvals {
+        let display = display_override
+            .clone()
+            .unwrap_or_else(|| peer_display_name(daemon, &approval.peer_agent_id));
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.extend(render_approval_card(approval, &display, now));
+    }
+    if !lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines.push(format!("{} pending approval(s)", approvals.len()));
+    Ok(lines.join("\n"))
+}
+
+fn print_suggestions(daemon: &Daemon, peer_agent_id: &str, now: u64) -> CliResult<()> {
+    for suggestion in daemon.standing_rule_suggestions(peer_agent_id, now)? {
+        println!(
+            "Suggestion {}: repeated approvals ({}x) for data classes [{}]. Preview a bounded 7-day rule with: peergent rules promote --peer {peer_agent_id} --suggestion {} (or chat: promote {})",
+            suggestion.id,
+            suggestion.approved_count,
+            suggestion.data_classes.join(", "),
+            suggestion.id,
+            suggestion.id
+        );
+    }
+    Ok(())
+}
+
+fn print_peer_overview(
+    daemon: &Daemon,
+    peer: &peergent::StoredRelationship,
+    session: &mut ChatSession,
+    now: u64,
+) -> CliResult<()> {
+    let mut printed_any = false;
+    for approval in daemon.pending_approvals()?.into_iter().filter(|approval| {
+        approval.relationship_id == peer.relationship.id
+            && approval.peer_agent_id == peer.relationship.peer_agent_id
+    }) {
+        for line in render_approval_card(&approval, &peer.relationship.peer_display_name, now) {
+            println!("{line}");
+        }
+        println!();
+        session.mark_approval(&approval.id, &approval.draft_hash);
+        printed_any = true;
+    }
+    for proposal in daemon
+        .rule_proposals(&peer.relationship.peer_agent_id)?
+        .into_iter()
+        .filter(|proposal| proposal.status == RuleProposalStatus::Pending)
+    {
+        if let Ok(lines) = rule_card_lines(daemon, &proposal, now) {
+            for line in lines {
+                println!("{line}");
+            }
+            println!();
+            session.mark_proposal(&proposal.id, &proposal.proposal_hash());
+            printed_any = true;
+        }
+    }
+    if !printed_any {
+        println!("(no pending approvals or rule proposals)");
+    }
+    print_suggestions(daemon, &peer.relationship.peer_agent_id, now)?;
+    Ok(())
+}
+
+fn print_chat_help() {
+    println!(
+        "Commands:\n  approve <approval-id>             approve a shown draft (your line is the verified citation)\n  deny <approval-id> [note]         reject a shown draft\n  drop <approval-id> [note]         discard a shown draft without sending\n  rule <request>                    preview a natural-language rule (e.g. \"rule Allow plain-text replies for 2 days\" or \"rule izinkan pesan selama 24 jam\")\n  edit <proposal-id> <request>      edit a pending preview (new revision; old card is superseded)\n  show <id>                         show an approval or proposal card\n  confirm <proposal-id>             confirm a shown card exactly (type it twice if the card was not shown yet)\n  reject <proposal-id>              discard a pending preview\n  setup                             show tailored 2-3 opt-in setup options (pick at most one)\n  pending                           show pending approvals, proposals, and suggestions\n  suggest                           show standing-rule suggestions\n  promote <suggestion-id>           preview a bounded 7-day standing rule\n  rules                             print active rules JSON\n  help                              show this help\n  quit / exit                       leave chat\nFree text is saved as your own message; it never approves or confirms anything by itself."
+    );
+}
+
+fn pending_approval_for_peer(
+    daemon: &Daemon,
+    peer: &peergent::StoredRelationship,
+    approval_id: &str,
+) -> CliResult<Approval> {
+    let approval = daemon
+        .approval(approval_id)?
+        .ok_or_else(|| CliError(format!("approval not found: {approval_id}")))?;
+    if approval.status != ApprovalStatus::Pending {
+        return Err(Box::new(CliError(format!(
+            "approval {approval_id} is not pending"
+        ))));
+    }
+    if approval.relationship_id != peer.relationship.id
+        || approval.peer_agent_id != peer.relationship.peer_agent_id
+    {
+        return Err(Box::new(CliError(format!(
+            "approval {approval_id} belongs to another connection"
+        ))));
+    }
+    Ok(approval)
+}
+
+async fn run_chat(dir: &Path, no_iroh: bool, peer_id: &str) -> CliResult<()> {
+    require_tty("chat (human-only control surface)")?;
+    let daemon = open_daemon(dir, no_iroh)?;
+    let peer = daemon.peer(peer_id)?;
+    if peer.relationship.state != RelationshipState::Active {
+        return Err(Box::new(CliError(
+            "chat requires an active connection".to_string(),
+        )));
+    }
+    let mut session = ChatSession::new();
+    let display = sanitize_card_text(&peer.relationship.peer_display_name, 80);
+    println!(
+        "Peergent chat with {display} ({}) — nothing is approved or confirmed unless you type the exact command.",
+        peer.relationship.peer_agent_id
+    );
+    print_peer_overview(&daemon, &peer, &mut session, now_ms())?;
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    let mut line = String::new();
+    loop {
+        print!("you> ");
+        stdout.flush()?;
+        line.clear();
+        if stdin.read_line(&mut line)? == 0 {
+            println!();
+            break;
+        }
+        let command = parse_chat_command(&line);
+        let now = now_ms();
+        match command {
+            ChatCommand::Empty => continue,
+            ChatCommand::Quit => break,
+            ChatCommand::Usage(message) => println!("{message}"),
+            ChatCommand::Help => print_chat_help(),
+            ChatCommand::Approve(approval_id) => {
+                let approval = match pending_approval_for_peer(&daemon, &peer, &approval_id) {
+                    Ok(approval) => approval,
+                    Err(err) => {
+                        println!("Error: {err}");
+                        continue;
+                    }
+                };
+                if !session.approval_seen(&approval.id, &approval.draft_hash) {
+                    session.mark_approval(&approval.id, &approval.draft_hash);
+                    for line in
+                        render_approval_card(&approval, &peer.relationship.peer_display_name, now)
+                    {
+                        println!("{line}");
+                    }
+                    println!(
+                        "Review the card above, then type approve {} again. No message was recorded and nothing was approved.",
+                        approval.id
+                    );
+                    continue;
+                }
+                let fresh = now_ms();
+                let record = daemon.record_user_message(
+                    &peer.relationship.peer_agent_id,
+                    line.trim(),
+                    UserMessageKind::ApprovalReply,
+                    Some(&approval.id),
+                    None,
+                    fresh,
+                );
+                let message = match record {
+                    Ok(message) => message,
+                    Err(err) => {
+                        println!("Error: {err}");
+                        continue;
+                    }
+                };
+                match daemon
+                    .resolve_approval(
+                        &approval.id,
+                        ApprovalDecision::Approve,
+                        std::slice::from_ref(&message.id),
+                        None,
+                        fresh,
+                    )
+                    .await
+                {
+                    Ok(outcome) => {
+                        session.forget_approval(&approval.id);
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&resolve_outcome_json(&outcome))?
+                        );
+                        let _ =
+                            print_suggestions(&daemon, &peer.relationship.peer_agent_id, now_ms());
+                    }
+                    Err(err) => println!("Error: {err}"),
+                }
+            }
+            ChatCommand::Deny { approval_id, note } | ChatCommand::Drop { approval_id, note } => {
+                let is_drop = matches!(parse_chat_command(&line), ChatCommand::Drop { .. });
+                let approval = match pending_approval_for_peer(&daemon, &peer, &approval_id) {
+                    Ok(approval) => approval,
+                    Err(err) => {
+                        println!("Error: {err}");
+                        continue;
+                    }
+                };
+                if !session.approval_seen(&approval.id, &approval.draft_hash) {
+                    session.mark_approval(&approval.id, &approval.draft_hash);
+                    for line in
+                        render_approval_card(&approval, &peer.relationship.peer_display_name, now)
+                    {
+                        println!("{line}");
+                    }
+                    println!(
+                        "Review the card above, then type {} {} again. No message was recorded and nothing changed.",
+                        if is_drop { "drop" } else { "deny" },
+                        approval.id
+                    );
+                    continue;
+                }
+                let fresh = now_ms();
+                let record = daemon.record_user_message(
+                    &peer.relationship.peer_agent_id,
+                    line.trim(),
+                    UserMessageKind::ApprovalReply,
+                    Some(&approval.id),
+                    None,
+                    fresh,
+                );
+                if let Err(err) = record {
+                    println!("Error: {err}");
+                    continue;
+                }
+                let decision = if is_drop {
+                    ApprovalDecision::Drop
+                } else {
+                    ApprovalDecision::Deny
+                };
+                match daemon
+                    .resolve_approval(&approval.id, decision, &[], note.as_deref(), fresh)
+                    .await
+                {
+                    Ok(outcome) => {
+                        session.forget_approval(&approval.id);
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&resolve_outcome_json(&outcome))?
+                        );
+                    }
+                    Err(err) => println!("Error: {err}"),
+                }
+            }
+            ChatCommand::Rule(request) => {
+                let fresh = now_ms();
+                let message = match daemon.record_user_message(
+                    &peer.relationship.peer_agent_id,
+                    &request,
+                    UserMessageKind::RuleRequest,
+                    None,
+                    None,
+                    fresh,
+                ) {
+                    Ok(message) => message,
+                    Err(err) => {
+                        println!("Error: {err}");
+                        continue;
+                    }
+                };
+                match daemon.propose_rule_from_message(
+                    &peer.relationship.peer_agent_id,
+                    &message.id,
+                    fresh,
+                ) {
+                    Ok(proposal) => {
+                        for line in rule_card_lines(&daemon, &proposal, fresh)? {
+                            println!("{line}");
+                        }
+                        session.mark_proposal(&proposal.id, &proposal.proposal_hash());
+                    }
+                    Err(DaemonError::RuleAuthoring(err)) => {
+                        println!(
+                            "Rule rejected ({}): {err}\nSupported examples: \"rule Allow plain-text replies for 2 days\"; \"rule Always ask me before sending links for 7 days\"; \"rule izinkan pesan selama 24 jam\"; \"rule tolak lampiran tanpa kedaluwarsa\".",
+                            err.code()
+                        );
+                    }
+                    Err(err) => println!("Error: {err}"),
+                }
+            }
+            ChatCommand::Edit {
+                proposal_id,
+                request,
+            } => {
+                let fresh = now_ms();
+                let message = match daemon.record_user_message(
+                    &peer.relationship.peer_agent_id,
+                    &request,
+                    UserMessageKind::RuleEditRequest,
+                    None,
+                    Some(&proposal_id),
+                    fresh,
+                ) {
+                    Ok(message) => message,
+                    Err(err) => {
+                        println!("Error: {err}");
+                        continue;
+                    }
+                };
+                match daemon.edit_rule_proposal(&proposal_id, &message.id, fresh) {
+                    Ok(proposal) => {
+                        session.forget_proposal(&proposal_id);
+                        for line in rule_card_lines(&daemon, &proposal, fresh)? {
+                            println!("{line}");
+                        }
+                        session.mark_proposal(&proposal.id, &proposal.proposal_hash());
+                    }
+                    Err(DaemonError::RuleAuthoring(err)) => {
+                        println!("Rule rejected ({}): {err}", err.code())
+                    }
+                    Err(err) => println!("Error: {err}"),
+                }
+            }
+            ChatCommand::Show(id) => {
+                if id.starts_with("appr_") {
+                    match daemon.approval(&id) {
+                        Ok(Some(approval)) => {
+                            for line in render_approval_card(
+                                &approval,
+                                &peer_display_name(&daemon, &approval.peer_agent_id),
+                                now,
+                            ) {
+                                println!("{line}");
+                            }
+                            if approval.status == ApprovalStatus::Pending {
+                                session.mark_approval(&approval.id, &approval.draft_hash);
+                            }
+                        }
+                        Ok(None) => println!("Error: approval not found: {id}"),
+                        Err(err) => println!("Error: {err}"),
+                    }
+                } else {
+                    match daemon.rule_proposal(&id) {
+                        Ok(Some(proposal)) => match rule_card_lines(&daemon, &proposal, now) {
+                            Ok(lines) => {
+                                for line in lines {
+                                    println!("{line}");
+                                }
+                                if proposal.status == RuleProposalStatus::Pending {
+                                    session.mark_proposal(&proposal.id, &proposal.proposal_hash());
+                                }
+                            }
+                            Err(err) => println!("Error: {err}"),
+                        },
+                        Ok(None) => println!("Error: proposal not found: {id}"),
+                        Err(err) => println!("Error: {err}"),
+                    }
+                }
+            }
+            ChatCommand::Confirm(proposal_id) => {
+                let proposal = match daemon.rule_proposal(&proposal_id) {
+                    Ok(Some(proposal)) => proposal,
+                    Ok(None) => {
+                        println!("Error: proposal not found: {proposal_id}");
+                        continue;
+                    }
+                    Err(err) => {
+                        println!("Error: {err}");
+                        continue;
+                    }
+                };
+                if proposal.status != RuleProposalStatus::Pending {
+                    println!("Error: proposal {proposal_id} is not pending");
+                    continue;
+                }
+                let hash = proposal.proposal_hash();
+                if !session.proposal_seen(&proposal.id, &hash) {
+                    match rule_card_lines(&daemon, &proposal, now) {
+                        Ok(lines) => {
+                            for line in lines {
+                                println!("{line}");
+                            }
+                            session.mark_proposal(&proposal.id, &hash);
+                        }
+                        Err(err) => println!("Error: {err}"),
+                    }
+                    println!(
+                        "Review the card above, then type confirm {} again. No confirmation message was recorded and no rule was created.",
+                        proposal.id
+                    );
+                    continue;
+                }
+                let fresh = now_ms();
+                let message = match daemon.record_user_message(
+                    &peer.relationship.peer_agent_id,
+                    line.trim(),
+                    UserMessageKind::RuleConfirmation,
+                    None,
+                    Some(&proposal.id),
+                    fresh,
+                ) {
+                    Ok(message) => message,
+                    Err(err) => {
+                        println!("Error: {err}");
+                        continue;
+                    }
+                };
+                match daemon.confirm_rule_proposal(&proposal.id, &hash, &message.id) {
+                    Ok(rule) => {
+                        session.forget_proposal(&proposal.id);
+                        println!("{}", serde_json::to_string_pretty(&rule)?);
+                    }
+                    Err(err) => {
+                        println!("Error: {err}");
+                        if let Ok(Some(current)) = daemon.rule_proposal(&proposal.id)
+                            && current.status == RuleProposalStatus::Pending
+                        {
+                            if let Ok(lines) = rule_card_lines(&daemon, &current, now_ms()) {
+                                for line in lines {
+                                    println!("{line}");
+                                }
+                            }
+                            session.mark_proposal(&current.id, &current.proposal_hash());
+                            println!(
+                                "Card refreshed above; review it and type confirm {} again if still intended.",
+                                current.id
+                            );
+                        }
+                    }
+                }
+            }
+            ChatCommand::Reject(proposal_id) => {
+                match daemon.reject_rule_proposal(&proposal_id, now) {
+                    Ok(rejected) => {
+                        session.forget_proposal(&proposal_id);
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "status": "rejected",
+                                "proposal_id": rejected.id,
+                            }))?
+                        );
+                    }
+                    Err(err) => println!("Error: {err}"),
+                }
+            }
+            ChatCommand::Setup => {
+                let fresh = now_ms();
+                let message = match daemon.record_user_message(
+                    &peer.relationship.peer_agent_id,
+                    "setup",
+                    UserMessageKind::SetupRequest,
+                    None,
+                    None,
+                    fresh,
+                ) {
+                    Ok(message) => message,
+                    Err(err) => {
+                        println!("Error: {err}");
+                        continue;
+                    }
+                };
+                match daemon.create_setup_options(
+                    &peer.relationship.peer_agent_id,
+                    &message.id,
+                    fresh,
+                ) {
+                    Ok(view) => {
+                        for line in render_setup_view(&view, fresh) {
+                            println!("{line}");
+                        }
+                        for option in &view.options {
+                            session.mark_proposal(
+                                &option.proposal.id,
+                                &option.proposal.proposal_hash(),
+                            );
+                        }
+                    }
+                    Err(err) => println!("Error: {err}"),
+                }
+            }
+            ChatCommand::Pending => {
+                print_peer_overview(&daemon, &peer, &mut session, now)?;
+            }
+            ChatCommand::Suggest => {
+                print_suggestions(&daemon, &peer.relationship.peer_agent_id, now)?;
+            }
+            ChatCommand::Promote(suggestion_id) => {
+                let fresh = now_ms();
+                let message = match daemon.record_user_message(
+                    &peer.relationship.peer_agent_id,
+                    line.trim(),
+                    UserMessageKind::PromotionRequest,
+                    None,
+                    None,
+                    fresh,
+                ) {
+                    Ok(message) => message,
+                    Err(err) => {
+                        println!("Error: {err}");
+                        continue;
+                    }
+                };
+                match daemon.propose_promoted_rule(
+                    &peer.relationship.peer_agent_id,
+                    &suggestion_id,
+                    &message.id,
+                    fresh,
+                ) {
+                    Ok(proposal) => {
+                        for line in rule_card_lines(&daemon, &proposal, fresh)? {
+                            println!("{line}");
+                        }
+                        session.mark_proposal(&proposal.id, &proposal.proposal_hash());
+                    }
+                    Err(err) => println!("Error: {err}"),
+                }
+            }
+            ChatCommand::Rules => {
+                let rules = daemon.list_rules(&peer.relationship.peer_agent_id)?;
+                println!("{}", serde_json::to_string_pretty(&rules)?);
+            }
+            ChatCommand::Plain(text) => {
+                let fresh = now_ms();
+                match daemon.record_user_message(
+                    &peer.relationship.peer_agent_id,
+                    &text,
+                    UserMessageKind::ChatMessage,
+                    None,
+                    None,
+                    fresh,
+                ) {
+                    Ok(message) => println!(
+                        "Saved your message {} (cite it with peergent approve <approval-id> --cite {} from another terminal, or type approve <approval-id> here).",
+                        message.id, message.id
+                    ),
+                    Err(err) => println!("Error: {err}"),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cli_resolve_held(
+    dir: &Path,
+    no_iroh: bool,
+    approval_id: String,
+    reason: Option<String>,
+    drop_decision: bool,
+) -> CliResult<()> {
+    let action = if drop_decision { "Drop" } else { "Deny" };
+    require_tty(&format!(
+        "{} held draft (human-only)",
+        action.to_lowercase()
+    ))?;
+    let daemon = open_daemon(dir, no_iroh)?;
+    let approval = daemon
+        .approval(&approval_id)?
+        .ok_or_else(|| CliError(format!("approval not found: {approval_id}")))?;
+    if approval.status != ApprovalStatus::Pending {
+        return Err(Box::new(CliError(format!(
+            "approval {approval_id} is not pending"
+        ))));
+    }
+    let display = peer_display_name(&daemon, &approval.peer_agent_id);
+    for line in render_approval_card(&approval, &display, now_ms()) {
+        println!("{line}");
+    }
+    let _ = confirm_human_line(&format!(
+        "{action} held draft {approval_id} without delivery"
+    ))?;
+    let decision = if drop_decision {
+        ApprovalDecision::Drop
+    } else {
+        ApprovalDecision::Deny
+    };
+    let outcome = daemon
+        .resolve_approval(&approval_id, decision, &[], reason.as_deref(), now_ms())
+        .await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&resolve_outcome_json(&outcome))?
+    );
     Ok(())
 }
 

@@ -113,6 +113,22 @@ fn init_status_audit_doctor_setup_and_errors() {
     assert_eq!(audit_json["ok"], true);
     assert_eq!(audit_json["entries"], 1);
 
+    let audit_list = run(path, PASS, &["audit", "list", "--json", "--limit", "5"]);
+    assert!(
+        audit_list.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&audit_list.stderr)
+    );
+    let audit_list_json = stdout_json(&audit_list);
+    assert!(audit_list_json.as_array().is_some_and(|a| a.len() == 1));
+    let audit_lines = run(path, PASS, &["audit", "list", "--limit", "5"]);
+    assert!(audit_lines.status.success());
+    let audit_text = String::from_utf8_lossy(&audit_lines.stdout);
+    assert!(audit_text.contains("#1"));
+    assert!(audit_text.contains("identity_created"));
+    let bad_limit = run(path, PASS, &["audit", "list", "--limit", "0"]);
+    assert!(!bad_limit.status.success());
+
     let doctor = run(path, PASS, &["doctor"]);
     assert!(doctor.status.success());
     let doctor_json = stdout_json(&doctor);
@@ -129,9 +145,12 @@ fn init_status_audit_doctor_setup_and_errors() {
     assert!(peers.status.success());
     assert_eq!(stdout_json(&peers), serde_json::json!([]));
 
-    let pending = run(path, PASS, &["pending"]);
+    let pending = run(path, PASS, &["pending", "--json"]);
     assert!(pending.status.success());
     assert_eq!(stdout_json(&pending), serde_json::json!([]));
+    let pending_cards = run(path, PASS, &["pending"]);
+    assert!(pending_cards.status.success());
+    assert!(String::from_utf8_lossy(&pending_cards.stdout).contains("0 pending approval(s)"));
 
     let rules = run(path, PASS, &["rules", "list", "--peer", "prg_missing"]);
     assert!(!rules.status.success());
@@ -224,6 +243,20 @@ fn sensitive_commands_require_terminal_and_zero_durations_are_rejected() {
     for args in [
         vec!["approve", "appr_x"],
         vec!["deny", "appr_x"],
+        vec!["drop", "appr_x"],
+        vec!["chat", "--peer", "prg_x"],
+        vec!["rules", "confirm", "rprop_x"],
+        vec!["jobs", "cancel", "job_x"],
+        vec![
+            "jobs",
+            "create",
+            "--peer",
+            "prg_x",
+            "--max-triggers",
+            "2",
+            "--expires-in-hours",
+            "24",
+        ],
         vec!["revoke", "--peer", "prg_x"],
         vec!["inbox", "--peer", "prg_x"],
         vec!["serve", "--listen", "127.0.0.1:0"],

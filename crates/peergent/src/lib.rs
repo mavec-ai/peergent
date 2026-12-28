@@ -4,6 +4,7 @@
 
 pub mod acp;
 pub mod broker;
+pub mod chat;
 pub mod daemon;
 pub mod enrollment;
 pub mod error;
