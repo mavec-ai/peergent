@@ -227,7 +227,7 @@ export function ConnectionsPage() {
             Local agent {shortAgentId(status.agentId)}
           </span>
         ) : null}
-        <span className="text-muted/80">{formatUtc(status?.serverTimeMs ?? Date.now())}</span>
+        <span className="text-muted">{formatUtc(status?.serverTimeMs ?? Date.now())}</span>
       </div>
     </div>
   );

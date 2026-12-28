@@ -6,6 +6,89 @@ versioning once 1.0 is reached.
 
 ## [Unreleased]
 
+### M3 Task 4 — Local web human control plane
+
+Loopback-only authenticated local web UI (`peergent web`) over the existing daemon.
+Protocol v3, the six MCP tools, and schema v8 are unchanged; version `0.1.0-alpha.2`;
+no milestone tag (`v0.1.0-alpha.3` waits M3 Task 5 + exit gate).
+
+#### Added
+
+- **CLI (`peergent web`):** `--bind 127.0.0.1:7778` (only `127.0.0.1`/`::1`) and
+  optional `--public-url https://host[:port]`; TTY gate before daemon open/bind; prints and
+  flushes the one-time `#bootstrap=` URL; detached stdin reader handles `link` (invalidates
+  previous unconsumed token, keeps sessions/listeners); Ctrl-C graceful shutdown; rejects
+  non-loopback binds/invalid public URLs without printing tokens; validation unit tests +
+  non-TTY/non-loopback/bad-URL integration tests.
+- **New crate `peergent-web`:** axum 0.8 server with gated `build.rs` embedding of
+  `web/dist` (missing dist fails unless `PEERGENT_WEB_ALLOW_FALLBACK=1`; test-only
+  `PEERGENT_WEB_FORCE_FALLBACK=1`), fallback HTML, real-asset marker; authority/Host/
+  Origin/Sec-Fetch-Site/JSON/CSRF policy; bootstrap tokens (32 B, single-use, 10 min,
+  rate-limited, reissue), up to 8 hashed in-memory sessions (12 h idle/24 h absolute),
+  `HttpOnly; SameSite=Strict` cookie (public `__Host-` + `Secure` + HSTS), strict CSP
+  (`style-src 'self'; style-src-attr 'unsafe-inline'`), no CORS, `no-store` API, 64 KiB/
+  128 KiB body limits, safe error envelope; read-only view/DTO layer + all GET routes
+  (status/doctor/peers/peer/messages/rules/user-messages/jobs/approvals/approval/audit/
+  verify); SSE (`ready`/`change`/keepalive/session-close) with O(1) audit-seq poller and
+  external-change detection; pairing manager (dedicated-thread current-thread runtimes,
+  host/join workers, cancel/decision mutex races, both-sides SAS prompts with joiner
+  first, listener registry reconciled on revoke/supersede, pairing routes, no invite/SAS
+  in SSE); mutation routes for rules author/edit/confirm/reject/delete/setup/promote,
+  approvals approve/deny/drop (server-owned detached approve task, stale-claim recovery,
+  `expectedDraftHash`, cited reply/citations), jobs create/cancel, peers pause/resume/
+  preset/mode/revoke with confirmation literals; startup/before-approve/60 s stale
+  recovery.
+- **Daemon/store detach support:** idempotent `pause_relationship`/`resume_relationship`
+  (atomic job cancellation, audits `relationship_paused`/`relationship_resumed`,
+  `ongoing_job_cancelled` reason `relationship_paused`), paused Postbox fetch race guard
+  (`PostboxFetchReport.deferred`, no ack/audit/ingest; resume ingests; suspended outbox
+  rows), read-only job listing, SQL-backed audit page/event names/latest seq,
+  `PairingHost::into_listener`, stale-approval recovery wrapper; no schema change.
+- **Embedded React UI (`web/`, Vite + TypeScript strict + Tailwind v4 + Radix wrappers +
+  TanStack Query + React Router + Lucide + qrcode, Bun 1.3.14 lockfile):** Polar-inspired
+  neutral light/dark tokens with self-hosted Inter/IBM Plex fonts and route-level code
+  splitting; AppShell sidebar/mobile Sheet/theme cycle/shortcuts (`g c/a/r/l/s`, `?`,
+  typing-ignored)/live indicator; bootstrap session provider (StrictMode-safe single
+  exchange, fragment clearing, safe `returnTo`, expiry/logout screen); Connections
+  summary/rows/detached/revoked; Connect host/join with invite copy + multi-frame
+  `PGRQR1` QR (`400`-char frames, CRC32, ≤100 frames, 600 ms autoplay, reduced-motion
+  pause, `jsqr`+`pngjs` decode test), SAS confirmation cards, active session list and
+  resume; connection page Conversation transcript (full untrusted peer content, flags,
+  legacy v2 badge, escaped bidi/controls, file metadata only) + copy-only “Ask your agent
+  about this” prompt builder (`| `-prefixed untrusted lines, markers, 16,000-scalar cap,
+  ≥200-scalar partial rule, max 10 messages/2,000-char question); Approval center
+  split queue/detail with full draft/hash/integrity/blocked reasons, reply vs citation
+  tabs (eligible kinds, max 3), confirm dialog, deny/drop; Settings lifecycle dialogs
+  (detach/re-attach, typed `REVOKE`), Mode & trust (preset/capabilities, `DIRECT`/
+  `MEDIATED` literals + bypassed/retained warning), Permissions & rules (NL preview/
+  parser errors, exact proposal cards/warnings, confirm/edit/reject/setup/suggestions/
+  history/delete, paused notices), Reply-watch jobs (bounds, fixed task confirm, cancel);
+  read-only Rules overview; Activity audit filters/datalist/limit/default 100/verify/
+  humanized summaries/escaped detail JSON/live invalidation; System identity/modes/
+  counts/listeners/doctor checks/warnings/verify/refresh; axe smoke tests.
+- **Tooling/evidence:** Playwright Chromium e2e (`web/e2e/web.spec.ts` + portable
+  `pty_spawn.py`) against two real `peergent web` processes (pair → rule → held approval
+  → cited reply approve → live SSE transcripts → audit verify; axe zero serious/critical,
+  zero CSP/console violations, zero external requests; light/dark/mobile screenshots in
+  `docs/assets/`); `scripts/web-smoke.sh`; `scripts/check_links.py`;
+  `web/THIRD_PARTY_NOTICES.md`; CI `web-e2e` job + Bun/typecheck/test/build/fallback/
+  real-asset/link steps and macOS Bun build.
+
+#### Changed / security
+
+- `ApprovalView`/`StatusView`/etc. web read models are additive; `postbox` report adds
+  `deferred`; `ongoing_job_cancelled` adds reason `relationship_paused`. Web mutations
+  reuse daemon authority and journal rules. CSP-safe `react-remove-scroll-bar` shim +
+  static `[data-scroll-locked]` CSS avoids runtime style-tag injection under strict CSP.
+  Prompt/Response UX: copy-only agent handoff; no new MCP tools, protocol or schema
+  change; identity/key/device operations remain CLI-only.
+
+#### Evidence
+
+- See `docs/PROTOCOL.md` §15, `docs/THREAT_MODEL.md` local web section, Task 4 spec
+  §12–§13, ROADMAP Task 4, and `.superpowers` ledger for counts, security tests,
+  independent implementation/security review, and final verification.
+
 ### M3 Task 3 — Rule & approval UX with deterministic core
 
 Deterministic rule authoring, exact confirmation cards, tailored per-connection setup,

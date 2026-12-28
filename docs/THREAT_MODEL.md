@@ -879,7 +879,7 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   `PEERGENT_BACKUP_SECRET` and `PEERGENT_PASSPHRASE`) remains a local residual. Six MCP
   tools expose no identity lifecycle operation.
 
-## Out of scope / explicit non-promises (M1 + M2 Tasks 1–6 + M3 Tasks 1–3)
+## Out of scope / explicit non-promises (M1 + M2 Tasks 1–6 + M3 Tasks 1–4)
 
 - **Prompt injection is not solved.** Defence in depth reduces impact; the reviewer can
   be wrong. The broker treats peer content as untrusted and cannot grant capabilities,
@@ -901,15 +901,17 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   pooling are not implemented yet. Without a reachable iroh relay/direct path or a
   configured Postbox relay, a peer still needs a reachable TCP listen address (LAN,
   Tailscale, port-forward, or public host).
-- **M3 Tasks 1–3 hybrid PQ, identity lifecycle, and rule/approval UX are implemented
-  with explicit residuals above.** TCP PQNoise, iroh `X25519MLKEM768` enforcement, mandatory hybrid
-  channel auth, hybrid Ed25519+ML-DSA-65 signatures, root-anchored rotations, encrypted
-  backups/recovery codes, local device revocation, and authenticated multi-device
-  enrollment exist. Not yet included are hybrid PQ Postbox sealing (still classical
-  X25519/XChaCha20Poly1305), independent exact-suite PQNoise interop, a commissioned audit
-  of `clatter`/RustCrypto crates/iroh, SEEC bad-RNG hardening, per-message ratchets,
-  multi-device sync/fan-out or per-device messaging keys, cloud/server escrow or remote
-  wipe, and UI/QR multi-frame invite/enrollment handling (M3 Task 4).
+- **M3 Tasks 1–4 hybrid PQ, identity lifecycle, rule/approval UX, and the local web
+  control plane are implemented with explicit residuals above.** TCP PQNoise, iroh
+  `X25519MLKEM768` enforcement, mandatory hybrid channel auth, hybrid Ed25519+ML-DSA-65
+  signatures, root-anchored rotations, encrypted backups/recovery codes, local device
+  revocation, authenticated multi-device enrollment, deterministic rule/approval UX, and
+  the loopback-only web UI (with multi-frame invite QR and CSP-safe rendering) exist. Not
+  yet included are hybrid PQ Postbox sealing (still classical X25519/XChaCha20Poly1305),
+  independent exact-suite PQNoise interop, a commissioned audit of `clatter`/RustCrypto
+  crates/iroh, SEEC bad-RNG hardening, per-message ratchets, multi-device sync/fan-out or
+  per-device messaging keys, cloud/server escrow or remote wipe, web UI identity/key/
+  device management, and multi-frame QR for device enrollment (CLI/TTY only).
 - **No kernel-sandboxed agent runtime yet.** The built-in broker is wired into the
   daemon for manual `ask` and optional auto-draft, but it is not an autonomous
   multi-turn agent and has no tools beyond `calendar_freebusy`. Its default connector is
@@ -923,7 +925,8 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
 - **No classifier model** for inbound prompt injection yet; deterministic heuristics are
   M2 Task 5 and the classifier model is planned for M4.
 - **No group messaging, Spaces, connectors to real calendars/email, payments, A2A, Poppy,
-  web UI, native harness plugins/hooks, or telemetry.** Network data leaves the machine
+  hosted/remote web service beyond the loopback web UI (or an explicit user TLS tunnel),
+  native harness plugins/hooks, or telemetry.** Network data leaves the machine
   only via reviewer/broker HTTP calls, explicit peer transports (TCP/iroh), the iroh
   relays/discovery chosen by the configured mode, the configured Postbox relay
   (`PEERGENT_POSTBOX_URL`, plain TCP in the reference relay) when Postbox is enabled, and —
@@ -1048,3 +1051,118 @@ definitions/trigger budgets, and the integrity of human confirmation cards.
 - Terminal escaping protects cards against control/bidi/format spoofing; it does not
   protect against a compromised terminal/emulator. Chat state (seen cards) is per
   process/session; a restarted chat must display cards again before acting.
+
+## Local web control plane (M3 Task 4)
+
+**Assets added:** the local web session/CSRF authority surface, one-time bootstrap links,
+pairing session/listener controls exposed over HTTP, and rendered transcript/approval/rule
+views. The authoritative security assets remain the local daemon store, human approval
+authority, relay/peer keys, and the hash-chained audit log; the web server adds no new
+authority store and no new MCP/agent tools.
+
+**What is defended.**
+
+- **Loopback-only bind and strict browser-origin policy.** `peergent web` binds only
+  `127.0.0.1` or `::1`; any other bind is rejected before opening the daemon or printing
+  a link. Host allowlists (loopback trio or exact `--public-url` origin) block DNS
+  rebinding; missing/mismatched `Host` → 421. No CORS headers are emitted, `OPTIONS` is
+  rejected, SSE checks session/Origin, and all mutations require session cookie +
+  `X-Peergent-CSRF` (constant-time) + allowed `Origin` + `Sec-Fetch-Site` absent or
+  `same-origin` + JSON content type. Cross-site pages cannot drive mutations, including
+  pairing/session start or approval decisions.
+- **One-time bootstrap and scoped sessions.** Bootstrap tokens are 32 random bytes
+  (OsRng), single-use, expire in 10 minutes, rate-limited (10/min → 429), and only one
+  unconsumed token exists at a time (TTY `link` reissue invalidates the previous one).
+  Tokens live in the URL fragment only, never in query strings, cookies, logs, or disk;
+  the frontend reads and clears the fragment with `history.replaceState` before POSTing
+  JSON `{token}`. Sessions are capped at 8 (oldest evicted), expire after 12 h idle / 24 h
+  absolute, store only SHA-256 hashes of 32-byte cookie tokens in memory, and use
+  `HttpOnly; SameSite=Strict; Path=/; Max-Age=86400` (`__Host-` + `Secure` in public
+  mode). Logout/expiry immediately invalidates API access and SSE streams. Error bodies
+  and SSE payloads contain no tokens/cookies/invites/SAS; there is no HTTP access log.
+- **Human authority stays daemon-verified.** The web UI never auto-approves and never
+  creates or widens rules: approvals still require an explicit reply or 1–3 eligible
+  citations plus `expectedDraftHash` and daemon verification; rule confirmations require
+  typed confirmation text, live hash, scope/cue/negation/freshness checks, and active
+  relationship; mode/preset/revoke/detach require modal confirmation literals/booleans in
+  addition to daemon checks. Approvals are delivered by a server-owned detached
+  `tokio::spawn` task so a dropped client socket cannot cancel or wedge delivery; stale
+  claims are recovered before approve attempts and by 60 s housekeeping. Web policy/route
+  ownership stays human-only: no identity/key/backup/device/outbound-compose/agent-ask
+  mutation is exposed; six MCP tools are unchanged.
+- **Detach/pause semantics fail closed.** Pausing blocks inbound/outbound delivery,
+  approving held drafts, and rule authoring/edit/setup/promotion/confirmation; active jobs
+  are atomically cancelled and audited (`ongoing_job_cancelled` reason
+  `relationship_paused`); `relationship_paused`/`relationship_resumed` are audited.
+  Deny/drop/reject/rule delete/mode/preset remain available and still audited. Web
+  approvals compute `blockedReason` and disable approve while paused/inactive/superseded.
+  Postbox fetch/ingest race on pause defers records unacked (`PostboxFetchReport.deferred`
+  with no ack/audit/ingest); resume fetches ingest them; suspended outbox rows resume.
+  Revoked/superseded relationships stop web listeners; paused relationships keep the
+  listener but inbound is rejected until re-attach.
+- **Pairing and invite/QR handling.** Web pairing uses the same v3 protocol and requires
+  explicit human SAS confirmation on both sides (joiner first, then host); no auto-confirm,
+  no invite or SAS in SSE. Invite links remain single-use bearer secrets. The multi-frame
+  QR format (`PGRQR1|index|total|crc32|chunk`, 400-char chunks, ≤100 frames) includes
+  CRC32 only for corruption detection, not authentication or encryption; copies of the
+  link are authoritative. Cancellation releases worker/listener ports; paired listeners
+  are process-lifetime only and warned in the UI.
+- **Untrusted UI and prompt handoff.** React auto-escaping, no
+  `dangerouslySetInnerHTML`, no remote scripts/fonts/images/analytics, strict CSP
+  (`script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; connect-src
+  'self'`), and a CSP-safe scroll-lock shim (no runtime style injection). Peer content is
+  labeled `UNTRUSTED · PEER`, carries inbound flag chips/legacy badges, renders full text
+  through `displaySafeText` (controls/bidi/zero-width escaped), and file parts are
+  metadata-only. “Ask your agent about this” only copies a prompt: peer lines are
+  `| `-prefixed inside explicit untrusted markers, capped at 16,000 scalars with a
+  prefixed truncation marker, and nothing is sent to any model or peer by Peergent.
+  Clipboard contents and host-agent compliance remain outside Peergent's control.
+
+**Residuals and explicit limits.**
+
+- **Session = human consent only up to the TTY gate.** Any process running as the same OS
+  user can read the SQLite store/keystore directly or obtain a PTY and run human CLI/web
+  commands; the TTY gate and modal confirmations are automation/accident guards, not an
+  OS sandbox or proof of humanness. Use OS isolation and a separate passphrase scope for
+  strong separation. A human who is socially engineered can still approve/confirm.
+- **Browser cookie scope is host-based, not port-based.** Cookies for `127.0.0.1` are
+  sent to any port on that host if the browser is directed there; another local service
+  on a different loopback port could receive the cookie (it is `HttpOnly`, uniquely named
+  for Peergent, `SameSite=Strict`, expires ≤24 h; public mode uses `__Host-` + `Secure`).
+  Do not run untrusted services on the same loopback host or browse attacker-controlled
+  URLs that resolve to localhost while a session is live.
+- **User-provided public tunnel/proxy is trusted.** `--public-url` relies on a reverse
+  proxy/tunnel for TLS termination and for preserving `Host`/`Origin`/CSRF headers; a
+  misconfigured or malicious proxy can observe/modify browser traffic or inject content
+  served under that origin. Peergent does not implement TLS termination, admission
+  control for tunnels, or authentication beyond its own session token. Public mode adds
+  `Secure`/`__Host-` cookies and HSTS but cannot protect against a compromised tunnel.
+- **Browser/extension compromise is out of scope.** A compromised browser, malicious
+  extension, or XSS in the UI origin can act with the session's human authority while it
+  is open. Mitigations are CSP, escaping, no remote content, `HttpOnly` session cookie,
+  memory-only CSRF token, and 24 h expiry; the UI cannot defend against a hostile user
+  profile or injected devtools. `style-src-attr 'unsafe-inline'` permits positioning style
+  attributes required by Radix overlays but no script execution; runtime style-tag
+  injection is avoided.
+- **Invite/QR shoulder-surfing and screen spoofing.** Invite links are bearer secrets until
+  single-use completion/expiry; QR frames can be photographed or replaced by a malicious
+  overlay/display, and CRC32 does not authenticate them. Users must compare the SAS
+  out-of-band and share invites only through trusted channels. No in-app QR scanner; an
+  external scanner must implement the chunk/CRC format and verify the reassembled link
+  matches the SAS shown by both sides.
+- **Loopback exposure and local network.** Loopback is reachable by all local processes;
+  no plaintext LAN bind exists. A malicious local process can attempt pairing/session
+  actions only with its own TTY or if it can reach the loopback port (where Host/CSRF/
+  session checks still apply); it can already read the local store if it runs as the same
+  user. Full transcript is unpaginated by design and audit queries are capped at 500
+  rows.
+- **Process-lifetime listeners only; no web Postbox poller.** Inbound listeners created
+  by web pairing die with the web process (use `peergent serve` or re-pair after restart).
+  Postbox polling remains CLI/`serve`; paused fetch deferral protects the race but does
+  not add background polling to `peergent web`.
+- **Pause fencing residual unchanged.** A network delivery or model call already past its
+  state check when the relationship is paused may finish; in-flight auto-drafts normally
+  fail closed at submit. There is no schema epoch. Web UI does not add a stronger fence.
+- **Prompt handoff is copy-only data, not an enforcement boundary.** The copied prompt
+  marks peer content as untrusted and prefixes every line, but a host agent can still
+  ignore those instructions; clipboard content can be read by other local apps.

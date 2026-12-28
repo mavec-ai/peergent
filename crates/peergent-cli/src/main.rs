@@ -11,6 +11,7 @@ mod ux_tests;
 use std::{
     collections::HashSet,
     io::{IsTerminal, Read as _, Write as StdIoWrite},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
@@ -93,6 +94,15 @@ enum Commands {
     Pair {
         #[command(subcommand)]
         command: PairCommands,
+    },
+    /// Run the loopback-only local web UI for human approvals, rules, and pairing
+    Web {
+        /// Loopback bind address (only 127.0.0.1 or ::1 are allowed)
+        #[arg(long, default_value = "127.0.0.1:7778")]
+        bind: SocketAddr,
+        /// Public HTTPS origin when fronted by a TLS reverse proxy/tunnel
+        #[arg(long)]
+        public_url: Option<String>,
     },
     /// Listen for inbound messages from paired peers
     Serve {
@@ -2077,6 +2087,9 @@ async fn run(cli: Cli) -> CliResult<()> {
                 serve_inbound_loop(&daemon, &listener).await;
             }
         },
+        Commands::Web { bind, public_url } => {
+            run_web(&dir, no_iroh, bind, public_url).await?;
+        }
         Commands::Serve { listen, advertise } => {
             confirm_human("Serve raw inbound messages to this terminal")?;
             let daemon = open_daemon(&dir, no_iroh)?;
@@ -3546,6 +3559,116 @@ async fn cli_resolve_held(
     Ok(())
 }
 
+fn validate_web_bind(bind: SocketAddr) -> CliResult<()> {
+    if !matches!(
+        bind.ip(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST) | IpAddr::V6(Ipv6Addr::LOCALHOST)
+    ) {
+        return Err(Box::new(CliError(format!(
+            "--bind must be loopback 127.0.0.1 or ::1 (got {bind}); remote/phone access uses --public-url https://... behind a TLS tunnel"
+        ))));
+    }
+    Ok(())
+}
+
+fn print_web_banner(server: &peergent_web::RunningWebServer) -> CliResult<()> {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "Peergent web UI: {}", server.bootstrap_url())?;
+    writeln!(
+        out,
+        "One-time sign-in link (expires in 10 minutes). Keep it private."
+    )?;
+    writeln!(
+        out,
+        "Type 'link' + Enter for a fresh sign-in link; Ctrl-C to stop."
+    )?;
+    out.flush()?;
+    Ok(())
+}
+
+fn print_web_relink(server: &peergent_web::RunningWebServer) -> CliResult<()> {
+    let url = server.reissue_bootstrap_link();
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "Fresh one-time sign-in link:")?;
+    writeln!(out, "Peergent web UI: {url}")?;
+    out.flush()?;
+    Ok(())
+}
+
+async fn run_web_input_loop(server: &peergent_web::RunningWebServer) -> CliResult<()> {
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    // Read stdin on a detached std thread rather than Tokio's blocking pool: a
+    // pending tokio::io::stdin() read would keep the runtime alive after
+    // Ctrl-C, whereas a std thread does not block process exit.
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<String>(8);
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        loop {
+            let mut line = String::new();
+            match stdin.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if line_tx.blocking_send(line).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    loop {
+        tokio::select! {
+            signal = &mut ctrl_c => {
+                signal.map_err(|error| CliError(format!("failed to listen for Ctrl-C: {error}")))?;
+                return Ok(());
+            }
+            line = line_rx.recv() => {
+                match line {
+                    Some(line) => {
+                        if line.trim().eq_ignore_ascii_case("link") {
+                            print_web_relink(server)?;
+                        }
+                    }
+                    None => {
+                        // Stdin EOF or error: keep serving until Ctrl-C.
+                        let _ = (&mut ctrl_c).await;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_web(
+    data_dir: &Path,
+    no_iroh: bool,
+    bind: SocketAddr,
+    public_url: Option<String>,
+) -> CliResult<()> {
+    validate_web_bind(bind)?;
+    let public_url = match public_url {
+        Some(raw) => Some(
+            peergent_web::validate_public_url(&raw)
+                .map_err(|error| CliError(format!("--public-url: {error}")))?,
+        ),
+        None => None,
+    };
+    require_tty("web (human-only local control plane)")?;
+    let daemon = open_daemon(data_dir, no_iroh)?;
+    let mut options = peergent_web::WebOptions::new(bind);
+    if let Some(url) = public_url {
+        options = options.with_public_url(url);
+    }
+    let server = peergent_web::WebServer::bind(daemon, options)
+        .await
+        .map_err(|error| CliError(error.to_string()))?;
+    print_web_banner(&server)?;
+    run_web_input_loop(&server).await?;
+    server.shutdown().await;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -4168,5 +4291,86 @@ mod tests {
         assert_eq!(json["is_current"], false);
         assert_eq!(json["enrolled_at_ms"], 100);
         assert!(json["revoked_at_ms"].is_null());
+    }
+    #[test]
+    fn web_cli_parses_defaults_and_flags() {
+        let default = Cli::try_parse_from(["peergent", "web"]).unwrap();
+        let Commands::Web { bind, public_url } = default.command else {
+            panic!("expected web");
+        };
+        assert_eq!(bind, "127.0.0.1:7778".parse::<SocketAddr>().unwrap());
+        assert!(public_url.is_none());
+        assert!(validate_web_bind(bind).is_ok());
+
+        let v6 = Cli::try_parse_from([
+            "peergent",
+            "web",
+            "--bind",
+            "[::1]:8080",
+            "--public-url",
+            "https://peergent.example",
+        ])
+        .unwrap();
+        let Commands::Web { bind, public_url } = v6.command else {
+            panic!("expected web");
+        };
+        assert_eq!(bind, "[::1]:8080".parse::<SocketAddr>().unwrap());
+        assert_eq!(public_url.as_deref(), Some("https://peergent.example"));
+        assert!(validate_web_bind(bind).is_ok());
+
+        assert!(Cli::try_parse_from(["peergent", "web", "--bind", "not-a-socket"]).is_err());
+        assert!(Cli::try_parse_from(["peergent", "web", "--open"]).is_err());
+    }
+
+    #[test]
+    fn web_bind_validation_accepts_only_loopback_v4_and_v6() {
+        for ok in ["127.0.0.1:7778", "[::1]:7778"] {
+            assert!(
+                validate_web_bind(ok.parse().unwrap()).is_ok(),
+                "expected loopback bind allowed: {ok}"
+            );
+        }
+        for bad in [
+            "0.0.0.0:7778",
+            "[::]:7778",
+            "127.0.0.2:7778",
+            "192.168.1.5:7778",
+            "10.0.0.1:7778",
+        ] {
+            let err = validate_web_bind(bad.parse().unwrap())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("loopback"),
+                "unexpected error for {bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn web_public_url_validation_accepts_https_origin_and_rejects_non_origins() {
+        let url = peergent_web::validate_public_url("https://Peergent.Example:8443/").unwrap();
+        assert_eq!(
+            url.origin().ascii_serialization(),
+            "https://peergent.example:8443"
+        );
+        assert_eq!(url.path(), "/");
+        for bad in [
+            "http://peergent.example",
+            "https://user:pass@peergent.example",
+            "https://user@peergent.example",
+            "https://peergent.example/subpath",
+            "https://peergent.example/?x=1",
+            "https://peergent.example/#frag",
+            "https://",
+            "not a url",
+            "https://peergent.example.",
+            "https://peergent.example:0",
+        ] {
+            assert!(
+                peergent_web::validate_public_url(bad).is_err(),
+                "expected --public-url rejected: {bad}"
+            );
+        }
     }
 }

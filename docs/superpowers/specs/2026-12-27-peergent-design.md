@@ -51,7 +51,8 @@ personal agents collaborate on behalf of people who trust each other — for wor
 
 - No iroh/NAT traversal/relay in M1 (delivered in M2 Task 1; see `2026-12-27-peergent-m2-iroh-design.md`).
 - No group chat primitive (groups later via orchestrated 1:1 threads + Shared Spaces).
-- No hosted control plane, cloud VMs, mobile app, web UI, plugins/hooks, Spaces, email
+- No hosted control plane, cloud VMs, mobile app, hosted web UI (a loopback-only local web UI
+  was delivered in M3 Task 4), plugins/hooks, Spaces, email
   connector, payments, A2A bridge, Poppy client, kernel-sandboxed ACP runtime, or
   classifier model (M2 Tasks 1–6 later added iroh transport, broker wiring, an opt-in
   process-isolated ACP runtime adapter, Direct mode, deterministic inbound
@@ -528,8 +529,10 @@ rate/attempt budget per relationship.
 - Host agents connect through the **MCP stdio server** (`peergent mcp`); setup snippets for
   OpenCode, Claude Code, Codex CLI, Gemini CLI and generic MCP are printed by
   `peergent setup <agent>` and checked into `integrations/`.
-- No native plugins/hooks/web UI in M1; the MCP surface lets any of the four harnesses
-  call Peergent tools today. Push notifications/wake, plugin hooks, and UI are M3 items.
+- No native plugins/hooks or web UI in M1; the MCP surface lets any of the four harnesses
+  call Peergent tools today. M3 Task 4 delivered the loopback-only local web human
+  control plane (`peergent web`); push notifications/wake and plugin hooks remain M3
+  Task 5 items.
 - Runtime: the broker agent is wired into the daemon (M2 Task 2): `peergent ask`,
   opt-in auto-draft after inbound ack, consent-aware free/busy with the built-in stub
   connector, and human `peers set-preset` consent. The optional ACP runtime adapter (M2
@@ -577,18 +580,22 @@ competitive bar, and versioning policy; competitive research lives in
   background poll/status + MCP status/queued fields keeping the six-tool cap; reference
   relay in-memory plain TCP, deployable durable/TLS/QUIC/admission-controlled Concierge
   M6 on the same protocol; M2 exit gate met, no per-task tag).
-- **M3 — Crypto v3, identity & trust lifecycle, adapters & UX:** **Tasks 1–2 delivered
+- **M3 — Crypto v3, identity & trust lifecycle, adapters & UX:** **Tasks 1–4 delivered
   on `main` after `v0.1.0-alpha.2`** (Task 1 protocol v3 hybrid PQ: see
   `2026-12-28-peergent-m3-crypto-v3-design.md`; Task 2 identity/trust lifecycle: root
   generations/dual certs, pinned peer roots, keystore v3 + persistent v1 provenance,
   passphrase/recovery-code backups, authenticated `dev1` multi-device enrollment, local
-  rotation/device revocation, schema v7, `identity.lock`/`.next` crash-safe commits; M3 Task 3 adds schema v8 rule/approval UX state and CLI/chat surfaces,
-  CLI/MCP generation fields; see `2026-12-28-peergent-m3-identity-lifecycle-design.md`;
-  no milestone tag until M3 exit gate). Remaining M3 tasks:
-  natural-language rule authoring → validated structured rule preview + confirmation;
-  chat-native approvals with daemon-verified citation of user messages; local web UI
-  (Connections/Settings/Conversation transcript, Ask-your-agent, approval center, audit);
-  OpenCode/Claude Code/Codex/Gemini plugins/hooks/wake, setup backups, doctor/demo.
+  rotation/device revocation, schema v7, `identity.lock`/`.next` crash-safe commits; Task
+  3 rule & approval UX with deterministic core + schema v8 rule proposals/user messages/
+  jobs, cited approvals, setup/suggestions, bounded Reply-watch jobs: see
+  `2026-12-28-peergent-m3-rule-approval-ux-design.md`; Task 4 loopback-only local web
+  human control plane (`peergent-web` + embedded React UI, `peergent web`, pairing/QR,
+  transcript/Ask-agent, Approval center, rules/jobs/settings, Activity, System, detach/
+  re-attach pause with Postbox deferral): see
+  `2026-12-28-peergent-m3-local-web-ui-design.md`; no milestone tag until M3 exit gate).
+  Task 4 keeps protocol v3, six MCP tools, and schema v8 unchanged. Remaining M3 task:
+  OpenCode/Claude Code/Codex/Gemini plugins/hooks/wake, setup backups, doctor/demo, then
+  the M3 exit gate.
 - **M4 — Reviewer/classifier/sandbox/audit/hardening:** reviewer eval harness +
   published red-team/calibration results; inbound injection classifier model on top of
   deterministic heuristics; kernel sandbox + network egress mediation for ACP harnesses;

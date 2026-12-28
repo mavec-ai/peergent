@@ -132,6 +132,11 @@ impl AccessPolicy {
                 "path must be empty or /".to_string(),
             ));
         }
+        if url.port() == Some(0) {
+            return Err(WebError::InvalidPublicUrl(
+                "port must be between 1 and 65535".to_string(),
+            ));
+        }
         let Some(raw_host) = url.host_str() else {
             return Err(WebError::InvalidPublicUrl("host is required".to_string()));
         };

@@ -15,6 +15,14 @@ mod views;
 
 pub use error::{ApiError, WebError};
 
+/// Validate and normalize the `--public-url` value for `peergent web`.
+/// Accepts only an absolute `https://` origin (no userinfo/query/fragment/path).
+pub fn validate_public_url(raw: &str) -> Result<Url, WebError> {
+    let url = Url::parse(raw).map_err(|error| WebError::InvalidPublicUrl(error.to_string()))?;
+    let _ = AccessPolicy::public(url.clone())?;
+    Ok(url)
+}
+
 /// Whether this build embedded the real built frontend bundle.
 pub fn has_real_assets() -> bool {
     assets::HAS_REAL_ASSETS

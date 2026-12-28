@@ -3016,9 +3016,11 @@ dependencies = [
  "peergent-mcp",
  "peergent-store",
  "peergent-transport",
+ "peergent-web",
  "serde_json",
  "tempfile",
  "tokio",
+ "url",
  "zeroize",
 ]
 

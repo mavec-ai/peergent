@@ -6,25 +6,17 @@ import { defineConfig } from "vite";
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
-    alias: { "@": path.resolve(__dirname, "./src") },
+    alias: [
+      { find: "@", replacement: path.resolve(__dirname, "./src") },
+      // Exact alias: replace the transitive style-injecting scrollbar helper
+      // with a CSP-safe implementation (constants subpath remains untouched).
+      { find: /^react-remove-scroll-bar$/, replacement: path.resolve(__dirname, "./src/lib/removeScrollBar.ts") },
+    ],
   },
   build: {
     outDir: "dist",
     sourcemap: false,
     target: "es2022",
-    rollupOptions: {
-      output: {
-        manualChunks(id) {
-          if (!id.includes("node_modules")) return undefined;
-          if (id.includes("@radix-ui")) return "radix-vendor";
-          if (id.includes("@tanstack")) return "query-vendor";
-          if (id.includes("lucide-react")) return "icons-vendor";
-          if (id.includes("qrcode") || id.includes("dijkstra")) return "qr-vendor";
-          if (id.includes("react") || id.includes("scheduler")) return "react-vendor";
-          return "vendor";
-        },
-      },
-    },
   },
   server: {
     port: 5173,

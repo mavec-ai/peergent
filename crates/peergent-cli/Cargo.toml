@@ -21,7 +21,9 @@ peergent-crypto.workspace = true
 peergent-transport.workspace = true
 peergent-llm.workspace = true
 peergent-mcp.workspace = true
+peergent-web.workspace = true
 tokio.workspace = true
+url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

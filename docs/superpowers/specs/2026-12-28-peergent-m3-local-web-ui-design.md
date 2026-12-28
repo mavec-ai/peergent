@@ -1117,3 +1117,87 @@ preset dialogs literals; audit filters/verify; system doctor; QR chunk/CRC/actua
   count definitions, citation error rows, confirm response enrichment; normative edit
   pre-parse; exact prompt 16k accounting/partial rule; real/fallback asset tests +
   explicit web-e2e job steps/lockfile slice; enumerated required docs.
+
+## 13. As-built and evidence (Task 4)
+
+### 13.1 Delivered surface
+
+- **Store/daemon:** `pause_relationship`/`resume_relationship` idempotent outcomes with
+  atomic active-job cancellation (`ongoing_job_cancelled` reason `relationship_paused`),
+  `relationship_paused`/`relationship_resumed` audits; paused `PostboxFetchReport.deferred`
+  guard (no ack/audit/ingest; resume ingests; outbox suspended until resume);
+  `PairingHost::into_listener`; read-only ongoing-job listing, `latest_audit_seq`,
+  `audit_event_names`, SQL-backed `audit_page` (peer via relationship IDs, event, job,
+  limit, newest-first), `recover_stale_approvals`. No schema migration (v8 unchanged).
+- **`crates/peergent-web`:** gated `build.rs` asset embedding (`data-peergent-ui="1"` real
+  marker vs `data-peergent-fallback="1"`; missing dist fails unless
+  `PEERGENT_WEB_ALLOW_FALLBACK=1`; `PEERGENT_WEB_FORCE_FALLBACK=1` test-only); security
+  policy (bind loopback only, Host/Origin/Sec-Fetch-Site/content-type/CSRF, bootstrap
+  single-use/expiry/rate-limit/reissue, 8 hashed sessions idle/absolute expiry, cookie
+  naming/attributes, `__Host-`/Secure/HSTS public mode, CSP/no-CORS/no-store/body limits,
+  safe errors, SPA fallback); read DTO/view layer and all GET routes; revision bus +
+  O(1) audit-tail poller + SSE; pairing manager (dedicated-thread workers with
+  current-thread runtimes, oneshot host setup, cancel/decision mutex races, prompt SAS/
+  replacement views, registry listeners reconciled on revoke/supersede, housekeeping
+  retention, shutdown) and pairing routes; mutation routes for rules, approvals (detached
+  server-owned approve task + stale recovery + detached-socket retry), jobs, and peer
+  lifecycle/mode/preset literals. Added `WebOptions.pairing_housekeeping_ms` (default
+  2000) and `sse_keepalive_ms` (default 15000) for testability.
+- **CLI:** `peergent web [--bind] [--public-url]` with validation before TTY/bind,
+  `require_tty("web (human-only local control plane)")`, flushed banner, detached std
+  stdin reader for `link` reissue (avoids Tokio blocking-pool shutdown hang), graceful
+  Ctrl-C shutdown; unit/integration tests; `--public-url` port-0 rejected in shared
+  validator.
+- **Frontend (`web/`):** React 19 + Vite + TypeScript strict + Tailwind v4 + shadcn-style
+  Radix wrappers + TanStack Query + React Router + Lucide + qrcode, self-hosted Inter/IBM
+  Plex fonts, Bun 1.3.14 lockfile; route-level code splitting keeps production chunks
+  under Vite's 500 kB warning threshold; CSP-safe `RemoveScrollBar` shim + static
+  `[data-scroll-locked]` CSS preserves modal scroll locking without runtime style-tag
+  injection; full UI surface per §7.2 (Connections, Connect/pairing + multi-frame QR +
+  SAS cards, Connection Conversation/Settings, Approvals, Rules overview, Activity,
+  System, Welcome/logout, shortcuts/theme/mobile drawer); copy-only Ask-agent prompt
+  builder; 83 Vitest tests across 18 files including axe serious/critical smoke.
+- **Evidence/tooling/docs:** Playwright Chromium e2e (`web/e2e/web.spec.ts`,
+  `web/e2e/pty_spawn.py`) driving two real `peergent web` daemons over PTY through the
+  full pairing → rule → held draft → cited reply approval → live SSE transcripts → audit
+  verify flow, asserting real UI marker, zero serious/critical axe findings (light, dark,
+  and 390×844 mobile), zero CSP/console/page errors, and zero non-loopback requests;
+  light/dark/mobile screenshots committed under `docs/assets/`; `scripts/web-smoke.sh`
+  (401, CSP/headers, bootstrap cookie, status, verify, CSRF fail-closed, reissue old-token
+  invalidation, no token leakage outside printed TTY lines, Ctrl-C exit 0);
+  `scripts/check_links.py`; `web/THIRD_PARTY_NOTICES.md`; CI main adds Bun
+  install/typecheck/test/build/link-check/fallback-test/real-asset-test and new `web-e2e`
+  job; macOS workflow builds the web bundle before Rust; PROTOCOL §15 (+ §14.7),
+  THREAT_MODEL web section, README, ROADMAP, main design, CHANGELOG and this spec synced.
+
+### 13.2 Verification evidence (initial pre-review run; final re-run in plan/ledger)
+
+- `cd web && bun run typecheck` clean; `bun run test`: 18 files, **83 passed / 0
+  failed**; `bun run build` clean (no chunk-size warning; largest chunk ~466 kB).
+- `cargo test --workspace`: **562 passed / 0 failed / 6 ignored** (debug; includes
+  `peergent-web` security 8, read_api 2, events 1, pairing 5, mutations 2, authority 3,
+  assets_real 1, assets_fallback 1, plus new store detach_contract 3, daemon detach_flow,
+  CLI web unit 3 + integration 4). Release run, clippy/fmt, fallback target, release
+  build, release web smoke, link checker, and old-token grep are re-run in the final
+  verification step and recorded in the plan/ledger.
+- `PEERGENT_BIN=target/debug/peergent bun run e2e`: 1/1 passed against real servers with
+  embedded production assets; screenshots in `docs/assets/` (`web-connections-light.png`,
+  `web-connection-transcript-light.png`, `web-approvals-light.png`,
+  `web-rule-settings-light.png`, `web-audit-light.png`, `web-transcript-dark.png`,
+  `web-connections-mobile.png`).
+
+### 13.3 Review record
+
+- Design review #1 (CHANGES REQUIRED 0 Critical / 12 Important / 12 Minor) → revision 2;
+  focused design re-review #2 APPROVED (0/0/7) folded into revision 3.
+- Independent implementation/security review: recorded in the ledger and final update to
+  this section after the reviewer completes the full diff/spec/threat-model pass. No
+  milestone tag created.
+
+### 13.4 Residuals
+
+See §11 and `docs/THREAT_MODEL.md` “Local web control plane (M3 Task 4)” for residuals
+(loopback-only/no TLS termination, user-tunnel trust, host-scoped cookies, TTY/same-user
+residual, browser compromise, bearer invite/QR and no scanner, process-lifetime listeners,
+no web Postbox poller/identity management/outbound compose, unpaginated transcript, audit
+page cap 500, SSE no replay, pause fencing residual).

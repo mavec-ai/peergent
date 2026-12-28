@@ -1,18 +1,26 @@
-import { useEffect } from "react";
+import { Suspense, lazy, useEffect } from "react";
 import { Navigate, Route, Routes, useNavigate } from "react-router-dom";
 import { AppShell } from "@/components/AppShell";
-import { PageHeader } from "@/components/PageHeader";
 import { EventStreamProvider } from "@/providers/EventStreamProvider";
 import { consumeReturnTo, useSession } from "@/providers/SessionProvider";
 import { ConnectionsPage } from "@/pages/ConnectionsPage";
-import { ConnectPage } from "@/pages/ConnectPage";
-import { ConnectionPage } from "@/pages/ConnectionPage";
-import { ApprovalsPage } from "@/pages/ApprovalsPage";
-import { RulesPage } from "@/pages/RulesPage";
-import { AuditPage } from "@/pages/AuditPage";
-import { SystemPage } from "@/pages/SystemPage";
-import { NotFoundPage } from "@/pages/NotFoundPage";
 import { WelcomePage } from "@/pages/WelcomePage";
+
+// Route-level code splitting keeps the initial bundle small without fragile
+// manualChunks heuristics (which can reorder React module initialization).
+const ConnectPage = lazy(() => import("@/pages/ConnectPage").then((module) => ({ default: module.ConnectPage })));
+const ConnectionPage = lazy(() =>
+  import("@/pages/ConnectionPage").then((module) => ({ default: module.ConnectionPage })),
+);
+const ApprovalsPage = lazy(() =>
+  import("@/pages/ApprovalsPage").then((module) => ({ default: module.ApprovalsPage })),
+);
+const RulesPage = lazy(() => import("@/pages/RulesPage").then((module) => ({ default: module.RulesPage })));
+const AuditPage = lazy(() => import("@/pages/AuditPage").then((module) => ({ default: module.AuditPage })));
+const SystemPage = lazy(() => import("@/pages/SystemPage").then((module) => ({ default: module.SystemPage })));
+const NotFoundPage = lazy(() =>
+  import("@/pages/NotFoundPage").then((module) => ({ default: module.NotFoundPage })),
+);
 
 function LoadingSplash() {
   return (
@@ -36,17 +44,26 @@ function AuthenticatedApp() {
   return (
     <EventStreamProvider>
       <AppShell>
-        <Routes>
-          <Route path="/" element={<ConnectionsPage />} />
-          <Route path="/connect" element={<ConnectPage />} />
-          <Route path="/connections/:peer" element={<ConnectionPage />} />
-          <Route path="/approvals" element={<ApprovalsPage />} />
-          <Route path="/rules" element={<RulesPage />} />
-          <Route path="/audit" element={<AuditPage />} />
-          <Route path="/system" element={<SystemPage />} />
-          <Route path="/connections" element={<Navigate to="/" replace />} />
-          <Route path="*" element={<NotFoundPage />} />
-        </Routes>
+        <Suspense
+          fallback={
+            <div className="space-y-3" aria-label="Loading page">
+              <div className="h-9 w-48 animate-pulse rounded-[8px] bg-surface" />
+              <div className="h-48 animate-pulse rounded-[12px] border border-border bg-panel" />
+            </div>
+          }
+        >
+          <Routes>
+            <Route path="/" element={<ConnectionsPage />} />
+            <Route path="/connect" element={<ConnectPage />} />
+            <Route path="/connections/:peer" element={<ConnectionPage />} />
+            <Route path="/approvals" element={<ApprovalsPage />} />
+            <Route path="/rules" element={<RulesPage />} />
+            <Route path="/audit" element={<AuditPage />} />
+            <Route path="/system" element={<SystemPage />} />
+            <Route path="/connections" element={<Navigate to="/" replace />} />
+            <Route path="*" element={<NotFoundPage />} />
+          </Routes>
+        </Suspense>
       </AppShell>
     </EventStreamProvider>
   );
@@ -57,12 +74,4 @@ export function App() {
   if (status === "loading") return <LoadingSplash />;
   if (status !== "authenticated") return <WelcomePage />;
   return <AuthenticatedApp />;
-}
-
-export function PlaceholderPage({ title }: { title: string }) {
-  return (
-    <div>
-      <PageHeader title={title} description="This view is connected in an upcoming implementation slice." />
-    </div>
-  );
 }

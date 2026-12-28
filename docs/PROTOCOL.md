@@ -2177,14 +2177,17 @@ confirmation_message_id, confirmation_quote_hash}`, `rule_setup_options_created
 active_rules_created: 0}`, `approval_citation_rejected {approval_id, rel_id, reason,
 citation_ids}`, `approval_approved` + `citations: [{message_id, quote_hash}]`,
 `approval_dropped {approval_id, rel_id, reason}`, `ongoing_job_created` (job/rel/peer/
-kind/max_triggers/expires/task), `ongoing_job_cancelled` (job/rel/peer/reason),
+kind/max_triggers/expires/task), `ongoing_job_cancelled` (job/rel/peer/reason; M3 Task 4
+adds `relationship_paused` alongside revoke/supersede/rotation/cancel reasons),
 `ongoing_job_triggered` (job/rel/peer/trigger_index/max_triggers/message_id),
 `ongoing_job_exhausted` (job/rel/peer/max_triggers), `ongoing_job_expired` (job/rel/
 peer/expires_at_ms), `ongoing_job_suppressed` (job/rel/peer/reason[, message_id, flags]).
 Existing `rule_set` adds `expires_at_ms`; `rule_deleted` adds `rel_id`;
 `broker_drafted`/`broker_no_reply`/`broker_failed` for jobs use `source: "job"` plus
 `job_id`, `trigger_index`, `max_triggers`. Audit details contain IDs/hashes/scope/reason
-codes, never raw user message/draft/rule text.
+codes, never raw user message/draft/rule text. M3 Task 4 adds `relationship_paused
+{peer_agent_id, rel_id}`, `relationship_resumed {peer_agent_id, rel_id}`, and
+`approvals_recovered {count}`; see §15.
 
 ### 14.8 Compatibility and evidence summary (Task 3)
 
@@ -2202,3 +2205,247 @@ codes, never raw user message/draft/rule text.
   the Task 3 spec/plan and `.superpowers` ledger. Independent design review #1 and focused #2 returned CHANGES REQUIRED (all resolved);
   focused #3 APPROVED; independent implementation/security review APPROVED (0 Critical,
   0 Important, 9 Minor), recorded in Task 3 spec §17–§18.
+
+## 15. Local web human control plane (M3 Task 4)
+
+An optional loopback-only local web UI (`peergent web`, crate `peergent-web`, embedded
+`web/` bundle) exposes the human control plane over the same local daemon. It adds **no
+agent/MCP/protocol/schema authority**: protocol v3, the six MCP tools, and schema v8 are
+unchanged. Every mutation calls an existing daemon API; the web server holds no separate
+authority store.
+
+### 15.1 CLI (`peergent web`) and process lifecycle
+
+- `peergent web [--bind 127.0.0.1:7778] [--public-url https://host[:port]]`. No `--open`
+  flag (avoids placing a token in argv/browser history). `--bind` must be exactly
+  `127.0.0.1` or `::1` (port 0 allowed for tests); any other IP is rejected before any
+  listener bind or token print. `--public-url` must be an absolute `https://` origin with
+  no userinfo/query/fragment and path empty or `/`; port 0 is rejected; the normalized
+  origin is retained. No TLS termination or plaintext LAN binding exists in Peergent.
+- Requires an interactive stdin TTY before opening the daemon or binding; non-TTY exits
+  non-zero with a clear stderr error and prints no token. Env-based daemon options match
+  other commands (`open_daemon(&dir, no_iroh)`).
+- Prints and flushes to stdout:
+  `Peergent web UI: <bootstrap-url>#bootstrap=<token>`, then
+  `One-time sign-in link (expires in 10 minutes). Keep it private.` and
+  `Type 'link' + Enter for a fresh sign-in link; Ctrl-C to stop.`. The token is never
+  logged to files, stderr, query strings, cookies, or the data directory.
+- A detached stdin reader task accepts `link` (case-insensitive) and prints a fresh
+  flushed one-time link, invalidating the previous unconsumed token while keeping existing
+  sessions and pairing listeners alive; other input and EOF are ignored (server keeps
+  serving). Ctrl-C shuts down gracefully: HTTP server, SSE streams, pairing workers, and
+  registered inbound listeners stop, then the process exits 0.
+- All pairing session workers run on dedicated std threads with current-thread Tokio
+  runtimes; inbound listeners created by web pairing live for this web process lifetime
+  (not persisted across restart — use `peergent serve` or re-pair; UI warns).
+
+### 15.2 Bind, authorities, bootstrap, sessions, cookies, CSRF
+
+- **Authorities:** an authority parser accepts optional IPv6 brackets, lowercase ASCII
+  host, optional port, and rejects userinfo/whitespace/trailing dots/invalid characters.
+  Loopback mode allows hosts `127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`
+  (default port 80 omitted allowed) and origins `http://` equivalents. Public mode allows
+  only the normalized `--public-url` authority/origin; loopback authorities are rejected.
+  Missing/mismatched `Host` → `421 misdirected_request` JSON.
+- **Bootstrap token:** 32 random bytes (OsRng) base64url, TTL 10 minutes, single
+  unconsumed token at a time (reissue invalidates prior), constant-time compare, atomic
+  single-use consume. Printed only as URL fragment `<origin>/#bootstrap=<token>`; frontend
+  reads the hash, clears it with `history.replaceState`, and POSTs JSON `{token}` with an
+  allowed `Origin`. Failures: ≥10 attempts within 60 seconds → `429 rate_limited` with
+  `Retry-After: 60`; wrong/expired/consumed → `401 invalid_bootstrap` without cookie.
+- **Sessions:** cookie token 32 random bytes base64url; memory stores only its SHA-256
+  hex key plus CSRF token/timestamps. Max 8 concurrent sessions (9th evicts oldest by
+  `last_seen`). Idle expiry 12 hours; absolute expiry 24 hours. Cookie `peergent_session`
+  (loopback) or `__Host-peergent_session` (public); attributes `HttpOnly; SameSite=Strict;
+  Path=/; Max-Age=86400` plus `Secure` in public mode; no `Domain`. Invalid/expired →
+  `401 unauthenticated` and a matching clearing cookie (`Max-Age=0`). Logout removes the
+  session. Sessions/expiry do not stop pairing listeners; UI tells the user to type
+  `link` in the terminal.
+- **CSRF / request policy:** all non-GET `/api/*` requests require a valid session cookie,
+  `X-Peergent-CSRF` matching the per-session token (constant-time), an allowed `Origin`,
+  `Sec-Fetch-Site` absent or `same-origin`, and `Content-Type: application/json` when a
+  body is present (`415 unsupported_media_type` otherwise). Missing CSRF →
+  `403 csrf_missing`; mismatch → `403 csrf_mismatch`; missing Origin →
+  `403 forbidden_origin`; cross-site fetch metadata → `403 fetch_metadata_rejected`.
+  SSE GET requires session and allowed `Origin`/`Sec-Fetch-Site` when present. No CORS
+  headers are emitted; `OPTIONS` → `405` JSON. Body limits: 64 KiB JSON, 128 KiB pairing
+  join; unknown JSON fields/malformed JSON → `400 invalid_request`/`invalid_json`;
+  oversize → `413 payload_too_large`. Unknown `/api/*` → JSON `404 not_found`; unknown
+  non-API GET → SPA `index.html`.
+- **Headers (all responses):** `Content-Security-Policy: default-src 'none'; script-src
+  'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self'; font-src
+  'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none';
+  object-src 'none'`; `X-Content-Type-Options: nosniff`; `Referrer-Policy: no-referrer`;
+  `X-Frame-Options: DENY`; `Cross-Origin-Opener-Policy: same-origin`;
+  `Cross-Origin-Resource-Policy: same-origin`; restrictive `Permissions-Policy`; HSTS
+  `max-age=31536000` added in public mode. `/api/*` is `Cache-Control: no-store`; SSE adds
+  `X-Accel-Buffering: no`; index `no-cache`; hashed assets `public,
+  max-age=31536000, immutable`. Error envelope `{error:{code,message}}`; unexpected errors
+  map to `500 internal_error` without internal detail. No HTTP access log; no
+  token/cookie/body logging.
+- **Trust boundary:** `--public-url` trusts a user-provided TLS reverse proxy/tunnel to
+  terminate TLS and preserve `Host`/`Origin`/CSRF header. No cookies or tokens are shared
+  with the tunnel beyond the normal browser session.
+
+### 15.3 HTTP API summary (base `/api`, camelCase DTOs)
+
+- **Auth/session:** `POST /api/auth/bootstrap {token}` → `{csrfToken, agentId,
+  displayName, version, protocolVersion, expiresAtMs}` + cookie; `GET /api/session`;
+  `POST /api/auth/logout {}`.
+- **Read-only GET routes** (strictly read-only: never expire jobs, recover approvals, or
+  append audit rows):
+  - `GET /api/status` → `StatusView` (identity/protocol/modes/counts/inbound listeners;
+    no audit entries array).
+  - `GET /api/doctor` → `DoctorView` (status, audit `{ok,entries,error}`, keystore
+    presence, `checks`, `warnings`).
+  - `GET /api/peers` / `GET /api/peers/:peer`; `GET /api/peers/:peer/messages` (full
+    transcript, flags + legacy flag); `GET /api/peers/:peer/rules` (rules newest first,
+    proposals newest first with live hash/actionable/source enrichment, suggestions,
+    setupSummary); `GET /api/peers/:peer/user-messages`; `GET /api/peers/:peer/jobs`
+    (computed `effectiveStatus`, no expiry write).
+  - `GET /api/approvals?peer=` → actionable pending approvals for the current
+    relationship only (Active/Paused), oldest first; paused entries carry
+    `blockedReason="relationship_paused"`; revoked/superseded excluded.
+    `GET /api/approvals/:id` → any stored approval with `blockedReason` null or
+    `relationship_paused|relationship_inactive|relationship_superseded` and computed
+    `integrityOk`.
+  - `GET /api/audit?peer=&event=&job=&limit=` → chronological last N (default 100,
+    range 1..=500), `totalMatched`, `limit`, sorted unfiltered `eventOptions`.
+    `GET /api/audit/verify` → `{ok:true, entries}`.
+- **Mutations** (CSRF+Origin+JSON; `{}` allowed where no fields):
+  `POST /api/peers/:peer/rules/propose {text}` and
+  `POST /api/proposals/:id/edit {text}` (pre-parse with `parse_rule_request` before
+  journaling; malformed → 422 parser code with no journal row); `POST
+  /api/proposals/:id/confirm {expectedHash, confirmationText}` → `{rule, proposal,
+  supersededSetup}`; `POST /api/proposals/:id/reject {}`; `DELETE /api/rules/:id`;
+  `POST /api/peers/:peer/setup {}` (fixed journal text `"setup"`);
+  `POST /api/peers/:peer/suggestions/:id/promote {}` (fixed text `"promote"`);
+  `POST /api/approvals/:id/approve {expectedDraftHash, replyText?|citationIds?,
+  reason?}` (exactly one citation mode; reply recorded then detached server-owned
+  `tokio::spawn` task resolves and returns via oneshot; stale claims recovered before
+  approve + 60s housekeeping; 503 `delivery_failed` releases claim); `POST
+  /api/approvals/:id/deny` and `.../drop {reason?}` (allowed while paused/inactive,
+  terminal); `POST /api/peers/:peer/jobs {maxTriggers 1..=10, ttlHours 1..=168}`;
+  `POST /api/jobs/:id/cancel {}`; `POST /api/peers/:peer/pause {confirm:true}` and
+  `/resume {confirm:true}`; `/preset {preset, confirm:true}`; `/mode {mode,
+  confirm:"DIRECT"|"MEDIATED"}`; `/revoke {confirm:"REVOKE"}`.
+- Confirmation literals, citation binding/lexical checks, scope limits, and all rule/
+  approval/job authority remain in the existing daemon/store layer. Malformed rule
+  requests are rejected before recording; citation/cue failures keep the recorded local
+  human journal row and daemon audit.
+
+### 15.4 Pairing, QR frames, and listeners
+
+- `GET /api/pairing/sessions` (active + retained terminal, newest first);
+  `POST /api/pairing/host {displayName?, listen?, advertise?, ttlHours?}` (defaults local
+  name, `127.0.0.1:0`, 24 h TTL 1..=168; returns 201 wait session; active non-paired cap
+  4 → `429 pairing_limit`; setup failure → `422 pairing_setup_failed` no record);
+  `POST /api/pairing/join {invite, listen?, advertise?}` (accepts full
+  `peergent://pair#<code>` or bare code ≤33 KiB, rejects whitespace/controls/empty →
+  `422 invalid_invite`; deeper failures become session `failed` with fixed codes);
+  `GET /api/pairing/sessions/:id`; `POST .../decision {accept}` (only in
+  `awaiting_confirmation`, else 409 `pairing_not_awaiting_confirmation`);
+  `POST .../cancel {}` (allowed in `starting|waiting|dialing|awaiting_confirmation`;
+  idempotent terminal; `pairing` → `409 pairing_in_progress`; `paired` → `409
+  pairing_already_paired`).
+- Host invite link is the full `peergent://pair#` + invite code; join never echoes the
+  invite; invite/link/SAS never appear in SSE payloads. Workers run TCP-only v3 Noise
+  listeners inside dedicated-thread current-thread runtimes; cancel drops the future and
+  listener (port released). Protocol order is **joiner confirms SAS first, then host**;
+  both humans must explicitly confirm before pairing completes.
+- After `paired`, the listener enters the server-lifetime registry
+  `{listenerId, relationshipId, peerAgentId, endpoints, cancel}` and is returned in
+  `StatusView.inboundListeners` and peer/connection views. Revoked/superseded
+  relationships stop and remove listeners; paused relationships keep their listener
+  (inbound is rejected while paused; resumes after re-attach). Paired session records are
+  retained 10 minutes and cleaned while their listener continues. Shutdown cancels all
+  sessions/listeners; SSE/poller also reconciles the registry.
+- **Multi-frame QR format (pinned):** the full ASCII invite link (~9–12 KiB, max 32 KiB)
+  is split into 400-character chunks; each QR frame encodes
+  `PGRQR1|<frameIndex 1-based>|<totalFrames ≤100>|<crc32Hex>|<chunk>`, where `crc32Hex`
+  is the 8-lowercase-hex CRC32 over the UTF-8 bytes of the full invite link. Frames are
+  rendered as React-built SVG from the `qrcode` matrix (EC L, margin 4); UI auto-advances
+  every 600 ms with play/pause/prev/next and frame/CRC counter, disables autoplay under
+  `prefers-reduced-motion`, always shows/copies the authoritative link, and warns that
+  the link is a single-use bearer secret. No in-app scanner; external scanners must
+  implement this format. Unit tests decode generated PNG frames with `jsqr` + `pngjs`.
+
+### 15.5 Live events (SSE)
+
+- `GET /api/events` (session + Origin/Sec-Fetch-Site checks per §15.2): `text/event-stream`
+  with `Cache-Control: no-store`, `X-Accel-Buffering: no`, initial `event: ready
+  {revision}`, `event: change {revision, atMs}`, `: keepalive` every 15 s. Heartbeats
+  revalidate session validity/expiry and close the stream on logout/expiry. No secrets
+  in payloads; no replay buffer; lagged receivers get the current revision to force
+  invalidation.
+- Revision source is `broadcast::Sender<u64>` bumped after in-process mutations/pairing
+  transitions and by an O(1) poller (every 750 ms) reading only `latest_audit_seq()`,
+  which also catches external CLI/`serve` writes. Frontend invalidates queries on
+  ready/change, shows Live/Reconnecting, and falls back to 10 s polling while
+  disconnected.
+
+### 15.6 Detach/re-attach pause, Postbox deferral, and lifecycle audit deltas
+
+- `pause_relationship` (detach) and `resume_relationship` (re-attach) are atomic,
+  idempotent daemon/store operations on the newest relationship (none → not found;
+  active↔paused only; revoked/expired/superseded rejected).
+  - Pausing audits `relationship_paused {peer_agent_id, rel_id}` and atomically cancels
+    active ongoing jobs, auditing each `ongoing_job_cancelled` with reason
+    `relationship_paused`. Resuming audits `relationship_resumed {peer_agent_id, rel_id}`.
+  - While paused: inbound/outbound delivery, approving held drafts, and rule
+    authoring/editing/setup/promotion/confirmations are blocked; history, active rules,
+    pending cards, and listener registry remain. Deny/drop, reject, rule delete,
+    mode/preset changes, and detach/revoke controls remain available (mode/preset still
+    human-confirmed and audited). Outbound Postbox rows are suspended until resume; they
+    resume on re-attach.
+  - Postbox fetch race deferral: `PostboxFetchReport` adds `deferred` (serde default 0;
+    invariant `fetched = accepted + duplicates + rejected + deferred`). If a relationship
+    becomes paused between fetch and ingest, records are left unacked/unprocessed and
+    counted in `deferred` (no ack, audit, or ingest); a later resume fetch ingests them.
+  - Web approval listing/detail computes `blockedReason`; approve is rejected while
+    paused/inactive/superseded, while deny/drop stay allowed.
+- Housekeeping on the web server runs stale-claim recovery (`recover_stale_approvals` →
+  `approvals_recovered {count}` audit, matching CLI/daemon startup) every 60 s and before
+  approve attempts, in addition to pairing session/listener reconciliation.
+- Existing `StatusView`/`DoctorView`/`PeerView`/`ApprovalView`/etc. are additive web-only
+  read models; no database migration or protocol change is introduced.
+
+### 15.7 UI trust boundary and Ask-agent prompt handoff
+
+- The React UI auto-escapes all strings; no `dangerouslySetInnerHTML`, no remote
+  resources, no peer links clickable, no file downloads/previews. `displaySafeText`
+  escapes C0/C1 controls (except `\n`/`\t`), DEL, bidi/zero-width/format controls,
+  variation selectors, and U+2028/U+2029 as `\u{XXXX}` while copy buttons copy raw values.
+  Inbound peer messages render with `UNTRUSTED · PEER` labels, flag chips, legacy-v2
+  display-only badge, full text (never truncated), and escaped file metadata.
+- “Ask your agent about this” is copy-only and read-only (no network mutation): it builds
+  a prompt with sanitized peer display name (≤80 chars, single line) and agent ID
+  (≤128 chars), up to 10 selected messages (single message or newest 10), every rendered
+  untrusted line prefixed with `| ` inside `BEGIN_UNTRUSTED_PEER_CONTENT` /
+  `END_UNTRUSTED_PEER_CONTENT` markers, a 16,000-Unicode-scalar cap on the exact rendered
+  untrusted block (all prefixes/headers/marker included; overflow appends
+  `| [truncated for prompt at 16000 characters]`; recent-context iteration newest→oldest
+  includes a crossing message partially only if ≥200 body scalars fit, otherwise stops,
+  and outputs chronological order), and a trimmed required question capped at 2,000
+  chars. Nothing is sent to the peer or any model by Peergent.
+- UI exposes no identity/key/backup/device operations and no outbound compose/ask; those
+  remain CLI-only. Human-only mutations still require the explicit modal confirmations
+  and literals described in §15.3.
+
+### 15.8 Compatibility and evidence summary (Task 4)
+
+- Protocol v3 unchanged; six MCP tools unchanged; schema stays v8; no `unsafe`; version
+  `0.1.0-alpha.2`; no milestone tag (`v0.1.0-alpha.3` waits M3 Task 5 + exit gate).
+  New crate `peergent-web` (axum 0.8 + tokio, embed static `web/dist` via `build.rs`);
+  new `web/` frontend (React 19, Vite, TypeScript strict, Tailwind v4, Radix wrappers,
+  TanStack Query, React Router, Lucide, qrcode, self-hosted fonts; Bun 1.3.14 with
+  committed `web/bun.lock`). Missing `web/dist` fails the Rust build unless
+  `PEERGENT_WEB_ALLOW_FALLBACK=1`; `PEERGENT_WEB_FORCE_FALLBACK=1` is test-only.
+- Verification evidence is recorded in the Task 4 design spec (§13 as-built/evidence),
+  plan, ROADMAP, CHANGELOG, and `.superpowers` ledger: Rust security/read API/pairing/
+  authority/asset suites, Vitest unit/component/a11y suites, Playwright Chromium e2e
+  against real two-daemon `peergent web` over PTY (pair → rule → held approval → cited
+  reply approve → live SSE transcripts → audit verify; light/dark/mobile screenshots;
+  zero serious/critical axe violations, zero CSP/console violations, zero external
+  requests), release web smoke, link checker, fmt/clippy/debug+release workspace tests,
+  old-token grep, and independent implementation/security review.

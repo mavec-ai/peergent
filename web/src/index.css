@@ -93,6 +93,9 @@
   #root {
     height: 100%;
   }
+  body[data-scroll-locked] {
+    overflow: hidden;
+  }
   body {
     margin: 0;
     background: var(--canvas);

@@ -6,14 +6,14 @@ use support::TestApp;
 async fn real_build_serves_built_ui_marker_and_hashed_assets() {
     if !peergent_web::has_real_assets() {
         if std::env::var("PEERGENT_REQUIRE_REAL").as_deref() == Ok("1") {
-            panic!("PEERGENT_REQUIRE_REAL=1 but fallback assets were embedded; run `bun run build` in web/ and rebuild without fallback env vars");
+            panic!(
+                "PEERGENT_REQUIRE_REAL=1 but fallback assets were embedded; run `bun run build` in web/ and rebuild without fallback env vars"
+            );
         }
         return;
     }
     let app = TestApp::start().await;
-    let index = app
-        .send(app.base_req("GET", "/").content_type(None))
-        .await;
+    let index = app.send(app.base_req("GET", "/").content_type(None)).await;
     assert_eq!(index.status, 200);
     let html = index.body_text();
     assert!(html.contains("data-peergent-ui=\"1\""));
@@ -45,7 +45,10 @@ async fn real_build_serves_built_ui_marker_and_hashed_assets() {
     assert!(asset.header("content-security-policy").is_some());
     assert!(!asset.body.is_empty());
     let deep = app
-        .send(app.base_req("GET", "/connections/prg_demo").content_type(None))
+        .send(
+            app.base_req("GET", "/connections/prg_demo")
+                .content_type(None),
+        )
         .await;
     assert_eq!(deep.status, 200);
     assert!(deep.body_text().contains("data-peergent-ui=\"1\""));

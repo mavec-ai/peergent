@@ -7,9 +7,9 @@ personal AI agent collaborate with the agents of people you trust — for work a
 Every relationship is 1:1, end-to-end encrypted, governed by explicit sharing rules, and
 mediated so that a compromised or confused agent cannot leak data on its own.
 
-> **Status: `v0.1.0-alpha.2` release + M3 Tasks 1–3 (protocol v3 hybrid post-quantum +
-> identity/trust lifecycle; rule & approval UX with deterministic core) on `main`; M1 + M2
-> exit gates met.**
+> **Status: `v0.1.0-alpha.2` release + M3 Tasks 1–4 (protocol v3 hybrid post-quantum +
+> identity/trust lifecycle; rule & approval UX with deterministic core; loopback-only
+> local web human control plane) on `main`; M1 + M2 exit gates met.**
 > Core pairing, encrypted messaging, mediated outbound review/approval, inbound
 > verification, MCP server, CLI, the iroh QUIC transport backend (NAT traversal, relay
 > fallback, multi-endpoint invites), broker wiring (`peergent ask`, optional auto-draft,
@@ -37,16 +37,24 @@ mediated so that a compromised or confused agent cannot leak data on its own.
 > confirmation cards, tailored 2–3 option per-connection setup (at most one confirmed),
 > chat-native cited approvals with deny/drop paths, read-only standing-rule suggestions
 > requiring explicit 7-day preview+confirmation, and explicit bounded Reply-watch jobs
-> with human-visible `audit list` — are implemented and tested; TCP remains available via
-> `--no-iroh`. The M3 milestone tag `v0.1.0-alpha.3` waits for the rest of M3 (local web
-> UI, adapters). The
+> with human-visible `audit list` — and **M3 Task 4 local web human control plane** —
+> loopback-only authenticated `peergent web` (one-time link in URL fragment, TTY `link`
+> reissue, strict Host/Origin/CSRF/CSP, embedded React UI) with Connections + Conversation
+> transcript (untrusted peer labels, flags, full text), copy-only "Ask your agent about
+> this" prompt handoff, Approval center (full draft/hash, cited reply or citation
+> approval, deny/drop), per-connection Settings (detach/re-attach, revoke, mode/preset,
+> rule preview/confirm/edit/reject/setup/suggestions/history/delete, bounded Reply-watch
+> jobs), pairing host/join with multi-frame QR + both-sides SAS confirmation, Activity
+> audit/verify, and System doctor — are implemented and tested; the web UI adds no
+> MCP/protocol/schema authority and TCP remains available via `--no-iroh`. The M3
+> milestone tag `v0.1.0-alpha.3` waits for the rest of M3 (adapters + exit gate). The
 > reference Postbox relay is an in-memory plain-TCP service for local/private testing; the
 > deployable durable/TLS/QUIC/admission-controlled **Concierge** service is M6 (same
 > protocol). Not yet included: kernel-sandboxed harness execution, real calendar
-> connectors, native harness plugins/hooks, web UI (rule/approval UX here is CLI/chat
-> only), shared Spaces, ML classifier model,
+> connectors, native harness plugins/hooks, shared Spaces, ML classifier model,
 > hybrid PQ Postbox record sealing, multi-device message/roster sync or cloud escrow/
-> remote wipe, or audited crypto dependencies. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> remote wipe, web identity/key/device management, or audited crypto dependencies. See
+> [docs/ROADMAP.md](docs/ROADMAP.md).
 > Do not treat this alpha as production security software.
 
 Peergent is an independent project, not affiliated with or endorsed by Meta. References to
@@ -143,6 +151,26 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
   normal reviewer/hold pipeline, Atomic trigger budget, cancellation on revoke/re-pair/
   rotation) with history in `audit list`. Six MCP tools remain unchanged; schema v8 adds
   local user messages, rule proposals, and jobs.
+- **Local web human control plane (M3 Task 4)**: `peergent web` binds only `127.0.0.1`
+  or `::1` and requires an interactive TTY; it prints a one-time sign-in link (token in
+  the URL fragment, single-use, 10 minutes, reissue with `link` + Enter, Ctrl-C stops
+  gracefully). One-time bootstrap + in-memory sessions (hashed cookies, `HttpOnly;
+  SameSite=Strict`, 8-session cap, 12 h idle/24 h absolute) + per-session CSRF + strict
+  Host/Origin/Sec-Fetch-Site/JSON checks + CSP/no-CORS protect the local UI;
+  `--public-url https://...` supports a user TLS reverse proxy/tunnel with exact-origin
+  checks, `__Host-` Secure cookies, and HSTS. The embedded React bundle (built with Bun +
+  Vite, self-hosted fonts, no remote requests/telemetry) covers Connections, pairing
+  host/join with invite copy + multi-frame QR and both-sides SAS confirmation, full
+  untrusted transcript, copy-only "Ask your agent about this" prompt handoff, held-draft
+  Approval center requiring cited replies/citations + `expectedDraftHash`, per-connection
+  Settings (detach/re-attach pause/resume, revoke, trust preset, Mediated/Direct with
+  typed confirmations, rule authoring/preview/confirm/edit/reject/setup/suggestions/
+  history/delete, Reply-watch jobs), read-only Rules overview, Activity audit filters/
+  verify/live updates, and System doctor. Approvals still run through the daemon and a
+  detached server-owned delivery task; detach/pause blocks delivery/approve/rule writes,
+  cancels jobs (`relationship_paused`), defers Postbox fetch races (`deferred`), and
+  suspends outbox rows until resume. No new MCP tools, protocol or schema changes (v3,
+  six tools, schema v8).
 - **Direct mode (explicit human opt-in, lower security tier)**: per relationship,
   `mediated` (default) or `direct`. A human enables Direct with `peergent peers set-mode
   --peer <peer> --mode direct` (interactive-terminal confirmation with a warning;
@@ -356,6 +384,16 @@ peergent postbox poll    # one-shot drain + fetch; prints PostboxPollReport JSON
 # peergent serve also runs this poll in a detached background task when configured.
 # `send`/`approve`/broker/ACP ask/MCP send_draft return {"status":"queued","message_id":...,"expires_at_ms":...}
 # when the peer is unreachable; `status`/`doctor` show postbox_mode + postbox_outbox counts.
+
+# 7. Optional: local web human control plane (loopback only; TTY required)
+#    Build the UI first (checked-in sources; `web/dist` is generated, not committed):
+cd web && bun install --frozen-lockfile && bun run build && cd ..
+peergent --no-iroh web --bind 127.0.0.1:7778
+#    Open the printed one-time `Peergent web UI: http://127.0.0.1:7778/#bootstrap=...` link.
+#    Type `link` + Enter in that terminal for a fresh link (invalidates the old one);
+#    Ctrl-C stops the server (SSE, pairing workers, and web-paired listeners stop).
+#    Behind your own TLS reverse proxy/tunnel: --public-url https://peergent.example
+#    (still binds loopback; Peergent never binds a LAN interface or terminates TLS).
 ```
 
 > Two people on the same machine can test pairing with different `--data-dir` directories
@@ -527,6 +565,7 @@ outbound delivery.
 | `peergent status` | human | Show identity/generation/device/keystore/provenance fields, peers (with `mode`, `peer_key_generation`), pending approvals, review mode, broker mode, ACP mode, `postbox_mode`, `postbox_outbox` counts, `direct_peers`, audit entries |
 | `peergent pair host [--listen ADDR] [--advertise ADDR] [--ttl-hours 168]` | human (TTY) | Create multi-endpoint invite (TCP + iroh by default), wait for invitee, confirm SAS, then serve inbound; `--advertise` is required for wildcard TCP binds |
 | `peergent pair join <INVITE> [--listen ADDR] [--advertise ADDR]` | human (TTY) | Join invite (races all advertised endpoints), confirm SAS, then serve inbound |
+| `peergent web [--bind 127.0.0.1:7778] [--public-url https://host[:port]]` | human (TTY) | Run the loopback-only local web UI (human control plane); non-loopback binds and non-HTTPS/invalid public origins rejected before binding; prints+flushes one-time sign-in URL in fragment; `link` + Enter reissues (old token invalidated), Ctrl-C graceful shutdown; no `--open`; no new MCP authority |
 | `peergent serve --listen ADDR [--advertise ADDR]` | human (TTY) | Accept inbound messages from paired peers over TCP and/or iroh; `--advertise` is required for wildcard TCP binds; printed inbound JSON includes `inbound_flags` codes; when a Postbox relay is configured, a detached background poll task runs immediately and every `PEERGENT_POSTBOX_POLL_SECS` without blocking inbound accept/ack (prints activity-only `postbox_poll` report lines, never raw messages) |
 | `peergent postbox poll` | human/agent via CLI | One-shot Postbox poll: drain the sender outbox (expire/reconcile/withdraw/retry) then fetch offline messages for active relationships; prints `PostboxPollReport` JSON; errors if `PEERGENT_POSTBOX_URL` is not configured; no TTY needed |
 | `peergent peers list` | human | List relationships (including `state`, `preset`, `mode`, `lower_security_tier`, `endpoints`, legacy `listen_addr`) |
@@ -596,9 +635,12 @@ crates/
   peergent-acp/       ACP v1 runtime adapter (isolated harness execution, deny-all permissions)
   peergent/           daemon library (pairing, pipeline, approvals, inbound verification, broker + ACP wiring)
   peergent-mcp/       MCP stdio server (agent-safe tools)
-  peergent-cli/       `peergent` binary (human-only actions + setup + doctor)
+  peergent-cli/       `peergent` binary (human-only actions + setup + doctor + `web`)
+  peergent-web/       loopback web server (axum, auth/CSRF/CSP, web API, SSE, pairing workers, embedded `web/dist`)
   peergent-acp-mock/  test-only mock ACP agent + runtime/daemon integration tests (not published)
-docs/                protocol, threat model, roadmap, adapters, design spec and plan
+web/                 React 19 + Vite + TypeScript + Tailwind v4 web UI sources, Bun lockfile, Vitest + Playwright e2e
+scripts/             verification helpers (`check_links.py`, `web-smoke.sh`, `verify-v3-interop.sh`)
+docs/                protocol, threat model, roadmap, adapters, design specs/plans, UI screenshots (`docs/assets/`)
 integrations/        MCP configs for OpenCode, Claude Code, Codex, Gemini, generic MCP
 spec/                reserved for published protocol schemas/vectors (next milestones)
 ```
@@ -609,6 +651,26 @@ spec/                reserved for published protocol schemas/vectors (next miles
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+
+# Web UI (Bun 1.3.14; web/dist is generated and gitignored, build before cargo tests)
+cd web
+bun install --frozen-lockfile
+bun run typecheck
+bun run test          # Vitest: 83 tests across 18 files
+bun run build         # tsc --noEmit && vite build; chunks below Vite's 500 kB warning
+cd ..
+
+# Asset embed checks
+PEERGENT_REQUIRE_REAL=1 cargo test -p peergent-web --test assets_real
+CARGO_TARGET_DIR=target/fallback PEERGENT_WEB_FORCE_FALLBACK=1 PEERGENT_REQUIRE_FALLBACK=1 \
+  cargo test -p peergent-web --test assets_fallback
+
+# Browser e2e against real peergent web processes (needs Chromium: bunx playwright install chromium)
+cd web && PEERGENT_BIN=target/debug/peergent bun run e2e && cd ..
+
+# Release web smoke + Markdown link checker
+bash scripts/web-smoke.sh target/release/peergent
+python3 scripts/check_links.py
 ```
 
 Protocol v3 interop cross-check: `bash scripts/verify-v3-interop.sh` (OpenSSL 4.1.0).
@@ -616,8 +678,9 @@ Fuzz targets live in `fuzz/` (excluded from the Cargo workspace; run with cargo-
 nightly), and release-only performance tests are ignored by default
 (`--ignored --nocapture`); see `docs/PROTOCOL.md` §11–§12.
 
-The workspace suite covers **448 passing tests plus 6 ignored release-only performance
-measurements** (454 total): core validation (including endpoint
+The workspace suite covers **562 passing tests plus 6 ignored release-only performance
+measurements** (568 total; 83 additional Vitest tests + 1 Playwright Chromium e2e flow
+cover the local web UI): core validation (including endpoint
 descriptor/address validation, relationship modes, deterministic inbound flag attack +
 benign corpora, and `validate_verdict` blocking empty/vacuous says-nothing contexts),
 crypto/keystore/invite v3 (endpoints, iroh identity binding, legacy v1/v2 rejection,
@@ -786,10 +849,11 @@ external harnesses). **`v0.1.0-alpha.2`** completes **M2 Tasks 4–6**: Direct m
 deterministic inbound prompt-injection defenses, and **Postbox** offline
 store-and-forward with a blind reference relay, schema v5 durable outbox, and the M2 exit
 gate met. On `main` after `v0.1.0-alpha.2`, **M3 Task 1 — protocol v3 hybrid post-quantum
-cryptography** and **M3 Task 2 — identity & trust lifecycle** are implemented and tested
-(see `docs/PROTOCOL.md` §11–§13 and the M3 specs); the M3 milestone tag
-`v0.1.0-alpha.3` remains reserved until the rest of M3 (rule/approval UX, local web UI,
-adapters) is complete. The roadmap then continues in gated order: **M3** (remaining tasks) → **M4**
+cryptography**, **M3 Task 2 — identity & trust lifecycle**, **M3 Task 3 — rule & approval
+UX with deterministic core**, and **M3 Task 4 — local web human control plane** are
+implemented and tested (see `docs/PROTOCOL.md` §11–§15 and the M3 specs); the M3 milestone
+tag `v0.1.0-alpha.3` remains reserved until the rest of M3 (adapters + exit gate) is
+complete. The roadmap then continues in gated order: **M3** (remaining tasks) → **M4**
 (adaptive reviewer red-team, optional local multilingual classifier via `InboundDetector`,
 taint-aware policy/Rule of Two + read/send separation, ACP sandbox + egress mediation
 hard gate, connector vault, audit) → **M5** (Shared Spaces, real connectors, safe

@@ -41,15 +41,15 @@ Peergent's principles:
 
 | Capability bar | Muse Network (public claims/observations) | Peergent target | Milestone |
 |---|---|---|---|
-| Transport privacy | VM-to-VM E2E; outer TLS + inner hybrid Noise (ML-KEM-768 + P-521); hybrid ML-DSA-65 + Ed25519 signatures; no messaging relay | **Protocol v3 delivered on `main`** (M3 Task 1): hybrid PQNoise TCP (ML-KEM-768 + X25519) + iroh required `X25519MLKEM768`, mandatory responder hybrid channel auth, hybrid ML-DSA-65 + Ed25519 signatures, `prg3` invites, keystore v3 (v1/v2 read), schema v8, root-anchored generation rotation/root pins; no v2 fallback/downgrade (Postbox record sealing still classical) | M3 Tasks 1–3 delivered; gate tag pending |
+| Transport privacy | VM-to-VM E2E; outer TLS + inner hybrid Noise (ML-KEM-768 + P-521); hybrid ML-DSA-65 + Ed25519 signatures; no messaging relay | **Protocol v3 delivered on `main`** (M3 Task 1): hybrid PQNoise TCP (ML-KEM-768 + X25519) + iroh required `X25519MLKEM768`, mandatory responder hybrid channel auth, hybrid ML-DSA-65 + Ed25519 signatures, `prg3` invites, keystore v3 (v1/v2 read), schema v8, root-anchored generation rotation/root pins; no v2 fallback/downgrade (Postbox record sealing still classical) | M3 Tasks 1–4 delivered; gate tag pending |
 | Prompt-injection defense in depth | Separate per-conversation agent/container; reading separated from sending; inbound injection classifier; reviewer with rule citations + deterministic checks; untrusted labels | Broker/ACP + reviewer + deterministic precheck/verdict checks + pinned pipeline exist; deterministic inbound defenses + flag-tightened turns (Task 5), classifier model + sandbox/egress mediation + eval/red-team (M4) | M2 Task 5, M4 |
-| Approval & rule UX | In-chat approval by citing the user's own words (daemon verifies), standing-rule promotion, per-connection setup questions, plain-language rule cards, rules as ongoing jobs | **Delivered on `main`** (M3 Task 3): deterministic EN/ID NL rule authoring → exact hash-pinned confirmation card; tailored 2–3 option setup (at most one confirmed); chat-native approvals requiring daemon-verified human-message citations (closed consent contexts), full-draft cards + deny/drop; repeated-approval suggestions → explicit 7-day preview+confirm; bounded Reply-watch jobs with audit list; CLI/chat UI (web UI is Task 4) | M3 Task 3 delivered |
-| Connection surface | Network/Connections page: Settings + Conversation tabs, full transcript, "Ask your Muse about this", activity, permissions list | Local web UI with Connections/settings, transcript, ask-your-agent, approval center, rule cards, audit view | M3 |
+| Approval & rule UX | In-chat approval by citing the user's own words (daemon verifies), standing-rule promotion, per-connection setup questions, plain-language rule cards, rules as ongoing jobs | **Delivered on `main`** (M3 Task 3): deterministic EN/ID NL rule authoring → exact hash-pinned confirmation card; tailored 2–3 option setup (at most one confirmed); chat-native approvals requiring daemon-verified human-message citations (closed consent contexts), full-draft cards + deny/drop; repeated-approval suggestions → explicit 7-day preview+confirm; bounded Reply-watch jobs with audit list; CLI/chat/web UI | M3 Task 3 delivered |
+| Connection surface | Network/Connections page: Settings + Conversation tabs, full transcript, "Ask your Muse about this", activity, permissions list | **Delivered on `main`** (M3 Task 4): loopback-only authenticated `peergent web` (one-time fragment link + TTY `link` reissue, strict Host/Origin/CSRF/CSP), Connections + Conversation transcript (untrusted peer labels/flags/full text), copy-only Ask-agent prompt handoff, Approval center (full draft/hash, cited reply/citation approve, deny/drop), Settings (detach/re-attach, revoke, mode/preset, rule preview/confirm/edit/reject/setup/suggestions/history/delete, Reply-watch jobs), pairing host/join with multi-frame QR + both-sides SAS, Activity audit/verify, System doctor | M3 Task 4 delivered |
 | Invites & pairing | Bearer link with secret in URL fragment, single-use, 7-day expiry, mutual approval, profile; gated by Meta social graph | `peergent://pair#prg3.…` (fragment secret, v3 hybrid signature, ~12.1 KiB/max 32 KiB), single-use, default 168 h TTL, mutual SAS + `pairing_final`, hybrid channel auth, pre-SAS replacement warning; no social graph (deliberate) | Delivered M1/M2 + M3 Task 1 |
 | Shared Spaces | Shared mini-apps (doc/page/app), live-object vs copy semantics, view/use/edit roles, per-action permission for acting as owner | Owner-authoritative Shared Spaces with explicit copy-vs-live semantics, roles, per-action consent, hardened public sharing | M5 |
 | Connectors & credentials | 50+ connectors, separate credential store/authd + privsep workers + Sentinel egress/taint mediation + per-action consent | Calendar free/busy stub today; credential vault/privsep + egress policy (M4), real calendar/files connectors (M5) | M4, M5 |
 | Offline/wake delivery | Waking sleeping VMs; durable sender outbox up to 1 day; claims exactly-once | Ciphertext-only Postbox protocol with explicit expiry/retry/dedupe/revocation semantics; optional Concierge/relay service later | M2 Task 6, M6 |
-| Identity lifecycle | Meta account recovery + backend account vouching | **Delivered on `main`** (M3 Task 2): self-sovereign `dev1` device enrollment over hybrid Noise/TCP with dual SAS/fingerprint warnings, passphrase/24-word recovery-code encrypted backups, root-anchored rotation with dual certificates, peer root pinning/rollback protections, local device revocation; no account server/cloud escrow/sync or remote wipe | M3 Task 2 delivered; UI/UX in M3 Tasks 3–4 |
+| Identity lifecycle | Meta account recovery + backend account vouching | **Delivered on `main`** (M3 Task 2): self-sovereign `dev1` device enrollment over hybrid Noise/TCP with dual SAS/fingerprint warnings, passphrase/24-word recovery-code encrypted backups, root-anchored rotation with dual certificates, peer root pinning/rollback protections, local device revocation; no account server/cloud escrow/sync or remote wipe | M3 Task 2 delivered; UX in M3 Tasks 3–4 (identity ops remain CLI-only) |
 | Transparency & audit | Public component-level architecture, who-can-see-what table, bug bounty from launch, external audit plan | Public protocol/threat model/architecture docs, who-can-see-what tables per transport, reviewer eval/red-team, bug bounty prep, external audit before v0.1 launch | M4, M5 |
 | Distribution & onboarding | Dedicated cloud VM (zero setup), WhatsApp/Instagram/Facebook surface, 50+ countries, free tier + $20/$100 plans | Local daemon + MCP/ACP adapters; local web UI, plugins/hooks/wake, deep links/QR, packaging/installers; no cloud VM/account graph (deliberate) | M3, M5 |
 
@@ -76,7 +76,7 @@ Peergent's principles:
 |---|---|---|---|
 | **M1** | Core + safety foundation | **Delivered** (`v0.1.0-alpha.1`) | Met |
 | **M2** | Reachability + mediated runtime | **Delivered** (`v0.1.0-alpha.2`; Tasks 1–3 in `v0.1.0-alpha.1`) | Met |
-| **M3** | Crypto v3 (hybrid PQ), identity & trust lifecycle, adapters & UX | **In progress** — Tasks 1–3 (protocol v3 hybrid PQ, identity/trust lifecycle, rule & approval UX with deterministic core) delivered on `main` after `v0.1.0-alpha.2`; Tasks 4–5 pending; gate tag `v0.1.0-alpha.3` | Tasks 1–3 evidence met; local web UI + adapters exit evidence pending |
+| **M3** | Crypto v3 (hybrid PQ), identity & trust lifecycle, adapters & UX | **In progress** — Tasks 1–4 (protocol v3 hybrid PQ, identity/trust lifecycle, rule & approval UX with deterministic core, local web human control plane) delivered on `main` after `v0.1.0-alpha.2`; Task 5 pending; gate tag `v0.1.0-alpha.3` | Tasks 1–4 evidence met; adapters + M3 exit evidence pending |
 | **M4** | Reviewer/classifier, sandbox, connector security, audit & hardening | Planned | Eval + sandbox/egress tests + audit findings closed |
 | **M5** | Shared Spaces, real connectors, packaging, v0.1 launch | Planned | Security tests + audit + release checklist |
 | **M6** | Ecosystem (adapters, A2A/business agents, Concierge/relay, groups/MLS) | Planned | Interop tests + MLS design/review |
@@ -787,18 +787,49 @@ Shared Spaces and connectors make protocol/UX changes expensive. Ordered tasks:
    - No milestone tag: `v0.1.0-alpha.3` is placed only after remaining M3 tasks, exit
      gate, and green CI.
 
-4. **Local web UI (human control plane).**
-   - Localhost-only authenticated UI (CSRF/origin/session hardening): Connections list +
-     connection page with **Settings** and **Conversation** tabs (full transcript,
-     detach/re-attach, "Ask your agent about this" with untrusted labeling), invite
-     link/QR + copy, both-sides confirmation card, activity/audit log, pending approvals,
-     rule cards + history, status/doctor, live daemon events.
-   - No new agent/MCP authority: human-only actions remain human-only; ACP/broker modes
-     and Direct mode surfaced with clear badges/warnings; accessible, responsive, and
-     playable from a phone on the same LAN only with explicit opt-in/TLS or user-provided
-     tunnel.
-   - Exit evidence: local security tests (bind/auth/CSRF), end-to-end UI smoke for
-     pairing → rule → approval → transcript, broken-link/a11y checks; docs + screenshots.
+4. **Local web UI (human control plane) — DELIVERED on `main`** (design
+   `2026-12-28-peergent-m3-local-web-ui-design.md`; plan
+   `2026-12-28-peergent-m3-local-web-ui.md`).
+   - Delivered: loopback-only `peergent web` CLI (TTY gate, `--bind 127.0.0.1|::1`,
+     `--public-url` HTTPS-origin validation, flushed one-time URL fragment link, TTY
+     `link` reissue invalidating old token, graceful Ctrl-C); new `peergent-web` crate
+     (axum 0.8, static `web/dist` embed via build.rs with real-asset marker and gated
+     fallback, one-time bootstrap/session/CSRF/Host/Origin/Sec-Fetch-Site/content-type
+     security, CSP/no-CORS/no-store, 8-session cap, public mode `__Host-`/Secure/HSTS,
+     JSON API mapping every view/mutation to daemon authority, SSE with O(1) audit poller
+     + 60 s stale-approval recovery, dedicated-thread pairing workers with both-sides
+     SAS, process-lifetime inbound listener registry); embedded React 19 + Vite + TS +
+     Tailwind v4 UI (Polar-inspired neutral tokens, self-hosted Inter/IBM Plex, shadcn-
+     style Radix wrappers; Connections, pairing host/join with invite copy + multi-frame
+     PGRQR1/CRC32 QR and confirmation cards, full untrusted transcript with flags/legacy/
+     file metadata, copy-only "Ask your agent about this" prompt handoff with `| `
+     prefix/16k-scalar cap, Approval center full draft/hash + cited reply/citation
+     approve + deny/drop + stale 409, Settings detach/re-attach/revoke/mode/preset literals
+     + rule authoring/preview/confirm/edit/reject/setup/suggestions/history/delete +
+     Reply-watch jobs, read-only Rules overview, Activity audit filters/verify/detail,
+     System doctor, live SSE invalidation); detach/pause daemon/store support (atomic job
+     cancellation reason `relationship_paused`, `relationship_paused`/`resumed` audits,
+     Postbox `deferred` fetch race, suspended outbox rows, approvals scoped to current
+     relationship with `blockedReason`); independent implementation/security review.
+     Protocol v3, six MCP tools, and schema v8 unchanged.
+   - Evidence: `peergent-web` Rust security/read-api/events/pairing/mutations/authority/
+     asset tests; Vitest unit/component/a11y suites; Playwright Chromium e2e against two
+     real `peergent web` processes over PTY (pair → rule preview/confirm → held approval →
+     cited reply approve → live SSE transcript on both sides → audit verify; axe zero
+     serious/critical; zero CSP/console violations; zero external requests; light/dark/
+     mobile screenshots in `docs/assets/`); release web smoke (401/CSP/bootstrap/status/
+     verify/reissue/no-leak/Ctrl-C); fallback asset test; link checker; fmt/clippy/
+     workspace tests debug+release; old-token grep; docs + THIRD_PARTY_NOTICES. Final
+     counts and review record are in the Task 4 spec §12–§13 and `.superpowers` ledger.
+   - Explicit residuals/non-goals: loopback only (no TLS termination/plaintext LAN);
+     `--public-url` trusts the user's TLS tunnel/proxy; cookie is host-scoped not
+     port-scoped; same-user processes/PTY can act as human (TTY gate is not a sandbox);
+     browser/extension compromise out of scope; invite QR is bearer/unauthenticated
+     (CRC32 only; no in-app scanner; compare SAS); web-paired inbound listeners live only
+     for the web process lifetime; no web Postbox polling, identity/key/device management,
+     outbound compose, or agent ask; full transcript unpaginated; audit capped 500 rows;
+     SSE no replay buffer (~750 ms external-change latency); pause fencing residual
+     unchanged. No milestone tag: `v0.1.0-alpha.3` waits Task 5 + M3 exit gate.
 
 5. **Adapters, wake, and onboarding.**
    - OpenCode plugin v2 (hooks + MCP), Claude Code plugin/hooks, Codex hooks, Gemini
