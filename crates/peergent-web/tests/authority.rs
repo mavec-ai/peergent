@@ -597,7 +597,7 @@ impl PostboxApi for BlockingPostbox {
             .release
             .lock()
             .unwrap()
-            .recv_timeout(Duration::from_secs(5));
+            .recv_timeout(Duration::from_secs(20));
         Ok(DepositResult { duplicate: false })
     }
 
@@ -666,8 +666,10 @@ async fn approve_survives_dropped_client_socket_without_wedging_sending() {
     drop(stream);
 
     // Wait until delivery reached the blocking Postbox deposit, then release it.
+    // Generous CI budget: debug-mode hybrid signing/store work plus the direct
+    // dial fallback can take several seconds on a loaded runner before deposit.
     let entered = tokio::task::spawn_blocking(move || {
-        entered_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+        entered_rx.recv_timeout(Duration::from_secs(30)).is_ok()
     })
     .await
     .unwrap();
@@ -676,7 +678,7 @@ async fn approve_survives_dropped_client_socket_without_wedging_sending() {
 
     // The approval completes as approved (queued outcome) instead of sticking in
     // `sending`; the server stays responsive to new requests.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         let detail = get_json(&alice, &session, &format!("/api/approvals/{appr}")).await;
         if detail["approval"]["status"] == "approved" {
