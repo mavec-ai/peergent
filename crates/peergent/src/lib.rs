@@ -6,6 +6,8 @@ pub mod acp;
 pub mod broker;
 pub mod daemon;
 pub mod error;
+pub mod identity;
+pub mod identity_lock;
 pub mod pairing;
 pub mod postbox;
 pub mod util;
@@ -24,6 +26,8 @@ pub use daemon::{
     verify_inbound_envelope,
 };
 pub use error::DaemonError;
+pub use identity::{IdentityRotationOutcome, write_backup_file_new};
+pub use identity_lock::IDENTITY_LOCK_WAIT;
 pub use pairing::{PairingHost, PairingPrompt, RelationshipReplacement};
 pub use peergent_acp::{
     AcpAgentSpec, AcpConfigError, AcpError, AcpRuntime, DEFAULT_ACP_TIMEOUT, MAX_ACP_TIMEOUT_SECS,
@@ -53,4 +57,6 @@ pub use postbox::{
     PostboxDrainReport, PostboxFetchReport, PostboxPollReport, is_postbox_queueable_delivery_error,
     postbox_backoff_ms,
 };
-pub use util::{is_wildcard_addr, resolve_advertised_addr, validate_reachable_addr};
+pub use util::{
+    is_wildcard_addr, resolve_advertised_addr, validate_reachable_addr, write_private_file_atomic,
+};

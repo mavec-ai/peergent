@@ -14,8 +14,8 @@ use peergent_core::{
     precheck_parts, validate_verdict,
 };
 use peergent_crypto::{
-    Identity, PeerKeyState, PeerPublicKeys, PublicIdentity, SignatureDomain, b64url_encode,
-    classify_peer_pins, encrypt_keystore, verify_hybrid_signature,
+    Identity, PeerKeyState, PeerPublicKeys, PublicIdentity, SignatureDomain, classify_peer_pins,
+    verify_hybrid_signature,
 };
 use peergent_llm::{ChatModel, ReviewInput, Reviewer};
 use peergent_postbox::PostboxApi;
@@ -33,7 +33,7 @@ use zeroize::Zeroizing;
 use crate::{
     broker::{BrokerOptions, auto_draft_suppression_for_turn},
     error::DaemonError,
-    util::{ensure_private_dir, now_ms, write_private_file},
+    util::now_ms,
     wire::{
         IO_TIMEOUT, WireMessage, best_effort_send, initiator_channel_auth, recv_wire,
         responder_channel_auth, send_wire, wire_kind,
@@ -221,6 +221,7 @@ pub(crate) struct DaemonInner {
     pub(crate) data_dir: PathBuf,
     pub(crate) identity: Identity,
     pub(crate) identity_row: StoredIdentity,
+    pub(crate) keystore_version: u8,
     pub(crate) store: Mutex<Store>,
     pub(crate) reviewer: Option<Arc<dyn ChatModel>>,
     pub(crate) transport: TransportOptions,
@@ -281,57 +282,13 @@ impl Daemon {
         passphrase: &str,
         options: DaemonOptions,
     ) -> Result<Self, DaemonError> {
-        if display_name.trim().is_empty() {
-            return Err(DaemonError::InvalidRequest(
-                "display name must not be empty".to_string(),
-            ));
-        }
-        ensure_private_dir(data_dir)?;
-        let keystore_path = data_dir.join(KEYSTORE_FILE);
-        if keystore_path.exists() {
-            return Err(DaemonError::AlreadyInitialized(
-                keystore_path.display().to_string(),
-            ));
-        }
-        let identity = Identity::generate();
-        let created_at_ms = now_ms();
-        let row = StoredIdentity {
-            agent_id: identity.agent_id().to_string(),
-            display_name: display_name.trim().to_string(),
-            ed25519_pub: b64url_encode(identity.ed25519_public()),
-            x25519_pub: b64url_encode(identity.x25519_public()),
-            ml_dsa_pub: b64url_encode(identity.ml_dsa_public()),
-            ml_kem_pub: b64url_encode(identity.ml_kem_public()),
-            created_at_ms,
-            key_generation: identity.generation(),
-        };
-        let mut store = Store::open(&data_dir.join(STORE_FILE))?;
-        store.set_identity(&row)?;
-        store.append_audit(
-            &row.agent_id,
-            "identity_created",
-            &json!({"agent_id": row.agent_id, "display_name": row.display_name}).to_string(),
-            created_at_ms,
-        )?;
-        let keystore = encrypt_keystore(&identity, passphrase)?;
-        write_private_file(&keystore_path, keystore.as_bytes())?;
-        Ok(Self {
-            inner: Arc::new(DaemonInner {
-                data_dir: data_dir.to_path_buf(),
-                identity,
-                identity_row: row,
-                store: Mutex::new(store),
-                reviewer: options.reviewer,
-                transport: options.transport,
-                iroh: tokio::sync::Mutex::new(None),
-                broker: options.broker,
-                auto_draft_inflight: Mutex::new(HashSet::new()),
-                acp: options.acp,
-                extra_inbound_detector: options.extra_inbound_detector,
-                postbox: options.postbox,
-                postbox_drain_lock: tokio::sync::Mutex::new(()),
-            }),
-        })
+        crate::identity::init_impl(
+            data_dir,
+            display_name,
+            "Primary device",
+            passphrase,
+            options,
+        )
     }
 
     /// Open an existing daemon with no reviewer (strict mode).
@@ -365,66 +322,7 @@ impl Daemon {
         passphrase: &str,
         options: DaemonOptions,
     ) -> Result<Self, DaemonError> {
-        let keystore_path = data_dir.join(KEYSTORE_FILE);
-        let keystore = std::fs::read_to_string(&keystore_path)
-            .map_err(|_| DaemonError::NotInitialized(keystore_path.display().to_string()))?;
-        let identity = peergent_crypto::decrypt_keystore(&keystore, passphrase)?;
-        let mut store = Store::open(&data_dir.join(STORE_FILE))?;
-        let mut row = store
-            .get_identity()?
-            .ok_or_else(|| DaemonError::NotInitialized("store has no identity row".to_string()))?;
-        if row.agent_id != identity.agent_id()
-            || row.ed25519_pub != b64url_encode(identity.ed25519_public())
-            || row.x25519_pub != b64url_encode(identity.x25519_public())
-        {
-            return Err(DaemonError::IdentityMismatch);
-        }
-        let expected_dsa = b64url_encode(identity.ml_dsa_public());
-        let expected_kem = b64url_encode(identity.ml_kem_public());
-        if row.ml_dsa_pub.is_empty() && row.ml_kem_pub.is_empty() {
-            // Legacy schema-v5 identity row: transactionally backfill PQ pins
-            // and append the migration audit in the same transaction.
-            let migrated = store.migrate_identity_pq(
-                identity.agent_id(),
-                &expected_dsa,
-                &expected_kem,
-                now_ms(),
-            )?;
-            if !migrated {
-                return Err(DaemonError::IdentityMismatch);
-            }
-            row.ml_dsa_pub = expected_dsa;
-            row.ml_kem_pub = expected_kem;
-        } else if row.ml_dsa_pub != expected_dsa || row.ml_kem_pub != expected_kem {
-            // Mismatched or partial PQ columns fail closed (never migrate).
-            return Err(DaemonError::IdentityMismatch);
-        }
-        let recovered = store.recover_stale_approvals(now_ms(), APPROVAL_CLAIM_LEASE_MS)?;
-        if recovered > 0 {
-            store.append_audit(
-                identity.agent_id(),
-                "approvals_recovered",
-                &json!({"count": recovered}).to_string(),
-                now_ms(),
-            )?;
-        }
-        Ok(Self {
-            inner: Arc::new(DaemonInner {
-                data_dir: data_dir.to_path_buf(),
-                identity,
-                identity_row: row,
-                store: Mutex::new(store),
-                reviewer: options.reviewer,
-                transport: options.transport,
-                iroh: tokio::sync::Mutex::new(None),
-                broker: options.broker,
-                auto_draft_inflight: Mutex::new(HashSet::new()),
-                acp: options.acp,
-                extra_inbound_detector: options.extra_inbound_detector,
-                postbox: options.postbox,
-                postbox_drain_lock: tokio::sync::Mutex::new(()),
-            }),
-        })
+        crate::identity::open_impl(data_dir, passphrase, options)
     }
 
     /// Data directory used by this daemon.
@@ -2247,6 +2145,7 @@ pub(crate) fn new_relationship_for_pairing(
 mod tests {
     use std::{sync::Arc, time::Duration};
 
+    use peergent_crypto::b64url_encode;
     use peergent_transport::{Connection, connect_tcp};
 
     use super::*;

@@ -33,6 +33,18 @@ pub enum DaemonError {
     NotInitialized(String),
     #[error("identity mismatch between keystore and store")]
     IdentityMismatch,
+    #[error("identity keystore is locked by another process")]
+    IdentityBusy,
+    #[error("device enrollment is unavailable, expired, or already completed")]
+    DeviceEnrollmentUnavailable,
+    #[error("device enrollment expired")]
+    DeviceEnrollmentExpired,
+    #[error("device enrollment rejected: {0}")]
+    DeviceEnrollmentRejected(String),
+    #[error("device not found: {0}")]
+    DeviceNotFound(String),
+    #[error("device cannot be revoked: {0}")]
+    DeviceNotRevocable(String),
     #[error("relationship not found: {0}")]
     RelationshipNotFound(String),
     #[error("relationship is not active")]
