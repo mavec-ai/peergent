@@ -14,6 +14,7 @@ members = [
     "crates/peergent-cli",
     "crates/peergent-web",
     "crates/peergent-acp-mock",
+    "crates/peergent-adapters",
 ]
 
 [workspace.package]
@@ -36,6 +37,7 @@ peergent = { path = "crates/peergent" }
 peergent-mcp = { path = "crates/peergent-mcp" }
 peergent-cli = { path = "crates/peergent-cli" }
 peergent-web = { path = "crates/peergent-web" }
+peergent-adapters = { path = "crates/peergent-adapters" }
 
 agent-client-protocol = { version = "5.10.0", default-features = false }
 aho-corasick = "1"
@@ -65,6 +67,7 @@ sha2 = "0.10"
 shell-words = "1"
 tempfile = "3"
 thiserror = "2"
+toml_edit = "0.25"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time", "signal", "process"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util = { version = "0.7", features = ["compat"] }

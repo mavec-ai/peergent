@@ -1,0 +1,13 @@
+#![forbid(unsafe_code)]
+//! Local harness adapters, setup planning, hooks, and diagnostics for Peergent.
+
+pub mod agent;
+pub mod error;
+pub mod paths;
+
+pub use agent::Agent;
+pub use error::{AdapterError, MergeError};
+pub use paths::{
+    HarnessPaths, InstallContext, PathOverrides, display_safe_path, resolve_binary,
+    resolve_data_dir, resolve_home,
+};

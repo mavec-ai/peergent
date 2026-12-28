@@ -3001,6 +3001,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "peergent-adapters"
+version = "0.1.0-alpha.2"
+dependencies = [
+ "peergent-core",
+ "peergent-store",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "toml_edit",
+]
+
+[[package]]
 name = "peergent-cli"
 version = "0.1.0-alpha.2"
 dependencies = [
@@ -4668,6 +4682,7 @@ dependencies = [
  "indexmap 2.15.0",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

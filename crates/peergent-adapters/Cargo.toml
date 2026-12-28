@@ -1,0 +1,24 @@
+[package]
+name = "peergent-adapters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Local harness adapters, hooks, setup planning, and diagnostics for Peergent"
+
+[dependencies]
+peergent-core.workspace = true
+peergent-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml_edit.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
