@@ -20,6 +20,12 @@ impl Draft {
             data_classes,
         }
     }
+
+    /// Construct a canonical chat-send draft, deriving data classes from parts.
+    pub fn chat_send(parts: Vec<Part>) -> Self {
+        let data_classes = crate::submission::derive_data_classes(&parts);
+        Self::new(parts, Capability::ChatSend, data_classes)
+    }
 }
 
 #[derive(Serialize)]

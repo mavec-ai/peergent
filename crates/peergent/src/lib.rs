@@ -26,8 +26,8 @@ pub use broker::{
 };
 pub use daemon::{
     APPROVAL_CLAIM_LEASE_MS, Daemon, DaemonOptions, InboundMessage, ResolveOutcome, RuleExpiry,
-    SubmitOutcome, TransportOptions, approval_message_id, derive_data_classes,
-    relationship_key_state, verify_inbound_envelope,
+    SubmitOutcome, TransportOptions, approval_message_id, relationship_key_state,
+    verify_inbound_envelope,
 };
 pub use enrollment::{
     DeviceEnrollPrompt, DeviceEnrollmentOutcome, DeviceJoinHost, DeviceJoinOptions,
@@ -43,6 +43,7 @@ pub use peergent_acp::{
 pub use peergent_core::{
     ApprovalDecision, DeterministicInboundDetector, EndpointDescriptor, InboundAssessment,
     InboundDetector, InboundFlag, PROTOCOL_VERSION, RelationshipMode, UserMessage, UserMessageKind,
+    derive_data_classes,
 };
 pub use peergent_postbox::{
     DepositResult, POSTBOX_CLOCK_SKEW_MS, POSTBOX_MAX_ACK_DEPOSIT_IDS, POSTBOX_MAX_FETCH_RECORDS,

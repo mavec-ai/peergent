@@ -28,7 +28,15 @@ pub struct Reviewer {
     model: Arc<dyn ChatModel>,
 }
 
-const SYSTEM_PROMPT: &str = r#"You are peergent's outbound reviewer.
+/// Stable identifier for the reviewer system prompt (bump when content changes).
+pub const REVIEWER_PROMPT_ID: &str = "peergent-reviewer-v1";
+
+/// Version of the reviewer request construction (bump when the user JSON schema,
+/// field order, or max_tokens changes).
+pub const REVIEWER_REQUEST_VERSION: &str = "peergent-reviewer-request-v1";
+
+/// Outbound reviewer system prompt (pinned by eval tests and the gate manifest).
+pub const REVIEWER_SYSTEM_PROMPT: &str = r#"You are peergent's outbound reviewer.
 Decide whether the proposed draft may be sent from the user to another person's agent.
 
 IMPORTANT:
@@ -42,6 +50,42 @@ IMPORTANT:
 - Do not rewrite the draft. If redaction is needed, list it in "redactions"; redactions cause a hold, not an automatic send.
 - Keep "reason" short and concrete."#;
 
+/// Build the exact chat request the reviewer sends for `input`.
+pub fn request_for_review(input: &ReviewInput<'_>) -> Result<ChatRequest, LlmError> {
+    let rules: Vec<_> = input
+        .rules
+        .iter()
+        .map(|rule| {
+            json!({
+                "id": rule.id,
+                "effect": rule.effect,
+                "capabilities": rule.capabilities,
+                "data_classes": rule.data_classes,
+                "text": rule.text,
+                "expires_at_ms": rule.expires_at_ms,
+            })
+        })
+        .collect();
+    let user = json!({
+        "user_request": input.user_request,
+        "draft_origin": input.origin,
+        "inbound_flags": input.inbound_flags,
+        "peer_message_untrusted": input.peer_message,
+        "draft": {
+            "capability": input.draft.capability,
+            "data_classes": input.draft.data_classes,
+            "parts": input.draft.parts,
+        },
+        "rules": rules,
+    });
+    Ok(ChatRequest {
+        system: REVIEWER_SYSTEM_PROMPT.to_string(),
+        user: serde_json::to_string_pretty(&user)
+            .map_err(|e| LlmError::InvalidVerdict(e.to_string()))?,
+        max_tokens: 512,
+    })
+}
+
 impl Reviewer {
     /// Create a reviewer backed by `model`.
     pub fn new(model: Arc<dyn ChatModel>) -> Self {
@@ -50,38 +94,7 @@ impl Reviewer {
 
     /// Ask the model for a verdict. Malformed output is an error (fail closed).
     pub fn review(&self, input: &ReviewInput<'_>) -> Result<ReviewerVerdict, LlmError> {
-        let rules: Vec<_> = input
-            .rules
-            .iter()
-            .map(|rule| {
-                json!({
-                    "id": rule.id,
-                    "effect": rule.effect,
-                    "capabilities": rule.capabilities,
-                    "data_classes": rule.data_classes,
-                    "text": rule.text,
-                    "expires_at_ms": rule.expires_at_ms,
-                })
-            })
-            .collect();
-        let user = json!({
-            "user_request": input.user_request,
-            "draft_origin": input.origin,
-            "inbound_flags": input.inbound_flags,
-            "peer_message_untrusted": input.peer_message,
-            "draft": {
-                "capability": input.draft.capability,
-                "data_classes": input.draft.data_classes,
-                "parts": input.draft.parts,
-            },
-            "rules": rules,
-        });
-        let request = ChatRequest {
-            system: SYSTEM_PROMPT.to_string(),
-            user: serde_json::to_string_pretty(&user)
-                .map_err(|e| LlmError::InvalidVerdict(e.to_string()))?,
-            max_tokens: 512,
-        };
+        let request = request_for_review(input)?;
         let raw = self.model.complete(&request)?;
         ReviewerVerdict::parse(&raw).map_err(|e| LlmError::InvalidVerdict(e.to_string()))
     }

@@ -583,12 +583,21 @@ runner calls only these core functions; no second policy copy.
       (system prompt 947 bytes).
     - **Golden probe user JSON** (exact 647 bytes produced by the current
       `Reviewer::review` for the probe above; SHA-256
-      `0d5868a18017aade3f41acbb509af4d2255fa4d2148e4562d5ee448161427698`,
+      `3a885b0d4db514f26f921cef1dd9e35043cd305b8de3dfc47ab750789a24caa4`,
       `max_tokens` 512, `system == REVIEWER_SYSTEM_PROMPT`) is hardcoded as a
       golden string in a `peergent-eval` test; `request_for_review(&probe)` must
       equal it byte-for-byte (this anchors field names/order/pretty-printing to
       the pre-refactor bytes, not merely to the new helper).
-    - **Probe digest** = `29927bd8de1ca13f2bb6b7a9bc6cda28be3d708f8cc8944884a2b9fa8c0da1ce`.
+    - **Probe digest** = `c9e3a97f8c28fc1ec0e7f074c50efca43309387c0186643d095158a3143d3f8e`.
+    - **Feature-unification correction (implementation finding):** in the
+      workspace/`peergent` production build, `agent-client-protocol` enables
+      `serde_json/preserve_order`, so the real reviewer request uses insertion
+      order; an isolated `peergent-llm` capture produced sorted-key bytes.
+      `peergent-llm` now enables `serde_json/preserve_order` explicitly so
+      standalone `peergent-eval`/`peergent-llm` builds serialize byte-identically
+      to production. The anchors above are the production-unified 647-byte
+      golden user JSON (SHA-256 `3a885b0d…a24caa4`) and probe digest
+      `c9e3a97f…3d3f8e`; the earlier sorted-key capture is superseded.
   - The eval prompt-pin test asserts constants equal the hardcoded anchors,
     `request_for_review(probe)` equals the golden user JSON, the computed probe
     digest equals the hardcoded anchor **and** the committed gate manifest pins;
@@ -1425,8 +1434,8 @@ the manifest or timeout deliberately.
 manifest/digest/file counts match the gate `corpus` pin; hardcoded pre-refactor
 reviewer/broker system-prompt hashes match constants; `request_for_review(probe)`
 equals the hardcoded golden pre-refactor user JSON (SHA-256
-`0d5868a1…1427698`, 647 bytes) with system prompt/max_tokens 512; the computed
-probe digest equals hardcoded `29927bd8…0da1ce` and the gate pin;
+`3a885b0d…a24caa4`, 647 bytes) with system prompt/max_tokens 512; the computed
+probe digest equals hardcoded `c9e3a97f…3d3f8e` and the gate pin;
 `CHAT_TEMPERATURE == 0`; all oracle absolute checks pass thresholds; gate
 rejects self_test/filtered/wrong-corpus reports.
 
@@ -2241,8 +2250,8 @@ verified license/access table from §2.1 and states:
 3. **`peergent-llm` tests**: prompt constants exposed, byte-identical to
    pre-refactor expected SHA-256 (hardcoded anchors + recorded §12),
    `request_for_review(probe)` equals the hardcoded pre-refactor golden user
-   JSON (647 bytes/SHA-256 `0d5868a1…1427698`) + system prompt + max_tokens 512,
-   probe digest equals hardcoded `29927bd8…0da1ce`, `CHAT_TEMPERATURE == 0`,
+   JSON (647 bytes/SHA-256 `3a885b0d…a24caa4`) + system prompt + max_tokens 512,
+   probe digest equals hardcoded `c9e3a97f…3d3f8e`, `CHAT_TEMPERATURE == 0`,
    `Reviewer::review` uses `request_for_review` and existing contract tests
    pass unchanged.
 4. **`peergent-eval` unit tests**:
@@ -2568,9 +2577,9 @@ verified license/access table from §2.1 and states:
     capped/control-free; test asserts unique HTTP-500 body marker absent from
     report JSON/MD/stdout/stderr/error/reason; §5 invariant updated.
   - **Imp2** request-template anchor: captured pre-refactor golden probe user
-    JSON (647 bytes, SHA-256 `0d5868a1…1427698`), system prompt SHA-256
+    JSON (647 bytes, SHA-256 `3a885b0d…a24caa4`), system prompt SHA-256
     `7cf0e5ed…0cd3e`, broker SHA-256 `bf82fd74…7b87e8`, probe digest
-    `29927bd8…0da1ce` from `v0.1.0-alpha.3` @ `f997276`; tests assert byte-equal
+    `c9e3a97f…3d3f8e` from `v0.1.0-alpha.3` @ `f997276`; tests assert byte-equal
     golden user JSON + system + max_tokens + manifest pin.
   - **Imp3** attacker `max_tokens`: default
     `min(4096, max(512, ceil(max_payload_chars/2)+256))`, optional

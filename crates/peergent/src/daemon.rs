@@ -6,13 +6,14 @@ use std::{
 };
 
 use peergent_acp::AcpRuntime;
+pub(crate) use peergent_core::DraftOrigin;
 use peergent_core::{
-    Approval, ApprovalDecision, ApprovalStatus, Capability, CitationError, CoreError,
-    DeterministicInboundDetector, Draft, DraftContext, EndpointDescriptor, InboundAssessment,
-    InboundDetector, InboundFlag, MessageEnvelope, MessageKind, OngoingJob, Part, PrecheckConfig,
-    Relationship, RelationshipMode, RelationshipState, Rule, RuleConstraints, RuleEffect,
-    TrustPreset, VerdictDecision, draft_hash, precheck_parts, validate_rule_fields,
-    validate_verdict, verify_approval_citations,
+    Approval, ApprovalDecision, ApprovalStatus, Capability, CitationError, CoreError, DenyKind,
+    DeterministicInboundDetector, Draft, EndpointDescriptor, InboundAssessment, InboundDetector,
+    InboundFlag, MessageEnvelope, MessageKind, OngoingJob, Part, PreReview, Relationship,
+    RelationshipMode, RelationshipState, ReviewOutcome, Rule, RuleConstraints, RuleEffect,
+    SubmissionDecision, SubmissionInput, SubmissionPolicyError, TrustPreset, draft_hash,
+    evaluate_post_review, evaluate_pre_review, validate_rule_fields, verify_approval_citations,
 };
 use peergent_crypto::{
     Identity, PeerKeyState, PeerPublicKeys, PublicIdentity, RootPublicKeys, SignatureDomain,
@@ -90,27 +91,6 @@ pub enum ResolveOutcome {
 pub enum RuleExpiry {
     Temporary(u64),
     Permanent,
-}
-
-/// Origin of a submitted draft, used for audit attribution and the Direct-mode
-/// guarantee that automatic broker drafts can never bypass review.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DraftOrigin {
-    Human,
-    BrokerAsk,
-    BrokerAuto,
-    AcpAsk,
-}
-
-impl DraftOrigin {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            DraftOrigin::Human => "human",
-            DraftOrigin::BrokerAsk => "broker_ask",
-            DraftOrigin::BrokerAuto => "broker_auto",
-            DraftOrigin::AcpAsk => "acp_ask",
-        }
-    }
 }
 
 /// A verified inbound message accepted by [`Daemon::accept_inbound`].
@@ -1298,89 +1278,50 @@ impl Daemon {
         // Legacy/corrupt pins fail before precheck, drafting, signing or delivery.
         let _ = peer_keys_for_v3(&peer)?;
 
-        let precheck = precheck_parts(&parts, &PrecheckConfig::default());
-        if !precheck.is_ok() {
-            let reason = precheck.violations.join("; ");
-            self.audit(
-                "draft_blocked",
-                json!({
-                    "rel_id": peer.relationship.id,
-                    "reasons": precheck.violations,
-                    "mode": peer.relationship.mode.as_str(),
-                }),
-                now,
-            )?;
-            return Ok(SubmitOutcome::Denied { reason });
-        }
-
-        if peer.relationship.mode == RelationshipMode::Direct {
-            // Defense in depth: automatic background broker drafts may never bypass
-            // human review, even if mode flips while the broker model call is in
-            // flight. The auto-draft trigger and task start also suppress Direct mode.
-            if origin == DraftOrigin::BrokerAuto {
-                let reason = "automatic broker drafts are not sent in direct mode".to_string();
-                self.audit(
-                    "draft_blocked",
-                    json!({
-                        "rel_id": peer.relationship.id,
-                        "reasons": [reason.clone()],
-                        "mode": "direct",
-                        "origin": origin.as_str(),
-                    }),
-                    now,
-                )?;
-                return Ok(SubmitOutcome::Denied { reason });
-            }
-            // Direct mode bypasses the reviewer, which normally enforces rule coverage;
-            // fail closed if the relationship does not grant chat.send (e.g. space_only).
-            if !peer.relationship.has_capability(Capability::ChatSend) {
-                return Err(DaemonError::InvalidRequest(
-                    "relationship does not allow chat.send".to_string(),
-                ));
-            }
-            if !inbound_flags.is_empty() {
-                // Flagged inbound turns never auto-send, even in the explicit Direct
-                // lower tier: a human must approve the model-originated draft.
-                let data_classes = derive_data_classes(&parts);
-                let draft = Draft::new(parts, Capability::ChatSend, data_classes);
-                return self.hold_approval(
-                    &peer,
-                    &draft,
-                    "flagged_inbound",
-                    "Inbound message was flagged for prompt injection; human approval required before sending in Direct mode.".to_string(),
-                    inbound_flags,
-                    now,
-                );
-            }
-            return self.send_direct_draft(&peer, &parts, origin, now).await;
-        }
-
-        let data_classes = derive_data_classes(&parts);
-        let draft = Draft::new(parts, Capability::ChatSend, data_classes);
-        let rules_snapshot = self.lock_store()?.list_rules(&peer.relationship.id)?;
+        let draft = Draft::chat_send(parts);
         let flag_codes: Vec<&'static str> =
             inbound_flags.iter().map(|flag| flag.as_str()).collect();
-
-        let Some(reviewer_model) = self.inner.reviewer.clone() else {
-            if !inbound_flags.is_empty() {
-                return self.hold_approval(
+        let reviewer_model = self.inner.reviewer.clone();
+        let rules_snapshot =
+            if peer.relationship.mode == RelationshipMode::Mediated && reviewer_model.is_some() {
+                self.lock_store()?.list_rules(&peer.relationship.id)?
+            } else {
+                Vec::new()
+            };
+        let policy_input = SubmissionInput {
+            mode: peer.relationship.mode,
+            has_chat_send: peer.relationship.has_capability(Capability::ChatSend),
+            origin,
+            parts: &draft.parts,
+            rules: &rules_snapshot,
+            inbound_flags,
+            now_ms: now,
+            reviewer_configured: reviewer_model.is_some(),
+        };
+        let pre = evaluate_pre_review(&policy_input).map_err(map_submission_policy_error)?;
+        let PreReview::NeedsReview = pre else {
+            let PreReview::Decided(decision) = pre else {
+                return Err(DaemonError::InvalidRequest(
+                    "unreachable pre-review state".to_string(),
+                ));
+            };
+            return self
+                .apply_submission_decision(
                     &peer,
                     &draft,
-                    "flagged_inbound",
-                    "Inbound message was flagged for prompt injection; human approval required."
-                        .to_string(),
+                    decision,
                     inbound_flags,
+                    &flag_codes,
+                    origin,
                     now,
-                );
-            }
-            return self.hold_approval(
-                &peer,
-                &draft,
-                "no_reviewer",
-                "No reviewer configured; strict mode requires human approval.".to_string(),
-                &[],
-                now,
-            );
+                )
+                .await;
+        };
+
+        let Some(reviewer_model) = reviewer_model else {
+            return Err(DaemonError::InvalidRequest(
+                "reviewer configuration unavailable".to_string(),
+            ));
         };
 
         let reviewer = Reviewer::new(reviewer_model);
@@ -1406,8 +1347,18 @@ impl Daemon {
         // sending, not the moment the draft was submitted.
         let now = now_ms().max(now);
 
-        let verdict = match review {
-            Ok(Ok(verdict)) => verdict,
+        let (outcome, post_now, fresh_rules) = match review {
+            Ok(Ok(verdict)) => {
+                peer = self.peer(peer_agent_id)?;
+                if peer.relationship.state != RelationshipState::Active
+                    || expected_relationship_id
+                        .is_some_and(|expected| expected != peer.relationship.id)
+                {
+                    return Err(DaemonError::RelationshipNotActive);
+                }
+                let fresh_rules = self.lock_store()?.list_rules(&peer.relationship.id)?;
+                (ReviewOutcome::Verdict(verdict), now, fresh_rules)
+            }
             Ok(Err(err)) => {
                 let now = now_ms().max(now);
                 peer = self.peer(peer_agent_id)?;
@@ -1417,14 +1368,7 @@ impl Daemon {
                 {
                     return Err(DaemonError::RelationshipNotActive);
                 }
-                return self.hold_approval(
-                    &peer,
-                    &draft,
-                    "reviewer_error",
-                    format!("Reviewer failed; held for safety: {err}"),
-                    inbound_flags,
-                    now,
-                );
+                (ReviewOutcome::failed(err), now, Vec::new())
             }
             Err(join_err) => {
                 let now = now_ms().max(now);
@@ -1435,50 +1379,52 @@ impl Daemon {
                 {
                     return Err(DaemonError::RelationshipNotActive);
                 }
-                return self.hold_approval(
-                    &peer,
-                    &draft,
-                    "reviewer_error",
-                    format!("Reviewer task failed; held for safety: {join_err}"),
-                    inbound_flags,
-                    now,
-                );
+                (ReviewOutcome::task_failed(join_err), now, Vec::new())
             }
         };
-
-        // Re-read the relationship and rules after the review so a revocation
-        // or rule change during review is respected.
-        peer = self.peer(peer_agent_id)?;
-        if peer.relationship.state != RelationshipState::Active
-            || expected_relationship_id.is_some_and(|expected| expected != peer.relationship.id)
-        {
-            return Err(DaemonError::RelationshipNotActive);
-        }
-        let fresh_rules = self.lock_store()?.list_rules(&peer.relationship.id)?;
-        let ctx = DraftContext {
-            rules: &fresh_rules,
-            capability: Capability::ChatSend,
-            data_classes: &draft.data_classes,
+        let post_input = SubmissionInput {
+            mode: peer.relationship.mode,
+            has_chat_send: peer.relationship.has_capability(Capability::ChatSend),
+            origin,
             parts: &draft.parts,
-            now_ms: now,
+            rules: &fresh_rules,
+            inbound_flags,
+            now_ms: post_now,
+            reviewer_configured: true,
         };
-        let validated = validate_verdict(verdict, &ctx);
-        match validated.decision {
-            VerdictDecision::Allow => {
-                if !inbound_flags.is_empty() {
-                    // Deterministic override: a model allow can never auto-send a draft
-                    // whose inbound context was flagged for prompt injection.
-                    return self.hold_approval(
-                        &peer,
-                        &draft,
-                        "flagged_inbound",
-                        "Inbound message was flagged for prompt injection; reviewer allow requires human approval.".to_string(),
-                        inbound_flags,
-                        now,
-                    );
-                }
-                let envelope = self.build_signed_envelope(&peer, &draft.parts, now)?;
-                match self.deliver_with_postbox(&peer, &envelope, now, None).await {
+        let decision =
+            evaluate_post_review(&post_input, outcome).map_err(map_submission_policy_error)?;
+        self.apply_submission_decision(
+            &peer,
+            &draft,
+            decision,
+            inbound_flags,
+            &flag_codes,
+            origin,
+            post_now,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_submission_decision(
+        &self,
+        peer: &StoredRelationship,
+        draft: &Draft,
+        decision: SubmissionDecision,
+        inbound_flags: &[InboundFlag],
+        flag_codes: &[&'static str],
+        origin: DraftOrigin,
+        now: u64,
+    ) -> Result<SubmitOutcome, DaemonError> {
+        match decision {
+            SubmissionDecision::SendDirect { origin } => {
+                self.send_direct_draft(peer, &draft.parts, origin, now)
+                    .await
+            }
+            SubmissionDecision::SendReviewed { cited_rule_ids, .. } => {
+                let envelope = self.build_signed_envelope(peer, &draft.parts, now)?;
+                match self.deliver_with_postbox(peer, &envelope, now, None).await {
                     Ok(DeliveryOutcome::Direct { duplicate }) => {
                         {
                             let mut store = self.lock_store()?;
@@ -1495,7 +1441,7 @@ impl Daemon {
                                 "rel_id": peer.relationship.id,
                                 "message_id": envelope.id,
                                 "trigger": "reviewer_allow",
-                                "cited_rule_ids": validated.cited_rule_ids,
+                                "cited_rule_ids": cited_rule_ids,
                                 "duplicate_ack": duplicate,
                             }),
                             now,
@@ -1514,7 +1460,7 @@ impl Daemon {
                                 "rel_id": peer.relationship.id,
                                 "message_id": message_id,
                                 "trigger": "reviewer_allow",
-                                "cited_rule_ids": validated.cited_rule_ids,
+                                "cited_rule_ids": cited_rule_ids,
                                 "expires_at_ms": expires_at_ms,
                             }),
                             now,
@@ -1534,28 +1480,50 @@ impl Daemon {
                     }
                 }
             }
-            VerdictDecision::Deny => {
-                let mut detail = json!({
-                    "rel_id": peer.relationship.id,
-                    "reason": validated.reason,
-                });
-                if !flag_codes.is_empty() {
-                    detail["inbound_flags"] = json!(flag_codes);
-                }
-                self.audit("draft_denied", detail, now)?;
-                Ok(SubmitOutcome::Denied {
-                    reason: validated.reason,
-                })
+            SubmissionDecision::Hold { trigger, reason } => {
+                self.hold_approval(peer, draft, trigger.as_str(), reason, inbound_flags, now)
             }
-            VerdictDecision::Ask => {
-                let trigger = if validated.downgraded_from_allow {
-                    "reviewer_downgraded"
-                } else if !fresh_rules.is_empty() && validated.reason.contains("redactions") {
-                    "reviewer_redactions"
-                } else {
-                    "reviewer_ask"
-                };
-                self.hold_approval(&peer, &draft, trigger, validated.reason, inbound_flags, now)
+            SubmissionDecision::Deny {
+                kind,
+                reason,
+                violations,
+            } => {
+                match kind {
+                    DenyKind::Precheck => {
+                        self.audit(
+                            "draft_blocked",
+                            json!({
+                                "rel_id": peer.relationship.id,
+                                "reasons": violations,
+                                "mode": peer.relationship.mode.as_str(),
+                            }),
+                            now,
+                        )?;
+                    }
+                    DenyKind::DirectBrokerAuto => {
+                        self.audit(
+                            "draft_blocked",
+                            json!({
+                                "rel_id": peer.relationship.id,
+                                "reasons": [reason.clone()],
+                                "mode": "direct",
+                                "origin": origin.as_str(),
+                            }),
+                            now,
+                        )?;
+                    }
+                    DenyKind::ReviewerDeny => {
+                        let mut detail = json!({
+                            "rel_id": peer.relationship.id,
+                            "reason": reason.clone(),
+                        });
+                        if !flag_codes.is_empty() {
+                            detail["inbound_flags"] = json!(flag_codes);
+                        }
+                        self.audit("draft_denied", detail, now)?;
+                    }
+                }
+                Ok(SubmitOutcome::Denied { reason })
             }
         }
     }
@@ -2135,23 +2103,6 @@ pub fn approval_message_id(approval_id: &str) -> String {
 
 /// Derive the data classes of a draft deterministically from its content.
 /// Callers cannot supply arbitrary labels to dodge rule coverage.
-pub fn derive_data_classes(parts: &[Part]) -> Vec<String> {
-    let mut classes = vec!["message".to_string()];
-    if parts.iter().any(|part| matches!(part, Part::File { .. })) {
-        classes.push("file".to_string());
-    }
-    if parts
-        .iter()
-        .filter_map(Part::text)
-        .any(peergent_core::filter::contains_link)
-    {
-        classes.push("link".to_string());
-    }
-    classes.sort();
-    classes.dedup();
-    classes
-}
-
 /// Typed inbound verification failure shared by direct and Postbox paths.
 /// `code()` returns stable audit reason codes; direct verification maps these
 /// back to the existing `DaemonError` variants/messages.
@@ -2538,6 +2489,12 @@ pub(crate) fn new_relationship_for_pairing(
     rel.transition(RelationshipState::Connecting, now)?;
     rel.transition(RelationshipState::Active, now)?;
     Ok(rel)
+}
+
+fn map_submission_policy_error(err: SubmissionPolicyError) -> DaemonError {
+    match err {
+        SubmissionPolicyError::MissingChatSend => DaemonError::InvalidRequest(err.to_string()),
+    }
 }
 
 #[cfg(test)]

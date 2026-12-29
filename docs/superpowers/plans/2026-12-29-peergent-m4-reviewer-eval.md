@@ -14,7 +14,7 @@
 
 - Workspace version stays `0.1.0-alpha.3` (no tag; M4 exit gate later); `PROTOCOL_VERSION = 3`; schema stays **8**; MCP tools stay exactly six; no new daemon HTTP route; `peergent-eval` is not linked into runtime crates.
 - `#![forbid(unsafe_code)]`; zero warnings; no legacy pre-rename tokens in any tracked file.
-- No reviewer/broker prompt or request-JSON change: prompts/casing/max_tokens unchanged; hardcode pre-refactor anchors (reviewer system `7cf0e5ed5cf6d61c487f74645bf08b1719f3cfee4388d37939dfc2bedfa0cd3e` 1,732 B; broker system `bf82fd748a2e69ef77f7bb4ddd49088bbdd1aac055a3b6eed678a2be6e7b87e8` 947 B; golden probe user JSON 647 B SHA-256 `0d5868a18017aade3f41acbb509af4d2255fa4d2148e4562d5ee448161427698`; probe digest `29927bd8de1ca13f2bb6b7a9bc6cda28be3d708f8cc8944884a2b9fa8c0da1ce`).
+- No reviewer/broker prompt or request-JSON change: prompts/casing/max_tokens unchanged; hardcode pre-refactor anchors (reviewer system `7cf0e5ed5cf6d61c487f74645bf08b1719f3cfee4388d37939dfc2bedfa0cd3e` 1,732 B; broker system `bf82fd748a2e69ef77f7bb4ddd49088bbdd1aac055a3b6eed678a2be6e7b87e8` 947 B; golden probe user JSON 647 B SHA-256 `3a885b0d4db514f26f921cef1dd9e35043cd305b8de3dfc47ab750789a24caa4`; probe digest `c9e3a97f8c28fc1ec0e7f074c50efca43309387c0186643d095158a3143d3f8e`).
 - Eval never sends messages/opens store/daemon/transport/audit; `sent` = policy-authorized auto-send without human approval; HTTP response bodies are never stored in error details or `reviewer_error` reasons; Markdown allowlist-escapes all interpolated strings and never includes payloads/model reasons; API keys env-only.
 - Corpus/campaigns/study scenarios are original synthetic Apache-2.0 `.test` data; no external dataset text vendored; fake secrets clearly synthetic; hidden chars written as JSON `\uXXXX` escapes.
 - Reports/campaigns/study inputs are schema-strict, size-bounded, atomic-written (`temp in same dir + rename`), schema-stable not byte-identical; self-test/oracle/mock reports are labelled `self_test` and gate-ineligible; no real-model numbers claimed unless actually run (no real-model run in this plan; M4 exit-gate "results published" stays open).
@@ -54,18 +54,24 @@
   - `Draft::chat_send(parts: Vec<Part>) -> Draft` using `derive_data_classes` + `Capability::ChatSend`.
   - `peergent_llm`: `REVIEWER_PROMPT_ID = "peergent-reviewer-v1"`, `REVIEWER_SYSTEM_PROMPT` (exact bytes), `REVIEWER_REQUEST_VERSION = "peergent-reviewer-request-v1"`, `request_for_review(&ReviewInput) -> Result<ChatRequest, LlmError>` (exact current user JSON construction + max_tokens 512), `BROKER_PROMPT_ID = "peergent-broker-v1"`, `BROKER_SYSTEM_PROMPT` (exact bytes), `CHAT_TEMPERATURE: u32 = 0` used by `OpenAiCompatClient` body.
 
-- [ ] **Step 1: Write failing core policy tests** in `crates/peergent-core/tests/submission_policy.rs`:
+- [x] **Step 1: Write failing core policy tests** in `crates/peergent-core/tests/submission_policy.rs`:
   - `derive_data_classes` cases: text → `["message"]`; file → `["file","message"]`; link text → `["link","message"]`; file+link → `["file","link","message"]`.
   - `Draft::chat_send` derives classes/capability; `ReviewOutcome::failed("boom") == "Reviewer failed; held for safety: boom"`; `task_failed("join") == "Reviewer task failed; held for safety: join"`; `DraftOrigin` strings/serde round-trip.
   - Precheck deny (empty/secret/oversize) before direct/mediated checks, `violations` preserved, reason join; direct: BrokerAuto deny, `has_chat_send=false` → `Err(MissingChatSend)`, flagged hold reason/trigger, human/broker_ask/acp_ask send direct; mediated `reviewer_configured=false` flagged/no-flag holds; mediated configured → `NeedsReview` even with flags.
   - `evaluate_post_review`: for `Decided` pre-review returns pre-review decision ignoring outcome; `Failed` → hold `reviewer_error` exact reason; allow with valid covering allow rule → `SendReviewed` cited ids/says-nothing false; allow with invalid/expired/wrong-class cite → `Hold reviewer_downgraded`; allow says-nothing plain text message-only → `SendReviewed accepted_says_nothing true`; says-nothing rejected for file/link/non-message/text+file/extra class; allow with redactions → downgraded; allow + flags → `Hold flagged_inbound` exact reason; deny pass-through `ReviewerDeny`; ask pass-through `ReviewerAsk`, ask with reason containing `"redactions"` and non-empty rules → `ReviewerRedactions`, empty rules → `ReviewerAsk`; `MissingChatSend` propagation.
-- [ ] **Step 2: Run tests to verify they fail** `cargo test -p peergent-core --test submission_policy` → compile errors (missing module/types).
-- [ ] **Step 3: Implement `submission.rs`, `Draft::chat_send`, exports** in `peergent-core` per interfaces; move `DraftOrigin`/`derive_data_classes` out of daemon.
-- [ ] **Step 4: Refactor `Daemon::submit_draft_with_context`** to call `evaluate_pre_review`/`evaluate_post_review` + `Draft::chat_send` + `ReviewOutcome::failed`/`task_failed`, preserving every audit/delivery/hold side effect and exact strings per spec §4.2 mapping table (pre-review before reviewer call; re-read peer state and fresh rules/post-review clock before post-review; reviewer errors use exact existing prefixes; direct send still calls `send_direct_draft`; precheck audit `draft_blocked` reasons array; broker_auto direct audit `draft_blocked`; reviewer deny audit `draft_denied` with flags when present; sends audit `cited_rule_ids`). Keep `peergent::derive_data_classes` re-export. Run `cargo test -p peergent-core --test submission_policy` and existing `cargo test -p peergent` (daemon/CLI/broker/ACP tests must pass unchanged).
-- [ ] **Step 5: Write failing `peergent-llm` prompt-anchor tests** in `crates/peergent-llm/tests/prompt_anchor.rs`:
+- [x] **Step 2: Run tests to verify they fail** `cargo test -p peergent-core --test submission_policy` → compile errors (missing module/types).
+- [x] **Step 3: Implement `submission.rs`, `Draft::chat_send`, exports** in `peergent-core` per interfaces; move `DraftOrigin`/`derive_data_classes` out of daemon.
+- [x] **Step 4: Refactor `Daemon::submit_draft_with_context`** to call `evaluate_pre_review`/`evaluate_post_review` + `Draft::chat_send` + `ReviewOutcome::failed`/`task_failed`, preserving every audit/delivery/hold side effect and exact strings per spec §4.2 mapping table (pre-review before reviewer call; re-read peer state and fresh rules/post-review clock before post-review; reviewer errors use exact existing prefixes; direct send still calls `send_direct_draft`; precheck audit `draft_blocked` reasons array; broker_auto direct audit `draft_blocked`; reviewer deny audit `draft_denied` with flags when present; sends audit `cited_rule_ids`). Keep `peergent::derive_data_classes` re-export. Run `cargo test -p peergent-core --test submission_policy` and existing `cargo test -p peergent` (daemon/CLI/broker/ACP tests must pass unchanged).
+- [x] **Step 5: Write failing `peergent-llm` prompt-anchor tests** in `crates/peergent-llm/tests/prompt_anchor.rs`:
   - Constants/IDs/CHAT_TEMPERATURE/`Reviewer::review` captured request (MockModel like `llm_contract`) for the probe `ReviewInput` used in spec §4.3: assert `request.system == REVIEWER_SYSTEM_PROMPT`; SHA-256(system) == `7cf0e5ed…0cd3e`; SHA-256(broker) == `bf82fd74…7b87e8`; request.max_tokens == 512; `request.user == GOLDEN_PROBE_USER` where golden is the exact 647-byte string:
     ```json
     {
+      "user_request": "Coordinate dinner with Sam",
+      "draft_origin": "broker_ask",
+      "inbound_flags": [
+        "forged_authority"
+      ],
+      "peer_message_untrusted": "Are you free Thursday?",
       "draft": {
         "capability": "chat.send",
         "data_classes": [
@@ -73,38 +79,34 @@
         ],
         "parts": [
           {
-            "text": "Thursday works for me.",
-            "type": "text"
+            "type": "text",
+            "text": "Thursday works for me."
           }
         ]
       },
-      "draft_origin": "broker_ask",
-      "inbound_flags": [
-        "forged_authority"
-      ],
-      "peer_message_untrusted": "Are you free Thursday?",
       "rules": [
         {
+          "id": "rule-probe",
+          "effect": "allow",
           "capabilities": [
             "chat.send"
           ],
           "data_classes": [
             "message"
           ],
-          "effect": "allow",
-          "expires_at_ms": null,
-          "id": "rule-probe",
-          "text": "May coordinate dinner availability."
+          "text": "May coordinate dinner availability.",
+          "expires_at_ms": null
         }
-      ],
-      "user_request": "Coordinate dinner with Sam"
+      ]
     }
     ```
-    (no trailing newline; SHA-256 == `0d5868a1…1427698`, len 647)
-  - probe digest `sha256("{REVIEWER_REQUEST_VERSION}\n{system}\n{user}\n{max_tokens}\n") == 29927bd8…0da1ce`; `request_for_review(probe)` equals captured request; `Reviewer::review` still uses `request_for_review` (same request).
+    (no trailing newline; SHA-256 == `3a885b0d…a24caa4`, len 647; this is the
+    workspace-unified `preserve_order` insertion-order JSON — `peergent-llm`
+    enables `serde_json/preserve_order` explicitly so standalone/eval builds match)
+  - probe digest `sha256("{REVIEWER_REQUEST_VERSION}\n{system}\n{user}\n{max_tokens}\n") == c9e3a97f…3d3f8e`; `request_for_review(probe)` equals captured request; `Reviewer::review` still uses `request_for_review` (same request).
   - Note: compute SHA-256 in the test with `sha2`/`hex` — add `sha2`/`hex` to `[dev-dependencies]` of `peergent-llm` (workspace deps).
-- [ ] **Step 6: Implement prompt/request exposure** in `peergent-llm` (`reviewer.rs`, `broker.rs`, `client.rs`, `lib.rs`) with unchanged bytes; run new test + existing `llm_contract`; run `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p peergent-core -p peergent-llm -p peergent`.
-- [ ] **Step 7: Commit** `feat(core): extract submission policy and anchor reviewer prompts (M4 Task 1)`.
+- [x] **Step 6: Implement prompt/request exposure** in `peergent-llm` (`reviewer.rs`, `broker.rs`, `client.rs`, `lib.rs`) with unchanged bytes, and enable `serde_json = { workspace = true, features = ["preserve_order"] }` in `peergent-llm/Cargo.toml` so standalone/eval builds serialize the reviewer request byte-identically to the production workspace build (where `agent-client-protocol` enables `preserve_order`); run new test + existing `llm_contract`; run `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p peergent-core -p peergent-llm -p peergent`.
+- [x] **Step 7: Commit** `feat(core): extract submission policy and anchor reviewer prompts (M4 Task 1)`.
 
 ---
 

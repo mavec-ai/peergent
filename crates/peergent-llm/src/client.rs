@@ -4,6 +4,9 @@ use serde_json::{Value, json};
 
 use crate::error::LlmError;
 
+/// Sampling temperature used for every OpenAI-compatible request.
+pub const CHAT_TEMPERATURE: u32 = 0;
+
 /// A single chat completion request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatRequest {
@@ -102,7 +105,7 @@ impl ChatModel for OpenAiCompatClient {
                 {"role": "system", "content": request.system},
                 {"role": "user", "content": request.user}
             ],
-            "temperature": 0,
+            "temperature": CHAT_TEMPERATURE,
             "max_tokens": request.max_tokens,
             "stream": false
         });
