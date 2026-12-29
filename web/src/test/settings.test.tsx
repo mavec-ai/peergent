@@ -2,14 +2,14 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { PeerView } from "@/lib/types";
-import { errorResponse, installFakeEventSource, jsonResponse, renderAppAt } from "./helpers";
-import { BASE_PEER, installSettingsBackend, makeRulesResponse } from "./webFixtures";
+import { installFakeEventSource, jsonResponse, renderAppAt } from "./helpers";
+import { BASE_PEER, installSettingsBackend } from "./webFixtures";
 
 beforeEach(() => {
   installFakeEventSource();
 });
 
-describe("Connection Settings — Mode & trust", () => {
+describe("Connection Settings — Trust & outbound policy", () => {
   it("changes the trust preset through a confirmation dialog and posts preset + confirm:true", async () => {
     const requests: { path: string; body: Record<string, unknown>; csrf: string | null }[] = [];
     installSettingsBackend({
@@ -23,7 +23,7 @@ describe("Connection Settings — Mode & trust", () => {
     });
     const user = userEvent.setup();
     renderAppAt("/connections/prg_bob?tab=settings");
-    expect(await screen.findByRole("heading", { name: "Mode & trust" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Trust & outbound policy" })).toBeInTheDocument();
     // Restricted preset capabilities shown.
     expect(screen.getByRole("button", { name: /Change trust preset/ })).toBeEnabled();
     await user.click(screen.getByRole("button", { name: /Change trust preset/ }));
@@ -46,103 +46,35 @@ describe("Connection Settings — Mode & trust", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   });
 
-  it("requires typing DIRECT, explains bypassed/retained safeguards, and posts mode + confirm literal", async () => {
-    let rejectOnce = true;
-    const requests: { path: string; body: Record<string, unknown> }[] = [];
-    installSettingsBackend({
-      onRequest: (method, path, body) => {
-        if (method === "POST" && path === "/api/peers/prg_bob/mode") {
-          requests.push({ path, body });
-          if (rejectOnce) {
-            rejectOnce = false;
-            return errorResponse(422, "confirmation_required", "Type DIRECT to confirm this mode change.");
-          }
-          return jsonResponse(200, { peer: { ...BASE_PEER, mode: "direct", lowerSecurityTier: true } });
-        }
-        return null;
-      },
-    });
-    const user = userEvent.setup();
+  it("shows human-approval-only outbound policy with no Direct/Mediated mode controls", async () => {
+    const { requests } = installSettingsBackend();
     renderAppAt("/connections/prg_bob?tab=settings");
-    await user.click(await screen.findByRole("button", { name: /Switch to Direct/ }));
-    let dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText(/Enable Direct mode \(lower security tier\)\?/)).toBeInTheDocument();
-    expect(within(dialog).getByText("Bypassed for benign turns")).toBeInTheDocument();
-    expect(within(dialog).getByText(/Reviewer model and human hold\/approval/)).toBeInTheDocument();
-    expect(within(dialog).getByText("Still enforced")).toBeInTheDocument();
-    expect(within(dialog).getByText(/Deterministic precheck, envelope signing, pinned keys/)).toBeInTheDocument();
-    const confirmButton = within(dialog).getByRole("button", { name: "Enable Direct mode" });
-    const input = within(dialog).getByLabelText("Type DIRECT to confirm");
-    expect(confirmButton).toBeDisabled();
-    await user.type(input, "direct");
-    expect(confirmButton).toBeDisabled();
-    await user.clear(input);
-    await user.type(input, "DIRECT");
-    expect(confirmButton).toBeEnabled();
-    await user.click(confirmButton);
-    // Server rejection surfaces inline and keeps the typed literal + dialog open.
-    expect(await within(dialog).findByText(/Type DIRECT to confirm this mode change/)).toBeInTheDocument();
-    expect(within(dialog).getByText(/confirmation_required/)).toBeInTheDocument();
-    expect(input).toHaveValue("DIRECT");
-    expect(requests[0].body).toEqual({ mode: "direct", confirm: "DIRECT" });
-    await user.click(confirmButton);
-    await waitFor(() => expect(requests).toHaveLength(2));
-    expect(requests[1].body).toEqual({ mode: "direct", confirm: "DIRECT" });
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(await screen.findByRole("heading", { name: "Trust & outbound policy" })).toBeInTheDocument();
+    expect(screen.getByText("Human approval only")).toBeInTheDocument();
+    expect(screen.getByText(/Every free-text draft is held for your explicit approval/)).toBeInTheDocument();
+    expect(screen.getAllByText(/rules never auto-send/).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("button", { name: /Switch to Direct/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Switch to Mediated/ })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Direct mode/)).not.toBeInTheDocument();
+    expect(screen.queryByText("Mediated")).not.toBeInTheDocument();
+    expect(requests.some((request) => request.path.endsWith("/mode"))).toBe(false);
   });
 
-  it("returns to Mediated only after typing MEDIATED, and shows Direct banner/notices for a direct peer", async () => {
-    const direct: PeerView = { ...BASE_PEER, mode: "direct", lowerSecurityTier: true };
-    const requests: { path: string; body: Record<string, unknown> }[] = [];
-    installSettingsBackend({
-      peer: direct,
-      rules: makeRulesResponse({ rules: [], proposals: [], suggestions: [] }),
-      onRequest: (method, path, body) => {
-        if (method === "POST" && path === "/api/peers/prg_bob/mode") {
-          requests.push({ path, body });
-          return jsonResponse(200, { peer: { ...direct, mode: "mediated", lowerSecurityTier: false } });
-        }
-        return null;
-      },
-    });
-    const user = userEvent.setup();
-    renderAppAt("/connections/prg_bob?tab=settings");
-    // Direct banner above tabs + section notice.
-    expect(await screen.findByText("Direct mode is on — lower security tier")).toBeInTheDocument();
-    expect(
-      await screen.findByText(/Direct mode disables automatic broker drafts and Reply-watch jobs/),
-    ).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /Switch to Mediated/ }));
-    const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText("Return to Mediated mode?")).toBeInTheDocument();
-    const confirmButton = within(dialog).getByRole("button", { name: "Enable Mediated mode" });
-    const input = within(dialog).getByLabelText("Type MEDIATED to confirm");
-    await user.type(input, "DIRECT");
-    expect(confirmButton).toBeDisabled();
-    await user.clear(input);
-    await user.type(input, "MEDIATED");
-    expect(confirmButton).toBeEnabled();
-    await user.click(confirmButton);
-    await waitFor(() => expect(requests).toHaveLength(1));
-    expect(requests[0].body).toEqual({ mode: "mediated", confirm: "MEDIATED" });
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-  });
-
-  it("keeps mode changes available while paused, but disables them for revoked connections", async () => {
+  it("keeps preset changes available while paused, but disables them for revoked connections", async () => {
     const paused: PeerView = { ...BASE_PEER, state: "paused", canDetach: false, canResume: true };
     const first = installSettingsBackend({ peer: paused });
     const { unmount } = renderAppAt("/connections/prg_bob?tab=settings");
-    await screen.findByRole("heading", { name: "Mode & trust" });
+    await screen.findByRole("heading", { name: "Trust & outbound policy" });
     expect(screen.getByRole("button", { name: /Change trust preset/ })).toBeEnabled();
-    expect(screen.getByRole("button", { name: /Switch to Direct/ })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: /Switch to Direct/ })).not.toBeInTheDocument();
     unmount();
     first.fetchMock.mockClear();
 
     const revoked: PeerView = { ...BASE_PEER, state: "revoked", canDetach: false, canRevoke: false };
     installSettingsBackend({ peer: revoked });
     renderAppAt("/connections/prg_bob?tab=settings");
-    await screen.findByRole("heading", { name: "Mode & trust" });
+    await screen.findByRole("heading", { name: "Trust & outbound policy" });
     expect(screen.getByRole("button", { name: /Change trust preset/ })).toBeDisabled();
-    expect(screen.getByRole("button", { name: /Switch to Direct/ })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /Switch to Direct/ })).not.toBeInTheDocument();
   });
 });

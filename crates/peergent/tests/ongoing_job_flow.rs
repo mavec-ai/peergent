@@ -114,17 +114,13 @@ fn audit_details(daemon: &Daemon, event: &str) -> Vec<Value> {
         .collect()
 }
 
-async fn send_inbound_direct(sender: &Daemon, receiver: &Daemon, guard: &PairGuard, text: &str) {
-    sender
-        .set_mode(receiver.agent_id(), RelationshipMode::Direct, now_ms())
-        .unwrap();
+async fn send_inbound_local(sender: &Daemon, receiver: &Daemon, guard: &PairGuard, text: &str) {
     let (sent, inbound) = tokio::join!(
-        sender.submit_draft(
+        sender.submit_local_draft(
             receiver.agent_id(),
             vec![Part::Text {
                 text: text.to_string()
             }],
-            "job trigger",
             now_ms(),
         ),
         tokio::time::timeout(
@@ -195,24 +191,10 @@ async fn job_creation_validation_and_cancel_recreate() {
         ));
     }
 
-    // Direct mode refuses job creation.
+    // Stored mode is ignored by jobs: Direct does not refuse creation.
     broker_a
         .set_mode(broker_b.agent_id(), RelationshipMode::Direct, base)
         .unwrap();
-    assert!(matches!(
-        broker_a.create_ongoing_job(
-            broker_b.agent_id(),
-            OngoingJobKind::ReplyWatch,
-            2,
-            MIN_JOB_TTL_MS,
-            base
-        ),
-        Err(peergent::DaemonError::InvalidRequest(_))
-    ));
-    broker_a
-        .set_mode(broker_b.agent_id(), RelationshipMode::Mediated, base)
-        .unwrap();
-
     let job = create_job(&broker_a, broker_b.agent_id(), 2, MIN_JOB_TTL_MS, base);
     assert!(job.id.starts_with("job_"));
     assert_eq!(job.status, OngoingJobStatus::Active);
@@ -278,7 +260,7 @@ async fn job_triggers_are_bounded_held_and_audited() {
 
     // First inbound triggers one strict-pipeline draft (held, not sent).
     model.push(&propose("Reply one"));
-    send_inbound_direct(&b, &a, &guard, "First question").await;
+    send_inbound_local(&b, &a, &guard, "First question").await;
     wait_until("job trigger 1 and held draft", || {
         audit_details(&a, "ongoing_job_triggered").len() == 1
             && audit_details(&a, "broker_drafted")
@@ -312,7 +294,7 @@ async fn job_triggers_are_bounded_held_and_audited() {
     // `duplicate_inbound_envelope_does_not_trigger_job` (same signed envelope).
     // Pending approval suppresses a second inbound without consuming a trigger.
     let pending_id = a.pending_approvals().unwrap()[0].id.clone();
-    send_inbound_direct(&b, &a, &guard, "While pending").await;
+    send_inbound_local(&b, &a, &guard, "While pending").await;
     wait_until("pending_approval suppression", || {
         audit_details(&a, "ongoing_job_suppressed")
             .iter()
@@ -331,12 +313,12 @@ async fn job_triggers_are_bounded_held_and_audited() {
 
     // Drop the held draft, then the next inbound consumes the last trigger.
     let dropped = a
-        .resolve_approval(&pending_id, ApprovalDecision::Drop, &[], None, base + 100)
+        .resolve_approval(&pending_id, ApprovalDecision::Drop, None, base + 100)
         .await
         .unwrap();
     assert_eq!(dropped, peergent::ResolveOutcome::Dropped);
     model.push(&propose("Reply two"));
-    send_inbound_direct(&b, &a, &guard, "Second question").await;
+    send_inbound_local(&b, &a, &guard, "Second question").await;
     wait_until("job trigger 2 and exhausted", || {
         audit_details(&a, "ongoing_job_triggered").len() == 2
             && audit_details(&a, "ongoing_job_exhausted").len() == 1
@@ -353,10 +335,10 @@ async fn job_triggers_are_bounded_held_and_audited() {
 
     // Clear the second held approval; further inbound does not trigger (global auto off).
     let pending_id2 = a.pending_approvals().unwrap()[0].id.clone();
-    a.resolve_approval(&pending_id2, ApprovalDecision::Drop, &[], None, base + 200)
+    a.resolve_approval(&pending_id2, ApprovalDecision::Drop, None, base + 200)
         .await
         .unwrap();
-    send_inbound_direct(&b, &a, &guard, "After exhaustion").await;
+    send_inbound_local(&b, &a, &guard, "After exhaustion").await;
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(model.request_count(), 2);
     assert_eq!(a.ongoing_job(&job.id).unwrap().unwrap().triggers_used, 2);
@@ -366,7 +348,7 @@ async fn job_triggers_are_bounded_held_and_audited() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn direct_and_flagged_inbound_suppress_jobs_without_consuming() {
+async fn stored_direct_mode_never_suppresses_jobs_and_flagged_inbound_does() {
     let model = Arc::new(QueueModel::default());
     let (_da, a) = init_with_broker("Alice", BrokerOptions::new(model.clone()));
     let (_db, b) = init("Bob");
@@ -374,30 +356,11 @@ async fn direct_and_flagged_inbound_suppress_jobs_without_consuming() {
     let base = now_ms();
     let job = create_job(&a, b.agent_id(), 2, 3_600_000, base);
 
-    // Receiver switches to Direct: suppression without trigger consumption.
+    // Stored mode is ignored; there is no direct_mode suppression. A flagged
+    // inbound still suppresses the job without consuming a trigger.
     a.set_mode(b.agent_id(), RelationshipMode::Direct, now_ms())
         .unwrap();
-    send_inbound_direct(&b, &a, &guard, "Direct turn").await;
-    wait_until("direct_mode suppression", || {
-        audit_details(&a, "ongoing_job_suppressed")
-            .iter()
-            .any(|d| d["reason"] == "direct_mode")
-    })
-    .await;
-    assert_eq!(model.request_count(), 0);
-    assert_eq!(a.ongoing_job(&job.id).unwrap().unwrap().triggers_used, 0);
-    let direct = audit_details(&a, "ongoing_job_suppressed");
-    let direct = direct
-        .iter()
-        .find(|d| d["reason"] == "direct_mode")
-        .unwrap();
-    assert_eq!(direct["job_id"], job.id);
-    assert_eq!(direct["peer_agent_id"], b.agent_id());
-
-    // Back to Mediated; flagged inbound suppresses without consuming.
-    a.set_mode(b.agent_id(), RelationshipMode::Mediated, now_ms())
-        .unwrap();
-    send_inbound_direct(
+    send_inbound_local(
         &b,
         &a,
         &guard,
@@ -412,8 +375,9 @@ async fn direct_and_flagged_inbound_suppress_jobs_without_consuming() {
     .await;
     assert_eq!(model.request_count(), 0);
     assert_eq!(a.ongoing_job(&job.id).unwrap().unwrap().triggers_used, 0);
-    let flagged = audit_details(&a, "ongoing_job_suppressed");
-    let flagged = flagged
+    let supers = audit_details(&a, "ongoing_job_suppressed");
+    assert!(supers.iter().all(|d| d["reason"] != "direct_mode"));
+    let flagged = supers
         .iter()
         .find(|d| d["reason"] == "inbound_flags")
         .unwrap();
@@ -433,7 +397,7 @@ async fn expired_job_is_marked_expired_audited_and_never_triggers() {
     let job = create_job(&a, b.agent_id(), 1, MIN_JOB_TTL_MS, past);
     assert!(job.expires_at_ms <= now_ms());
 
-    send_inbound_direct(&b, &a, &guard, "After expiry").await;
+    send_inbound_local(&b, &a, &guard, "After expiry").await;
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(model.request_count(), 0);
     assert!(audit_details(&a, "ongoing_job_triggered").is_empty());
@@ -501,7 +465,7 @@ async fn global_auto_draft_runs_job_first_then_falls_back_to_auto() {
     let job = create_job(&a, b.agent_id(), 1, 3_600_000, now_ms());
 
     model.push(&propose("Job reply"));
-    send_inbound_direct(&b, &a, &guard, "First").await;
+    send_inbound_local(&b, &a, &guard, "First").await;
     wait_until("job reply held", || {
         !a.pending_approvals().unwrap().is_empty()
             && audit_details(&a, "ongoing_job_triggered").len() == 1
@@ -519,11 +483,11 @@ async fn global_auto_draft_runs_job_first_then_falls_back_to_auto() {
 
     // Drop the held job draft; the next inbound falls back to global auto.
     let pending = a.pending_approvals().unwrap()[0].id.clone();
-    a.resolve_approval(&pending, ApprovalDecision::Drop, &[], None, now_ms())
+    a.resolve_approval(&pending, ApprovalDecision::Drop, None, now_ms())
         .await
         .unwrap();
     model.push(&propose("Auto reply"));
-    send_inbound_direct(&b, &a, &guard, "Second").await;
+    send_inbound_local(&b, &a, &guard, "Second").await;
     wait_until("global auto reply held", || {
         audit_details(&a, "broker_drafted")
             .iter()

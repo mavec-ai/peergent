@@ -1,6 +1,14 @@
 # Peergent M2 Task 4 — Direct mode (design)
 
-Status: **implemented** (see §7 As-built notes and the reviewed implementation in
+> **SUPERSEDED by M4 Phase 0 (2026-12-29):** Direct mode is removed as an outbound
+> policy. There is no Direct/Mediated send semantics; only `LocalInteractive` (exact
+> human TTY send) or `HumanApproval` (one gesture on exact draft hash) can send, and all
+> MCP/broker/ACP free text is held or denied. Stored `mode` is storage-only and hidden;
+> CLI `peers set-mode`, web mode route/UI, and mode fields are removed. This document is
+> historical for M2 Task 4 only; see
+> `2026-12-29-peergent-m4-security-hardening-design.md` REV 3 and PROTOCOL §17.
+
+Status: **implemented (historical; superseded by M4 Phase 0 — see note above)** (see §7 As-built notes and the reviewed implementation in
 `docs/superpowers/plans/2026-12-27-peergent-m2-direct.md`), **amended by M2 Task 5**
 (flagged-inbound model-origin drafts hold as `flagged_inbound` instead of direct send;
 see `2026-12-27-peergent-m2-inbound-defense-design.md`). This is the binding design for

@@ -191,7 +191,6 @@ pub fn proposal_view(
             &proposal.data_classes,
             now,
         ),
-        direct_mode: peer.relationship.mode == peergent_core::RelationshipMode::Direct,
         actionable,
         source_message,
     })
@@ -371,8 +370,6 @@ pub fn peer_view(
         relationship_id: stored.relationship.id.clone(),
         state: state.as_str().to_string(),
         preset: stored.relationship.preset.as_str().to_string(),
-        mode: stored.relationship.mode.as_str().to_string(),
-        lower_security_tier: stored.relationship.mode == peergent_core::RelationshipMode::Direct,
         key_state: peergent::relationship_key_state(stored).to_string(),
         legacy_v2: peergent::relationship_key_state(stored) == "legacy_v2",
         peer_key_generation: stored.peer_key_generation,
@@ -523,7 +520,6 @@ pub fn rules_response(
             existing_rule_count,
             pending_approval_count,
             expired_pending_count,
-            direct_mode_warning: peer.relationship.mode == peergent_core::RelationshipMode::Direct,
         },
     })
 }
@@ -581,17 +577,6 @@ pub fn status_view(
     let pending_counts = scoped_pending_counts(daemon, &current)?;
     let global_pending = daemon.pending_approvals()?.len();
     let pending_approvals: usize = pending_counts.values().sum();
-    let direct_peers = current
-        .values()
-        .filter(|peer| {
-            peer.relationship.mode == peergent_core::RelationshipMode::Direct
-                && !matches!(
-                    peer.relationship.state,
-                    peergent_core::RelationshipState::Revoked
-                        | peergent_core::RelationshipState::Expired
-                )
-        })
-        .count();
     let active_peer_count = current
         .values()
         .filter(|peer| peer.relationship.state == peergent_core::RelationshipState::Active)
@@ -630,6 +615,7 @@ pub fn status_view(
         legacy_root_keys: daemon.root_pq_origin() == "legacy_v1_derived",
         protocol_version: peergent::PROTOCOL_VERSION,
         version: env!("CARGO_PKG_VERSION").to_string(),
+        outbound_policy: "human_approval_only".to_string(),
         review_mode: if daemon.has_reviewer() {
             "reviewer"
         } else {
@@ -649,7 +635,6 @@ pub fn status_view(
             deposited: outbox.deposited,
             withdraw_pending: outbox.withdraw_pending,
         },
-        direct_peers,
         peer_count: current.len(),
         active_peer_count,
         pending_approvals,
@@ -760,22 +745,10 @@ pub fn doctor_view(daemon: &Daemon, status: StatusView, now: u64) -> DoctorView 
         label: "Outbound review".to_string(),
         status: "ok".to_string(),
         detail: if status.review_mode == "reviewer" {
-            "Reviewer model configured; reviewer-allowed drafts can send without human hold.".to_string()
+            "Reviewer triage configured (tightening only: deny/ask); every free-text draft still waits for human approval."
+                .to_string()
         } else {
-            "Strict hold-all: no reviewer model configured; non-Direct drafts are held for human approval.".to_string()
-        },
-    });
-    checks.push(DoctorCheck {
-        id: "direct_peers".to_string(),
-        label: "Direct-mode peers".to_string(),
-        status: if status.direct_peers > 0 { "warn" } else { "ok" }.to_string(),
-        detail: if status.direct_peers > 0 {
-            format!(
-                "{} peer(s) use Direct mode (lower security tier: reviewer and hold/approval bypassed for benign turns).",
-                status.direct_peers
-            )
-        } else {
-            "No active Direct-mode peers.".to_string()
+            "No reviewer configured; every free-text draft is held for human approval.".to_string()
         },
     });
     checks.push(DoctorCheck {
@@ -855,12 +828,6 @@ pub fn doctor_view(daemon: &Daemon, status: StatusView, now: u64) -> DoctorView 
         warnings.push(format!(
             "{} legacy v2 peer(s) present; legacy history is display-only and re-pairing is required for protocol v3.",
             legacy_v2_peers
-        ));
-    }
-    if status.direct_peers > 0 {
-        warnings.push(format!(
-            "Direct mode is enabled for {} peer(s); outbound drafts bypass reviewer and human approval for benign turns.",
-            status.direct_peers
         ));
     }
     let _ = now;

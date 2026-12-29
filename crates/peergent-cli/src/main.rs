@@ -14,15 +14,19 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{SyncSender, sync_channel},
+    },
     time::Duration,
 };
 
 use clap::{Parser, Subcommand, ValueEnum};
 use peergent::{
-    AcpAgentSpec, AcpAsk, AcpRuntime, AuditEntry, BrokerDraft, BrokerDraftOutcome, BrokerOptions,
-    Daemon, DaemonError, DaemonOptions, DeviceEnrollPrompt, DeviceJoinHost, DeviceJoinOptions,
-    DeviceJoinPrompt, EndpointDescriptor, IdentityRotationOutcome, IrohConfig,
+    AcpAgentSpec, AcpAsk, AcpRuntime, AgentHandle, AuditEntry, BrokerDraft, BrokerDraftOutcome,
+    BrokerOptions, Daemon, DaemonError, DaemonOptions, DeviceEnrollPrompt, DeviceJoinHost,
+    DeviceJoinOptions, DeviceJoinPrompt, EndpointDescriptor, IdentityRotationOutcome, IrohConfig,
     MAX_ACP_TIMEOUT_SECS, MessageDirection, PairingHost, PostboxApi, PostboxClientConfig,
     PostboxEndpoint, ResolveOutcome, RuleExpiry, SetupOptionsView, StoredMessage, SubmitOutcome,
     TcpPostboxClient, TransportOptions,
@@ -40,10 +44,10 @@ use peergent_adapters::{
 };
 use peergent_core::{
     Approval, ApprovalDecision, ApprovalStatus, Capability, ExpiryBasis, JobPreview,
-    MAX_JOB_TTL_MS, MIN_JOB_TTL_MS, OngoingJob, OngoingJobKind, Part, RelationshipMode,
-    RelationshipState, RuleEffect, RuleProposal, RuleProposalStatus, TrustPreset, UserMessage,
-    UserMessageKind, VerifiedCitation, format_utc_ms, normalize_supported_data_classes,
-    validate_job_creation, validate_rule_fields, validate_rule_proposal, verify_approval_citations,
+    MAX_JOB_TTL_MS, MIN_JOB_TTL_MS, OngoingJob, OngoingJobKind, Part, RelationshipState,
+    RuleEffect, RuleProposal, RuleProposalStatus, TrustPreset, UserMessage, UserMessageKind,
+    format_utc_ms, normalize_supported_data_classes, validate_job_creation, validate_rule_fields,
+    validate_rule_proposal,
 };
 use peergent_crypto::{
     DEVICE_ENROLL_SCHEME_PREFIX, DEVICE_ENROLL_TTL_MS, MAX_BACKUP_FILE_BYTES,
@@ -120,7 +124,7 @@ enum Commands {
         #[arg(long)]
         advertise: Option<String>,
     },
-    /// Inspect paired peers and change per-peer trust preset or outbound mode (human only)
+    /// Inspect paired peers and change per-peer trust preset (human only)
     Peers {
         #[command(subcommand)]
         command: PeersCommands,
@@ -135,14 +139,12 @@ enum Commands {
         #[command(subcommand)]
         command: JobsCommands,
     },
-    /// Submit a draft for mediated review/delivery
+    /// Send an exact human-typed message (human-only; requires an interactive TTY)
     Send {
         #[arg(long)]
         peer: String,
         #[arg(long)]
         text: String,
-        #[arg(long)]
-        request: Option<String>,
     },
     /// Ask a local draft runtime (broker model or external ACP harness) to draft a
     /// mediated reply to a peer
@@ -167,12 +169,9 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Approve a held draft with a daemon-verified citation (human only)
+    /// Approve a held draft with one local gesture on its exact hash (human only)
     Approve {
         approval_id: String,
-        /// Cite a previously recorded human message; omit to record your typed confirmation
-        #[arg(long)]
-        cite: Option<String>,
         #[arg(long)]
         reason: Option<String>,
     },
@@ -182,7 +181,8 @@ enum Commands {
         #[arg(long)]
         reason: Option<String>,
     },
-    /// Drop/discard a held draft without delivery (human only)
+    /// Drop/discard a held draft without delivery (human only; secondary to deny)
+    #[command(hide = true)]
     Drop {
         approval_id: String,
         #[arg(long)]
@@ -291,13 +291,6 @@ enum PeersCommands {
         peer: String,
         #[arg(long)]
         preset: String,
-    },
-    /// Change the outbound mode for a peer (human only; Direct is lower security)
-    SetMode {
-        #[arg(long)]
-        peer: String,
-        #[arg(long)]
-        mode: String,
     },
 }
 
@@ -588,8 +581,50 @@ fn build_openai_model(
             "{model_var} is required when {base_url_var} is set"
         ))));
     }
-    let client = OpenAiCompatClient::new(base_url, api_key, model)?;
+    let client = OpenAiCompatClient::new(base_url, api_key, model)?
+        .with_extra_headers(parse_extra_headers_env()?)?;
     Ok(Some(Arc::new(client)))
+}
+
+fn parse_max_tokens_env(var: &str, default: u32, max: u32) -> CliResult<u32> {
+    match std::env::var(var) {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let value: u32 = raw
+                .trim()
+                .parse()
+                .map_err(|_| CliError(format!("{var} must be an integer between 1 and {max}")))?;
+            if value == 0 || value > max {
+                return Err(Box::new(CliError(format!(
+                    "{var} must be between 1 and {max}"
+                ))));
+            }
+            Ok(value)
+        }
+        _ => Ok(default),
+    }
+}
+
+fn parse_extra_headers_env() -> CliResult<Vec<(String, String)>> {
+    let raw = std::env::var("PEERGENT_LLM_EXTRA_HEADERS").unwrap_or_default();
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|_| {
+        CliError(
+            "PEERGENT_LLM_EXTRA_HEADERS must be a JSON object of string header values".to_string(),
+        )
+    })?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| CliError("PEERGENT_LLM_EXTRA_HEADERS must be a JSON object".to_string()))?;
+    let mut headers = Vec::with_capacity(object.len());
+    for (name, value) in object {
+        let value = value.as_str().ok_or_else(|| {
+            CliError("PEERGENT_LLM_EXTRA_HEADERS values must be strings".to_string())
+        })?;
+        headers.push((name.clone(), value.to_string()));
+    }
+    Ok(headers)
 }
 
 fn build_reviewer() -> CliResult<Option<Arc<dyn ChatModel>>> {
@@ -623,8 +658,17 @@ fn build_broker(reviewer: Option<Arc<dyn ChatModel>>) -> CliResult<Option<Broker
         None => reviewer,
     };
     let auto_draft = parse_auto_draft()?;
+    let max_tokens = parse_max_tokens_env(
+        "PEERGENT_BROKER_MAX_TOKENS",
+        peergent_llm::DEFAULT_BROKER_MAX_TOKENS,
+        16_384,
+    )?;
     match broker_model {
-        Some(model) => Ok(Some(BrokerOptions::new(model).with_auto_draft(auto_draft))),
+        Some(model) => Ok(Some(
+            BrokerOptions::new(model)
+                .with_auto_draft(auto_draft)
+                .with_max_tokens(max_tokens),
+        )),
         None if auto_draft => Err(Box::new(CliError(
             "PEERGENT_AUTO_DRAFT is enabled but no broker model is configured; set \
              PEERGENT_BROKER_BASE_URL and PEERGENT_BROKER_MODEL (or PEERGENT_REVIEWER_*)"
@@ -748,12 +792,19 @@ fn cli_transport_options(no_iroh: bool) -> TransportOptions {
 }
 
 fn build_daemon_options(no_iroh: bool) -> CliResult<DaemonOptions> {
+    let reviewer_max_tokens = parse_max_tokens_env(
+        "PEERGENT_REVIEWER_MAX_TOKENS",
+        peergent_llm::DEFAULT_REVIEWER_MAX_TOKENS,
+        8_192,
+    )?;
+    let _ = parse_extra_headers_env()?;
     let reviewer = build_reviewer()?;
     let broker = build_broker(reviewer.clone())?;
     let acp = build_acp()?;
     let postbox = build_postbox()?.map(|(client, _poll_secs)| client);
     Ok(DaemonOptions {
         reviewer,
+        reviewer_max_tokens: Some(reviewer_max_tokens),
         transport: cli_transport_options(no_iroh),
         broker,
         acp,
@@ -1081,9 +1132,11 @@ fn format_expiry(expires_at_ms: Option<u64>, basis: ExpiryBasis) -> String {
 
 fn effect_meaning(effect: RuleEffect) -> &'static str {
     match effect {
-        RuleEffect::Allow => "reviewer may auto-send drafts within this exact scope",
-        RuleEffect::Deny => "reviewer should deny drafts in scope",
-        RuleEffect::Ask => "hold drafts for human approval",
+        RuleEffect::Allow => {
+            "tool/context permission only; rules never authorize outbound messages"
+        }
+        RuleEffect::Deny => "deny matching tool/context requests",
+        RuleEffect::Ask => "hold matching tool/context requests for human approval",
     }
 }
 
@@ -1106,7 +1159,6 @@ fn render_rule_card(
     proposal: &RuleProposal,
     source: &UserMessage,
     peer_display: &str,
-    direct_mode: bool,
     existing_rule_covers: bool,
     now_ms: u64,
 ) -> Vec<String> {
@@ -1147,12 +1199,6 @@ fn render_rule_card(
         ),
         format!("Source quote hash: {}", proposal.source_quote_hash),
     ];
-    if direct_mode {
-        lines.push(
-            "WARNING: Direct mode is ON: outbound rules are not consulted in Direct mode."
-                .to_string(),
-        );
-    }
     if proposal.expiry_basis == ExpiryBasis::Default24h {
         lines.push(
             "WARNING: Default 24-hour expiry was applied because no duration was given."
@@ -1193,7 +1239,6 @@ fn render_structured_rule_card(
     expires_at_ms: Option<u64>,
     rule_text: &str,
     peer_display: &str,
-    direct_mode: bool,
     now_ms: u64,
 ) -> Vec<String> {
     let basis = if expires_at_ms.is_some() {
@@ -1210,12 +1255,6 @@ fn render_structured_rule_card(
         format!("Expires: {}", format_expiry(expires_at_ms, basis)),
         format!("Exact rule text: \"{}\"", escape_card_text(rule_text)),
     ];
-    if direct_mode {
-        lines.push(
-            "WARNING: Direct mode is ON: outbound rules are not consulted in Direct mode."
-                .to_string(),
-        );
-    }
     if effect == RuleEffect::Ask {
         lines.push("Ask rules hold drafts for human approval; they never auto-send.".to_string());
     }
@@ -1303,13 +1342,18 @@ fn render_approval_card(approval: &Approval, peer_display: &str, _now_ms: u64) -
     }
     if approval.status == ApprovalStatus::Pending {
         lines.push(format!(
-            "Approve once: reply \"approve {}\" in peergent chat --peer {}, or cite your own message with peergent approve {} --cite <user-message-id>.",
-            approval.id, approval.peer_agent_id, approval.id
+            "Send to {}: `peergent approve {}` (or `approve {}` in peergent chat --peer {}), then confirm.",
+            sanitize_card_text(peer_display, 80),
+            approval.id,
+            approval.id,
+            approval.peer_agent_id
         ));
-        lines.push(format!("Reject: deny {} [note]", approval.id));
-        lines.push(format!("Drop: drop {} [note]", approval.id));
+        lines.push(format!(
+            "Don't send: `peergent deny {} [note]` (or `deny {} [note]` in chat).",
+            approval.id, approval.id
+        ));
         lines.push(
-            "Approving once never creates or widens a rule. Standing rules need a separate preview and confirmation."
+            "One local gesture approves this exact draft hash only; it never creates or widens a rule."
                 .to_string(),
         );
     }
@@ -1324,18 +1368,11 @@ fn render_setup_view(view: &SetupOptionsView, now_ms: u64) -> Vec<String> {
             view.peer_agent_id,
             view.relationship_id
         ),
-        format!("Mode: {}", view.mode.as_str()),
         format!("Preset: {}", view.preset.as_str()),
         format!("Existing rules: {}", view.existing_rule_count),
         format!("Pending approvals: {}", view.pending_approval_count),
         format!("Expired pending proposals: {}", view.expired_pending_count),
     ];
-    if view.direct_mode_warning {
-        lines.push(
-            "WARNING: Direct mode is ON: outbound rules are not consulted in Direct mode."
-                .to_string(),
-        );
-    }
     lines.push(
         "No option is enabled. Pick at most one option or edit it to your own words; confirming one option closes the others. Every choice needs an explicit confirmation."
             .to_string(),
@@ -1409,7 +1446,7 @@ fn render_job_card(job: &OngoingJob, peer_display: &str, now_ms: u64) -> Vec<Str
             job.expires_at_ms
         ),
         format!("Task: \"{}\"", escape_card_text(&job.task)),
-        "Each trigger still goes through precheck, reviewer, rules, and human approval holds; Direct mode and flagged inbound turns suppress it; it never sends directly."
+        "Each trigger still goes through precheck, tightening reviewer triage, and human approval holds; flagged inbound turns suppress it; it never auto-sends free text."
             .to_string(),
         format!("Cancel: peergent jobs cancel {}", job.id),
     ]
@@ -1436,7 +1473,7 @@ fn render_job_confirmation(
             preview.expires_at_ms
         ),
         format!("Task: \"{}\"", escape_card_text(&preview.task)),
-        "Each trigger still goes through precheck, reviewer, rules, and human approval holds; Direct mode and flagged inbound turns suppress it; it never sends directly."
+        "Each trigger still goes through precheck, tightening reviewer triage, and human approval holds; flagged inbound turns suppress it; it never auto-sends free text."
             .to_string(),
         "No job has been created yet.".to_string(),
     ];
@@ -1446,19 +1483,6 @@ fn render_job_confirmation(
         lines.push("EXPIRED — cannot create.".to_string());
     }
     lines
-}
-
-fn render_citation_preview(citation: &VerifiedCitation) -> Vec<String> {
-    vec![
-        format!(
-            "Cited your message {} at {} (unix {} ms)",
-            citation.message_id,
-            format_utc_ms(citation.created_at_ms),
-            citation.created_at_ms
-        ),
-        format!("\"{}\"", escape_card_text(&citation.text)),
-        format!("Quote hash: {}", citation.quote_hash),
-    ]
 }
 
 struct AuditFilter {
@@ -1569,6 +1593,37 @@ fn cli_rule_expiry(
         _ => Err(Box::new(CliError(
             "exactly one of --expires-in-hours or --permanent is required".to_string(),
         ))),
+    }
+}
+
+fn submit_outcome_json(outcome: &SubmitOutcome) -> serde_json::Value {
+    match outcome {
+        SubmitOutcome::Sent { message_id } => {
+            serde_json::json!({"status": "sent", "message_id": message_id})
+        }
+        SubmitOutcome::Queued {
+            message_id,
+            expires_at_ms,
+        } => serde_json::json!({
+            "status": "queued",
+            "message_id": message_id,
+            "expires_at_ms": expires_at_ms,
+        }),
+        SubmitOutcome::Held {
+            approval_id,
+            code,
+            reason,
+        } => serde_json::json!({
+            "status": "held",
+            "approval_id": approval_id,
+            "code": code,
+            "reason": reason,
+        }),
+        SubmitOutcome::Denied { code, reason } => serde_json::json!({
+            "status": "denied",
+            "code": code,
+            "reason": reason,
+        }),
     }
 }
 
@@ -1684,8 +1739,6 @@ fn peer_json(peer: &peergent::StoredRelationship) -> serde_json::Value {
         "relationship_id": peer.relationship.id,
         "state": peer.relationship.state.as_str(),
         "preset": peer.relationship.preset.as_str(),
-        "mode": peer.relationship.mode.as_str(),
-        "lower_security_tier": peer.relationship.mode == RelationshipMode::Direct,
         "key_state": key_state,
         "legacy_v2": key_state == "legacy_v2",
         "peer_key_generation": peer.peer_key_generation,
@@ -1693,17 +1746,6 @@ fn peer_json(peer: &peergent::StoredRelationship) -> serde_json::Value {
         // Legacy M1 display field: first TCP endpoint, if any.
         "listen_addr": peer.primary_tcp_addr(),
     })
-}
-
-fn mode_change_prompt(peer: &str, mode: RelationshipMode) -> String {
-    match mode {
-        RelationshipMode::Direct => format!(
-            "Enable DIRECT mode (lower security tier) for peer {peer}: outbound drafts bypass reviewer and human approval; precheck, signing, audit, and revocation still apply; automatic background replies stay disabled"
-        ),
-        RelationshipMode::Mediated => format!(
-            "Set peer {peer} to MEDIATED mode: outbound drafts require reviewer and/or human approval"
-        ),
-    }
 }
 
 fn describe_endpoint(endpoint: &EndpointDescriptor) -> String {
@@ -1750,28 +1792,97 @@ fn status_json(daemon: &Daemon) -> CliResult<serde_json::Value> {
         "legacy_root_keys": root_pq_origin == "legacy_v1_derived",
         "protocol_version": peergent::PROTOCOL_VERSION,
         "data_dir": daemon.data_dir().display().to_string(),
+        "outbound_policy": "human_approval_only",
         "review_mode": if daemon.has_reviewer() { "reviewer" } else { "strict" },
         "broker_mode": daemon.broker_mode(),
         "acp_mode": daemon.acp_agent().unwrap_or("off"),
         "postbox_mode": if daemon.postbox_enabled() { "on" } else { "off" },
         "postbox_outbox": postbox_outbox,
-        "direct_peers": peers
-            .iter()
-            .filter(|peer| {
-                peer.relationship.mode == RelationshipMode::Direct
-                    && !matches!(
-                        peer.relationship.state,
-                        RelationshipState::Revoked | RelationshipState::Expired
-                    )
-            })
-            .count(),
         "peers": peers.iter().map(peer_json).collect::<Vec<_>>(),
         "pending_approvals": pending.len(),
         "audit_entries": audit_entries,
     }))
 }
 
-fn spawn_postbox_poll_task(daemon: Daemon, interval: Duration) -> tokio::task::JoinHandle<()> {
+/// Bounded, non-blocking line emitter for `serve`/`pair` informational output.
+///
+/// A dedicated writer thread performs blocking writes; the protocol loop only
+/// `try_send`s into a bounded queue and drops excess lines if the consumer is
+/// not reading. Database/audit/inbox state remains authoritative.
+#[derive(Clone)]
+struct BoundedEmitter {
+    tx: SyncSender<String>,
+    dropped: Arc<AtomicUsize>,
+}
+
+#[derive(Clone, Copy)]
+enum OutputTarget {
+    Stdout,
+    Stderr,
+}
+
+impl BoundedEmitter {
+    fn new(target: OutputTarget) -> Self {
+        let (tx, rx) = sync_channel::<String>(256);
+        let dropped = Arc::new(AtomicUsize::new(0));
+        std::thread::spawn(move || {
+            for line in rx {
+                match target {
+                    OutputTarget::Stdout => {
+                        let mut out = std::io::stdout().lock();
+                        let _ = writeln!(out, "{line}");
+                        let _ = out.flush();
+                    }
+                    OutputTarget::Stderr => {
+                        let mut err = std::io::stderr().lock();
+                        let _ = writeln!(err, "{line}");
+                        let _ = err.flush();
+                    }
+                }
+            }
+        });
+        Self { tx, dropped }
+    }
+
+    fn line(&self, line: impl Into<String>) {
+        if self.tx.try_send(line.into()).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    fn new_stalled_for_test() -> Self {
+        let (tx, rx) = sync_channel::<String>(256);
+        let dropped = Arc::new(AtomicUsize::new(0));
+        // Hold the receiver without reading to simulate a stalled stdout pipe.
+        std::thread::spawn(move || {
+            let _keep_alive = rx;
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        Self { tx, dropped }
+    }
+
+    #[cfg(test)]
+    fn dropped_for_test(&self) -> usize {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    fn note_drops(&self) {
+        let dropped = self.dropped.swap(0, Ordering::Relaxed);
+        if dropped > 0 {
+            let _ = self.tx.try_send(format!(
+                "[peergent] dropped {dropped} display line(s) while stdout was not being read; local database/audit remain authoritative"
+            ));
+        }
+    }
+}
+
+fn spawn_postbox_poll_task(
+    daemon: Daemon,
+    interval: Duration,
+    out: BoundedEmitter,
+    err: BoundedEmitter,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             match daemon.poll_postbox(now_ms()).await {
@@ -1792,10 +1903,10 @@ fn spawn_postbox_poll_task(daemon: Daemon, interval: Duration) -> tokio::task::J
                             "report": report,
                         }))
                     {
-                        println!("{line}");
+                        out.line(line);
                     }
                 }
-                Err(err) => eprintln!("postbox poll error: {err}"),
+                Err(err_value) => err.line(format!("postbox poll error: {err_value}")),
             }
             tokio::time::sleep(interval).await;
         }
@@ -1803,21 +1914,27 @@ fn spawn_postbox_poll_task(daemon: Daemon, interval: Duration) -> tokio::task::J
 }
 
 async fn serve_inbound_loop(daemon: &Daemon, listener: &peergent::TransportListener) {
+    let out = BoundedEmitter::new(OutputTarget::Stdout);
+    let err = BoundedEmitter::new(OutputTarget::Stderr);
     let endpoints = listener.descriptors();
     let summary = endpoints
         .iter()
         .map(describe_endpoint)
         .collect::<Vec<_>>()
         .join(", ");
-    println!("Listening for inbound messages on {summary} (Ctrl-C to stop)");
+    out.line(format!(
+        "Listening for inbound messages on {summary} (Ctrl-C to stop)"
+    ));
     let poll_task = if daemon.postbox_enabled() {
         let secs = postbox_poll_secs();
-        println!(
+        out.line(format!(
             "Postbox polling enabled every {secs}s (metadata-only poll reports; use `peergent inbox` for messages)"
-        );
+        ));
         Some(spawn_postbox_poll_task(
             daemon.clone(),
             Duration::from_secs(secs),
+            out.clone(),
+            err.clone(),
         ))
     } else {
         None
@@ -1828,7 +1945,8 @@ async fn serve_inbound_loop(daemon: &Daemon, listener: &peergent::TransportListe
                 if let Some(task) = &poll_task {
                     task.abort();
                 }
-                println!("Shutting down.");
+                out.note_drops();
+                out.line("Shutting down.");
                 break;
             }
             result = daemon.accept_inbound(listener, Duration::from_secs(3600)) => {
@@ -1843,9 +1961,9 @@ async fn serve_inbound_loop(daemon: &Daemon, listener: &peergent::TransportListe
                             "parts": message.envelope.parts,
                             "inbound_flags": daemon.assess_inbound(&message.envelope.parts).codes(),
                         });
-                        println!("{value}");
+                        out.line(value.to_string());
                     }
-                    Err(err) => eprintln!("inbound error: {err}"),
+                    Err(err_value) => err.line(format!("inbound error: {err_value}")),
                 }
             }
         }
@@ -2294,8 +2412,8 @@ async fn run(cli: Cli) -> CliResult<()> {
                 .transport_listener(Some((&listen, advertise.as_deref())), !no_iroh)
                 .await?;
             if !no_iroh && listener.iroh().is_none() {
-                eprintln!(
-                    "warning: iroh transport unavailable; serving TCP only (use --no-iroh to silence)"
+                BoundedEmitter::new(OutputTarget::Stderr).line(
+                    "warning: iroh transport unavailable; serving TCP only (use --no-iroh to silence)",
                 );
             }
             serve_inbound_loop(&daemon, &listener).await;
@@ -2325,16 +2443,6 @@ async fn run(cli: Cli) -> CliResult<()> {
                 ))?;
                 let daemon = open_daemon(&dir, no_iroh)?;
                 let updated = daemon.set_preset(&peer, parsed, now_ms())?;
-                println!("{}", serde_json::to_string_pretty(&peer_json(&updated))?);
-            }
-            PeersCommands::SetMode { peer, mode } => {
-                let parsed = RelationshipMode::from_str(&mode).map_err(|_| {
-                    CliError(format!("invalid mode '{mode}' (use mediated or direct)"))
-                })?;
-                require_tty("peers set-mode")?;
-                confirm_human(&mode_change_prompt(&peer, parsed))?;
-                let daemon = open_daemon(&dir, no_iroh)?;
-                let updated = daemon.set_mode(&peer, parsed, now_ms())?;
                 println!("{}", serde_json::to_string_pretty(&peer_json(&updated))?);
             }
         },
@@ -2403,7 +2511,6 @@ async fn run(cli: Cli) -> CliResult<()> {
                     expires_at_ms,
                     &rule_text,
                     &peer_record.relationship.peer_display_name,
-                    peer_record.relationship.mode == RelationshipMode::Direct,
                     now,
                 );
                 for line in card {
@@ -2665,43 +2772,16 @@ async fn run(cli: Cli) -> CliResult<()> {
                 println!("{}", serde_json::to_string_pretty(&cancelled)?);
             }
         },
-        Commands::Send {
-            peer,
-            text,
-            request,
-        } => {
+        Commands::Send { peer, text } => {
+            require_tty("send (human-only exact message)")?;
             let daemon = open_daemon(&dir, no_iroh)?;
             let outcome = daemon
-                .submit_draft(
-                    &peer,
-                    vec![Part::Text { text }],
-                    request.as_deref().unwrap_or(""),
-                    now_ms(),
-                )
+                .submit_local_draft(&peer, vec![Part::Text { text }], now_ms())
                 .await?;
-            let value = match outcome {
-                SubmitOutcome::Sent { message_id } => {
-                    serde_json::json!({"status": "sent", "message_id": message_id})
-                }
-                SubmitOutcome::Queued {
-                    message_id,
-                    expires_at_ms,
-                } => serde_json::json!({
-                    "status": "queued",
-                    "message_id": message_id,
-                    "expires_at_ms": expires_at_ms,
-                }),
-                SubmitOutcome::Held {
-                    approval_id,
-                    reason,
-                } => {
-                    serde_json::json!({"status": "held", "approval_id": approval_id, "reason": reason})
-                }
-                SubmitOutcome::Denied { reason } => {
-                    serde_json::json!({"status": "denied", "reason": reason})
-                }
-            };
-            println!("{}", serde_json::to_string_pretty(&value)?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&submit_outcome_json(&outcome))?
+            );
         }
         Commands::Ask {
             peer,
@@ -2739,10 +2819,9 @@ async fn run(cli: Cli) -> CliResult<()> {
         }
         Commands::Approve {
             approval_id,
-            cite,
             reason,
         } => {
-            require_tty("approve (human-only cited approval)")?;
+            require_tty("approve (human-only exact-hash approval)")?;
             let daemon = open_daemon(&dir, no_iroh)?;
             let approval = daemon
                 .approval(&approval_id)?
@@ -2757,55 +2836,14 @@ async fn run(cli: Cli) -> CliResult<()> {
             for line in render_approval_card(&approval, &display, now) {
                 println!("{line}");
             }
-            // Validate any explicitly cited user message BEFORE displaying its text.
-            let cited_id = if let Some(citation_id) = cite {
-                let message = daemon
-                    .user_message(&citation_id)?
-                    .ok_or_else(|| CliError(format!("user message not found: {citation_id}")))?;
-                match verify_approval_citations(
-                    std::slice::from_ref(&message),
-                    &approval.relationship_id,
-                    &approval.id,
-                    now,
-                ) {
-                    Ok(verified) => {
-                        for line in render_citation_preview(&verified[0]) {
-                            println!("{line}");
-                        }
-                        Some(citation_id)
-                    }
-                    Err(err) => {
-                        return Err(Box::new(CliError(format!(
-                            "approval citation rejected ({}): {err}",
-                            err.code()
-                        ))));
-                    }
-                }
-            } else {
-                None
-            };
-            let typed = confirm_human_line(&format!(
-                "Approve and deliver held draft {approval_id} with a verified citation"
+            let _ = confirm_human_line(&format!(
+                "Approve and deliver held draft {approval_id} (one gesture on the exact draft hash)"
             ))?;
             let fresh = now_ms();
-            let citations = if let Some(citation_id) = cited_id {
-                vec![citation_id]
-            } else {
-                let message = daemon.record_user_message(
-                    &approval.peer_agent_id,
-                    &typed,
-                    UserMessageKind::ApprovalReply,
-                    Some(&approval.id),
-                    None,
-                    fresh,
-                )?;
-                vec![message.id]
-            };
             let outcome = daemon
                 .resolve_approval(
                     &approval_id,
                     ApprovalDecision::Approve,
-                    &citations,
                     reason.as_deref(),
                     fresh,
                 )
@@ -3097,7 +3135,7 @@ async fn run(cli: Cli) -> CliResult<()> {
         },
         Commands::Mcp => {
             let daemon = open_daemon(&dir, no_iroh)?;
-            let server = McpServer::new(daemon);
+            let server = McpServer::new(AgentHandle::new(daemon));
             let stdin = tokio::io::stdin();
             let mut reader = BufReader::new(stdin);
             let mut stdout = tokio::io::stdout();
@@ -3165,10 +3203,6 @@ fn rule_card_lines(daemon: &Daemon, proposal: &RuleProposal, now: u64) -> CliRes
     let source = daemon
         .user_message(&proposal.source_message_id)?
         .ok_or_else(|| CliError("proposal source message is missing".to_string()))?;
-    let direct_mode = daemon
-        .peer(&proposal.peer_agent_id)
-        .map(|peer| peer.relationship.mode == RelationshipMode::Direct)
-        .unwrap_or(false);
     let covered = daemon
         .list_rules(&proposal.peer_agent_id)
         .map(|rules| {
@@ -3184,7 +3218,6 @@ fn rule_card_lines(daemon: &Daemon, proposal: &RuleProposal, now: u64) -> CliRes
         proposal,
         &source,
         &proposal.peer_display_name,
-        direct_mode,
         covered,
         now,
     ))
@@ -3284,7 +3317,7 @@ fn print_peer_overview(
 
 fn print_chat_help() {
     println!(
-        "Commands:\n  approve <approval-id>             approve a shown draft (your line is the verified citation)\n  deny <approval-id> [note]         reject a shown draft\n  drop <approval-id> [note]         discard a shown draft without sending\n  rule <request>                    preview a natural-language rule (e.g. \"rule Allow plain-text replies for 2 days\" or \"rule izinkan pesan selama 24 jam\")\n  edit <proposal-id> <request>      edit a pending preview (new revision; old card is superseded)\n  show <id>                         show an approval or proposal card\n  confirm <proposal-id>             confirm a shown card exactly (type it twice if the card was not shown yet)\n  reject <proposal-id>              discard a pending preview\n  setup                             show tailored 2-3 opt-in setup options (pick at most one)\n  pending                           show pending approvals, proposals, and suggestions\n  suggest                           show standing-rule suggestions\n  promote <suggestion-id>           preview a bounded 7-day standing rule\n  rules                             print active rules JSON\n  help                              show this help\n  quit / exit                       leave chat\nFree text is saved as your own message; it never approves or confirms anything by itself."
+        "Commands:\n  approve <approval-id>             approve a shown draft by exact draft hash (one local gesture)\n  deny <approval-id> [note]         reject a shown draft\n  rule <request>                    preview a natural-language rule (e.g. \"rule Allow plain-text replies for 2 days\" or \"rule izinkan pesan selama 24 jam\")\n  edit <proposal-id> <request>      edit a pending preview (new revision; old card is superseded)\n  show <id>                         show an approval or proposal card\n  confirm <proposal-id>             confirm a shown card exactly (type it twice if the card was not shown yet)\n  reject <proposal-id>              discard a pending preview\n  setup                             show tailored 2-3 opt-in setup options (pick at most one)\n  pending                           show pending approvals, proposals, and suggestions\n  suggest                           show standing-rule suggestions\n  promote <suggestion-id>           preview a bounded 7-day standing rule\n  rules                             print active rules JSON\n  help                              show this help\n  quit / exit                       leave chat\nFree text is saved as your own message; it never approves or confirms anything by itself."
     );
 }
 
@@ -3367,29 +3400,8 @@ async fn run_chat(dir: &Path, no_iroh: bool, peer_id: &str) -> CliResult<()> {
                     continue;
                 }
                 let fresh = now_ms();
-                let record = daemon.record_user_message(
-                    &peer.relationship.peer_agent_id,
-                    line.trim(),
-                    UserMessageKind::ApprovalReply,
-                    Some(&approval.id),
-                    None,
-                    fresh,
-                );
-                let message = match record {
-                    Ok(message) => message,
-                    Err(err) => {
-                        println!("Error: {err}");
-                        continue;
-                    }
-                };
                 match daemon
-                    .resolve_approval(
-                        &approval.id,
-                        ApprovalDecision::Approve,
-                        std::slice::from_ref(&message.id),
-                        None,
-                        fresh,
-                    )
+                    .resolve_approval(&approval.id, ApprovalDecision::Approve, None, fresh)
                     .await
                 {
                     Ok(outcome) => {
@@ -3428,25 +3440,13 @@ async fn run_chat(dir: &Path, no_iroh: bool, peer_id: &str) -> CliResult<()> {
                     continue;
                 }
                 let fresh = now_ms();
-                let record = daemon.record_user_message(
-                    &peer.relationship.peer_agent_id,
-                    line.trim(),
-                    UserMessageKind::ApprovalReply,
-                    Some(&approval.id),
-                    None,
-                    fresh,
-                );
-                if let Err(err) = record {
-                    println!("Error: {err}");
-                    continue;
-                }
                 let decision = if is_drop {
                     ApprovalDecision::Drop
                 } else {
                     ApprovalDecision::Deny
                 };
                 match daemon
-                    .resolve_approval(&approval.id, decision, &[], note.as_deref(), fresh)
+                    .resolve_approval(&approval.id, decision, note.as_deref(), fresh)
                     .await
                 {
                     Ok(outcome) => {
@@ -3738,8 +3738,8 @@ async fn run_chat(dir: &Path, no_iroh: bool, peer_id: &str) -> CliResult<()> {
                     fresh,
                 ) {
                     Ok(message) => println!(
-                        "Saved your message {} (cite it with peergent approve <approval-id> --cite {} from another terminal, or type approve <approval-id> here).",
-                        message.id, message.id
+                        "Saved your message {}. Free text never approves a draft; type approve <approval-id> here or run peergent approve from another terminal.",
+                        message.id
                     ),
                     Err(err) => println!("Error: {err}"),
                 }
@@ -3783,7 +3783,7 @@ async fn cli_resolve_held(
         ApprovalDecision::Deny
     };
     let outcome = daemon
-        .resolve_approval(&approval_id, decision, &[], reason.as_deref(), now_ms())
+        .resolve_approval(&approval_id, decision, reason.as_deref(), now_ms())
         .await?;
     println!(
         "{}",
@@ -4024,18 +4024,6 @@ mod tests {
     }
 
     #[test]
-    fn mode_change_prompt_warns_for_direct_and_labels_mediated() {
-        let direct = mode_change_prompt("prg_x", RelationshipMode::Direct);
-        assert!(direct.contains("DIRECT mode (lower security tier)"));
-        assert!(direct.contains("bypass reviewer and human approval"));
-        assert!(direct.contains("automatic background replies stay disabled"));
-        assert!(direct.contains("precheck, signing, audit, and revocation still apply"));
-        let mediated = mode_change_prompt("prg_x", RelationshipMode::Mediated);
-        assert!(mediated.contains("MEDIATED mode"));
-        assert!(mediated.contains("reviewer and/or human approval"));
-    }
-
-    #[test]
     fn ask_runtime_cli_values_parse() {
         let cli = Cli::try_parse_from([
             "peergent",
@@ -4189,12 +4177,14 @@ mod tests {
         );
         h.unwrap();
         j.unwrap();
-        a.set_mode(b.agent_id(), RelationshipMode::Direct, now_ms())
-            .unwrap();
-
         // Simulates `peergent serve`'s detached Postbox poll loop. The fetch
         // never resolves, yet inbound accept and direct delivery keep working.
-        let poll_task = spawn_postbox_poll_task(b.clone(), Duration::from_secs(30));
+        let poll_task = spawn_postbox_poll_task(
+            b.clone(),
+            Duration::from_secs(30),
+            BoundedEmitter::new(OutputTarget::Stdout),
+            BoundedEmitter::new(OutputTarget::Stderr),
+        );
         tokio::time::timeout(Duration::from_secs(5), started.notified())
             .await
             .expect("postbox poll fetch must start in background");
@@ -4205,12 +4195,11 @@ mod tests {
         });
         let sent = tokio::time::timeout(
             Duration::from_secs(5),
-            a.submit_draft(
+            a.submit_local_draft(
                 b.agent_id(),
                 vec![Part::Text {
                     text: "inbound while postbox poll hangs".to_string(),
                 }],
-                "req",
                 now_ms(),
             ),
         )
@@ -4615,5 +4604,22 @@ mod tests {
                 "expected --public-url rejected: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn bounded_emitter_drops_without_blocking_protocol_thread() {
+        let emitter = BoundedEmitter::new_stalled_for_test();
+        let start = std::time::Instant::now();
+        for index in 0..1_000 {
+            emitter.line(format!("event {index}"));
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "bounded emitter must never block the caller"
+        );
+        assert!(
+            emitter.dropped_for_test() > 0,
+            "stalled consumer must trigger bounded drops"
+        );
     }
 }

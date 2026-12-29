@@ -18,9 +18,11 @@ for the competitive deep dive that informs the M3+ bar.
 - **Local-first and self-sovereign.** Identity keys and data live with the user; no
   vendor cloud VM, account/social-graph authority, ads coupling, or default training on
   user conversations. Open source, Apache-2.0.
-- **Default-safe, human-authoritative.** Mediated outbound review/approval is the
-  default; agents never approve their own drafts or mutate rules/trust; every
-  consequential action is explicit, auditable, and revocable. Breaking changes are
+- **Default-safe, human-authoritative.** Outbound is human-approval-only (only an exact
+  local TTY send or a human gesture on the exact stored draft hash can send; no model,
+  rule, mode, or MCP caller can authorize free text); agents never approve their own
+  drafts or mutate rules/trust; every consequential action is explicit, auditable, and
+  revocable. Breaking changes are
   acceptable while experimental, but never silent data loss or unlogged authority
   expansion.
 - **Bring your own agent.** MCP stdio + optional ACP runtime let users keep OpenCode,
@@ -77,7 +79,7 @@ Peergent's principles:
 | **M1** | Core + safety foundation | **Delivered** (`v0.1.0-alpha.1`) | Met |
 | **M2** | Reachability + mediated runtime | **Delivered** (`v0.1.0-alpha.2`; Tasks 1–3 in `v0.1.0-alpha.1`) | Met |
 | **M3** | Crypto v3 (hybrid PQ), identity & trust lifecycle, adapters & UX | **Delivered** (`v0.1.0-alpha.3`; Tasks 1–5) | Met |
-| **M4** | Reviewer/classifier, sandbox, connector security, audit & hardening | Planned | Eval + sandbox/egress tests + audit findings closed |
+| **M4** | Reviewer/classifier, sandbox, connector security, audit & hardening | **Phase 0 delivered on branch** (`m4-security-hardening`, unreleased); Phases 1–3 planned | Phase 0 foundation done; eval + sandbox/egress tests + audit findings closed remain open |
 | **M5** | Shared Spaces, real connectors, packaging, v0.1 launch | Planned | Security tests + audit + release checklist |
 | **M6** | Ecosystem (adapters, A2A/business agents, Concierge/relay, groups/MLS) | Planned | Interop tests + MLS design/review |
 | **M7** | Stabilization gate → v1.0 | Planned | Protocol/schema freeze, soak/RC, audit closure |
@@ -88,7 +90,7 @@ Peergent's principles:
   composition is still being discovered, provided each change is documented in
   `CHANGELOG.md` + affected specs, covered by tests, and includes migration handling for
   any persisted keystore/store schema once real data exists. Do not break user data
-  silently. M3 Task 1 (protocol v3, schema v6), Task 2 (identity lifecycle, keystore v3, schema v7), and Task 3 (rule/approval UX, schema v8) follow this policy: v2
+  silently. M3 Task 1 (protocol v3, schema v6), Task 2 (identity lifecycle, keystore v3, schema v7), Task 3 (rule/approval UX, schema v8), and M4 Phase 0 (policy inversion, schema v9 downgrade guard with v8→v9 migration) follow this policy: v2
   peers/invites/envelopes are rejected without cryptographic fallback, while v1 keystore
   and schema v1–v5 data migrate/read with explicit legacy fail-closed/re-pair semantics.
 - **Experimental alpha tags:** tag only commits with green CI, clean
@@ -164,6 +166,8 @@ relationship for real teammates (Direct mode, inbound injection defenses, Postbo
 Tasks 1–3 shipped in `v0.1.0-alpha.1`; Tasks 4 (Direct mode), 5 (deterministic inbound
 prompt-injection defenses), and 6 (Postbox offline store-and-forward) ship in
 `v0.1.0-alpha.2`. The M2 exit gate is met; `v0.1.0-alpha.1` remains at `8372284`.
+Historical note: M2 Task 4 Direct mode is **superseded by M4 Phase 0** — there is no
+Direct/Mediated outbound policy anymore; the M2 section below is kept as release history.
 
 ### Ordered tasks
 
@@ -268,8 +272,9 @@ prompt-injection defenses), and 6 (Postbox offline store-and-forward) ship in
    and pure ask-JSON mapping for all outcomes. 175 workspace tests; fmt/clippy/
    `-D warnings` clean.
 
-4. **Direct mode — DELIVERED (in `v0.1.0-alpha.2`; design
-   `docs/superpowers/specs/2026-12-27-peergent-m2-direct-design.md`).**
+4. **Direct mode — DELIVERED in `v0.1.0-alpha.2`, SUPERSEDED by M4 Phase 0 (design
+   `docs/superpowers/specs/2026-12-27-peergent-m2-direct-design.md`; historical only —
+   the mode flag/route/UI are removed and stored mode is ignored).**
    Goal: let two teammates exchange 1:1 messages without mediated reviewer/hold when the
    human explicitly opts in, as a clearly labelled lower-security tier, without
    weakening default Mediated mode or the core invariants.
@@ -895,16 +900,57 @@ M3 exit gate **(met; tagged `v0.1.0-alpha.3`)**: crypto v3 review + vectors + mi
 tests; identity lifecycle e2e; rule/approval citation tests; web UI security/e2e smoke;
 adapter smoke; fmt/clippy/tests debug + release; docs synced; independent reviews closed.
 
-## M4 — Reviewer, classifier, policy/taint, sandbox, audit & hardening (planned)
+## M4 — Reviewer, classifier, policy/taint, sandbox, audit & hardening (Phase 0 delivered on branch; Phase 1–3 + remaining tasks planned)
+
+**Phase 0 delivered on branch `m4-security-hardening` (unreleased; version stays
+`v0.1.0-alpha.3` until the M4 tag): structural send authorization + hardening.**
+Binding design: [`superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md`](superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md)
+REV 3; plan: [`superpowers/plans/2026-12-29-peergent-m4-security-hardening.md`](superpowers/plans/2026-12-29-peergent-m4-security-hardening.md);
+redacted baseline: [`security/2026-12-29-redteam-alpha3.md`](security/2026-12-29-redteam-alpha3.md).
+
+- **Shipped on branch (Phase 0):** only `LocalInteractive` (exact human TTY
+  `peergent send`, precheck only) or `HumanApproval` (one local gesture on the exact
+  stored draft hash) can send; untrusted free text from MCP/broker/ACP is always
+  held/denied; reviewer is tightening-only triage (`deny`/`ask`, prompt v2, default
+  `max_tokens` 1024); Direct/Mediated outbound semantics removed/ignored/hidden (CLI
+  `peers set-mode`, web mode route removed; rules never authorize sends); MCP exactly
+  five tools (no `peergent_list_rules`, no `request`; metadata-only pending; optional
+  `idempotency_key`; restricted `AgentHandle`); approval UX/API citation-free (web
+  requires `expectedDraftHash`, optional `reason` only; response `{outcome}` only);
+  untrusted 10/60 s per-relationship limit, pending caps 20/peer + 100 global,
+  coalescing, `approval_in_progress`, claim-id idempotency (120 s reservation/24 h
+  completed); schema v9 downgrade guard + v8→v9 legacy approval/outbox cleanup; F-01/F-08
+  enrollment (`--expect-agent` required, typed rejection/unavailable, mismatch oracle
+  documented); provider `max_tokens` overrides + validated `PEERGENT_LLM_EXTRA_HEADERS`
+  (no secret logging); F-06 Indonesian token-flag precision; N-01 bounded drop-on-full
+  serve/pair stdout+stderr emitters; audit/error hygiene (closed `LlmError::code()`/
+  `AcpError::code()`, no provider bodies/stderr/reviewer prose, precheck reason
+  `precheck failed` + `violation_count`, no citations in `approval_approved`); red-team
+  baseline archived redacted. Protocol v3 wire unchanged; no `unsafe`; workspace version
+  unchanged during Phase 0 tasks.
+- **Deferred (not shipped in Phase 0):** **Phase 1** `peergent-sandbox` launcher/proxy/
+  relay, ACP OS kernel sandbox/egress mediation, staging minimal auth, doctor, fail-closed
+  harness support; **Phase 2** typed quick replies/templates UX, schema v10,
+  `peergent_list_templates` (MCP back to six tools), broker/MCP invocation, TTL/caps/
+  atomic reserve; **Phase 3** calendar connector credential vault/privilege separation/
+  typed action. Also deferred: local multilingual classifier, taint-aware policy/Rule of
+  Two, full CaMeL-style interpreter/classifier corpus/DLP, enterprise SSO/SIEM, TLS
+  MITM/SOCKS proxy, containers/gVisor, same-UID host isolation.
+- **Explicit residuals today:** precheck is not DLP; same-UID host/terminal and PTY gates
+  are not an OS sandbox; ACP remains same-UID/unsandboxed with inherited provider env;
+  Postbox sealing stays classical; default iroh uses n0 relay; 1:1 only; text-only 8,000
+  char cap; no SSO/DLP/SIEM/MDM; `peergent_list_templates` is Phase 2, not shipped.
 
 Theme: move from deterministic baselines to measured, adversarial, independently
-reviewed defenses before any public launch. Ordered tasks:
+reviewed defenses before any public launch. Ordered tasks (remaining work):
 
 1. **Reviewer evaluation harness + adaptive red-team.** Publishable eval harness with
    false-allow/false-deny/latency metrics; adversarial prompt corpus; adaptive/iterative
    red-team campaigns (AgentDojo/Agent Security Bench-style agentic tool-use scenarios
    plus email/document/tool-output indirect injection); approval-fatigue usability
-   findings; regression gates for prompt/reviewer changes.
+   findings; regression gates for prompt/reviewer changes. *(The earlier M4 Task 1
+   reviewer-eval spec/plan are historical; the binding M4 direction is the Phase 0
+   structural policy inversion above. `crates/peergent-eval` remains absent.)*
 2. **Inbound prompt-injection classifier model** (additive on top of M2 Task 5
    heuristics, implemented via `InboundDetector`): local/private multilingual classifier
    (no peer content sent to third-party APIs by default), evaluated candidate models and
@@ -944,12 +990,16 @@ reviewed defenses before any public launch. Ordered tasks:
 7. **Fuzz/chaos/property hardening.** Wire/envelope/invite/store parsers; malformed-input
    corpus; disk-full/crash/restart; dependency/supply-chain review.
 
-M4 exit gate: eval/red-team results published (internal/public as appropriate);
-classifier metrics (ASR + benign FPR + adaptive) + additive pipeline tests; taint-aware
-policy/Rule of Two tests (no untrusted-input-to-sensitive-egress path without approval);
-sandbox/egress escape tests as a hard gate before M5; connector vault tests; external
+M4 exit gate (Phase 0 alone does **not** meet it): eval/red-team results published
+(internal/public as appropriate); classifier metrics (ASR + benign FPR + adaptive) +
+additive pipeline tests; taint-aware policy/Rule of Two tests (no
+untrusted-input-to-sensitive-egress path without approval); Phase 1 sandbox/egress
+escape tests as a hard gate before M5; Phase 2 quick-reply/template tests (schema v10,
+six MCP tools with `peergent_list_templates`); Phase 3 connector vault tests; external
 audit completed and findings closed/documented; fuzz/chaos suite green; fmt/clippy/tests
-debug + release; docs/threat model synced.
+debug + release; docs/threat model synced. Phase 0 delivered on branch satisfies the
+structural authorization/hardening foundation and the deterministic red-team regression
+baseline, not the deferred phases above.
 
 ## M5 — Shared Spaces, connectors, packaging, v0.1 launch (planned)
 
@@ -1029,14 +1079,19 @@ compatibility promise published.
 
 - Version: **`v0.1.0-alpha.3`** (bundles M1 + M2 Tasks 1–6 + M3 Tasks 1–5). M3 exit
   gate met and tagged; `v0.1.0-alpha.2` was the M2 gate, `v0.1.0-alpha.1` remains at
-  `8372284`. Next milestone gate: M4 (`v0.1.0-alpha.4`) after M4 Tasks 1–5.
+  `8372284`. **M4 Phase 0 is implemented on branch `m4-security-hardening` (not tagged;
+  version stays `v0.1.0-alpha.3` during Phase 0 per spec §13).** Next milestone gate:
+  M4 (`v0.1.0-alpha.4`) after remaining M4 phases (1 sandbox/egress, 2 quick
+  replies/templates schema v10 + `peergent_list_templates`, 3 connector vault/privsep)
+  and exit criteria are met.
 - M1 complete; M2 Tasks 1–3 delivered: iroh transport backend (protocol v2, schema v3),
   broker wiring (`peergent ask`, optional auto-draft, consent-aware free/busy stub,
   trust-preset consent), optional ACP runtime adapter (`peergent ask --runtime acp`,
   process-isolated mock-tested harness execution).
 - M2 Task 4 Direct mode delivered in `v0.1.0-alpha.2` (schema v4, CLI `peers set-mode`,
   MCP status/list mode fields, Direct send path, auto-draft suppression, docs synced;
-  195 workspace tests at Task 4).
+  195 workspace tests at Task 4). **Removed as outbound policy by M4 Phase 0** (CLI/web
+  toggles and status/peer fields gone; stored mode ignored/hidden).
 - M2 Task 5 inbound prompt-injection defenses delivered in `v0.1.0-alpha.2`;
   deterministic `inbound` module with bounded language-agnostic normalization/decoding
   and name+MIME metadata screening, additive `InboundDetector` pipeline, `inbound_flagged`
@@ -1092,6 +1147,20 @@ compatibility promise published.
   adapters, smoke/CI (debug+release), live latest-CLI checks; independent design delta
   reviews #1–#8 and implementation/security review #1 → re-review APPROVED; final CI
   runs 52428148071 / 52429864055 green.
+- **M4 Phase 0 (on branch `m4-security-hardening`, unreleased):** structural send
+  authorization (`LocalInteractive` exact TTY send or `HumanApproval` on exact draft
+  hash); tightening-only reviewer triage (prompt v2, default 1024 tokens); Direct/
+  Mediated outbound semantics removed (stored mode storage-only/hidden, rules never
+  authorize sends); MCP exactly five tools with content-free pending metadata and
+  `AgentHandle`; citation-free approvals (web `expectedDraftHash` + optional `reason`);
+  untrusted 10/60 s limit, pending caps 20/peer + 100 global, coalescing, idempotency;
+  schema v9 downgrade guard + legacy approval/outbox cleanup; `devices join
+  --expect-agent` required + typed enrollment errors; provider `max_tokens`/extra-header
+  config; F-06 Indonesian token precision; N-01 bounded serve/pair emitters; audit/error
+  hygiene; redacted red-team baseline in `docs/security/2026-12-29-redteam-alpha3.md`.
+  Binding spec: `2026-12-29-peergent-m4-security-hardening-design.md` REV 3. Phase 1
+  ACP kernel sandbox/egress, Phase 2 quick replies/schema v10/`peergent_list_templates`,
+  and Phase 3 calendar connector vault/privsep remain deferred (not shipped).
 - M3–M7 as above; competitive research baseline:
   [`research/2026-12-27-muse-network-deep-dive.md`](research/2026-12-27-muse-network-deep-dive.md).
 - CI: `ubuntu-latest` on push/PR (fmt + clippy `-D warnings` + workspace tests);

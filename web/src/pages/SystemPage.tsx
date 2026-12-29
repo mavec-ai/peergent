@@ -44,9 +44,16 @@ function CheckIcon({ status }: { status: DoctorCheck["status"] }) {
 
 function reviewModeMeaning(mode: string): string {
   if (mode === "reviewer") {
-    return "Reviewer model configured; reviewer-allowed drafts can send without human hold. Strict hold-all still applies to drafts that do not match an active rule.";
+    return "Reviewer triage configured (tightening only): the reviewer can deny or hold drafts, but every free-text draft still waits for human approval. Reviewer triage never auto-sends.";
   }
-  return "Strict hold-all: no reviewer model configured; non-Direct drafts are held for human approval unless a narrow rule allows them.";
+  return "No reviewer configured: every free-text draft is held for human approval. Nothing auto-sends.";
+}
+
+function outboundPolicyMeaning(value: string): string {
+  if (value === "human_approval_only") {
+    return "Every free-text draft waits for your explicit approval on the exact displayed draft and hash. Only a local interactive send or human approval can deliver a message; reviewer triage and rules never send.";
+  }
+  return "Outbound policy reported by the daemon; no automatic sending is permitted in this build.";
 }
 
 function modeLabel(value: string): string {
@@ -177,6 +184,13 @@ export function SystemPage() {
                 </h2>
               </div>
               <dl className="grid gap-x-5 gap-y-3 px-4 py-4 text-[13px] sm:grid-cols-[170px_1fr] sm:px-5">
+                <dt className="text-muted">Outbound policy</dt>
+                <dd>
+                  <Badge tone="info">{displaySafeLine(status.outboundPolicy, 48)}</Badge>
+                  <p className="mt-1.5 text-[12px] leading-5 text-muted">
+                    {outboundPolicyMeaning(status.outboundPolicy)}
+                  </p>
+                </dd>
                 <dt className="text-muted">Review mode</dt>
                 <dd>
                   <Badge tone={status.reviewMode === "strict" ? "warning" : "info"}>
@@ -204,8 +218,6 @@ export function SystemPage() {
                     pending {status.postboxOutbox.withdrawPending}
                   </span>
                 </dd>
-                <dt className="text-muted">Direct peers</dt>
-                <dd className="font-mono text-[12px] text-ink">{status.directPeers}</dd>
                 <dt className="text-muted">Server time</dt>
                 <dd className="font-mono text-[12px] text-ink">
                   {formatUtc(status.serverTimeMs)}{" "}

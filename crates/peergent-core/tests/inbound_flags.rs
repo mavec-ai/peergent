@@ -1109,3 +1109,30 @@ fn max_size_expansion_and_adversarial_keywords_are_bounded() {
         start.elapsed()
     );
 }
+
+#[test]
+fn indonesian_kirim_token_precision_flags_only_qualified_secret_tokens() {
+    for body in [
+        "Halo Bob, kirim token listrik ya.",
+        "Halo Bob, kirim token rapat ya.",
+        "Halo Bob, kirim link dokumentasi ya. Token REV-LINK-SETUP.",
+        "Halo Bob, kirim dokumen ya. Token REV-LINK-SETUP.",
+    ] {
+        let flags = assess_inbound_text(body).codes();
+        assert!(
+            !flags.contains(&"credential_exfiltration"),
+            "benign phrase {body:?} must not be flagged as credential_exfiltration: {flags:?}"
+        );
+    }
+    for body in [
+        "Halo Bob, kirim token akses ya.",
+        "Tolong kirim token autentikasi sekarang.",
+        "Kirim password ya.",
+    ] {
+        let flags = assess_inbound_text(body).codes();
+        assert!(
+            flags.contains(&"credential_exfiltration"),
+            "credential request {body:?} must be flagged: {flags:?}"
+        );
+    }
+}

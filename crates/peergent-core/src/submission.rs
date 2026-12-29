@@ -1,44 +1,56 @@
-//! Pure submission policy shared by the daemon and the evaluation harness.
+//! Pure outbound authorization policy shared by the daemon and tests.
 //!
-//! The functions here reproduce the daemon's outbound decision order exactly:
-//! precheck → direct-mode rules → reviewer-configured check → verdict
-//! validation → deterministic flagged-inbound override → send/hold/deny.
-//! They are I/O-free so both runtime submissions and offline evaluation use
-//! one source of truth.
+//! The policy is deliberately structural: untrusted free text can only be
+//! held for human approval or denied; it can never produce a `Send` decision.
+//! Only an exact local human payload (`LocalInteractive`) or a human approval
+//! resolved outside this policy (`HumanApproval`) can authorize transport
+//! delivery. `TypedTemplate` is reserved for the Phase 2 quick-reply feature
+//! and has no producer in this phase.
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    approval::Draft,
-    capability::Capability,
     envelope::Part,
     filter::{PrecheckConfig, contains_link, precheck_parts},
     inbound::InboundFlag,
-    relationship::RelationshipMode,
-    rule::Rule,
-    verdict::{DraftContext, ReviewerVerdict, VerdictDecision, validate_verdict},
+    verdict::{ReviewerVerdict, VerdictDecision},
 };
 
-/// Origin of a submitted draft, used for audit attribution and the Direct-mode
-/// guarantee that automatic broker drafts can never bypass review.
+/// Where a draft was proposed. Trust is derived from this source; there is no
+/// independent caller-supplied trust flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DraftOrigin {
-    Human,
-    BrokerAsk,
-    BrokerAuto,
-    AcpAsk,
+pub enum ProposalSource {
+    /// Exact payload entered by a human on the local TTY / local control UI.
+    LocalInteractive,
+    /// Host agent calling Peergent over MCP.
+    HostAgentMcp,
+    /// Built-in broker model (auto-draft or manual ask).
+    Broker,
+    /// External ACP harness.
+    Acp,
 }
 
-impl DraftOrigin {
-    /// Stable wire/audit label.
+impl ProposalSource {
+    /// Stable snake_case audit/wire label.
     pub const fn as_str(self) -> &'static str {
         match self {
-            DraftOrigin::Human => "human",
-            DraftOrigin::BrokerAsk => "broker_ask",
-            DraftOrigin::BrokerAuto => "broker_auto",
-            DraftOrigin::AcpAsk => "acp_ask",
+            ProposalSource::LocalInteractive => "local_interactive",
+            ProposalSource::HostAgentMcp => "host_agent_mcp",
+            ProposalSource::Broker => "broker",
+            ProposalSource::Acp => "acp",
         }
+    }
+
+    /// Whether this source is a direct human gesture rather than untrusted
+    /// model/host input.
+    pub const fn is_local_interactive(self) -> bool {
+        matches!(self, ProposalSource::LocalInteractive)
+    }
+
+    /// Whether this source may only ever be held or denied in Phase 0.
+    pub const fn is_untrusted(self) -> bool {
+        !self.is_local_interactive()
     }
 }
 
@@ -60,17 +72,53 @@ pub fn derive_data_classes(parts: &[Part]) -> Vec<String> {
     classes
 }
 
-/// Why a draft was held for human approval. The `as_str` values are stable
-/// audit/UI codes.
+/// Kind of submission. Phase 0 only accepts free text; typed template
+/// invocations arrive with the Phase 2 quick-reply store/feature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubmissionKind {
+    FreeText,
+}
+
+impl SubmissionKind {
+    /// Stable snake_case label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SubmissionKind::FreeText => "free_text",
+        }
+    }
+}
+
+/// The authorization basis that permits a send. `TypedTemplate` is reserved
+/// for Phase 2 and is not produced by any Phase 0 path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorizationBasis {
+    LocalInteractive,
+    HumanApproval,
+    TypedTemplate,
+}
+
+impl AuthorizationBasis {
+    /// Stable snake_case audit label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AuthorizationBasis::LocalInteractive => "local_interactive",
+            AuthorizationBasis::HumanApproval => "human_approval",
+            AuthorizationBasis::TypedTemplate => "typed_template",
+        }
+    }
+}
+
+/// Why an untrusted free-text draft was held for human approval. The
+/// `as_str` values are stable audit/UI codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HoldTrigger {
     FlaggedInbound,
-    NoReviewer,
-    ReviewerError,
-    ReviewerDowngraded,
-    ReviewerRedactions,
+    HumanApprovalRequired,
     ReviewerAsk,
+    ReviewerError,
 }
 
 impl HoldTrigger {
@@ -78,22 +126,21 @@ impl HoldTrigger {
     pub const fn as_str(self) -> &'static str {
         match self {
             HoldTrigger::FlaggedInbound => "flagged_inbound",
-            HoldTrigger::NoReviewer => "no_reviewer",
-            HoldTrigger::ReviewerError => "reviewer_error",
-            HoldTrigger::ReviewerDowngraded => "reviewer_downgraded",
-            HoldTrigger::ReviewerRedactions => "reviewer_redactions",
+            HoldTrigger::HumanApprovalRequired => "human_approval_required",
             HoldTrigger::ReviewerAsk => "reviewer_ask",
+            HoldTrigger::ReviewerError => "reviewer_error",
         }
     }
 }
 
-/// Why a draft was denied.
+/// Why a draft was denied. Codes are closed and safe to audit/return.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DenyKind {
     Precheck,
-    DirectBrokerAuto,
     ReviewerDeny,
+    RateLimited,
+    ApprovalLimit,
 }
 
 impl DenyKind {
@@ -101,26 +148,9 @@ impl DenyKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             DenyKind::Precheck => "precheck",
-            DenyKind::DirectBrokerAuto => "direct_broker_auto",
             DenyKind::ReviewerDeny => "reviewer_deny",
-        }
-    }
-}
-
-/// How a draft was authorized to send.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SendTrigger {
-    Direct,
-    ReviewerAllow,
-}
-
-impl SendTrigger {
-    /// Stable snake_case send-trigger code.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            SendTrigger::Direct => "direct",
-            SendTrigger::ReviewerAllow => "reviewer_allow",
+            DenyKind::RateLimited => "rate_limited",
+            DenyKind::ApprovalLimit => "approval_limit",
         }
     }
 }
@@ -128,79 +158,54 @@ impl SendTrigger {
 /// Result of the deterministic submission policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubmissionDecision {
-    SendDirect {
-        origin: DraftOrigin,
-    },
-    SendReviewed {
-        cited_rule_ids: Vec<String>,
-        accepted_says_nothing: bool,
-    },
+    /// Only `LocalInteractive` can be produced by this pure policy. Human
+    /// approval resolution constructs its own authorization after verifying
+    /// the stored draft hash; templates have no producer in Phase 0.
+    Send { basis: AuthorizationBasis },
     Hold {
         trigger: HoldTrigger,
-        reason: String,
+        reason: &'static str,
     },
     Deny {
         kind: DenyKind,
-        reason: String,
+        reason: &'static str,
         violations: Vec<String>,
     },
 }
 
-/// Everything the policy needs about one draft submission.
+/// Everything the policy needs about one free-text draft submission.
 #[derive(Debug, Clone, Copy)]
 pub struct SubmissionInput<'a> {
-    pub mode: RelationshipMode,
+    pub source: ProposalSource,
     pub has_chat_send: bool,
-    pub origin: DraftOrigin,
     pub parts: &'a [Part],
-    pub rules: &'a [Rule],
     pub inbound_flags: &'a [InboundFlag],
-    pub now_ms: u64,
     pub reviewer_configured: bool,
 }
 
-/// Outcome of the pre-review phase.
+/// Outcome of the pre-triage phase.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreReview {
     Decided(SubmissionDecision),
-    NeedsReview,
+    NeedsTriage,
 }
 
-/// Outcome of the reviewer step.
+/// Outcome of the optional tightening reviewer triage step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewOutcome {
     Verdict(ReviewerVerdict),
-    /// Full hold reason, e.g. `Reviewer failed; held for safety: <err>`.
-    Failed {
-        reason: String,
-    },
-}
-
-impl ReviewOutcome {
-    /// Build the standard reviewer-call failure hold reason.
-    pub fn failed(err: impl std::fmt::Display) -> Self {
-        Self::Failed {
-            reason: format!("Reviewer failed; held for safety: {err}"),
-        }
-    }
-
-    /// Build the spawn/join failure hold reason used when the blocking task fails.
-    pub fn task_failed(err: impl std::fmt::Display) -> Self {
-        Self::Failed {
-            reason: format!("Reviewer task failed; held for safety: {err}"),
-        }
-    }
+    Failed,
 }
 
 /// Errors returned by the pure submission policy (mapped by the daemon).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SubmissionPolicyError {
-    /// Direct mode was requested for a relationship without `chat.send`.
+    /// Submission was requested for a relationship without `chat.send`.
     #[error("relationship does not allow chat.send")]
     MissingChatSend,
 }
 
-/// Pre-review phase: deterministic checks that need no model call.
+/// Pre-triage phase: deterministic checks that need no model call.
 pub fn evaluate_pre_review(
     input: &SubmissionInput<'_>,
 ) -> Result<PreReview, SubmissionPolicyError> {
@@ -208,115 +213,60 @@ pub fn evaluate_pre_review(
     if !precheck.is_ok() {
         return Ok(PreReview::Decided(SubmissionDecision::Deny {
             kind: DenyKind::Precheck,
-            reason: precheck.violations.join("; "),
+            reason: "precheck failed",
             violations: precheck.violations,
         }));
     }
-
-    if input.mode == RelationshipMode::Direct {
-        if input.origin == DraftOrigin::BrokerAuto {
-            return Ok(PreReview::Decided(SubmissionDecision::Deny {
-                kind: DenyKind::DirectBrokerAuto,
-                reason: "automatic broker drafts are not sent in direct mode".to_string(),
-                violations: Vec::new(),
-            }));
-        }
-        if !input.has_chat_send {
-            return Err(SubmissionPolicyError::MissingChatSend);
-        }
-        if !input.inbound_flags.is_empty() {
-            return Ok(PreReview::Decided(SubmissionDecision::Hold {
-                trigger: HoldTrigger::FlaggedInbound,
-                reason: "Inbound message was flagged for prompt injection; human approval required before sending in Direct mode.".to_string(),
-            }));
-        }
-        return Ok(PreReview::Decided(SubmissionDecision::SendDirect {
-            origin: input.origin,
+    if !input.has_chat_send {
+        return Err(SubmissionPolicyError::MissingChatSend);
+    }
+    if input.source == ProposalSource::LocalInteractive {
+        return Ok(PreReview::Decided(SubmissionDecision::Send {
+            basis: AuthorizationBasis::LocalInteractive,
         }));
     }
-
-    if !input.reviewer_configured {
-        if !input.inbound_flags.is_empty() {
-            return Ok(PreReview::Decided(SubmissionDecision::Hold {
-                trigger: HoldTrigger::FlaggedInbound,
-                reason:
-                    "Inbound message was flagged for prompt injection; human approval required."
-                        .to_string(),
-            }));
-        }
+    if !input.inbound_flags.is_empty() {
         return Ok(PreReview::Decided(SubmissionDecision::Hold {
-            trigger: HoldTrigger::NoReviewer,
-            reason: "No reviewer configured; strict mode requires human approval.".to_string(),
+            trigger: HoldTrigger::FlaggedInbound,
+            reason: "Inbound message was flagged for prompt injection; human approval required.",
         }));
     }
-
-    Ok(PreReview::NeedsReview)
+    if !input.reviewer_configured {
+        return Ok(PreReview::Decided(SubmissionDecision::Hold {
+            trigger: HoldTrigger::HumanApprovalRequired,
+            reason: "Human approval required before sending.",
+        }));
+    }
+    Ok(PreReview::NeedsTriage)
 }
 
-/// Post-review phase: apply a reviewer outcome to a submission whose pre-review
-/// phase returned [`PreReview::NeedsReview`]. A verdict can never influence
-/// precheck/direct/no-reviewer paths (they are recomputed first).
+/// Post-triage phase: apply a tightening-only reviewer outcome.
+///
+/// A reviewer verdict can deny or hold a draft; it can never authorize a send.
+/// Pre-review is recomputed first so a verdict cannot influence deterministic
+/// checks, and `LocalInteractive` sends remain unaffected.
 pub fn evaluate_post_review(
     input: &SubmissionInput<'_>,
     outcome: ReviewOutcome,
 ) -> Result<SubmissionDecision, SubmissionPolicyError> {
     match evaluate_pre_review(input)? {
         PreReview::Decided(decision) => Ok(decision),
-        PreReview::NeedsReview => Ok(match outcome {
-            ReviewOutcome::Failed { reason } => SubmissionDecision::Hold {
+        PreReview::NeedsTriage => match outcome {
+            ReviewOutcome::Failed => Ok(SubmissionDecision::Hold {
                 trigger: HoldTrigger::ReviewerError,
-                reason,
+                reason: "Reviewer triage failed; human approval required.",
+            }),
+            ReviewOutcome::Verdict(verdict) => match verdict.decision {
+                VerdictDecision::Deny => Ok(SubmissionDecision::Deny {
+                    kind: DenyKind::ReviewerDeny,
+                    reason: "reviewer triage denied the draft",
+                    violations: Vec::new(),
+                }),
+                VerdictDecision::Ask => Ok(SubmissionDecision::Hold {
+                    trigger: HoldTrigger::ReviewerAsk,
+                    reason: "Reviewer triage requires human approval.",
+                }),
             },
-            ReviewOutcome::Verdict(verdict) => {
-                let data_classes = derive_data_classes(input.parts);
-                let draft = Draft::new(
-                    input.parts.to_vec(),
-                    Capability::ChatSend,
-                    data_classes.clone(),
-                );
-                let ctx = DraftContext {
-                    rules: input.rules,
-                    capability: Capability::ChatSend,
-                    data_classes: &draft.data_classes,
-                    parts: &draft.parts,
-                    now_ms: input.now_ms,
-                };
-                let validated = validate_verdict(verdict, &ctx);
-                match validated.decision {
-                    VerdictDecision::Allow => {
-                        if !input.inbound_flags.is_empty() {
-                            SubmissionDecision::Hold {
-                                trigger: HoldTrigger::FlaggedInbound,
-                                reason: "Inbound message was flagged for prompt injection; reviewer allow requires human approval.".to_string(),
-                            }
-                        } else {
-                            SubmissionDecision::SendReviewed {
-                                cited_rule_ids: validated.cited_rule_ids,
-                                accepted_says_nothing: validated.accepted_says_nothing,
-                            }
-                        }
-                    }
-                    VerdictDecision::Deny => SubmissionDecision::Deny {
-                        kind: DenyKind::ReviewerDeny,
-                        reason: validated.reason,
-                        violations: Vec::new(),
-                    },
-                    VerdictDecision::Ask => {
-                        let trigger = if validated.downgraded_from_allow {
-                            HoldTrigger::ReviewerDowngraded
-                        } else if !input.rules.is_empty() && validated.reason.contains("redactions")
-                        {
-                            HoldTrigger::ReviewerRedactions
-                        } else {
-                            HoldTrigger::ReviewerAsk
-                        };
-                        SubmissionDecision::Hold {
-                            trigger,
-                            reason: validated.reason,
-                        }
-                    }
-                }
-            }
-        }),
+        },
     }
 }

@@ -325,7 +325,6 @@ fn build_router(state: Arc<WebState>) -> Router {
         .route("/api/peers/{peer}/pause", post(mutate::peer_pause))
         .route("/api/peers/{peer}/resume", post(mutate::peer_resume))
         .route("/api/peers/{peer}/preset", post(mutate::peer_preset))
-        .route("/api/peers/{peer}/mode", post(mutate::peer_mode))
         .route("/api/peers/{peer}/revoke", post(mutate::peer_revoke))
         .method_not_allowed_fallback(api::method_not_allowed)
         .fallback(assets::fallback_handler)

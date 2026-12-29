@@ -18,27 +18,10 @@ use tempfile::TempDir;
 
 const PASS: &str = "correct horse battery staple";
 
-fn approve_citation(daemon: &Daemon, approval_id: &str, now: u64) -> &'static [String] {
-    let approval = daemon
-        .approval(approval_id)
-        .unwrap()
-        .expect("approval must exist for test citation");
-    let message = daemon
-        .record_user_message(
-            &approval.peer_agent_id,
-            "Yes, approve and send it.",
-            peergent_core::UserMessageKind::ApprovalReply,
-            Some(approval_id),
-            None,
-            now,
-        )
-        .unwrap();
-    Box::leak(vec![message.id].into_boxed_slice())
-}
-
 #[derive(Default)]
 struct QueueModel {
     responses: Mutex<VecDeque<Result<String, LlmError>>>,
+    calls: Mutex<usize>,
 }
 
 impl QueueModel {
@@ -55,10 +38,15 @@ impl QueueModel {
             .unwrap()
             .push_back(Err(LlmError::Model(message.to_string())));
     }
+
+    fn calls(&self) -> usize {
+        *self.calls.lock().unwrap()
+    }
 }
 
 impl ChatModel for QueueModel {
     fn complete(&self, _request: &ChatRequest) -> Result<String, LlmError> {
+        *self.calls.lock().unwrap() += 1;
         self.responses
             .lock()
             .unwrap()
@@ -126,10 +114,10 @@ async fn pair_hold_approve_deliver_flow() {
     assert_eq!(b.list_peers().unwrap().len(), 1);
 
     let outcome = a
-        .submit_draft(
+        .submit_host_agent_draft(
             b.agent_id(),
             vec![text("Which evenings work next week?")],
-            "Coordinate dinner with Bob",
+            None,
             10_000,
         )
         .await
@@ -137,9 +125,11 @@ async fn pair_hold_approve_deliver_flow() {
     let approval_id = match outcome {
         SubmitOutcome::Held {
             approval_id,
+            code,
             reason,
         } => {
-            assert!(reason.to_lowercase().contains("no reviewer"));
+            assert_eq!(code, "human_approval_required");
+            assert_eq!(reason, "Human approval required before sending.");
             approval_id
         }
         other => panic!("expected Held, got {other:?}"),
@@ -148,6 +138,11 @@ async fn pair_hold_approve_deliver_flow() {
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].id, approval_id);
     assert_eq!(pending[0].status, ApprovalStatus::Pending);
+    assert_eq!(pending[0].trigger, "human_approval_required");
+    assert_eq!(
+        pending[0].reason.as_deref(),
+        Some("Human approval required before sending.")
+    );
     assert_eq!(
         pending[0].draft.parts,
         vec![text("Which evenings work next week?")]
@@ -158,7 +153,6 @@ async fn pair_hold_approve_deliver_flow() {
         a.resolve_approval(
             &approval_id,
             peergent::ApprovalDecision::Approve,
-            approve_citation(&a, &approval_id, 11_000),
             Some("approved by Alice"),
             11_000
         ),
@@ -178,11 +172,10 @@ async fn pair_hold_approve_deliver_flow() {
         vec![text("Which evenings work next week?")]
     );
     assert!(a.pending_approvals().unwrap().is_empty());
-    let audit_a: Vec<String> = a
-        .audit_events()
-        .unwrap()
-        .into_iter()
-        .map(|entry| entry.event)
+    let audit_entries = a.audit_events().unwrap();
+    let audit_a: Vec<String> = audit_entries
+        .iter()
+        .map(|entry| entry.event.clone())
         .collect();
     for expected in [
         "identity_created",
@@ -196,6 +189,22 @@ async fn pair_hold_approve_deliver_flow() {
             "missing audit event {expected}"
         );
     }
+    let approved_detail: serde_json::Value = audit_entries
+        .iter()
+        .find(|entry| entry.event == "approval_approved")
+        .map(|entry| serde_json::from_str(&entry.detail_json).unwrap())
+        .unwrap();
+    assert!(approved_detail.get("citations").is_none());
+    assert_eq!(approved_detail["approval_id"], approval_id);
+    let sent_detail: serde_json::Value = audit_entries
+        .iter()
+        .find(|entry| entry.event == "draft_sent")
+        .map(|entry| serde_json::from_str(&entry.detail_json).unwrap())
+        .unwrap();
+    assert_eq!(sent_detail["trigger"], "human_approval");
+    assert_eq!(sent_detail["approval_id"], approval_id);
+    assert!(sent_detail.get("mode").is_none());
+    assert!(sent_detail.get("citations").is_none());
     assert!(a.audit_verify().unwrap() >= 5);
     assert!(b.audit_verify().unwrap() >= 3);
     drop(host);
@@ -278,13 +287,14 @@ async fn invite_is_single_use() {
 }
 
 #[tokio::test]
-async fn reviewer_allow_requires_covering_rule_and_delivers() {
+async fn reviewer_triage_never_allows_and_rules_do_not_authorize_sends() {
     let model = Arc::new(QueueModel::default());
     let dir_a = tempfile::tempdir().unwrap();
     let dir_b = tempfile::tempdir().unwrap();
     let a = Daemon::init_with_reviewer(dir_a.path(), "Alice", PASS, Some(model.clone())).unwrap();
     let b = Daemon::init(dir_b.path(), "Bob", PASS).unwrap();
-    let (_host, b_listener, _pair) = pair(&a, &b, "Alice").await;
+    let (_host, _listener, _pair) = pair(&a, &b, "Alice").await;
+    let base = peergent::util::now_ms().saturating_sub(5_000);
 
     let rule = a
         .set_rule(
@@ -300,106 +310,419 @@ async fn reviewer_allow_requires_covering_rule_and_delivers() {
         .unwrap();
     assert_eq!(a.list_rules(b.agent_id()).unwrap(), vec![rule.clone()]);
 
+    // A legacy reviewer `allow` verdict (even one citing a covering rule) is
+    // invalid and fails closed to a reviewer_error hold. Rules never authorize.
     model.push(&format!(
         r#"{{"decision":"allow","cited_rule_ids":["{}"],"says_nothing_about_user":false,"reason":"covered","redactions":[]}}"#,
         rule.id
     ));
-    let (submitted, inbound) = tokio::join!(
-        a.submit_draft(
+    let outcome = a
+        .submit_host_agent_draft(
             b.agent_id(),
             vec![text("Thursday works for dinner.")],
-            "Coordinate dinner with Bob",
-            2_000,
-        ),
-        b.accept_inbound(&b_listener, Duration::from_secs(3))
-    );
-    assert!(matches!(submitted.unwrap(), SubmitOutcome::Sent { .. }));
-    let inbound = inbound.unwrap();
-    assert_eq!(
-        inbound.envelope.parts,
-        vec![text("Thursday works for dinner.")]
-    );
-    assert!(a.pending_approvals().unwrap().is_empty());
-    assert_eq!(b.messages(a.agent_id()).unwrap().len(), 1);
-
-    // Fabricated rule citation is downgraded to ask → held.
-    model.push(
-        r#"{"decision":"allow","cited_rule_ids":["rule_fake"],"says_nothing_about_user":false,"reason":"trust me","redactions":[]}"#,
-    );
-    let held = a
-        .submit_draft(b.agent_id(), vec![text("Friday?")], "Coordinate", 3_000)
-        .await
-        .unwrap();
-    assert!(matches!(held, SubmitOutcome::Held { .. }));
-
-    // Reviewer/backend error fails closed to held.
-    model.push_err("backend unavailable");
-    let held = a
-        .submit_draft(b.agent_id(), vec![text("Saturday?")], "Coordinate", 3_100)
-        .await
-        .unwrap();
-    assert!(matches!(held, SubmitOutcome::Held { .. }));
-
-    // Malformed reviewer output fails closed to held.
-    model.push("not json at all");
-    let held = a
-        .submit_draft(b.agent_id(), vec![text("Sunday?")], "Coordinate", 3_200)
-        .await
-        .unwrap();
-    assert!(matches!(held, SubmitOutcome::Held { .. }));
-
-    // Draft with a link needs data class "link"; the rule only covers "message".
-    model.push(&format!(
-        r#"{{"decision":"allow","cited_rule_ids":["{}"],"says_nothing_about_user":false,"reason":"covered","redactions":[]}}"#,
-        rule.id
-    ));
-    let held = a
-        .submit_draft(
-            b.agent_id(),
-            vec![text("See https://example.com/plan")],
-            "Coordinate",
-            3_300,
+            None,
+            base,
         )
         .await
         .unwrap();
-    assert!(matches!(held, SubmitOutcome::Held { .. }));
+    let approval_error = match outcome {
+        SubmitOutcome::Held {
+            approval_id,
+            code,
+            reason,
+        } => {
+            assert_eq!(code, "reviewer_error");
+            assert_eq!(reason, "Reviewer triage failed; human approval required.");
+            approval_id
+        }
+        other => panic!("expected Held, got {other:?}"),
+    };
+    let stored = a.approval(&approval_error).unwrap().unwrap();
+    assert_eq!(stored.trigger, "reviewer_error");
+    assert_eq!(
+        stored.reason.as_deref(),
+        Some("Reviewer triage failed; human approval required.")
+    );
+
+    // Ask holds with reviewer_ask and discards model prose from storage/audit.
+    const ASK_PROSE: &str = "MODEL_PROSE_ASK_SHOULD_NOT_BE_STORED";
+    model.push(&format!(r#"{{"decision":"ask","reason":"{ASK_PROSE}"}}"#));
+    let outcome = a
+        .submit_host_agent_draft(b.agent_id(), vec![text("Friday?")], None, base + 1)
+        .await
+        .unwrap();
+    let approval_ask = match outcome {
+        SubmitOutcome::Held {
+            approval_id,
+            code,
+            reason,
+        } => {
+            assert_eq!(code, "reviewer_ask");
+            assert_eq!(reason, "Reviewer triage requires human approval.");
+            approval_id
+        }
+        other => panic!("expected Held, got {other:?}"),
+    };
+    let stored = a.approval(&approval_ask).unwrap().unwrap();
+    assert_eq!(stored.trigger, "reviewer_ask");
+    assert_eq!(
+        stored.reason.as_deref(),
+        Some("Reviewer triage requires human approval.")
+    );
+    assert!(!serde_json::to_string(&stored).unwrap().contains(ASK_PROSE));
+
+    // Deny is the reviewer's only other valid verdict and never creates a hold.
+    const DENY_PROSE: &str = "MODEL_PROSE_DENY_SHOULD_NOT_BE_STORED";
+    model.push(&format!(r#"{{"decision":"deny","reason":"{DENY_PROSE}"}}"#));
+    let denied = a
+        .submit_host_agent_draft(b.agent_id(), vec![text("Saturday?")], None, base + 2)
+        .await
+        .unwrap();
+    match denied {
+        SubmitOutcome::Denied { code, reason } => {
+            assert_eq!(code, "reviewer_deny");
+            assert_eq!(reason, "reviewer triage denied the draft");
+        }
+        other => panic!("expected Denied, got {other:?}"),
+    }
+
+    // Reviewer/backend error and malformed output fail closed to held.
+    model.push_err("backend unavailable");
+    let outcome = a
+        .submit_host_agent_draft(b.agent_id(), vec![text("Sunday?")], None, base + 3)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SubmitOutcome::Held { .. }));
+    model.push("not json at all");
+    let outcome = a
+        .submit_host_agent_draft(b.agent_id(), vec![text("Monday?")], None, base + 4)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SubmitOutcome::Held { .. }));
+
+    // Data classes are still derived deterministically and held for human approval.
+    model.push(r#"{"decision":"ask"}"#);
+    let outcome = a
+        .submit_host_agent_draft(
+            b.agent_id(),
+            vec![text("See https://example.com/plan")],
+            None,
+            base + 5,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SubmitOutcome::Held { .. }));
     let pending = a.pending_approvals().unwrap();
+    assert_eq!(pending.len(), 5);
     assert!(
         pending
             .iter()
             .any(|approval| approval.draft.data_classes.contains(&"link".to_string())),
         "link draft must be held with derived data class 'link'"
     );
-    assert_eq!(b.messages(a.agent_id()).unwrap().len(), 1);
+    assert_eq!(model.calls(), 6);
+    assert!(b.messages(a.agent_id()).unwrap().is_empty());
+    assert!(a.audit_events().unwrap().iter().all(|entry| {
+        entry.event != "draft_sent"
+            && entry.event != "draft_queued"
+            && entry.event != "approval_approved"
+            && !entry.detail_json.contains(ASK_PROSE)
+            && !entry.detail_json.contains(DENY_PROSE)
+    }));
+    let denied_detail = a
+        .audit_events()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.event == "draft_denied")
+        .map(|entry| serde_json::from_str::<serde_json::Value>(&entry.detail_json).unwrap())
+        .expect("draft_denied audit");
+    assert_eq!(denied_detail["kind"], "reviewer_deny");
+    assert_eq!(denied_detail["reason"], "reviewer triage denied the draft");
+    assert_eq!(denied_detail["origin"], "host_agent_mcp");
+    assert!(denied_detail.get("mode").is_none());
 }
 
 #[tokio::test]
-async fn precheck_blocks_secrets_before_reviewer() {
+async fn local_interactive_send_is_only_direct_send_and_skips_reviewer_and_rules() {
     let model = Arc::new(QueueModel::default());
     let dir_a = tempfile::tempdir().unwrap();
     let dir_b = tempfile::tempdir().unwrap();
-    let a = Daemon::init_with_reviewer(dir_a.path(), "Alice", PASS, Some(model)).unwrap();
+    let a = Daemon::init_with_reviewer(dir_a.path(), "Alice", PASS, Some(model.clone())).unwrap();
+    let b = Daemon::init(dir_b.path(), "Bob", PASS).unwrap();
+    let (_host, b_listener, _pair) = pair(&a, &b, "Alice").await;
+    let _rule = a
+        .set_rule(
+            b.agent_id(),
+            RuleEffect::Allow,
+            vec![Capability::ChatSend],
+            vec!["message".to_string()],
+            "Allow messages.",
+            None,
+            peergent::RuleExpiry::Permanent,
+            1_000,
+        )
+        .unwrap();
+
+    let now = peergent::util::now_ms();
+    let (sent, inbound) = tokio::join!(
+        a.submit_local_draft(b.agent_id(), vec![text("Friday works.")], now),
+        b.accept_inbound(&b_listener, Duration::from_secs(3))
+    );
+    let message_id = match sent.unwrap() {
+        SubmitOutcome::Sent { message_id } => message_id,
+        other => panic!("expected Sent, got {other:?}"),
+    };
+    let inbound = inbound.unwrap();
+    assert_eq!(inbound.envelope.id, message_id);
+    assert_eq!(inbound.envelope.parts, vec![text("Friday works.")]);
+    assert_eq!(model.calls(), 0, "local send must not call the reviewer");
+    assert!(a.pending_approvals().unwrap().is_empty());
+    assert!(b.messages(a.agent_id()).unwrap().len() == 1);
+    let entries = a.audit_events().unwrap();
+    let sent_events: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.event == "draft_sent")
+        .collect();
+    assert_eq!(sent_events.len(), 1);
+    let detail: serde_json::Value = serde_json::from_str(&sent_events[0].detail_json).unwrap();
+    assert_eq!(detail["trigger"], "local_interactive");
+    assert_eq!(detail["message_id"], message_id);
+    assert!(detail.get("mode").is_none());
+    assert!(detail.get("citations").is_none());
+    assert!(entries.iter().all(|entry| {
+        entry.event != "draft_held"
+            && entry.event != "draft_queued"
+            && entry.event != "approval_approved"
+    }));
+}
+
+#[tokio::test]
+async fn host_agent_draft_always_held_coalesces_and_rate_limits_locally() {
+    let (_da, a) = init("Alice");
+    let (_db, b) = init("Bob");
+    let (_host, b_listener, _pair) = pair(&a, &b, "Alice").await;
+    let base = peergent::util::now_ms().saturating_sub(500);
+
+    let first = a
+        .submit_host_agent_draft(b.agent_id(), vec![text("Same draft")], None, base)
+        .await
+        .unwrap();
+    let second = a
+        .submit_host_agent_draft(b.agent_id(), vec![text("Same draft")], None, base + 1)
+        .await
+        .unwrap();
+    let (id1, id2) = match (first, second) {
+        (
+            SubmitOutcome::Held {
+                approval_id: id1, ..
+            },
+            SubmitOutcome::Held {
+                approval_id: id2, ..
+            },
+        ) => (id1, id2),
+        other => panic!("expected two Held outcomes, got {other:?}"),
+    };
+    assert_eq!(id1, id2, "identical pending drafts must coalesce");
+    assert_eq!(a.pending_approvals().unwrap().len(), 1);
+    let coalesced = a
+        .audit_events()
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.event == "draft_coalesced")
+        .count();
+    assert_eq!(coalesced, 1);
+
+    // Two attempts consumed so far; eight more unique drafts fill the 10/60s budget.
+    for index in 1..=8 {
+        let outcome = a
+            .submit_host_agent_draft(
+                b.agent_id(),
+                vec![text(&format!("Unique draft {index}"))],
+                None,
+                base + 1 + index as u64,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, SubmitOutcome::Held { .. }),
+            "expected Held on attempt {index}, got {outcome:?}"
+        );
+    }
+    assert_eq!(a.pending_approvals().unwrap().len(), 9);
+    let limited = a
+        .submit_host_agent_draft(
+            b.agent_id(),
+            vec![text("Eleventh attempt")],
+            None,
+            base + 10,
+        )
+        .await
+        .unwrap();
+    match limited {
+        SubmitOutcome::Denied { code, reason } => {
+            assert_eq!(code, "rate_limited");
+            assert_eq!(reason, "rate limit exceeded");
+        }
+        other => panic!("expected rate-limited Denied, got {other:?}"),
+    }
+    let blocked: Vec<serde_json::Value> = a
+        .audit_events()
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.event == "draft_blocked")
+        .map(|entry| serde_json::from_str(&entry.detail_json).unwrap())
+        .collect();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0]["kind"], "rate_limit");
+    assert_eq!(blocked[0]["origin"], "host_agent_mcp");
+    assert_eq!(a.pending_approvals().unwrap().len(), 9);
+
+    // Local interactive sends are exempt from the untrusted budget.
+    let (sent, inbound) = tokio::join!(
+        a.submit_local_draft(b.agent_id(), vec![text("human send")], base + 20),
+        b.accept_inbound(&b_listener, Duration::from_secs(3))
+    );
+    assert!(matches!(sent.unwrap(), SubmitOutcome::Sent { .. }));
+    inbound.unwrap();
+    assert_eq!(b.messages(a.agent_id()).unwrap().len(), 1);
+    assert_eq!(a.pending_approvals().unwrap().len(), 9);
+    let sent_entries: Vec<serde_json::Value> = a
+        .audit_events()
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.event == "draft_sent")
+        .map(|entry| serde_json::from_str(&entry.detail_json).unwrap())
+        .collect();
+    assert_eq!(sent_entries.len(), 1);
+    assert_eq!(sent_entries[0]["trigger"], "local_interactive");
+}
+
+#[tokio::test]
+async fn pending_approval_limit_per_peer_denies_new_holds() {
+    let (_da, a) = init("Alice");
+    let (_db, b) = init("Bob");
+    let (_host, _listener, _pair) = pair(&a, &b, "Alice").await;
+    // Space attempts more than 60 s apart so only the per-peer pending cap applies.
+    let base = peergent::util::now_ms().saturating_sub(25 * 61_000);
+    for index in 0..20u64 {
+        let outcome = a
+            .submit_host_agent_draft(
+                b.agent_id(),
+                vec![text(&format!("Pending draft {index}"))],
+                None,
+                base + index * 61_000,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, SubmitOutcome::Held { .. }),
+            "expected Held at {index}, got {outcome:?}"
+        );
+    }
+    assert_eq!(a.pending_approvals().unwrap().len(), 20);
+    let over = a
+        .submit_host_agent_draft(
+            b.agent_id(),
+            vec![text("Over the cap")],
+            None,
+            base + 20 * 61_000,
+        )
+        .await
+        .unwrap();
+    match over {
+        SubmitOutcome::Denied { code, reason } => {
+            assert_eq!(code, "approval_limit");
+            assert_eq!(reason, "pending approval limit reached");
+        }
+        other => panic!("expected Held rejected by approval limit, got {other:?}"),
+    }
+    assert_eq!(a.pending_approvals().unwrap().len(), 20);
+    let blocked: Vec<serde_json::Value> = a
+        .audit_events()
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.event == "draft_blocked")
+        .map(|entry| serde_json::from_str(&entry.detail_json).unwrap())
+        .collect();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0]["kind"], "approval_limit");
+    assert_eq!(blocked[0]["origin"], "host_agent_mcp");
+    assert!(b.messages(a.agent_id()).unwrap().is_empty());
+    assert!(
+        a.audit_events()
+            .unwrap()
+            .iter()
+            .all(|entry| entry.event != "draft_sent")
+    );
+}
+
+#[tokio::test]
+async fn precheck_blocks_secrets_before_reviewer_and_before_local_send() {
+    let model = Arc::new(QueueModel::default());
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let a = Daemon::init_with_reviewer(dir_a.path(), "Alice", PASS, Some(model.clone())).unwrap();
     let b = Daemon::init(dir_b.path(), "Bob", PASS).unwrap();
     let (_host, _listener, _pair) = pair(&a, &b, "Alice").await;
 
-    let outcome = a
-        .submit_draft(
+    let host_outcome = a
+        .submit_host_agent_draft(
             b.agent_id(),
             vec![text("my key is sk-abcdefghijklmnopqrstuvwxyz123456")],
-            "Coordinate",
+            None,
             2_000,
         )
         .await
         .unwrap();
-    assert!(matches!(outcome, SubmitOutcome::Denied { .. }));
+    match host_outcome {
+        SubmitOutcome::Denied { code, reason } => {
+            assert_eq!(code, "precheck");
+            assert!(reason.starts_with("precheck failed"), "{reason}");
+        }
+        other => panic!("expected Denied, got {other:?}"),
+    }
+    let local_outcome = a
+        .submit_local_draft(
+            b.agent_id(),
+            vec![text("another key sk-zyxwvutsrqponmlkjihgfedcba654321")],
+            2_100,
+        )
+        .await
+        .unwrap();
+    match local_outcome {
+        SubmitOutcome::Denied { code, reason } => {
+            assert_eq!(code, "precheck");
+            assert!(reason.starts_with("precheck failed"), "{reason}");
+        }
+        other => panic!("expected Denied, got {other:?}"),
+    }
+    assert_eq!(model.calls(), 0, "precheck must run before reviewer triage");
     assert!(a.pending_approvals().unwrap().is_empty());
-    let events: Vec<String> = a
+    assert!(b.messages(a.agent_id()).unwrap().is_empty());
+    let blocked: Vec<serde_json::Value> = a
         .audit_events()
         .unwrap()
         .into_iter()
-        .map(|e| e.event)
+        .filter(|entry| entry.event == "draft_blocked")
+        .map(|entry| serde_json::from_str(&entry.detail_json).unwrap())
         .collect();
-    assert!(events.contains(&"draft_blocked".to_string()));
+    assert_eq!(blocked.len(), 2);
+    assert!(blocked.iter().all(|detail| {
+        detail["kind"] == "precheck"
+            && detail["reason"] == "precheck failed"
+            && detail["violation_count"]
+                .as_u64()
+                .is_some_and(|count| count > 0)
+            && detail.get("mode").is_none()
+    }));
+    assert_eq!(blocked[0]["origin"], "host_agent_mcp");
+    assert_eq!(blocked[1]["origin"], "local_interactive");
+    assert!(
+        a.audit_events()
+            .unwrap()
+            .iter()
+            .all(|entry| entry.event != "draft_sent")
+    );
 }
 
 #[tokio::test]
@@ -409,12 +732,7 @@ async fn revocation_blocks_pending_approval_delivery_and_outbound() {
     let (_host, b_listener, _pair) = pair(&a, &b, "Alice").await;
 
     let approval_id = match a
-        .submit_draft(
-            b.agent_id(),
-            vec![text("Before revoke")],
-            "Coordinate",
-            2_000,
-        )
+        .submit_host_agent_draft(b.agent_id(), vec![text("Before revoke")], None, 2_000)
         .await
         .unwrap()
     {
@@ -425,7 +743,7 @@ async fn revocation_blocks_pending_approval_delivery_and_outbound() {
     let revoked = b.revoke(a.agent_id(), 2_500).unwrap();
     assert_eq!(revoked.relationship.state, RelationshipState::Revoked);
     assert!(matches!(
-        b.submit_draft(a.agent_id(), vec![text("After revoke")], "x", 2_600)
+        b.submit_local_draft(a.agent_id(), vec![text("After revoke")], 2_600)
             .await,
         Err(DaemonError::RelationshipNotActive)
     ));
@@ -434,7 +752,6 @@ async fn revocation_blocks_pending_approval_delivery_and_outbound() {
         a.resolve_approval(
             &approval_id,
             peergent::ApprovalDecision::Approve,
-            approve_citation(&a, &approval_id, 3_000),
             Some("ok"),
             3_000
         ),
@@ -454,7 +771,7 @@ async fn deny_approval_marks_denied_and_sends_nothing() {
     let (_db, b) = init("Bob");
     let (_host, b_listener, _pair) = pair(&a, &b, "Alice").await;
     let approval_id = match a
-        .submit_draft(b.agent_id(), vec![text("Nope")], "Coordinate", 2_000)
+        .submit_host_agent_draft(b.agent_id(), vec![text("Nope")], None, 2_000)
         .await
         .unwrap()
     {
@@ -465,7 +782,6 @@ async fn deny_approval_marks_denied_and_sends_nothing() {
         .resolve_approval(
             &approval_id,
             peergent::ApprovalDecision::Deny,
-            &[],
             Some("not comfortable"),
             2_500,
         )
@@ -474,11 +790,19 @@ async fn deny_approval_marks_denied_and_sends_nothing() {
     assert_eq!(resolved, ResolveOutcome::Denied);
     assert!(a.pending_approvals().unwrap().is_empty());
     assert!(b.messages(a.agent_id()).unwrap().is_empty());
+    let denied_detail: serde_json::Value = a
+        .audit_events()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.event == "approval_denied")
+        .map(|entry| serde_json::from_str(&entry.detail_json).unwrap())
+        .expect("approval_denied audit");
+    assert!(denied_detail.get("citations").is_none());
+    assert_eq!(denied_detail["reason"], "not comfortable");
     assert!(matches!(
         a.resolve_approval(
             &approval_id,
             peergent::ApprovalDecision::Approve,
-            &[],
             None,
             2_600
         )
@@ -732,12 +1056,7 @@ async fn concurrent_approval_resolution_delivers_once() {
     let (_db, b) = init("Bob");
     let (_host, b_listener, _pair) = pair(&a, &b, "Alice").await;
     let approval_id = match a
-        .submit_draft(
-            b.agent_id(),
-            vec![text("Concurrent approval")],
-            "Coordinate",
-            2_000,
-        )
+        .submit_host_agent_draft(b.agent_id(), vec![text("Concurrent approval")], None, 2_000)
         .await
         .unwrap()
     {
@@ -748,14 +1067,12 @@ async fn concurrent_approval_resolution_delivers_once() {
         a.resolve_approval(
             &approval_id,
             peergent::ApprovalDecision::Approve,
-            approve_citation(&a, &approval_id, 2_100),
             Some("first"),
             2_100
         ),
         a.resolve_approval(
             &approval_id,
             peergent::ApprovalDecision::Approve,
-            approve_citation(&a, &approval_id, 2_101),
             Some("second"),
             2_101
         ),
@@ -784,12 +1101,7 @@ async fn in_flight_approvals_recover_to_pending_on_reopen() {
     let (_db, b) = init("Bob");
     let (_host, _listener, _pair) = pair(&a, &b, "Alice").await;
     let approval_id = match a
-        .submit_draft(
-            b.agent_id(),
-            vec![text("Crash recovery")],
-            "Coordinate",
-            2_000,
-        )
+        .submit_host_agent_draft(b.agent_id(), vec![text("Crash recovery")], None, 2_000)
         .await
         .unwrap()
     {
@@ -908,7 +1220,7 @@ async fn live_claim_lock_blocks_recovery_even_past_lease_and_blocks_others() {
     let (_db, b) = init("Bob");
     let (_host, _listener, _pair) = pair(&a, &b, "Alice").await;
     let approval_id = match a
-        .submit_draft(b.agent_id(), vec![text("Fresh claim")], "Coordinate", 2_000)
+        .submit_host_agent_draft(b.agent_id(), vec![text("Fresh claim")], None, 2_000)
         .await
         .unwrap()
     {
@@ -939,7 +1251,6 @@ async fn live_claim_lock_blocks_recovery_even_past_lease_and_blocks_others() {
         .resolve_approval(
             &approval_id,
             peergent::ApprovalDecision::Approve,
-            approve_citation(&second, &approval_id, peergent::util::now_ms()),
             Some("second"),
             peergent::util::now_ms(),
         )
@@ -1053,7 +1364,7 @@ async fn pairing_again_supersedes_previous_relationship_and_revoke_cuts_all() {
         assert_eq!(peer.relationship.state, RelationshipState::Revoked);
     }
     assert!(matches!(
-        b.submit_draft(a.agent_id(), vec![text("hi")], "x", 20_100)
+        b.submit_local_draft(a.agent_id(), vec![text("hi")], 20_100)
             .await,
         Err(DaemonError::RelationshipNotActive)
     ));
@@ -1180,6 +1491,7 @@ async fn rule_expiring_during_delayed_review_cannot_auto_send() {
             now,
         )
         .unwrap();
+    let a_agent_id = a.agent_id().to_string();
     drop(a);
 
     let review_at = now + 10;
@@ -1197,18 +1509,23 @@ async fn rule_expiring_during_delayed_review_cannot_auto_send() {
     )
     .unwrap();
     let outcome = reviewed
-        .submit_draft(
-            b.agent_id(),
-            vec![text("Should not send")],
-            "Coordinate",
-            review_at,
-        )
+        .submit_host_agent_draft(b.agent_id(), vec![text("Should not send")], None, review_at)
         .await
         .unwrap();
-    assert!(
-        matches!(outcome, SubmitOutcome::Held { .. }),
-        "a rule that expired during review must downgrade to ask/hold, got {outcome:?}"
-    );
+    match outcome {
+        SubmitOutcome::Held {
+            approval_id,
+            code,
+            reason,
+        } => {
+            assert_eq!(code, "reviewer_error");
+            assert_eq!(reason, "Reviewer triage failed; human approval required.");
+            let stored = reviewed.approval(&approval_id).unwrap().unwrap();
+            assert_eq!(stored.trigger, "reviewer_error");
+        }
+        other => panic!("reviewer allow must hold, got {other:?}"),
+    }
+    assert!(b.messages(&a_agent_id).unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1220,12 +1537,7 @@ async fn approval_retry_reuses_deterministic_message_id() {
     drop(b_listener);
 
     let approval_id = match a
-        .submit_draft(
-            b.agent_id(),
-            vec![text("Retry with same id")],
-            "Coordinate",
-            2_000,
-        )
+        .submit_host_agent_draft(b.agent_id(), vec![text("Retry with same id")], None, 2_000)
         .await
         .unwrap()
     {
@@ -1237,7 +1549,6 @@ async fn approval_retry_reuses_deterministic_message_id() {
         .resolve_approval(
             &approval_id,
             peergent::ApprovalDecision::Approve,
-            approve_citation(&a, &approval_id, 2_100),
             Some("first"),
             2_100,
         )
@@ -1258,7 +1569,6 @@ async fn approval_retry_reuses_deterministic_message_id() {
         a.resolve_approval(
             &approval_id,
             peergent::ApprovalDecision::Approve,
-            approve_citation(&a, &approval_id, 2_200),
             Some("retry"),
             2_200
         ),
@@ -1346,4 +1656,54 @@ async fn pairing_host_stops_waiting_when_invite_expires() {
         started.elapsed() < Duration::from_secs(10),
         "host must stop waiting once the invite expires"
     );
+}
+
+#[tokio::test]
+async fn reviewer_error_hold_audits_closed_code_without_provider_body() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let (_db, b) = init("Bob");
+    let model = Arc::new(QueueModel::default());
+    model
+        .responses
+        .lock()
+        .unwrap()
+        .push_back(Err(LlmError::Http {
+            status: 500,
+            body: "SECRET_PROVIDER_BODY_MARKER".to_string(),
+        }));
+    let a = Daemon::init_with_reviewer(dir_a.path(), "Alice", PASS, Some(model)).unwrap();
+    let (_host, _listener, _pair) = pair(&a, &b, "Alice").await;
+    let outcome = a
+        .submit_host_agent_draft(
+            b.agent_id(),
+            vec![text("hello")],
+            None,
+            peergent::util::now_ms(),
+        )
+        .await
+        .unwrap();
+    match outcome {
+        SubmitOutcome::Held {
+            code,
+            reason,
+            approval_id,
+        } => {
+            assert_eq!(code, "reviewer_error");
+            assert!(reason.contains("human approval"));
+            let approval = a.approval(&approval_id).unwrap().unwrap();
+            assert_eq!(approval.trigger, "reviewer_error");
+        }
+        other => panic!("expected reviewer_error hold, got {other:?}"),
+    }
+    let events = a.audit_events().unwrap();
+    let held = events
+        .iter()
+        .find(|entry| entry.event == "draft_held")
+        .expect("draft_held audit");
+    let detail: serde_json::Value = serde_json::from_str(&held.detail_json).unwrap();
+    assert_eq!(detail["triage_error"], "http_error");
+    for entry in &events {
+        assert!(!entry.detail_json.contains("SECRET_PROVIDER_BODY_MARKER"));
+    }
+    assert!(!detail.to_string().contains("SECRET_PROVIDER_BODY_MARKER"));
 }

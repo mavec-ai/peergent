@@ -5,8 +5,8 @@ use peergent_crypto::{
     DEVICE_ENROLL_DIAL_TIMEOUT, Identity, Sas, SignatureDomain, b64url_decode, b64url_encode,
     create_device_enrollment_code, decode_device_enrollment_code, derive_sas,
     device_enroll_complete_signing_bytes, device_enroll_confirm_signing_bytes,
-    device_enroll_open_signing_bytes, encrypt_keystore, ml_dsa_fingerprint, secret_hash_hex,
-    verify_hybrid_signature,
+    device_enroll_open_signing_bytes, encrypt_keystore, is_valid_agent_id, ml_dsa_fingerprint,
+    secret_hash_hex, verify_hybrid_signature,
 };
 use peergent_store::{DeviceStatus, StoredDevice};
 use peergent_transport::{AuthenticatedPeer, NoiseStaticKeys, TransportError, TransportListener};
@@ -169,6 +169,12 @@ impl DeviceJoinHost {
         if expected_agent_id.is_empty() {
             return Err(DaemonError::InvalidRequest(
                 "devices join requires --expect-agent <existing agent_id>".to_string(),
+            ));
+        }
+        if !is_valid_agent_id(&expected_agent_id) {
+            return Err(DaemonError::InvalidRequest(
+                "--expect-agent must be a canonical prg_ agent id (prg_ + 26 lowercase base32 characters)"
+                    .to_string(),
             ));
         }
         let device_id = match options.device_id {
@@ -637,7 +643,10 @@ impl Daemon {
             .await
         {
             Ok(conn) => conn,
-            Err(DaemonError::Transport(_))
+            Err(DaemonError::Transport(TransportError::Io(_)))
+            | Err(DaemonError::Transport(TransportError::Timeout))
+            | Err(DaemonError::Transport(TransportError::Closed))
+            | Err(DaemonError::Transport(TransportError::Iroh(_)))
             | Err(DaemonError::Timeout)
             | Err(DaemonError::TransportDisabled) => {
                 return Err(DaemonError::DeviceEnrollmentUnavailable);
@@ -1272,7 +1281,7 @@ mod tests {
             advertise: None,
             ttl_ms: 600_000,
             now_ms: 1,
-            expected_agent_id: "prg_test_expected".to_string(),
+            expected_agent_id: "prg_aaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
         };
         let debug = format!("{options:?}");
         assert!(!debug.contains("super-secret-local-pass"));

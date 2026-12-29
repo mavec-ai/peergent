@@ -16,8 +16,6 @@ const PEERS = [
     relationshipId: "rel_1",
     state: "active",
     preset: "collaborator",
-    mode: "mediated",
-    lowerSecurityTier: false,
     keyState: "v3",
     legacyV2: false,
     peerKeyGeneration: 1,
@@ -42,8 +40,6 @@ const PEERS = [
     relationshipId: "rel_2",
     state: "paused",
     preset: "restricted",
-    mode: "direct",
-    lowerSecurityTier: true,
     keyState: "v3",
     legacyV2: false,
     peerKeyGeneration: 0,
@@ -68,8 +64,6 @@ const PEERS = [
     relationshipId: "rel_3",
     state: "revoked",
     preset: "restricted",
-    mode: "mediated",
-    lowerSecurityTier: false,
     keyState: "v3",
     legacyV2: true,
     peerKeyGeneration: 0,
@@ -106,7 +100,6 @@ describe("Connections page", () => {
               ...EMPTY_STATUS,
               peerCount: 3,
               activePeerCount: 1,
-              directPeers: 1,
               pendingApprovals: 2,
               inboundListeners: [
                 {
@@ -131,7 +124,7 @@ describe("Connections page", () => {
     expect(within(main).getByRole("heading", { name: "Detached & revoked" })).toBeInTheDocument();
     expect(within(main).getByText("Carol")).toBeInTheDocument();
     expect(within(main).getByText("Dave")).toBeInTheDocument();
-    expect(within(main).getAllByText("Direct").length).toBeGreaterThan(0);
+    expect(within(main).queryByText("Direct")).not.toBeInTheDocument();
     expect(within(main).getByText("Paused · detached")).toBeInTheDocument();
     expect(within(main).getByText("Revoked")).toBeInTheDocument();
     expect(within(main).getByText("2 pending approval(s)")).toBeInTheDocument();
@@ -140,8 +133,8 @@ describe("Connections page", () => {
     expect(within(main).getByText("Legacy v2 · display only")).toBeInTheDocument();
     const summary = within(main).getByText("Pending approvals").parentElement!;
     expect(summary.textContent).toContain("2");
-    const directSummary = within(main).getByText("Direct peers").parentElement!;
-    expect(directSummary.textContent).toContain("1");
+    const policySummary = within(main).getByText("Outbound policy").parentElement!;
+    expect(policySummary.textContent).toContain("Human approval");
     const newLink = within(main).getAllByRole("link", { name: /New connection/i })[0];
     expect(newLink).toHaveAttribute("href", "/connect");
     const bobLink = within(main).getByRole("link", { name: /Bob/ });

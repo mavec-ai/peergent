@@ -4,7 +4,7 @@ use peergent_core::{
     Approval, ApprovalStatus, Capability, DEFAULT_RULE_TTL_MS, Draft, ExpiryBasis, JobPreview,
     ONGOING_JOB_TASK, OngoingJob, OngoingJobKind, OngoingJobStatus, PROMOTION_RULE_TTL_MS, Part,
     RuleEffect, RuleProposal, RuleProposalOrigin, RuleProposalStatus, RuleScopeLimit, UserMessage,
-    UserMessageKind, VerifiedCitation, canonical_rule_text, format_utc_ms, user_quote_hash,
+    UserMessageKind, canonical_rule_text, format_utc_ms, user_quote_hash,
 };
 use peergent_store::AuditEntry;
 use std::collections::HashSet;
@@ -67,9 +67,9 @@ fn approval_with_parts(parts: Vec<Part>, status: ApprovalStatus) -> Approval {
         peer_agent_id: "prg_bob".to_string(),
         draft_hash: hash,
         draft,
-        trigger: "no_reviewer".to_string(),
+        trigger: "human_approval_required".to_string(),
         status,
-        reason: Some("No reviewer configured".to_string()),
+        reason: Some("Human approval required before sending.".to_string()),
         created_at_ms: NOW,
         resolved_at_ms: None,
     }
@@ -128,7 +128,7 @@ fn sanitize_truncates_only_when_bounded_and_is_utf8_safe() {
 fn render_rule_card_shows_exact_scope_hash_and_all_warnings() {
     let (proposal, source) = rule_proposal(RuleEffect::Allow, &["message"]);
     let hash = proposal.proposal_hash();
-    let lines = render_rule_card(&proposal, &source, "Bob", false, false, NOW);
+    let lines = render_rule_card(&proposal, &source, "Bob", false, NOW);
     let card = lines.join("\n");
     assert!(card.contains("Rule preview rprop_1"));
     assert!(card.contains(&hash));
@@ -147,27 +147,19 @@ fn render_rule_card_shows_exact_scope_hash_and_all_warnings() {
     assert!(!card.contains("existing rule already covers"));
     assert!(!card.contains("Default 24-hour expiry"));
 
-    let warned = render_rule_card(&proposal, &source, "Bob", true, true, NOW).join("\n");
-    assert!(warned.contains("Direct mode is ON: outbound rules are not consulted in Direct mode"));
+    let warned = render_rule_card(&proposal, &source, "Bob", true, NOW).join("\n");
     assert!(warned.contains("An existing rule already covers this scope"));
 
     let (mut ask, _) = rule_proposal(RuleEffect::Ask, &["message", "link", "file"]);
     ask.rule_text = canonical_rule_text(RuleEffect::Ask, &ask.data_classes);
-    let ask_card = render_rule_card(&ask, &source, "Bob", false, false, NOW).join("\n");
+    let ask_card = render_rule_card(&ask, &source, "Bob", false, NOW).join("\n");
     assert!(ask_card.contains("Effect: ask"));
     assert!(ask_card.contains("Ask rules hold drafts for human approval; they never auto-send."));
     assert!(ask_card.contains("Data classes: message, link, file"));
 
     // Expired proposal marker.
-    let expired_card = render_rule_card(
-        &proposal,
-        &source,
-        "Bob",
-        false,
-        false,
-        NOW + 3 * 86_400_000,
-    )
-    .join("\n");
+    let expired_card =
+        render_rule_card(&proposal, &source, "Bob", false, NOW + 3 * 86_400_000).join("\n");
     assert!(expired_card.contains("EXPIRED"));
     assert!(expired_card.contains("cannot confirm"));
 }
@@ -177,8 +169,7 @@ fn render_rule_card_escapes_request_quote_and_display_and_default_permanent() {
     let (mut proposal, mut source) = rule_proposal(RuleEffect::Allow, &["message"]);
     proposal.original_request = "Allow \u{202e} replies\n\x1b[31m".to_string();
     source.text = "quote \u{2066} text".to_string();
-    let card =
-        render_rule_card(&proposal, &source, "B\u{202e}b\nName", false, false, NOW).join("\n");
+    let card = render_rule_card(&proposal, &source, "B\u{202e}b\nName", false, NOW).join("\n");
     assert!(card.contains("\\u{202e}"));
     assert!(card.contains("\\u{1b}"));
     assert!(card.contains("\\u{2066}"));
@@ -189,7 +180,7 @@ fn render_rule_card_escapes_request_quote_and_display_and_default_permanent() {
     let (mut defaulted, source) = rule_proposal(RuleEffect::Allow, &["message"]);
     defaulted.expires_at_ms = Some(NOW + DEFAULT_RULE_TTL_MS);
     defaulted.expiry_basis = ExpiryBasis::Default24h;
-    let default_card = render_rule_card(&defaulted, &source, "Bob", false, false, NOW).join("\n");
+    let default_card = render_rule_card(&defaulted, &source, "Bob", false, NOW).join("\n");
     assert!(
         default_card.contains("24-hour default because no duration was given")
             || default_card.contains("Default 24-hour expiry")
@@ -201,7 +192,7 @@ fn render_rule_card_escapes_request_quote_and_display_and_default_permanent() {
     permanent.expiry_basis = ExpiryBasis::Permanent;
     permanent.scope_limit.expires_at_ms = None;
     permanent.scope_limit.allow_permanent = true;
-    let permanent_card = render_rule_card(&permanent, &source, "Bob", false, false, NOW).join("\n");
+    let permanent_card = render_rule_card(&permanent, &source, "Bob", false, NOW).join("\n");
     assert!(permanent_card.contains("Never (explicit permanent)"));
 }
 
@@ -216,7 +207,6 @@ fn render_structured_rule_card_and_setup_view() {
         Some(NOW + 3_600_000),
         &text,
         "Bob",
-        false,
         NOW,
     )
     .join("\n");
@@ -235,12 +225,10 @@ fn render_structured_rule_card_and_setup_view() {
         None,
         "Require approval (ask) for chat.send with data classes: message on this connection.",
         "Bob",
-        true,
         NOW,
     )
     .join("\n");
     assert!(permanent.contains("Never (explicit permanent)"));
-    assert!(permanent.contains("Direct mode is ON"));
 
     // Setup view.
     let (p1, source) = rule_proposal(RuleEffect::Allow, &["message"]);
@@ -253,10 +241,8 @@ fn render_structured_rule_card_and_setup_view() {
         peer_agent_id: "prg_bob".to_string(),
         peer_display_name: "Bob".to_string(),
         preset: peergent_core::TrustPreset::Restricted,
-        mode: RelationshipMode::Mediated,
         existing_rule_count: 0,
         pending_approval_count: 1,
-        direct_mode_warning: false,
         expired_pending_count: 0,
         options: vec![
             SetupOptionView {
@@ -273,7 +259,6 @@ fn render_structured_rule_card_and_setup_view() {
     assert!(setup.contains("No option is enabled. Pick at most one option"));
     assert!(setup.contains("confirming one option closes the others"));
     assert!(setup.contains("Connection: Bob"));
-    assert!(setup.contains("Mode: mediated"));
     assert!(setup.contains("Existing rules: 0"));
     assert!(setup.contains("Pending approvals: 1"));
     assert!(setup.contains("Option 1: rprop_1"));
@@ -311,8 +296,8 @@ fn approval_card_shows_full_long_draft_hash_commands_and_escapes_untrusted_text(
     assert!(card.contains(&format!("Draft hash: {}", approval.draft_hash)));
     assert!(card.contains("Capability: chat.send"));
     assert!(card.contains("Data classes: message"));
-    assert!(card.contains("Trigger: no_reviewer"));
-    assert!(card.contains("Reason: No reviewer configured"));
+    assert!(card.contains("Trigger: human_approval_required"));
+    assert!(card.contains("Reason: Human approval required before sending."));
     // The complete exact draft must be present, including its tail, with no truncation marker.
     assert!(card.contains(&"a".repeat(7_500)) || card.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
     assert!(card.contains(suffix));
@@ -322,14 +307,13 @@ fn approval_card_shows_full_long_draft_hash_commands_and_escapes_untrusted_text(
     assert!(card.contains("\\u{1b}"));
     assert!(card.contains("plan\\u{202e}.txt"));
     assert!(!card.contains('\u{202e}'));
-    // Pending commands and fatigue copy.
-    assert!(card.contains("Approve once"));
-    assert!(card.contains("approve appr_1"));
-    assert!(card.contains("peergent approve appr_1 --cite <user-message-id>"));
+    // Pending commands and exact-hash copy (no citations, no primary drop).
+    assert!(card.contains("Send to Bob"));
+    assert!(card.contains("peergent approve appr_1"));
+    assert!(!card.contains("--cite"));
     assert!(card.contains("deny appr_1"));
-    assert!(card.contains("drop appr_1"));
-    assert!(card.contains("Approving once never creates or widens a rule."));
-    assert!(card.contains("Standing rules need a separate preview and confirmation."));
+    assert!(!card.contains("peergent drop appr_1"));
+    assert!(card.contains("One local gesture approves this exact draft hash only"));
     assert!(!card.to_lowercase().contains("always allow"));
 
     for (status, label) in [
@@ -372,7 +356,7 @@ fn job_cards_show_bounds_fixed_task_and_never_direct_send_copy() {
     assert!(card.contains("Trigger budget: 1/3"));
     assert!(card.contains("Expires: 2026-01-01T01:00:00.000Z"));
     assert!(card.contains(ONGOING_JOB_TASK));
-    assert!(card.contains("Each trigger still goes through precheck, reviewer, rules, and human approval holds; Direct mode and flagged inbound turns suppress it; it never sends directly."));
+    assert!(card.contains("Each trigger still goes through precheck, tightening reviewer triage, and human approval holds; flagged inbound turns suppress it; it never auto-sends free text."));
     assert!(card.contains("peergent jobs cancel job_1"));
 
     let preview = JobPreview::new(OngoingJobKind::ReplyWatch, 3, NOW + 3_600_000);
@@ -387,23 +371,6 @@ fn job_cards_show_bounds_fixed_task_and_never_direct_send_copy() {
 
 #[test]
 fn citation_preview_and_audit_lines_are_escaped_and_filtered() {
-    let citation = VerifiedCitation {
-        message_id: "umsg_1".to_string(),
-        relationship_id: "rel-1".to_string(),
-        peer_agent_id: "prg_bob".to_string(),
-        kind: UserMessageKind::ChatMessage,
-        text: "Yes, send it \u{202e}\n".to_string(),
-        created_at_ms: NOW,
-        quote_hash: "sha256:abc".to_string(),
-        reply_to_approval_id: None,
-        reply_to_proposal_id: None,
-    };
-    let preview = render_citation_preview(&citation).join("\n");
-    assert!(preview.contains("Cited your message umsg_1"));
-    assert!(preview.contains("\\u{202e}"));
-    assert!(preview.contains("\\u{a}"));
-    assert!(preview.contains("sha256:abc"));
-
     let entry = |seq: i64, event: &str, detail: &str, ts: u64| AuditEntry {
         seq,
         ts_ms: ts,

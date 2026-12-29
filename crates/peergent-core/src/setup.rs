@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Approval, ApprovalStatus, Capability, ExpiryBasis, RelationshipMode, Rule, RuleEffect,
-    canonical_rule_text, rule_authoring::RULE_CAPABILITIES, rule_proposal::PROMOTION_RULE_TTL_MS,
+    Approval, ApprovalStatus, Capability, ExpiryBasis, Rule, RuleEffect, canonical_rule_text,
+    rule_authoring::RULE_CAPABILITIES, rule_proposal::PROMOTION_RULE_TTL_MS,
 };
 
 const TTL_7D_MS: u64 = 7 * 86_400_000;
@@ -198,14 +198,10 @@ pub fn standing_rule_suggestions(
     relationship_id: &str,
     peer_agent_id: &str,
     peer_display_name: &str,
-    mode: RelationshipMode,
     approvals: &[Approval],
     existing_rules: &[Rule],
     now_ms: u64,
 ) -> Vec<StandingRuleSuggestion> {
-    if mode == RelationshipMode::Direct {
-        return Vec::new();
-    }
     let mut groups: BTreeMap<String, (Vec<String>, BTreeSet<String>)> = BTreeMap::new();
     for approval in approvals {
         if approval.status != ApprovalStatus::Approved

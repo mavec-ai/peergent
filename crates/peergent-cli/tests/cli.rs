@@ -4,7 +4,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use peergent::{Daemon, PairingHost, RelationshipMode};
+use peergent::{Daemon, PairingHost};
 use serde_json::Value;
 
 const PASS: &str = "cli-test-passphrase";
@@ -24,9 +24,12 @@ fn configured_command(dir: &Path, pass: &str, args: &[&str]) -> Command {
         "PEERGENT_REVIEWER_BASE_URL",
         "PEERGENT_REVIEWER_MODEL",
         "PEERGENT_REVIEWER_API_KEY",
+        "PEERGENT_REVIEWER_MAX_TOKENS",
+        "PEERGENT_LLM_EXTRA_HEADERS",
         "PEERGENT_BROKER_BASE_URL",
         "PEERGENT_BROKER_MODEL",
         "PEERGENT_BROKER_API_KEY",
+        "PEERGENT_BROKER_MAX_TOKENS",
         "PEERGENT_AUTO_DRAFT",
         "PEERGENT_ACP_AGENT",
         "PEERGENT_ACP_COMMAND",
@@ -90,6 +93,7 @@ fn init_status_audit_doctor_setup_and_errors() {
     assert_eq!(status_json["agent_id"], agent_id);
     assert_eq!(status_json["display_name"], "Alice");
     assert_eq!(status_json["protocol_version"], 3);
+    assert_eq!(status_json["outbound_policy"], "human_approval_only");
     assert_eq!(status_json["review_mode"], "strict");
     assert_eq!(status_json["broker_mode"], "off");
     assert_eq!(status_json["acp_mode"], "off");
@@ -99,7 +103,7 @@ fn init_status_audit_doctor_setup_and_errors() {
         serde_json::json!({"pending": 0, "deposited": 0, "withdraw_pending": 0})
     );
     assert_eq!(status_json["peers"].as_array().unwrap().len(), 0);
-    assert_eq!(status_json["direct_peers"], 0);
+    assert!(status_json.get("direct_peers").is_none());
     assert_eq!(status_json["pending_approvals"], 0);
     assert_eq!(status_json["audit_entries"], 1);
 
@@ -134,7 +138,8 @@ fn init_status_audit_doctor_setup_and_errors() {
     let doctor_json = stdout_json(&doctor);
     assert_eq!(doctor_json["audit_ok"], true);
     assert_eq!(doctor_json["keystore"], true);
-    assert_eq!(doctor_json["direct_peers"], 0);
+    assert!(doctor_json.get("direct_peers").is_none());
+    assert_eq!(doctor_json["outbound_policy"], "human_approval_only");
     assert_eq!(doctor_json["postbox_mode"], "off");
     assert_eq!(
         doctor_json["postbox_outbox"],
@@ -262,6 +267,7 @@ fn sensitive_commands_require_terminal_and_zero_durations_are_rejected() {
         ],
         vec!["revoke", "--peer", "prg_x"],
         vec!["inbox", "--peer", "prg_x"],
+        vec!["send", "--peer", "prg_x", "--text", "hi"],
         vec!["serve", "--listen", "127.0.0.1:0"],
         vec!["pair", "host"],
         vec!["pair", "join", "peergent://pair#prg1.invalid.invalid"],
@@ -274,7 +280,6 @@ fn sensitive_commands_require_terminal_and_zero_durations_are_rejected() {
             "--preset",
             "collaborator",
         ],
-        vec!["peers", "set-mode", "--peer", "prg_x", "--mode", "direct"],
         vec![
             "rules",
             "set",
@@ -482,17 +487,17 @@ fn broker_env_configuration_and_ask_errors() {
 }
 
 #[test]
-fn peers_set_mode_validates_mode_before_tty_gate() {
+fn peers_set_mode_command_is_removed() {
     let dir = tempfile::tempdir().unwrap();
     let output = run(
         dir.path(),
         PASS,
-        &["peers", "set-mode", "--peer", "prg_x", "--mode", "boss"],
+        &["peers", "set-mode", "--peer", "prg_x", "--mode", "direct"],
     );
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("invalid mode 'boss' (use mediated or direct)"),
+        stderr.contains("unrecognized subcommand") || stderr.contains("unexpected argument"),
         "stderr: {stderr}"
     );
 }
@@ -691,7 +696,7 @@ fn acp_env_configuration_and_ask_runtime_errors() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn status_peers_and_doctor_expose_relationship_mode() {
+async fn status_peers_and_doctor_omit_removed_mode_fields() {
     let dir_a = tempfile::tempdir().unwrap();
     let dir_b = tempfile::tempdir().unwrap();
     let a = Daemon::init(dir_a.path(), "Alice", PASS).unwrap();
@@ -716,48 +721,45 @@ async fn status_peers_and_doctor_expose_relationship_mode() {
     h.unwrap();
     j.unwrap();
 
-    // Default pairing: mediated, not a lower tier.
     let status = run(dir_a.path(), PASS, &["status"]);
     assert!(status.status.success());
     let status_json = stdout_json(&status);
-    assert_eq!(status_json["direct_peers"], 0);
-    assert_eq!(status_json["peers"][0]["mode"], "mediated");
-    assert_eq!(status_json["peers"][0]["lower_security_tier"], false);
+    assert_eq!(status_json["outbound_policy"], "human_approval_only");
+    assert!(status_json.get("direct_peers").is_none());
+    assert!(status_json["peers"][0].get("mode").is_none());
+    assert!(status_json["peers"][0].get("lower_security_tier").is_none());
     assert_eq!(status_json["peers"][0]["key_state"], "v3");
     assert_eq!(status_json["peers"][0]["legacy_v2"], false);
 
+    // Legacy storage mode changes have no policy/UX exposure.
     a.set_mode(
         b.agent_id(),
-        RelationshipMode::Direct,
+        peergent::RelationshipMode::Direct,
         peergent::util::now_ms(),
     )
     .unwrap();
-
     let status = run(dir_a.path(), PASS, &["status"]);
     let status_json = stdout_json(&status);
-    assert_eq!(status_json["direct_peers"], 1);
-    assert_eq!(status_json["peers"][0]["mode"], "direct");
-    assert_eq!(status_json["peers"][0]["lower_security_tier"], true);
+    assert_eq!(status_json["outbound_policy"], "human_approval_only");
+    assert!(status_json.get("direct_peers").is_none());
+    assert!(status_json["peers"][0].get("mode").is_none());
 
     let peers = run(dir_a.path(), PASS, &["peers", "list"]);
     assert!(peers.status.success());
     let peers_json = stdout_json(&peers);
-    assert_eq!(peers_json[0]["mode"], "direct");
-    assert_eq!(peers_json[0]["lower_security_tier"], true);
+    assert!(peers_json[0].get("mode").is_none());
+    assert!(peers_json[0].get("lower_security_tier").is_none());
     assert_eq!(peers_json[0]["key_state"], "v3");
-    assert_eq!(peers_json[0]["legacy_v2"], false);
 
     let doctor = run(dir_a.path(), PASS, &["doctor"]);
     assert!(doctor.status.success());
     let doctor_json = stdout_json(&doctor);
-    assert_eq!(doctor_json["direct_peers"], 1);
-    assert_eq!(doctor_json["peers"][0]["mode"], "direct");
+    assert!(doctor_json.get("direct_peers").is_none());
+    assert!(doctor_json["peers"][0].get("mode").is_none());
 
-    // Revoked direct rows are history, not live direct peers.
     a.revoke(b.agent_id(), peergent::util::now_ms()).unwrap();
     let status = run(dir_a.path(), PASS, &["status"]);
     let status_json = stdout_json(&status);
-    assert_eq!(status_json["direct_peers"], 0);
     assert_eq!(status_json["peers"][0]["state"], "revoked");
     drop(b_listener);
     drop(host);
@@ -894,4 +896,81 @@ fn postbox_env_configuration_status_doctor_and_poll_command() {
     );
     assert!(empty.status.success());
     assert_eq!(stdout_json(&empty)["postbox_mode"], "off");
+}
+
+#[test]
+fn provider_max_tokens_and_extra_headers_env_are_validated() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let init = run(path, PASS, &["init", "--name", "Alice"]);
+    assert!(init.status.success());
+
+    for (envs, expected) in [
+        (
+            vec![("PEERGENT_REVIEWER_MAX_TOKENS", "0")],
+            "PEERGENT_REVIEWER_MAX_TOKENS",
+        ),
+        (
+            vec![("PEERGENT_REVIEWER_MAX_TOKENS", "8193")],
+            "PEERGENT_REVIEWER_MAX_TOKENS",
+        ),
+        (
+            vec![("PEERGENT_BROKER_MAX_TOKENS", "16385")],
+            "PEERGENT_BROKER_MAX_TOKENS",
+        ),
+        (
+            vec![("PEERGENT_LLM_EXTRA_HEADERS", "not-json")],
+            "PEERGENT_LLM_EXTRA_HEADERS",
+        ),
+        (
+            vec![("PEERGENT_LLM_EXTRA_HEADERS", r#"{"x-test": 1}"#)],
+            "PEERGENT_LLM_EXTRA_HEADERS",
+        ),
+        (
+            vec![
+                ("PEERGENT_REVIEWER_BASE_URL", "http://127.0.0.1:1/v1"),
+                ("PEERGENT_REVIEWER_MODEL", "m"),
+                (
+                    "PEERGENT_LLM_EXTRA_HEADERS",
+                    r#"{"Authorization":"Bearer nope"}"#,
+                ),
+            ],
+            "reserved",
+        ),
+        (
+            vec![
+                ("PEERGENT_REVIEWER_BASE_URL", "http://127.0.0.1:1/v1"),
+                ("PEERGENT_REVIEWER_MODEL", "m"),
+                ("PEERGENT_LLM_EXTRA_HEADERS", r#"{"x-test":"a\nb"}"#),
+            ],
+            "control characters",
+        ),
+    ] {
+        let output = run_env(path, PASS, &["status"], &envs);
+        assert!(!output.status.success(), "envs {envs:?} must fail");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected),
+            "envs {envs:?}: expected {expected:?} in stderr: {stderr}"
+        );
+    }
+
+    let ok = run_env(
+        path,
+        PASS,
+        &["status"],
+        &[
+            ("PEERGENT_REVIEWER_MAX_TOKENS", "2048"),
+            ("PEERGENT_BROKER_MAX_TOKENS", "8192"),
+            (
+                "PEERGENT_LLM_EXTRA_HEADERS",
+                r#"{"x-opencode-session":"sess-1"}"#,
+            ),
+        ],
+    );
+    assert!(
+        ok.status.success(),
+        "valid provider envs should be accepted: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
 }

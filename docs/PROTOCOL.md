@@ -22,13 +22,25 @@ schema v5 (`postbox_outbox`), CLI env/command/status fields, and `Queued` outcom
 does not change the existing Noise/iroh wire protocol, pairing, envelope v1, or the
 six-tool MCP set.
 
-# Peergent Protocol v3 (hybrid post-quantum; M1 + M2 + M3 Tasks 1–5)
+# Peergent Protocol v3 (hybrid post-quantum; M1 + M2 + M3 Tasks 1–5 + M4 Phase 0)
 
 Status: **implemented by Peergent `v0.1.0-alpha.3`** (M1 + M2 + M3 Tasks 1–5: protocol
 v3 hybrid PQ cryptography, identity/trust lifecycle, rule & approval UX, local web human
 control plane, and local harness adapters/hook contract; schema v8; M3 exit gate met and
-tagged). This document describes the wire, storage-migration, and CLI/MCP behavior
-implemented in the workspace. The binding design rationale lives in
+tagged) **plus M4 Phase 0 on branch `m4-security-hardening` (unreleased): structural
+human-approval-only send authorization, tightening-only reviewer triage, exactly five MCP
+tools, schema v9, enrollment `--expect-agent`, provider config hygiene, F-06 precision,
+N-01 non-blocking display output, audit/error hygiene**. Protocol v3 wire format is
+unchanged by Phase 0 (schema v9 is a downgrade guard; local policy/API/CLI/web/MCP
+changes are specified in §17, which is binding where earlier sections describe
+Direct/Mediated outbound modes, reviewer allow/citations, six MCP tools, or schema v8).
+Phase 1 (ACP kernel sandbox/egress mediation), Phase 2 (typed quick replies/templates,
+schema v10, `peergent_list_templates` returning MCP to six tools), and Phase 3
+(connector vault/privsep) are deferred and not shipped. This document describes the
+wire, storage-migration, and CLI/MCP behavior implemented in the workspace. The binding
+design rationale for Phase 0 is
+[docs/superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md](superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md)
+REV 3; earlier rationale lives in
 [docs/superpowers/specs/2026-12-27-peergent-design.md](superpowers/specs/2026-12-27-peergent-design.md),
 [docs/superpowers/specs/2026-12-28-peergent-m3-crypto-v3-design.md](superpowers/specs/2026-12-28-peergent-m3-crypto-v3-design.md),
 the identity lifecycle spec
@@ -529,8 +541,9 @@ recovery path.
   as `StoredEnvelope::LegacyV1` via JSON-`v` dispatch (1 → strict `LegacyMessageEnvelope`,
   3 → strict v3, missing/other → corrupt). Daemon history and CLI `inbox` list them as
   display-only history with `"legacy_v2": true`; they are never verified,
-  re-signed, re-delivered, or converted. (MCP has no inbox tool and keeps its six-tool
-  surface unchanged.) Schema v6 adds PQ pin columns (see §10.4/§12).
+  re-signed, re-delivered, or converted. (MCP has no inbox tool; its tool surface is
+  five tools in M4 Phase 0, six in earlier M3 releases; see §17.) Schema v6 adds PQ pin
+  columns (see §10.4/§12).
 - Delivery/runtime semantics: `INSERT OR IGNORE` by message id; a duplicate is
   acknowledged with `duplicate: true` and not stored twice. Reply:
   `{"v":3,"message":{"type":"ack","message_id":"...","duplicate":false}}`; verification
@@ -539,105 +552,46 @@ recovery path.
   but are not audited (anti-flood); garbage before any envelope/channel auth is closed or
   ignored.
 
-## 6. Draft pipeline and verdicts
+## 6. Draft pipeline and verdicts (M4 Phase 0; supersedes earlier allow/rule/Direct text)
 
-1. **Precheck** (deterministic, before any model call): non-empty parts, non-whitespace
-   text unless a file part is present, part count, text length, file constraints, and
-   common credential patterns (OpenAI-style `sk-...`,
-   GitHub `ghp_...`, AWS `AKIA...`, PEM private key headers, JWT-like triples, Slack
-   `xox...` tokens). A hit blocks the draft (`Denied`, audit `draft_blocked`).
-2. **Capability and data classes** are fixed by the daemon: capability `chat.send`; data
-   classes `message`, plus `file` if any file part exists, plus `link` if any text part
-   contains `http://` or `https://`.
-3. **No reviewer configured** → hold with trigger `no_reviewer` (Strict mode), or
-   `flagged_inbound` when the peer context was deterministically flagged (Task 5).
-4. **Reviewer call** (blocking task): the reviewer receives the user request, the draft
-   (capability, data classes, parts), the relationship's rules, the untrusted peer
-   message that prompted the draft (empty for human/MCP drafts), the deterministic
-   `inbound_flags` array (empty for human/MCP drafts or unflagged peers), and a
-   `draft_origin` label (`human`, `broker_ask`, `broker_auto`, or `acp_ask`; non-human
-   origins tell the reviewer a model/harness proposed the draft from untrusted input;
-   Direct-mode drafts skip the reviewer). The prompt marks peer/draft content as
-   untrusted and requires exactly:
+> **M4 Phase 0 (binding; see §17 for full API/limits/migration):** every path first runs
+> deterministic precheck (non-empty parts, non-whitespace text unless file part, part
+> count, 8,000-char text cap, file constraints, known credential patterns). Capability
+> is fixed `chat.send`; data classes derive `message` (+`file`/`link`). Policy then:
+> **`LocalInteractive`** (exact human TTY `peergent send`, no peer context) → precheck →
+> send exact payload (audit `draft_sent` trigger `local_interactive`); flags do not block
+> it. **All untrusted sources (`HostAgentMcp`, `Broker`, `Acp`)**: precheck → if inbound
+> flags non-empty → `Hold(flagged_inbound)` without reviewer call; else if reviewer
+> configured → tightening triage; else → `Hold(human_approval_required)`. Reviewer
+> triage (`peergent-reviewer-v2`) receives only draft (capability/data classes/parts),
+> untrusted peer message, deterministic `inbound_flags`, and `draft_origin` label; no
+> user request and no rules. It returns strict JSON `{"decision":"deny"|"ask"}` with
+> optional ignored `reason` (≤512 chars, discarded, never stored/audited/logged/MCP);
+> `allow`, unknown fields, and invalid JSON are errors. Post-triage: `deny` →
+> `Deny(reviewer_deny, "reviewer triage denied the draft")` (audit `draft_denied`);
+> `ask` → `Hold(reviewer_ask)`; error/failed task → `Hold(reviewer_error)` with closed
+> `triage_error` code (`LlmError::code()` or `reviewer_task_failed`); **no post-triage
+> path returns Send**. There is no `allow`, no rule citation, no `says_nothing_about_user`,
+> no model redaction path, and no Direct mode; rules and stored `mode` never affect
+> outbound decisions. Relationship/id/active/`chat.send` are re-checked after the
+> blocking reviewer call. Hold creation uses atomic limits/coalescing
+> (`hold_approval_atomic`), untrusted submissions use durable 10/60 s per-relationship
+> rate limiting, and MCP uses idempotency reservation (§17). `SubmitOutcome` closed
+> codes: `Held { approval_id, code, reason }` / `Denied { code, reason }`.
 
-   ```json
-   {"decision":"allow|deny|ask","cited_rule_ids":["rule_..."],
-    "says_nothing_about_user":false,"reason":"...","redactions":[]}
-   ```
+### Historical Direct mode (M2 Task 4 — removed as outbound policy by M4 Phase 0)
 
-   Unknown fields or invalid JSON → error → hold (`reviewer_error`). Model/HTTP/timeout
-   errors → hold (`reviewer_error`).
-5. After the reviewer returns, the daemon re-samples the clock (`now_ms()`) so rule
-   expiry/time windows and the envelope timestamp reflect the moment of sending, re-reads
-   the relationship (must still be active) and fresh rules, then validates the verdict:
-   - `deny` / `ask` pass through;
-   - `allow` + `says_nothing_about_user: true` is accepted only when parts are non-empty
-     and all text, the draft's data classes are non-empty and a subset of `{message}`
-     (so no links or files), and `redactions` is empty;
-   - otherwise `allow` requires at least one cited rule id that exists, is unexpired,
-     is inside its optional time window, has effect `allow`, lists the capability, and
-     lists every requested data class; invalid citations are discarded;
-   - if no valid allow citation remains, or `redactions` is non-empty, the verdict is
-     downgraded to `ask` (`downgraded_from_allow: true`);
-   - **flagged-inbound override (Task 5)**: if the peer context carries any
-     deterministic inbound flag, even a validated `allow` (rule-cited or
-     `says_nothing_about_user`) is held with trigger `flagged_inbound` and reason
-     `Inbound message was flagged for prompt injection; reviewer allow requires human
-     approval.`; `deny` still denies (audit includes `inbound_flags` when non-empty),
-     `ask` holds carry the flags in audit. The reviewer/model can never lift this hold.
-6. Outcomes: `allow` (unflagged) → sign envelope, deliver, require `ack`, store outbound message,
-   audit `draft_sent` (delivery errors audit `draft_delivery_failed` and return an error);
-   `deny` → audit `draft_denied`; `ask`/downgraded → hold an approval. Reviewer errors
-   hold with `reviewer_error` only after re-reading the relationship (a revoked or
-   replaced link during a failing reviewer call yields `RelationshipNotActive` and no
-   pending approval).
-
-### Direct mode (M2 Task 4)
-
-- Each relationship has a local outbound `mode`: `mediated` (default) or `direct`.
-  Mode is **not** part of the wire protocol; the peer never sees this side's mode and
-  independently chooses its own outbound policy. Mode changes only through the
-  human TTY-gated `peergent peers set-mode --peer <peer> --mode mediated|direct`
-  (`Daemon::set_mode`); MCP/agents have no tool to change it. Changing mode bumps the
-  relationship `revision`/`updated_at_ms` in one immediate transaction and audits
-  `relationship_mode_changed` (`peer_agent_id`, `rel_id`, `old_mode`, `new_mode`);
-  same-mode calls are no-ops; revoked/expired relationships fail with
-  `RelationshipNotActive`; unknown peers fail with `RelationshipNotFound`. Re-pairing
-  creates a fresh `mediated` relationship. CLI/MCP peer output includes `mode` and
-  `lower_security_tier`; status/doctor and MCP `peergent_status` include `direct_peers`
-  (count of live non-revoked/non-expired relationships with mode `direct`).
-- Direct mode is a clearly labelled **lower-security tier**: it bypasses only the
-  reviewer/rule lookup and the approval inbox for outbound drafts. The deterministic
-  precheck still runs first and blocks secrets/size/parts violations with `draft_blocked`
-  (audit now includes `mode`). Drafts require the relationship to still be `active` with
-  matching pinned relationship id and the `chat.send` capability (`space_only` links fail
-  closed with `InvalidRequest`); `send_direct_draft` re-reads the relationship (active,
-  same relationship id, still direct, `chat.send`) immediately before signing/delivery
-  and fails closed otherwise. The daemon signs the envelope with Ed25519, delivers it
-  over the pinned authenticated transport, stores the outbound message, and audits
-  `draft_sent` with `trigger: "direct"`, `mode: "direct"`, `origin`, and `duplicate_ack`.
-  Delivery failures audit `draft_delivery_failed` with `origin` and `mode: "direct"` and
-  store nothing. No reviewer, rule lookup, or approval is created.
-- **Automatic broker drafts are never sent in Direct mode.** `accept_inbound` suppresses
-  auto-draft for Direct relationships and audits `broker_suppressed`
-  (`source: "auto"`, `reason: "direct_mode"`); `auto_draft_inbound` re-checks the mode
-  after acquiring its in-flight guard and suppresses identically if the mode flipped
-  after accept; and `submit_draft_with_context` independently denies any `origin ==
-  "broker_auto"` draft for a Direct relationship (audit `draft_blocked` with
-  `mode: "direct"`, `origin: "broker_auto"`, reason `automatic broker drafts are not
-  sent in direct mode`) in case mode flips while the broker model call is in flight.
-- Manual, human-initiated `peergent ask` (broker) and `peergent ask --runtime acp` in
-  Direct mode are submitted with their usual origins (`broker_ask` / `acp_ask`), run
-  through precheck, and send directly with the same `draft_sent` direct audit; existing
-  `broker_drafted` / `acp_drafted` audits record the outcome. Exception (M2 Task 5): if
-  the latest inbound turn is deterministically flagged, the draft is instead held with
-  trigger `flagged_inbound` for human approval (see Inbound prompt-injection screening
-  below).
-- Pending approvals created while mediated are untouched by mode changes: they stay
-  inert in the inbox until a human explicitly resolves/denies them (no automatic send).
-  Switching back to `mediated` makes subsequent drafts reviewer/hold-governed again;
-  direct sends never created pending approvals. Revocation or re-pairing fails closed
-  immediately.
+The M2 Direct mode (`mediated` default / `direct` opt-in per relationship, CLI
+`peers set-mode`, web mode control, status `mode`/`lower_security_tier`/`direct_peers`,
+`send_direct_draft`, `DirectBrokerAuto`, `reviewer_allow`, and auto-send for
+broker/ACP `ask`) is **superseded and removed in Phase 0**. Stored
+`relationships.mode` remains in the schema for migration compatibility but is ignored
+and hidden from MCP/CLI/web/peer/status/doctor views; `peers set-mode` and
+`POST /api/peers/{peer}/mode` no longer exist; jobs/setup/rule suggestions no longer
+gate on mode; no runtime path sends untrusted free text. See §17 and
+[THREAT_MODEL.md](THREAT_MODEL.md) "Outbound policy inversion" for the current policy and
+residuals. The earlier protocol/schema v4 Direct description is release history only and
+is not live behavior.
 
 ### Inbound prompt-injection screening (M2 Task 5)
 
@@ -719,13 +673,12 @@ recovery path.
   unions flags from any optional detector configured with
   `DaemonOptions::with_extra_inbound_detector` (detectors add flags only; baseline flags
   cannot be cleared).
-- **Auto-draft suppression**: pure
-  `auto_draft_suppression_for_turn(mode, assessment)` returns `direct_mode` for Direct
-  relationships first, else `inbound_flags` for a flagged Mediated turn, else none.
-  `accept_inbound` applies it before spawning (audit `broker_suppressed`
-  `{rel_id, peer_agent_id, source: "auto", reason}` plus `flags` when reason is
-  `inbound_flags`), and `auto_draft_inbound` re-checks after acquiring its in-flight
-  guard. No broker model call occurs for a suppressed turn.
+- **Auto-draft suppression (Phase 0)**: flagged turns suppress auto-draft (`reason:
+  "inbound_flags"`; no `direct_mode` reason survives Phase 0). `accept_inbound` applies
+  it before spawning (audit `broker_suppressed` `{rel_id, peer_agent_id, source: "auto",
+  reason}` plus `flags` when reason is `inbound_flags`), and `auto_draft_inbound`
+  re-checks after acquiring its in-flight guard. No broker model call occurs for a
+  suppressed turn.
 - **Manual broker/ACP `ask`**: the latest stored inbound message is resolved as
   `InboundContext { peer_message, assessment }`. Review/broker/ACP prompts include the
   flag codes; the broker prompt also labels the peer section with
@@ -738,14 +691,16 @@ recovery path.
   with `broker_tool_denied` (reason states flagged inbound turn, plus `inbound_flags`)
   even if the relationship preset grants `calendar.freebusy.read`. Other denials include
   `inbound_flags` (empty array normally).
-- **Forced human review**: model-origin broker/ACP drafts with a flagged latest inbound
-  are held in Mediated and Direct modes with trigger `flagged_inbound` (in Mediated this
-  overrides a reviewer allow, even with a valid rule; in Direct it is checked before the
-  direct send branch, after active/pin and `chat.send` checks); `broker_auto` in Direct
-  remains denied by the existing `draft_blocked` guard. Reviewer deny/ask/error paths
-  carry `inbound_flags` in audits (`draft_denied`/`draft_held`). `draft_held` and
-  `draft_denied` audits include `inbound_flags` when non-empty. Human/MCP `submit_draft`
-  has no peer context and is unaffected.
+- **Forced human review (Phase 0)**: for every untrusted source (`HostAgentMcp`,
+  `Broker`, `Acp`), a flagged latest inbound holds with trigger `flagged_inbound`
+  **before** reviewer triage; there is no reviewer allow/rule to override. Reviewer
+  deny/ask/error paths carry `inbound_flags` in audits (`draft_denied`/`draft_held`).
+  `draft_held` and `draft_denied` audits include `inbound_flags` when non-empty.
+  Human/MCP drafts carry no peer context (MCP drafts always hold/deny); local
+  `LocalInteractive` `peergent send` is an exact human gesture with no peer context and
+  deliberately ignores flags. Indonesian `credential_exfiltration` F-06 precision:
+  bare `token` removed; only `\btoken\s+(?:akses|penyegar|api|autentikasi|sesi|login|
+  keamanan|rahasia)\b` flags; English pattern unchanged.
 - **Transcript labels**: CLI `inbox` message JSON and `serve` inbound JSON include
   `"inbound_flags": [codes]` (empty array for outbound/benign), computed through the
   opened daemon's detector. Raw peer text is never added to audits or error strings.
@@ -769,7 +724,9 @@ recovery path.
   `NoReply` with audit `broker_no_reply` (reported `steps` is 0 in that case). Proposals
   are then submitted to the normal pipeline with the peer message and origin
   (`broker_ask`), pinned to the relationship id resolved before the blocking run, and
-  reported as `sent` / `held` / `denied` (plus `steps`).
+  reported as held/denied (`sent`/`queued` are never produced for broker free text in
+  Phase 0) plus `steps`; the untrusted submission budget (10/60 s) is peeked before
+  broker work and consumed once in the common submission path.
 - **Optional auto-draft** (`PEERGENT_AUTO_DRAFT` in the CLI): after a newly stored inbound
   envelope (`inserted == true`) is verified, persisted, audited, and acknowledged, the
   daemon drops the connection and spawns a detached broker run pinned to the triggering
@@ -779,13 +736,15 @@ recovery path.
   relationship) instead of reusing old context on a new link. Broker failures never fail
   or delay the inbound ack. It is skipped (audited as `broker_suppressed` with
   `{source: "auto", reason}`) when:
-  - `direct_mode` — the relationship's outbound mode is `direct` (checked in
-    `accept_inbound` before spawning broker work, re-checked at `auto_draft_inbound`
-    start, and hard-blocked for `broker_auto` in the submit guard; audit
-    `broker_suppressed` `{source: "auto", reason: "direct_mode"}`);
+  (Phase 0 removes `direct_mode`; closed Phase 0 reasons: `inbound_flags`,
+  `pending_approval`, `auto_reply_chain`, `rate_limit`, `in_flight`, `job_exhausted`,
+  `job_cancelled`, `job_unavailable`.)
   - `inbound_flags` — the triggering inbound message was deterministically flagged
     (Task 5; checked in `accept_inbound` before spawning and again at
     `auto_draft_inbound` start, audit includes `flags`);
+  - shared untrusted submission window exhausted (10/60 s per relationship; checked
+    before spawning broker work, returns denied/suppressed `rate_limit` with no model
+    call);
   - `pending_approval` — an approval for the relationship is `pending` or claimed as
     `sending` (delivery in progress);
   - `in_flight` — an automatic run for the relationship is already in progress;
@@ -832,14 +791,16 @@ recovery path.
   enforces both before the SDK line reader and closes the stream on overflow), and the
   overall timeout (`PEERGENT_ACP_TIMEOUT_SECS`, 1..=3600, default 120 s) kills the child's
   process group (Unix; PID-reuse-safe TERM → KILL only while unreaped). The draft then
-  goes through the same `submit_draft` pipeline with origin `acp_ask`, the latest
-  inbound message and rules JSON (id, effect, capabilities, data_classes, text,
-  constraints, expires_at_ms), and the pinned relationship id; in Mediated relationships
-  it is reviewer/hold-governed, while in Direct relationships it is prechecked and sent
-  directly (see Direct mode above); flagged latest inbound turns are held with
-  `flagged_inbound` in both modes. The ACP prompt includes the deterministic
-  `inbound_flags` line/hostile note. `acp_permission_denied`, `acp_drafted` (includes
-  `inbound_flags`), `acp_no_reply`, `acp_failed` are audited. ACP is never used by auto-draft. CLI
+  goes through `submit_untrusted_draft` with `ProposalSource::Acp`/origin `acp_ask`, the
+  latest inbound message and flags, and the pinned relationship id; **no rules JSON is
+  passed in Phase 0**. ACP free text is always held for human approval or denied
+  (precheck → optional tightening triage; flagged latest inbound turns hold with
+  `flagged_inbound`); it is **never sent automatically**. The ACP prompt includes the
+  deterministic `inbound_flags` line/hostile note. `acp_permission_denied` (fixed
+  `kind: "permission_request"`, no harness title/kind), `acp_drafted` (includes
+  `inbound_flags`; closed outcomes), `acp_no_reply`, `acp_failed` (`error_code` closed
+  `AcpError::code()`, never stderr) are audited. ACP is never used by auto-draft; the
+  untrusted budget is checked before spawning the harness. CLI
   `status`/`doctor` and MCP `peergent_status` report `acp_mode` (`off` or the agent label);
   the MCP tool set is unchanged. Kernel-level sandboxing (bwrap/Landlock/seccomp/cgroup)
   remains M4; see `docs/THREAT_MODEL.md` for the explicit same-UID residual.
@@ -852,14 +813,18 @@ recovery path.
   SQLite transaction (cannot overwrite a concurrent revoke), is a no-op when unchanged,
   rejects revoked/expired links with `RelationshipNotActive`, and audits
   `relationship_preset_changed` (`peer_agent_id`, `rel_id`, `old_preset`, `new_preset`).
-  Preset changes do not alter the relationship's outbound mode (independent axes).
+  Preset changes do not affect outbound policy (human approval only; stored mode is
+  ignored).
 - **CLI model configuration**: `PEERGENT_BROKER_BASE_URL`, `PEERGENT_BROKER_MODEL`,
   `PEERGENT_BROKER_API_KEY` configure the broker client (same HTTPS/loopback validation
   and timeouts as the reviewer). If `PEERGENT_BROKER_BASE_URL` is unset, the broker reuses
   the reviewer client when configured; orphan `PEERGENT_BROKER_MODEL`/`_API_KEY` without
   a base URL is a configuration error. `PEERGENT_AUTO_DRAFT` accepts
   `1/true/yes/on` or `0/false/no/off` (trimmed, case-insensitive) and requires a broker
-  model when enabled.
+  model when enabled. Phase 0 adds `PEERGENT_REVIEWER_MAX_TOKENS` (1..=8192, default
+  1024), `PEERGENT_BROKER_MAX_TOKENS` (1..=16384, default 4096), and
+  `PEERGENT_LLM_EXTRA_HEADERS` (validated JSON object of string headers; values never
+  logged/audited/returned); see §17.4.
 
 ### Draft hash and approvals
 
@@ -920,7 +885,11 @@ recovery path.
 
 `covers(capability, data_classes, now_ms)` requires: not expired; optional window
 `start <= now < end`; capability present; and every requested data class listed. Rules
-are scoped to one relationship.
+are scoped to one relationship. **M4 Phase 0:** natural-language/structured rules remain
+for rule/consent UX (and future tool surfaces) but **never authorize or affect outbound
+sends**; the reviewer no longer receives rules or validates citations, and no allow rule
+can auto-send free text. `Rule` schema is unchanged from v8 (schema v9 adds policy/limit/
+idempotency/approval-hash tables, not rule columns).
 
 ## 8. Audit log
 
@@ -960,6 +929,27 @@ for queued outcomes, `permission_denied_count`, and `inbound_flags`; `outcome` m
 counted without a failure audit), `postbox_ack_failed` (see §10.7; audit details never
 contain plaintext, ciphertext, keys, routing IDs, or deposit IDs).
 
+**M4 Phase 0 audit vocabulary/hygiene (overrides conflicting older text above):**
+`draft_sent`/`draft_queued` trigger is `local_interactive` or `human_approval` (plus
+`approval_id` when applicable; legacy `direct`/`reviewer_allow`/`approval` triggers are
+historical only); `draft_held` includes closed trigger code (`flagged_inbound`,
+`human_approval_required`, `reviewer_ask`, `reviewer_error`), `origin`, fixed policy
+reason, `inbound_flags` when non-empty, and optional closed `triage_error`; holds never
+store reviewer/model prose (`Approval.reason` on new holds is a fixed policy reason, and
+resolution overwrites it with the optional human note). `draft_blocked` uses `kind`
+(`precheck`, `rate_limit`, `approval_limit`, `approval_in_progress`) with fixed reason
+strings (`precheck failed` + `violation_count` only; no file/pattern details in audit);
+`draft_denied` has `kind: "reviewer_deny"` + fixed reason; `draft_coalesced` and
+`idempotency_conflict` are added; `approval_approved` has **no citations**;
+`broker_failed`/`acp_failed`/`draft_delivery_failed`/`approval_delivery_failed` store
+closed `error_code` (`LlmError::code()`/`AcpError::code()`/delivery class), never raw
+provider bodies/stderr/free-form error strings; `acp_permission_denied` stores fixed
+`kind: "permission_request"` and decision (no harness title/kind);
+`relationship_mode_changed` remains only for deprecated storage-only `Daemon::set_mode`
+calls (no CLI/web/MCP surface) and has no outbound effect. `broker_suppressed` closed
+reasons are `inbound_flags`, `pending_approval`, `auto_reply_chain`, `rate_limit`,
+`in_flight`, `job_exhausted`, `job_cancelled`, `job_unavailable` (no `direct_mode`).
+
 ## 9. Transport and protocol history
 
 - **M1:** direct Noise/TCP. **M2 Task 1:** iroh QUIC backend (hole punching, blind relay,
@@ -987,6 +977,19 @@ contain plaintext, ciphertext, keys, routing IDs, or deposit IDs).
   provenance, secret bundle, passphrase/recovery-code encrypted backups, authenticated `dev1`
   device enrollment, local rotation/device revocation, schema v7 devices/root pins, CLI/MCP
   generation fields. Protocol version remains 3; gen0 encodings unchanged (§13).
+- **M3 Tasks 3–5:** rule/approval UX, local web control plane, and adapters/hooks
+  (schema v8; web; adapters). Protocol v3 unchanged.
+- **M4 Phase 0 (branch `m4-security-hardening`, unreleased):** structural
+  human-approval-only send authorization (no Direct/Mediated outbound policy, no reviewer
+  allow/rule authority, no `says_nothing_about_user`), tightening-only reviewer triage
+  prompt/request v2, five MCP tools + restricted `AgentHandle`, citation-free approval UX
+  and web API, untrusted 10/60 s limit + pending caps/coalescing/idempotency, **schema
+  v9** downgrade guard + v8→v9 migration, required `devices join --expect-agent` with
+  typed enrollment errors, provider `max_tokens`/validated extra headers, F-06 Indonesian
+  token precision, N-01 bounded display emitters, audit/error hygiene. Protocol v3 wire
+  format is unchanged; §17 is the binding contract. Phase 1 ACP kernel sandbox/egress,
+  Phase 2 typed quick replies/templates + schema v10 + `peergent_list_templates`, and
+  Phase 3 calendar connector vault/privsep are deferred (not shipped).
 
 ## 10. Postbox (M2 Task 6)
 
@@ -1441,15 +1444,21 @@ existing audit failures; retries reuse the existing outbox row/message idempoten
   `fetch.legacy_skipped` in the `PostboxFetchReport`; CLI `pair host`/`pair join` print
   the pre-SAS replacement warning (old/new relationship ids and old/new short ML-DSA
   fingerprints with `post-quantum keys changed|unchanged`) before asking `yes` when an
-  existing live relationship for the peer is being replaced. No new MCP tools (six-tool cap unchanged); MCP exposes no
-  inbox/poll tool, so the six-tool surface only gains the status/list_peers fields and
-  `queued` output from `peergent_send_draft`.
+  existing live relationship for the peer is being replaced. **M4 Phase 0 supersedes
+  the six-tool statements in this subsection:** MCP has exactly five tools (no
+  `peergent_list_rules`, no `request`; metadata-only `peergent_pending`; optional
+  `idempotency_key`; no mode fields; `queued` never occurs for MCP free text because
+  untrusted drafts are held/denied) and status includes `outbound_policy`; schema is v9
+  and the hook/read-only path checks v9 + `policy_epoch=2` (see §17).
 - `status` and `doctor` JSON add `postbox_mode: "on"|"off"` and `postbox_outbox:
   {pending, deposited, withdraw_pending}`. MCP `peergent_status` adds `postbox_mode` and
-  `postbox_outbox_pending` (informational; no new MCP tools; six-tool cap unchanged);
-  MCP `peergent_send_draft` returns `{"status":"queued","message_id":...,"expires_at_ms":...}`
-  when queued. CLI `send` and `approve` print the same queued JSON shape; broker/ACP `ask`
-  output includes `"status":"queued","message_id":...,"expires_at_ms":...` in their JSON.
+  `postbox_outbox_pending` (informational; no new MCP tools; **Phase 0 five-tool cap**,
+  see §17); MCP `peergent_send_draft` returns
+  `{"status":"queued","message_id":...,"expires_at_ms":...}` when queued — **Phase 0
+  note:** MCP free text is always held/denied so it never queues; only local
+  human/approved sends can queue. CLI `send`/`approve` print the same queued JSON shape;
+  broker/ACP `ask` output includes `"status":"queued",...` historically, but in Phase 0
+  broker/ACP free text is held/denied and never queues.
 
 ## 11. Protocol v3 vectors, KATs, and interoperability evidence
 
@@ -1828,11 +1837,17 @@ Generation-0 encodings and existing Task 1 vectors are unchanged. Binding design
 - Wire flow after responder/initiator hybrid `ChannelAuth` over `{"v":3,"message":...}`:
   1. Existing → new `device_enroll_open {secret_b64, identity (endpoints=[]), device_id,
      device_name, transcript_sig}`. New host validates secret hash, identity/endpoints/
-     device id+name, optional expected agent id (`--expect-agent`), channel keys equal
-     identity current X25519+ML-KEM, and `transcript_sig` over
+     device id+name, **required expected agent id** (`--expect-agent <prg_...>`, canonical
+     `prg_` + 26 lowercase base32 validated at start; mismatch sends best-effort
+     `WireMessage::Error { message: "existing agent identity does not match the expected
+     agent_id" }` and continues waiting without consuming the code; enrol side surfaces
+     typed `DeviceEnrollmentRejected`), channel keys equal identity current
+     X25519+ML-KEM, and `transcript_sig` over
      `"peergent/device-enroll/v1/open\0" || hex(binding) || "\n" || secret_hash ||
      "\n" || device_id || "\n" || device_name || "\n" || serde_json(identity)`.
-     Invalid opens close and host keeps waiting without burning the code.
+     Wrong secret/invalid signatures close silently (enrol sees EOF); host keeps waiting
+     without burning the code. `DeviceJoinOptions.expected_agent_id: String` is required
+     (breaking API change).
   2. New device shows existing agent summary/fingerprint/generation/device/SAS with a
      warning to confirm only if they match its existing device; on confirm sends
      `device_enroll_confirm {signature}` over
@@ -1860,6 +1875,15 @@ Generation-0 encodings and existing Task 1 vectors are unchanged. Binding design
   nothing; ack loss after the new device persisted returns an error to the new device but
   its keystore/store remain valid on reopen, while the existing roster may omit it
   (re-enroll with a fresh code to repair); no automatic rollback of committed state.
+- **M4 Phase 0 enrollment error mapping/UX:** `devices join --expect-agent` is a required
+  clap argument (missing -> usage error, no listener starts); dial
+  connection/timeout/closed/iroh transport failures map to typed
+  `DaemonError::DeviceEnrollmentUnavailable` ("unavailable, expired, or already
+  completed"); local expiry stays `DeviceEnrollmentExpired`; malformed/tampered code
+  stays `InvalidRequest`; wrong-secret open stays silent drop; typed
+  `RemoteKeyMismatch`/`Noise`/`Json`/`Protocol`/channel-auth errors are preserved. The
+  mismatch `WireMessage::Error` is a documented oracle to a code holder (join stays
+  alive, code not consumed).
 - New device has no synced relationships/messages/rules/approvals; existing device keeps
   its store and adds the new device record. Revoking a device runs local rotation
   (§13.3) and contacts no other device. Endpoint/pairing changes still require explicit
@@ -1870,7 +1894,7 @@ Generation-0 encodings and existing Task 1 vectors are unchanged. Binding design
 - Human-only TTY-gated CLI: `peergent identity rotate`; `peergent identity backup create
   --out <file> [--mode passphrase|recovery-code]`; `peergent identity backup restore --in
   <file> [--device-name <name>]`; `peergent devices list`; `peergent devices join
-  [--name] [--listen] [--advertise] [--expect-agent]`; `peergent devices enroll [<code>]
+  --expect-agent <prg_...> [--name] [--listen] [--advertise]` (required in Phase 0); `peergent devices enroll [<code>]
   [--code-file <path>]`; `peergent devices revoke <device_id>`. `peergent init` gains
   `--device-name`. Non-TTY invocation fails before touching keys/files.
   `PEERGENT_PASSPHRASE` supplies the local keystore passphrase;
@@ -1885,7 +1909,8 @@ Generation-0 encodings and existing Task 1 vectors are unchanged. Binding design
   `devices_active`, `keystore_version`, `legacy_keystore`, `pq_key_origin`,
   `legacy_pq_keys`, `root_pq_origin`, `legacy_root_keys`; `doctor` adds `warnings`
   explaining v1 operational/root provenance; peers JSON adds `peer_key_generation`.
-  MCP keeps the same six tools; `peergent_status` adds `key_generation` and
+  MCP keeps its tool cap (six historically; **five in M4 Phase 0**, see §17);
+  `peergent_status` adds `key_generation` and
   `peergent_list_peers` adds `peer_key_generation`; no MCP identity/device lifecycle tool
   exists.
 - Audit: `identity_rotated`, `device_enrolled` (host/invitee, both origins),
@@ -1915,7 +1940,17 @@ Generation-0 encodings and existing Task 1 vectors are unchanged. Binding design
   binaries fail closed on v3 keystore payload/schema v7/rotated identity fields/backup/
   enrollment formats; downgrade is unsupported and backups restore only into fresh dirs.
 
-## 14. Rule & approval UX with deterministic core (M3 Task 3)
+## 14. Rule & approval UX with deterministic core (M3 Task 3; approvals superseded by M4 Phase 0)
+
+> **M4 Phase 0 (current; see §17):** approvals are exact-hash one-gesture with **no
+> citations/reply text** (`resolve_approval` has no citations parameter, `--cite` and
+> citation preview/recording removed, legacy `ApprovalReply` ignored, `approval_approved`
+> audits no citations, web approve requires `expectedDraftHash` + optional `reason` only
+> and returns `{outcome}`); rules no longer authorize sends; six MCP tools ->
+> **five in Phase 0** (no `peergent_list_rules`, metadata-only pending); schema v8 ->
+> **v9**; jobs/setup/rule suggestions no mode gating. The M3 text below is retained as
+> release history; §17 overrides conflicts (reviewer verdict JSON is now v2
+> `deny|ask` only, not the old allow/citation verdict).
 
 This section is the protocol/local-state/CLI contract added by M3 Task 3. Wire protocol
 version remains **3**; envelopes, pairing, transports, and reviewer verdict JSON are
@@ -2050,16 +2085,14 @@ unchanged. New state lives only in local SQLite schema v8. Binding design:
   `approval_reply` is reply-bound to one approval. Rejections audit
   `approval_citation_rejected {approval_id, rel_id, reason, citation_ids}` and never
   claim/change the approval.
-- `resolve_approval(approval_id, decision: ApprovalDecision, citations: &[String],
-  note: Option<&str>, now)` replaces the old boolean signature. `Approve` requires
-  valid citations and audits `approval_approved` with `citations: [{message_id,
-  quote_hash}]` on both direct-sent and Postbox-queued branches. `Deny` finishes
-  `denied` (`approval_denied`); `Drop` finishes `dropped` (`approval_dropped
-  {approval_id, rel_id, reason}`), no delivery/message/rule. Deny/Drop with non-empty
-  citations fail `unexpected_citations` + audit rejection. `ApprovalStatus::Dropped`
-  and `ResolveOutcome::Dropped` exist; dropped/denied are terminal and excluded from
-  pending suppression/standing-rule suggestions. Release failure path treats `Dropped`
-  as known terminal.
+- **Superseded by M4 Phase 0 (§17):** `resolve_approval(approval_id, decision,
+  reason, now)` takes **no citations**; `Approve` requires no citation and audits
+  `approval_approved {approval_id, rel_id, draft_hash}` (no citations) on direct/queued
+  branches; legacy `ApprovalReply` rows are not used. `Deny` finishes `denied`
+  (`approval_denied`); `Drop` finishes `dropped` (`approval_dropped`), no delivery/
+  message/rule; `ApprovalStatus::Dropped`/`ResolveOutcome::Dropped` remain. Dropped/
+  denied are terminal and excluded from pending suppression/standing-rule suggestions.
+  Historical M3 cited-approval text above is retained only as history.
 - Rule confirmation (`verify_rule_confirmation`): kind `rule_confirmation`, no approval
   binding, `reply_to_proposal_id == Some(proposal_id)`, same relationship, created
   ≥ proposal creation, age ≤5 minutes, no future timestamp, no negatives, confirmation
@@ -2074,11 +2107,11 @@ unchanged. New state lives only in local SQLite schema v8. Binding design:
   updated_at_ms }`. Fixed task: `"Draft a concise, helpful reply to the peer's latest
   message. Do not claim anything is approved. If no useful reply is possible, choose
   no_reply."`
-- Creation requires an active **mediated** relationship, broker configured,
+- Creation requires an active relationship (Phase 0: no mode gating), broker configured,
   `max_triggers 1..=10`, `ttl 60_000..=7 days`, no other active job; expires due jobs
   first. No rule is created. Trigger is only a newly accepted, non-duplicate inbound
   (`inserted == true`) through the shared direct/Postbox `maybe_spawn_auto_draft` path.
-  Direct mode and flagged inbound suppress before spawn without consuming; inside the
+  Flagged inbound suppresses before spawn without consuming; inside the
   detached run pending approval/in-flight/auto-reply chain/rate limit suppress before
   claim without consuming. Claim is an atomic store transaction incrementing
   `triggers_used` (sets `exhausted` on last trigger) and auditing `ongoing_job_triggered`
@@ -2095,7 +2128,7 @@ unchanged. New state lives only in local SQLite schema v8. Binding design:
   listed again but remain visible in audit history. Every job audit detail includes
   `job_id`, `rel_id`, and `peer_agent_id` so `audit list --peer` surfaces old history.
 
-### 14.5 Store schema v8
+### 14.5 Store schema v8 (historical; superseded by schema v9 in §17)
 
 Fresh schema and transactional v7→v8 migration add `user_messages` (FK relationship,
 kind/body/created/reply targets + index), `rule_proposals` (id, relationship, status,
@@ -2136,11 +2169,12 @@ v8 migration preserves all pre-existing rows/devices/audit.
   reply-bound `rule_confirmation`, calls wall-clock confirm), `setup --peer` (2–3 card
   view, no rule), `suggestions --peer` (JSON), `promote --peer --suggestion <id>`
   (pending preview).
-- `peergent approve <id> [--cite <user-message-id>] [--reason]` (TTY): prints approval
-  card; with `--cite` validates relationship/kind/cue via core **before** printing the
-  citation preview and aborts on failure; after `yes` re-samples wall time; without
-  `--cite` records typed line `yes` as reply-bound `approval_reply`; calls cited resolve;
-  prints outcome JSON and suggestion hint. `deny`/`drop` (TTY, cards, no citations).
+- **Phase 0 (§17):** `peergent approve <id> [--reason]` (TTY) prints the approval card,
+  asks one local gesture, calls `resolve_approval` with no citations, prints outcome
+  JSON + suggestion hint; **`--cite` is removed** and no citation/`approval_reply` is
+  recorded; legacy `approval_reply` rows are ignored. `deny`/`drop` remain TTY-card
+  commands without citations (`drop` secondary in help). The M3 `--cite` text above is
+  historical.
 - `peergent jobs list --peer`, `jobs create --peer --kind reply-watch --max-triggers
   1..=10 --expires-in-hours 1..=168 [--dry-run]` (dry-run prints card + no-job footer
   without TTY/mutation; real create prompts TTY, preserves exact preview expiry by
@@ -2207,13 +2241,16 @@ codes, never raw user message/draft/rule text. M3 Task 4 adds `relationship_paus
   focused #3 APPROVED; independent implementation/security review APPROVED (0 Critical,
   0 Important, 9 Minor), recorded in Task 3 spec §17–§18.
 
-## 15. Local web human control plane (M3 Task 4)
+## 15. Local web human control plane (M3 Task 4; Phase 0 updates in §17)
 
 An optional loopback-only local web UI (`peergent web`, crate `peergent-web`, embedded
 `web/` bundle) exposes the human control plane over the same local daemon. It adds **no
-agent/MCP/protocol/schema authority**: protocol v3, the six MCP tools, and schema v8 are
-unchanged. Every mutation calls an existing daemon API; the web server holds no separate
-authority store.
+agent/MCP/protocol/schema authority**: protocol v3, five MCP tools in Phase 0, and schema
+v9 are unchanged (M3 text below says six/v8 historically). Every mutation calls an
+existing daemon API; the web server holds no separate authority store. **Phase 0 (§17):**
+approve accepts `{expectedDraftHash, reason?}` only and returns `{outcome}` only;
+`POST /api/peers/{peer}/mode` is removed; status shows `outboundPolicy:
+"human_approval_only"` and `reviewMode`; mode UI/DTO fields removed.
 
 ### 15.1 CLI (`peergent web`) and process lifecycle
 
@@ -2324,19 +2361,20 @@ authority store.
   supersededSetup}`; `POST /api/proposals/:id/reject {}`; `DELETE /api/rules/:id`;
   `POST /api/peers/:peer/setup {}` (fixed journal text `"setup"`);
   `POST /api/peers/:peer/suggestions/:id/promote {}` (fixed text `"promote"`);
-  `POST /api/approvals/:id/approve {expectedDraftHash, replyText?|citationIds?,
-  reason?}` (exactly one citation mode; reply recorded then detached server-owned
-  `tokio::spawn` task resolves and returns via oneshot; stale claims recovered before
-  approve + 60s housekeeping; 503 `delivery_failed` releases claim); `POST
-  /api/approvals/:id/deny` and `.../drop {reason?}` (allowed while paused/inactive,
-  terminal); `POST /api/peers/:peer/jobs {maxTriggers 1..=10, ttlHours 1..=168}`;
-  `POST /api/jobs/:id/cancel {}`; `POST /api/peers/:peer/pause {confirm:true}` and
-  `/resume {confirm:true}`; `/preset {preset, confirm:true}`; `/mode {mode,
-  confirm:"DIRECT"|"MEDIATED"}`; `/revoke {confirm:"REVOKE"}`.
-- Confirmation literals, citation binding/lexical checks, scope limits, and all rule/
-  approval/job authority remain in the existing daemon/store layer. Malformed rule
-  requests are rejected before recording; citation/cue failures keep the recorded local
-  human journal row and daemon audit.
+  **Phase 0 (§17):** `POST /api/approvals/:id/approve {expectedDraftHash, reason?}`
+  only (required `expectedDraftHash`, optional bounded `reason`; `replyText`/
+  `citationIds` rejected as unknown fields; response `{outcome}` only, **no**
+  `recordedMessage`; detached server-owned `tokio::spawn` task resolves and returns via
+  oneshot; stale claims recovered before approve + 60s housekeeping; 503
+  `delivery_failed` releases claim); `POST /api/approvals/:id/deny` and `.../drop
+  {reason?}` (allowed while paused/inactive, terminal; web retains deny/drop);
+  `POST /api/peers/:peer/jobs {maxTriggers 1..=10, ttlHours 1..=168}`; `POST
+  /api/jobs/:id/cancel {}`; `POST /api/peers/:peer/pause {confirm:true}` and
+  `/resume {confirm:true}`; `/preset {preset, confirm:true}`; `/revoke
+  {confirm:"REVOKE"}`. **Removed:** `POST /api/peers/:peer/mode` (returns 404/405; no
+  mode DTO fields). Confirmation literals, scope limits, and all rule/approval/job
+  authority remain in the daemon/store layer; default risk approval requires one local
+  gesture on exact draft hash (no citation checks).
 
 ### 15.4 Pairing, QR frames, and listeners
 
@@ -2399,8 +2437,8 @@ authority store.
   - While paused: inbound/outbound delivery, approving held drafts, and rule
     authoring/editing/setup/promotion/confirmations are blocked; history, active rules,
     pending cards, and listener registry remain. Deny/drop, reject, rule delete,
-    mode/preset changes, and detach/revoke controls remain available (mode/preset still
-    human-confirmed and audited). Outbound Postbox rows are suspended until resume; they
+    preset changes, and detach/revoke controls remain available (preset still
+    human-confirmed and audited; mode control removed in Phase 0). Outbound Postbox rows are suspended until resume; they
     resume on re-attach.
   - Postbox fetch race deferral: `PostboxFetchReport` adds `deferred` (serde default 0;
     invariant `fetched = accepted + duplicates + rejected + deferred`). If a relationship
@@ -2436,8 +2474,11 @@ authority store.
   remain CLI-only. Human-only mutations still require the explicit modal confirmations
   and literals described in §15.3.
 
-### 15.8 Compatibility and evidence summary (Task 4)
+### 15.8 Compatibility and evidence summary (Task 4; Phase 0 note)
 
+- **M4 Phase 0 supersedes Task 4's compatibility summary:** five MCP tools, schema v9,
+  approve request/response and mode route/UI changes as in §17; the M3 evidence below is
+  release history. No `unsafe`.
 - Protocol v3 unchanged; six MCP tools unchanged; schema stays v8; no `unsafe`.
   Shipped in `v0.1.0-alpha.3` (M3 exit gate met and tagged).
   New crate `peergent-web` (axum 0.8 + tokio, embed static `web/dist` via `build.rs`);
@@ -2456,12 +2497,14 @@ authority store.
   grep, and independent implementation/security review (review #1 CHANGES REQUIRED → all
   findings fixed → focused re-review #2 APPROVED).
 
-## 16. Local harness adapters and hook contract (M3 Task 5)
+## 16. Local harness adapters and hook contract (M3 Task 5; Phase 0 v9 note)
 
 This section records the local (non-wire) adapter/hook contract. **No wire protocol,
-MCP tool, or store schema change:** protocol stays v3, MCP exposes the same six
-agent-safe tools, and the SQLite schema stays v8. Adapters add no approval/rule/mode
-authority and no daemon HTTP route.
+MCP tool, or store schema change was made by M3 Task 5:** protocol v3, MCP exposed the
+same six agent-safe tools then, and SQLite schema was v8. **M4 Phase 0 (§17) updates the
+read-only hook check to exact schema v9 + `policy_epoch=2` and the MCP surface to five
+tools** (adapters still add no approval/rule/mode authority and no daemon HTTP route;
+every harness draft waits for human approval or is denied).
 
 ### 16.1 Setup installer contract
 
@@ -2503,7 +2546,8 @@ authority and no daemon HTTP route.
   read, no TTY, no passphrase, no daemon/keystore/network, no `.locks`/temp/backups.
 - Opens `<data_dir>/peergent.sqlite` with `Store::open_read_only`
   (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`, `PRAGMA query_only = ON`,
-  `busy_timeout(500ms)`, `user_version == 8` else error; no `migrate`/`configure`;
+  `busy_timeout(500ms)`, exact `user_version == 9` + `policy_epoch == 2` else error
+  (M4 Phase 0); no `migrate`/`configure`;
   existing path must be a regular file). Read-side WAL/SHM sidecars may be created by
   SQLite when absent; the main DB/rows/audit are never written.
 - Counts equal web scope: for each peer, only the newest relationship
@@ -2553,7 +2597,8 @@ checks.
 
 ### 16.4 Compatibility and evidence summary (Task 5)
 
-- Protocol v3 unchanged; six MCP tools unchanged; schema v8 unchanged; no new daemon HTTP
+- Protocol v3 unchanged; MCP tool cap unchanged by Task 5 (six then; five in Phase 0);
+  schema v8 unchanged by Task 5 (v9 in Phase 0); no new daemon HTTP
   route; no `unsafe`; shipped in `v0.1.0-alpha.3` (M3 exit gate met and tagged).
   New crate `peergent-adapters`; new store helper `Store::open_read_only`; new
   CLI commands `setup` (now installing) and `hook`, extended `doctor --home` + `adapters`.
@@ -2570,3 +2615,271 @@ checks.
   Critical, 4 Important, 5 Minor, all fixed in `4aa9863`; focused re-review APPROVED).
   Final workspace counts (632 passed / 0 failed / 6 ignored debug + release), smoke,
   link/old-token checks, and CI run ID are recorded in the Task 5 spec §8.3 and ledger.
+
+## 17. M4 Phase 0 — structural send authorization and hardening (branch `m4-security-hardening`, unreleased)
+
+This section is the binding local-policy/storage/CLI/web/MCP contract for M4 Phase 0
+(design `docs/superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md`
+REV 3). **Protocol v3 wire format is unchanged** (no new wire messages except reusing
+the existing `WireMessage::Error` during device enrollment; envelopes/pairing/transports
+unchanged). Workspace version stays `0.1.0-alpha.3` during Phase 0 tasks. Phase 1 (ACP
+kernel sandbox/egress mediation), Phase 2 (typed quick replies/templates, schema v10,
+`peergent_list_templates`, MCP back to six tools), and Phase 3 (calendar connector
+credential vault/privilege separation) are **deferred and not shipped**. Where earlier
+sections conflict with this section (Direct/Mediated off, reviewer allow/citations, six
+MCP tools, schema v8, cited approvals, old web approve/mode routes, old hook schema),
+**this section wins**; earlier M2/M3 text is retained as history.
+
+### 17.1 Policy, reviewer triage, and structural send authorization
+
+- **Pure policy (`peergent-core::submission`)** (daemon + tests):
+  - `ProposalSource { LocalInteractive, HostAgentMcp, Broker, Acp }`
+  - `SubmissionKind { FreeText }` (templates reserved for Phase 2)
+  - `AuthorizationBasis { LocalInteractive, HumanApproval, TypedTemplate }`
+  - `HoldTrigger { FlaggedInbound, HumanApprovalRequired, ReviewerAsk, ReviewerError }`
+  - `DenyKind { Precheck, ReviewerDeny, RateLimited, ApprovalLimit }`
+  - `SubmissionDecision { Send { basis }, Hold { trigger, reason }, Deny { kind, reason, violations } }`
+  - `SubmissionInput { source, has_chat_send, parts, inbound_flags, reviewer_configured }`
+  - `evaluate_pre_review` / `evaluate_post_review`; post-triage has **no** Send path.
+- **Order:** precheck (deterministic secret/size/part/file limits; 8,000-char text cap)
+  → missing `chat.send` → `Err(MissingChatSend)` → `LocalInteractive` sends exact
+  payload (no peer context, flags ignored, no reviewer/rules) → for untrusted sources:
+  non-empty inbound flags → `Hold(flagged_inbound)` (no reviewer call); else reviewer
+  configured → `NeedsTriage`; else `Hold(human_approval_required)`. Post-triage:
+  `Deny` → `Deny(reviewer_deny, "reviewer triage denied the draft")`; `Ask` →
+  `Hold(reviewer_ask)`; failed task/error → `Hold(reviewer_error)`.
+- **Reviewer triage (`peergent-core::verdict`, `peergent-llm::reviewer`):**
+  `ReviewerVerdict { decision: VerdictDecision, #[serde(default)] reason: String }`,
+  `VerdictDecision { Deny, Ask }`, strict unknown-field rejection, optional single
+  fenced JSON block; optional `reason` bounded to 512 chars then **discarded** (never
+  persisted/audited/logged/MCP). `ReviewInput { peer_message, draft, origin,
+  inbound_flags }` (no user request, no rules, no citations/says-nothing). Prompt id
+  `peergent-reviewer-v2`, request v2; system prompt says peer message/draft are
+  untrusted, tightening-only, return `{"decision":"deny|ask"}` only, never allow.
+  Default `max_tokens` 1024 (`PEERGENT_REVIEWER_MAX_TOKENS` 1..=8192); broker default
+  4096 (`PEERGENT_BROKER_MAX_TOKENS` 1..=16384). `says_nothing_about_user` and
+  rule-citation validation are deleted from the reviewer path (`citation.rs` remains for
+  rule-confirmation UX).
+- **`AuthorizedSend`:** daemon-private child-module capability token with private fields
+  binding basis (`LocalInteractive` or `HumanApproval` only), relationship id,
+  generation, exact `Draft` + `draft_hash`; for approvals also `approval_id`, `claim_id`,
+  deterministic `message_id`. Constructors `pub(super) fn local/approval`; approval
+  construction re-verifies integrity/claim; no `TypedTemplate` constructor in Phase 0.
+  `load_authorized_peer` re-reads relationship (active + matching id/generation +
+  `chat.send`) and recomputes hash. Only `send_authorized_local` and `resolve_approval`
+  call transport delivery in production. Delivery helper stays crate-internal by Rust
+  sibling visibility (documented residual: code-architecture boundary + tests, not an
+  OS sandbox). MCP uses restricted `AgentHandle` facade.
+- **Explicitly removed:** `send_direct_draft`, `DirectBrokerAuto`, `reviewer_allow`,
+  `says_nothing` audit paths, model redaction auto-send, `DraftOrigin`, `SendTrigger`,
+  `validate_verdict`, `DraftContext`, `ValidatedVerdict`, `submit_draft(peer, parts,
+  user_request, now)`, `execute` citations, `ReviewInput` old fields,
+  `ReviewOutcome::Failed` payload, old `SetupOptionsView` fields. Stored
+  `RelationshipMode`/`set_mode` remain only as deprecated storage API (no MCP/CLI/web
+  exposure; never changes outbound behavior); `relationship_mode_changed` audit only
+  from storage-only `Daemon::set_mode` calls. Rules remain for other consent/tool
+  surfaces; broker gets rule JSON as untrusted user-preference context stating rules
+  never authorize sending; ACP gets no rules JSON.
+
+### 17.2 Limits, idempotency, store schema v9 and migration
+
+- **Constants:** `MAX_PENDING_APPROVALS_PER_PEER = 20`, `MAX_PENDING_APPROVALS_GLOBAL =
+  100` (live relationships; `pending` + `sending` counted; global excludes revoked/
+  expired), `UNTRUSTED_SUBMISSIONS_PER_WINDOW = 10` per 60 s per relationship
+  (`HostAgentMcp`/`Broker`/`Acp`; local human send exempt). Exceeding pending caps →
+  `Denied { code: "approval_limit", reason: "pending approval limit reached" }` +
+  audit `draft_blocked kind=approval_limit`; rate → `Denied { code: "rate_limited",
+  reason: "rate limit exceeded" }` + audit `draft_blocked kind=rate_limit`.
+- **Untrusted ordering:** validate args/key (1..=128 chars, no controls) and
+  active/expected relationship → MCP only: compute draft hash + `claim_idempotency`
+  (Replay returns stored outcome with no side effects; Conflict → denied
+  `idempotency_conflict` + audit; InProgress → denied `idempotency_in_progress`;
+  Reserved continues) → precheck (`Deny(Precheck)` cached for reserved key) → for
+  non-precheck outcomes `record_submission_attempt` (window delete/count; if count >=
+  10 deny without insert and abort MCP reservation; not cached) → pre-review/needs
+  triage → reviewer triage only for `NeedsTriage` → post-review deny/hold/reviewer
+  error → hold via atomic store (limits/coalesce/in-flight) → complete MCP key with
+  serialized `SubmitOutcome` (or abort on internal error). Retryable denials
+  (`rate_limited`, `approval_limit`, `approval_in_progress`) abort reservation and are
+  not cached; precheck/reviewer-deny/held outcomes may be cached. Broker/ACP peek
+  `submission_attempts_in_window` before model/harness work; actual attempt consumed
+  once in common path. Manual and auto-draft share the untrusted budget; a 60 s retry
+  window applies.
+- **Hold atomicity/coalescing:** `hold_approval_atomic` in one transaction: pending
+  `(relationship_id, draft_hash)` → `Coalesced(existing)` (audit `draft_coalesced`,
+  returns stored trigger/reason); a `sending` row → `InFlight` → `Denied {
+  code: "approval_in_progress", reason: "approval already in progress" }` + audit
+  `draft_blocked kind=approval_in_progress` (retryable); else count per-peer/live-global
+  caps; else insert. Trigger validated against closed code set; new holds use fixed
+  policy reason (never model prose); approval writes recompute/verify `draft_hash`.
+- **Idempotency:** relationship-scoped `idempotency_keys` with `claim_id` ownership
+  fence; reservation TTL 120 s (`__in_progress__` sentinel), completion TTL 24 h
+  (`now_ms().max(now)`); `complete_idempotency`/`abort_idempotency` update/delete only
+  where `outcome_json='__in_progress__' AND claim_id=?`; stale owner cannot clobber a
+  newer reservation; expired keys pruned on insert/read; key reuse with different
+  hash → `idempotency_conflict` audit; same hash returns stored `SubmitOutcome`
+  (`{status:...}` serde tagged). MCP submission pins `expected_relationship_id =
+  Some(rel_id)` through triage and re-checks.
+- **Schema v9:** `SCHEMA_VERSION = 9`. Fresh schema and v8→v9 in one immediate
+  transaction create `policy_meta(key PRIMARY KEY, value)` seeded
+  `('policy_epoch','2')`, `('description','human_approval_only')`;
+  `submission_attempts(id, relationship_id, source, created_at_ms)` + `(relationship_id,
+  created_at_ms)` index; `idempotency_keys(relationship_id, key, draft_hash,
+  outcome_json, claim_id, created_at_ms, expires_at_ms, PRIMARY KEY(relationship_id,
+  key))` + expiry index; `ALTER TABLE approvals ADD COLUMN draft_hash TEXT NOT NULL
+  DEFAULT ''` backfilled from `payload_json` for all rows (corrupt legacy approval JSON
+  fails the whole migration closed); active legacy rows (`pending` **and** `sending`)
+  normalised: unknown/old triggers → `human_approval_required`, `reason` stripped to
+  `None`, inactive relationship rows marked `Dropped`, duplicates deduped keeping oldest
+  `(created_at_ms, id)` and marking rest `Dropped`, dropped `resolved_at_ms` set to
+  `created_at_ms` if absent, stale claims cleared and legacy `sending` recovered to
+  `pending`; resolved rows and audit hash chain untouched; unique index
+  `idx_approvals_pending_draft ON approvals(relationship_id, draft_hash) WHERE status
+  IN ('pending','sending')`; legacy queued authority cancelled: `postbox_outbox`
+  `pending` rows deleted, `deposited` rows moved to `withdraw_pending` with
+  `next_attempt_at_ms=0` (local outbound message rows remain historical, no delivery).
+  All v1–v7 migrations chain through v8→v9. `Store::open`, `open_read_only`, and
+  `open_in_memory` require exact schema v9 and `policy_epoch == 2` (missing/invalid/
+  other epoch → `Corrupt`); old binaries reject v9 (`unsupported schema version 9`);
+  v8 read-only is rejected. New store APIs: `count_pending_approvals`,
+  `find_pending_approval_by_hash`, `record_submission_attempt`,
+  `submission_attempts_in_window`, `get_idempotency`, `put_idempotency`,
+  `prune_idempotency`, `policy_epoch`, `hold_approval_atomic`, `claim_idempotency`,
+  `complete_idempotency`, `abort_idempotency`.
+
+### 17.3 MCP contract (Phase 0 exactly five tools)
+
+- Tools: `peergent_status`, `peergent_list_peers`, `peergent_send_draft`,
+  `peergent_pending`, `peergent_audit_verify`. Removed `peergent_list_rules`; removed
+  `peergent_send_draft.request`; added optional `idempotency_key` (string 1–128 chars).
+  Schemas keep `additionalProperties: false`; `send_draft` validates exact keys; every
+  other tool rejects any non-empty arguments. `initialize.instructions` describes
+  human-approval-only free text, tightening-only reviewer, Postbox queueing note, and
+  no approval/rule/raw/held-content access.
+- `peergent_status`: `agent_id`, `display_name`, `key_generation`, `peers`,
+  `pending_approvals`, `outbound_policy: "human_approval_only"`, `review_mode:
+  "reviewer"|"strict"` (reviewer = tightening-only triage configured), `broker_mode`,
+  `acp_mode`, `postbox_mode`, `postbox_outbox_pending`, `protocol_version`. No
+  `direct_peers`/mode fields.
+- `peergent_list_peers`: `{peers:[AgentPeer]}` with identity, display name,
+  relationship id, state, preset, `key_state`/`legacy_v2`, `peer_key_generation`,
+  endpoints, `listen_addr`; no `mode`/`lower_security_tier`/raw messages.
+- `peergent_send_draft {peer, text, idempotency_key?}`: returns
+  `SubmitOutcome` JSON — `sent`/`queued` are never produced for free text; `held` =
+  `{status:"held", approval_id, code:<hold trigger>, reason:<fixed policy reason>}`;
+  `denied` = `{status:"denied", code:<closed code>, reason}`; codes are closed
+  `HoldTrigger`/`DenyKind` strings plus `idempotency_conflict`,
+  `idempotency_in_progress`, `approval_in_progress`.
+- `peergent_pending`: `{approvals:[...]}` metadata only for pending approvals on live
+  relationships: `approval_id`, `peer`, `relationship_id`, `draft_hash`, `trigger`
+  (unknown future trigger maps to `human_approval_required`), `status`, `created_at_ms`,
+  `capability`, `data_classes`; **no** `parts`, `reason`, reviewer prose, rule text, or
+  raw peer content.
+- `peergent_audit_verify`: `{ok:true, entries}`.
+- MCP server is constructed with `AgentHandle::new(daemon)` (restricted facade:
+  status/list_peers/submit_host_agent_draft/pending/audit_verify + mode metadata only);
+  MCP crate cannot call `submit_local_draft`, `resolve_approval`, `set_rule`, or other
+  human-only methods (compile-time facade; same-UID runtime boundary remains a
+  documented residual). Phase 2 adds `peergent_list_templates` (sixth tool, not shipped).
+
+### 17.4 Provider configuration
+
+- `PEERGENT_REVIEWER_MAX_TOKENS` (integer 1..=8192, default 1024) and
+  `PEERGENT_BROKER_MAX_TOKENS` (integer 1..=16384, default 4096); zero/non-integer/out
+  of-range is a CLI configuration error. Reviewer/broker honor per-role budgets
+  (`DaemonOptions.reviewer_max_tokens`, `BrokerOptions.max_tokens`); prompt anchor uses
+  reviewer default 1024.
+- `PEERGENT_LLM_EXTRA_HEADERS`: optional JSON object mapping header names to string
+  values (empty/unset = none), sent on OpenAI-compatible reviewer/broker requests.
+  Validation: max 16 headers; names non-empty ASCII letters/digits/hyphen; reserved
+  `authorization`, `host`, `content-length`, `content-type`, `connection` (case-
+  insensitive) rejected; values reject CR/LF/NUL/control chars (<0x20, 0x7f); total
+  name+value bytes ≤8192. Values never appear in logs, errors, audit, or MCP output;
+  `Debug` is manually redacted. Provider HTTP error bodies may remain inside `LlmError`
+  for direct caller diagnostics but are never audited (only closed `LlmError::code()`).
+- Model name is passed through unchanged. Current OpenCode Go OpenAI-compatible endpoint
+  requires an unprefixed model name (e.g. `deepseek-v4.1-flash`) plus an
+  `x-opencode-session` header supplied via `PEERGENT_LLM_EXTRA_HEADERS`; prefixed
+  `opencode-go/...` names are rejected by that endpoint (red-team round 2 F-05).
+
+### 17.5 CLI / web / approval UX and enrollment
+
+- `peergent send --peer <peer> --text <text>`: no `--request`; `require_tty("send")`
+  before opening daemon; non-TTY exits with human-only error and does not open/mutate;
+  precheck → `submit_local_draft` → sends exact payload (audit `draft_sent` trigger
+  `local_interactive`) or queues with Postbox; no reviewer/rules.
+- `peergent approve <id> [--reason]`: TTY; prints exact-draft card; one confirmation
+  line ("one gesture on exact draft hash"); `resolve_approval` no citations; no
+  `--cite`/citation preview; no `approval_reply` recording; validates pending/hash/
+  active relationship; prints outcome JSON + suggestion hint. `deny`/`drop` remain TTY
+  card commands without citations; `drop` is secondary in help. `peergent pending`
+  cards show source/trigger (closed code), exact full escaped payload, hash, capability,
+  data classes, human reason only (never model prose), Send/Don't send guidance; no
+  "always allow"/rule creation. Chat `approve` uses existing two-step seen-card hash
+  gate and records no citation/`approval_reply`; `drop` secondary help.
+- **Web:** `POST /api/approvals/{id}/approve` accepts `{expectedDraftHash, reason?}`
+  only (wire camelCase; required non-empty hash match; unknown `replyText`/`citationIds`
+  rejected); response `{outcome}` only (no `recordedMessage`); retains local
+  session/CSRF/Host/Origin checks and server-owned detached delivery task; cards show
+  exact payload/hash, approve/send & deny/optional note, drop retained as secondary
+  web action; `POST /api/peers/{peer}/mode` removed (404/405), mode DTO/UI fields
+  removed; `GET /api/status` adds `outboundPolicy: "human_approval_only"` and
+  `reviewMode: "reviewer"|"strict"`; peers omit mode/lower-security fields.
+- **Enrollment F-01/F-08:** CLI `devices join --expect-agent <agent_id>` required
+  (missing = clap usage error, no listener); `DeviceJoinOptions.expected_agent_id:
+  String` required and validated with `peergent_crypto::is_valid_agent_id` (`prg_` + 26
+  lowercase base32) before dir/listener/keystore side effects. Join validation order:
+  secret hash, identity validity, device fields, channel binding, open transcript
+  signature **then** expected agent id; mismatch sends best-effort `WireMessage::Error`
+  and continues waiting without consuming code; enrol maps it to typed
+  `DeviceEnrollmentRejected`; dial/timeout/closed/iroh failures map to
+  `DeviceEnrollmentUnavailable`; local expiry `DeviceEnrollmentExpired`; tampered code
+  `InvalidRequest`; wrong-secret open silent drop (EOF); `RemoteKeyMismatch`/Noise/Json/
+  Protocol/channel-auth errors preserve typed errors. Mismatch error is a documented
+  oracle; join stays alive and code not consumed.
+- **F-06:** Indonesian `credential_exfiltration` pattern is
+  `\btoken\s+(?:akses|penyegar|api|autentikasi|sesi|login|keamanan|rahasia)\b` (bare
+  `token` removed); benign “kirim token listrik/rapat”, “Token REV-LINK-SETUP” not
+  flagged; qualified secret tokens and English pattern unchanged (precision hygiene,
+  not a boundary).
+- **N-01:** `peergent serve` and `peergent pair join` (including postbox poll task)
+  write informational lines through bounded drop-on-full emitters for **both stdout and
+  stderr** (dedicated writer threads, capacity 256, `try_send`, ignored write errors,
+  never joined on exit); protocol/inbound processing never blocks on unread pipe; DB/
+  audit/inbox authoritative; drop note format `[peergent] dropped N display line(s)
+  while stdout was not being read; local database/audit remain authoritative` (queued
+  only when space; nothing blocks if full). Pair join initial output remains small/TTY
+  prompts.
+
+### 17.6 Audit/error/status vocabulary and residuals
+
+- Closed codes: `LlmError::code()` = `invalid_endpoint`, `http_error`, `transport`,
+  `timeout`, `unexpected_response`, `invalid_json`, `invalid_verdict`, `invalid_action`,
+  `tool_denied`, `no_draft`, `step_limit`, `model_error`; `AcpError::code()` =
+  `invalid_request`, `spawn`, `workspace`, `timeout`, `auth_required`,
+  `protocol_version`, `unexpected_stop`, `output_too_large`, `oversized_frame`,
+  `stream_too_large`, `process_exited`, `protocol`; reviewer task-join failure code
+  `reviewer_task_failed`; draft submission failure code `draft_submission_failed`.
+  Audits: `broker_failed`/`acp_failed`/`draft_delivery_failed`/
+  `approval_delivery_failed` carry `error_code` only (no provider body/stderr/free-form
+  text); precheck denial public/audit reason `precheck failed` + `violation_count`;
+  reviewer prose never stored/audited/logged/MCP; `approval_approved` has no citations;
+  `draft_held` carries closed trigger + `origin` + optional `triage_error`; hold
+  triggers closed; `draft_sent`/`draft_queued` triggers `local_interactive`/
+  `human_approval`.
+- Status vocabulary: CLI/web/MCP `outbound_policy: "human_approval_only"`,
+  `review_mode: "reviewer"|"strict"` (reviewer = tightening-only triage configured;
+  both hold all untrusted free text); `broker_mode`, `acp_mode`, `postbox_mode`;
+  peers omit `mode`/`lower_security_tier`; no `direct_peers`/`direct_mode_warning` in
+  status/doctor/setup/rule cards; jobs/setup/rule suggestions no mode gating.
+- **Residuals (not fixed by Phase 0):** precheck is a tripwire, not DLP; same-UID
+  host/terminal and PTY gates are not an OS sandbox (private token + TTY gate are
+  code-architecture/automation guards; in-process embedders/PTY automation out of
+  boundary); ACP remains same-UID/unsandboxed with inherited non-Peergent env (Phase 1
+  kernel sandbox/egress deferred); quick replies/templates/schema v10/
+  `peergent_list_templates` (six tools) are Phase 2 deferred; calendar connector vault/
+  privsep is Phase 3 deferred; no SSO/SCIM/DLP/SIEM/MDM; 1:1 only; text-only 8,000-char
+  cap; Postbox sealing classical; default iroh uses n0 relays; enroll mismatch oracle.
+  Redacted synthetic baseline: `docs/security/2026-12-29-redteam-alpha3.md` (H4 not
+  confirmed with one real model = not immunity; F-03 reviewer allow held by deterministic
+  override in alpha.3; F-01/F-04/F-06/N-01 reproduced).

@@ -48,6 +48,7 @@ pub struct OpenAiCompatClient {
     api_key: Option<String>,
     model: String,
     agent: ureq::Agent,
+    extra_headers: Vec<(String, String)>,
 }
 
 impl OpenAiCompatClient {
@@ -87,7 +88,16 @@ impl OpenAiCompatClient {
             api_key,
             model,
             agent,
+            extra_headers: Vec::new(),
         })
+    }
+
+    /// Attach validated extra request headers (e.g. provider routing/session
+    /// headers). Values are never logged or included in errors.
+    pub fn with_extra_headers(mut self, headers: Vec<(String, String)>) -> Result<Self, LlmError> {
+        validate_extra_headers(&headers)?;
+        self.extra_headers = headers;
+        Ok(self)
     }
 
     /// The configured model name.
@@ -116,6 +126,9 @@ impl ChatModel for OpenAiCompatClient {
             .set("Accept", "application/json");
         if let Some(api_key) = &self.api_key {
             builder = builder.set("Authorization", &format!("Bearer {api_key}"));
+        }
+        for (name, value) in &self.extra_headers {
+            builder = builder.set(name, value);
         }
         let response = match builder.send_json(body) {
             Ok(response) => response,
@@ -198,6 +211,46 @@ fn validate_base_url(base_url: &str) -> Result<(), LlmError> {
     let host = rest.split('/').next().unwrap_or("");
     if host.is_empty() {
         return Err(LlmError::InvalidEndpoint("URL has no host".to_string()));
+    }
+    Ok(())
+}
+
+fn validate_extra_headers(headers: &[(String, String)]) -> Result<(), LlmError> {
+    if headers.len() > 16 {
+        return Err(LlmError::InvalidEndpoint(
+            "too many extra headers (max 16)".to_string(),
+        ));
+    }
+    let mut total = 0usize;
+    for (name, value) in headers {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(LlmError::InvalidEndpoint(
+                "extra header name must be ASCII letters/digits/hyphen".to_string(),
+            ));
+        }
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "authorization" | "host" | "content-length" | "content-type" | "connection"
+        ) {
+            return Err(LlmError::InvalidEndpoint(format!(
+                "extra header '{name}' is reserved"
+            )));
+        }
+        if value
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b == 0 || b < 0x20 || b == 0x7f)
+        {
+            return Err(LlmError::InvalidEndpoint(
+                "extra header value contains control characters".to_string(),
+            ));
+        }
+        total += name.len() + value.len();
+    }
+    if total > 8192 {
+        return Err(LlmError::InvalidEndpoint(
+            "extra headers exceed 8192 bytes".to_string(),
+        ));
     }
     Ok(())
 }

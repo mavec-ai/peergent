@@ -7,9 +7,14 @@ extension), and **Antigravity CLI/App/IDE** (native plugin; Google replaced Gemi
 consumer tiers with Antigravity CLI on 2026-06-18), plus read-only counts-only hooks,
 best-effort reminders, and adapter-aware `peergent doctor`.
 
-Protocol v3, store schema v8, and the six MCP tools are unchanged. Adapters add **no**
-agent authority: approvals, rule confirmation, raw transcripts, revocation, and setup
-remain human-only. Shipped in `v0.1.0-alpha.3` with the M3 exit gate met.
+Protocol v3 is unchanged. Store schema is **v9** and MCP exposes **exactly five** tools
+in M4 Phase 0 (on branch `m4-security-hardening`, unreleased; Phase 2 quick
+replies/templates adds schema v10 and `peergent_list_templates`, returning to six —
+deferred, not shipped). Adapters add **no** agent authority: approvals, rule
+confirmation, raw transcripts, revocation, and setup remain human-only; every free-text
+draft from a harness goes through MCP and always waits for human approval or is denied
+(no mode/rule/reviewer can authorize a send). Shipped adapters in `v0.1.0-alpha.3` with
+the M3 exit gate met; Phase 0 changes are on branch.
 
 ## Quick decision guide
 
@@ -151,8 +156,8 @@ Hook launchers `unset PEERGENT_PASSPHRASE`, suppress stderr, buffer stdout, and 
   empty; if no API/phone is configured this is a no-op. This is the only host-mediated
   push (OpenCode's own configured relay may transmit the counts-only body).
 - Manual demo: `peergent setup opencode --yes`, restart OpenCode, start a session; the
-  `peergent` MCP server appears via plugin transform and the agent gets only the six
-  agent-safe tools. With pending work, the next model request receives the counts-only
+  `peergent` MCP server appears via plugin transform and the agent gets only the five
+  Phase 0 agent-safe tools. With pending work, the next model request receives the counts-only
   notice; an idle session may send the counts-only push body.
 - Verified live on 2.6.7: plugin file is loaded by OpenCode's server
   (`msg="loading plugin" .../plugins/peergent entrypoint=file:///.../index.js`, no errors);
@@ -267,9 +272,10 @@ peergent hook --agent <opencode|claude-code|codex|gemini|antigravity> --event <E
 - Reads **no stdin** (harness payloads ignored), never requires `PEERGENT_PASSPHRASE`,
   never opens the daemon/keystore, never uses the network, never creates `.locks`, temp
   files, or backups. It opens `<data_dir>/peergent.sqlite` via `Store::open_read_only`
-  (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`, schema `user_version == 8` check,
-  no migration/pragma writes). Missing/corrupt/wrong-schema stores or corrupt rows → no
-  output, exit 0. SQLite may create `-wal`/`-shm` read-side sidecars when a WAL database
+  (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`, exact schema `user_version == 9`
+  + `policy_epoch == 2` check, no migration/pragma writes). Missing/corrupt/wrong-schema
+  stores (including pre-v9) or corrupt rows → no output, exit 0. SQLite may create
+  `-wal`/`-shm` read-side sidecars when a WAL database
   has no sidecars and no writer; the main DB/rows/audit are never written.
 - Counts match the web Approval/Status scope: only the newest relationship per peer
   (`updated_at_ms DESC, rowid DESC`) in `Active` or `Paused` state; pending approvals on
@@ -308,8 +314,9 @@ SessionStart/UserPromptSubmit/`Notification(idle_prompt)`; Codex SessionStart/
 UserPromptSubmit/Stop after `/hooks` trust; Gemini SessionStart/BeforeAgent/AfterAgent/
 Notification; Antigravity SessionStart (agent-facing only). There is **no** background
 watcher, no automatic agent turn/wake loop, no self-approval, and no Peergent network
-request from adapters. Peer messages never enter host-agent context in Mediated mode;
-reminders carry counts and static guidance only.
+request from adapters. Peer messages never enter host-agent context (outbound is
+human-approval-only; MCP returns content-free pending metadata); reminders carry counts
+and static guidance only.
 
 ## Doctor (`peergent doctor [--home <dir>]`)
 
@@ -344,19 +351,22 @@ Existing doctor JSON is unchanged and gains an `"adapters"` map with keys `openc
 
 ## Security rules for every adapter
 
-1. In Mediated mode raw peer messages never enter the host agent's context; adapters and
-   hooks deliver only counts and static guidance (no peer names/IDs/draft/rule text/
-   hashes/paths). Human commands (`peergent pending`, `peergent web`) remain the place
-   where full drafts/cards are shown.
+1. Raw peer messages and held-draft content never enter the host agent's context;
+   adapters and hooks deliver only counts and static guidance (no peer names/IDs/draft/
+   rule text/hashes/paths), and MCP pending/peer/status metadata is content-free. Human
+   commands (`peergent pending`, `peergent web`) remain the place where full drafts/cards
+   are shown. Outbound is human-approval-only: rules, modes, and reviewer triage never
+   authorize a send.
 2. Adapter **code** never reads, requires, or persists `PEERGENT_PASSPHRASE`, raw private
    keys, invite secrets, or session cookies. Generated hook launchers `unset
    PEERGENT_PASSPHRASE`; the OpenCode plugin strips it from hook child env. The generated
    MCP wrapper is the sole reader (env if provided, else OS keychain) at MCP launch.
    Harness processes still inherit a user-exported env var by OS design; that is a
    same-UID residual (see `docs/THREAT_MODEL.md`).
-3. Adapters cannot bypass the daemon's precheck/reviewer/approval pipeline: they only
-   call the MCP/CLI surface. `peergent hook` is read-only counts and is not exposed over
-   MCP; `peergent setup`/`doctor` are human CLI commands (no passphrase needed for setup;
+3. Adapters cannot bypass the daemon's precheck/triage/human-approval pipeline: they
+   only call the MCP/CLI surface, and MCP free text always waits for human approval or
+   is denied. `peergent hook` is read-only counts and is not exposed over MCP;
+   `peergent setup`/`doctor` are human CLI commands (no passphrase needed for setup;
    doctor still uses the normal daemon passphrase).
 4. Adapter env vars are documented: `PEERGENT_DATA_DIR`, `PEERGENT_PASSPHRASE` (MCP
    child only), optional harness overrides `XDG_CONFIG_HOME`, `CLAUDE_CONFIG_DIR`,
@@ -373,7 +383,7 @@ Existing doctor JSON is unchanged and gains an `"adapters"` map with keys `openc
 | Codex CLI | 0.151.0 baseline, **0.180.0** live | `codex mcp list` shows `peergent` enabled; `codex doctor --json` accepts config with `hooks` feature enabled | `/hooks` review/trust required before hooks run; trust hash covers definition not launcher bytes; inline `[hooks]` duplicate warning |
 | Antigravity | **`agy 1.6.4`** live | Non-strict `agy plugin validate` passed (logo note only); `agy plugin list --json` shows `peergent` with 1 MCP server + 1 hook; generated `scripts/hook.sh SessionStart` exact single nested `systemMessage` JSON | Interactive authenticated TUI/`/mcp` session demo manual; SessionStart-only (no Stop/PreInvocation); notice can go stale until next session; skip importing legacy Gemini extension if both were used |
 | Gemini CLI (legacy) | **0.74.1** via `bunx --bun @google/gemini-cli` | `gemini extensions validate` passed on generated extension | Directly copied extension is skipped by 0.74.1 (`no verified installation integrity record`) until registered via Gemini CLI install/link; live hook/MCP turn not run; Linux keyring/D-Bus residual; deprecated for consumers |
-| Generic MCP | six agent-safe tools | MCP contract tests unchanged | Passphrase wrapper/keychain residual |
+| Generic MCP | five Phase 0 agent-safe tools (six after deferred Phase 2 `peergent_list_templates`) | MCP contract tests updated for five-tool cap and content-free pending metadata | Passphrase wrapper/keychain residual; same-UID/PTY gates not an OS sandbox |
 
 CI (`ubuntu-latest` and scheduled macOS) builds the debug CLI + `seed_pending` example and
 runs `scripts/adapter-smoke.sh` (all five adapters, backups/idempotence, JSON/TOML/shell

@@ -16,8 +16,9 @@ use peergent_core::{
     Approval, ApprovalStatus, Capability, CoreError, EndpointDescriptor, LegacyMessageEnvelope,
     MessageEnvelope, MessageKind, OngoingJob, OngoingJobStatus, Part, Relationship,
     RelationshipMode, RelationshipState, Rule, RuleProposal, RuleProposalOrigin,
-    RuleProposalStatus, TrustPreset, UserMessage, UserMessageKind, new_device_id,
-    validate_device_id, validate_device_name, validate_endpoint_set,
+    RuleProposalStatus, TrustPreset, UserMessage, UserMessageKind,
+    draft_hash as compute_draft_hash, new_device_id, validate_device_id, validate_device_name,
+    validate_endpoint_set,
 };
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, params_from_iter,
@@ -27,7 +28,74 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
+
+/// Phase 0 approval-queue limits. Exported so the daemon and tests agree on
+/// the exact enforcement constants.
+pub const MAX_PENDING_APPROVALS_PER_PEER: usize = 20;
+pub const MAX_PENDING_APPROVALS_GLOBAL: usize = 100;
+pub const UNTRUSTED_SUBMISSION_WINDOW_MS: u64 = 60_000;
+pub const UNTRUSTED_SUBMISSION_MAX_PER_WINDOW: usize = 10;
+pub const IDEMPOTENCY_TTL_MS: u64 = 86_400_000;
+/// Current policy epoch stored in `policy_meta`; v9 refuses other epochs.
+pub const POLICY_EPOCH: u32 = 2;
+/// Closed approval trigger codes accepted on write.
+pub const CLOSED_APPROVAL_TRIGGERS: [&str; 4] = [
+    "flagged_inbound",
+    "human_approval_required",
+    "reviewer_ask",
+    "reviewer_error",
+];
+
+/// How long an in-progress idempotency reservation stays alive before it can
+/// be retried (covers a crashed request without waiting the full TTL).
+pub const IDEMPOTENCY_RESERVATION_MS: u64 = 120_000;
+
+/// Sentinel stored in `outcome_json` while an idempotent submission is in
+/// flight. It is never returned as a replay outcome.
+const IDEMPOTENCY_IN_PROGRESS: &str = "__in_progress__";
+
+/// Stored MCP idempotency outcome for one relationship-scoped key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredIdempotency {
+    pub draft_hash: String,
+    pub outcome_json: String,
+    pub expires_at_ms: u64,
+}
+
+/// Result of atomically claiming an MCP idempotency key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdempotencyClaimOutcome {
+    /// First claim for this key/draft; caller must complete or abort it with
+    /// the returned ownership token.
+    Reserved { claim_id: String },
+    /// Another request with the same key/draft is still in flight.
+    InProgress,
+    /// The key already completed with the same draft; replay this outcome.
+    Replay(StoredIdempotency),
+    /// The key is bound to a different draft hash.
+    Conflict,
+}
+
+/// Result of atomically attempting to hold a pending approval under caps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoldApprovalOutcome {
+    Created(Approval),
+    /// An identical pending draft already exists; no new row was inserted.
+    Coalesced(Approval),
+    /// An identical draft is currently being resolved (`sending`); the caller
+    /// should return a retryable closed denial instead of inserting a duplicate.
+    InFlight,
+    LimitPerPeer,
+    LimitGlobal,
+}
+
+/// Result of atomically recording an untrusted submission attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmissionAttemptOutcome {
+    Allowed { count_in_window: usize },
+    RateLimited,
+}
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Errors produced by peergent-store.
@@ -621,9 +689,12 @@ CREATE TABLE approvals (
     resolved_at_ms INTEGER,
     claimed_at_ms INTEGER,
     claim_id TEXT,
+    draft_hash TEXT NOT NULL DEFAULT '',
     payload_json TEXT NOT NULL
 );
 CREATE INDEX idx_approvals_status ON approvals(status, created_at_ms);
+CREATE UNIQUE INDEX idx_approvals_pending_draft
+    ON approvals(relationship_id, draft_hash) WHERE status IN ('pending', 'sending');
 
 CREATE TABLE audit_log (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -704,6 +775,34 @@ CREATE TABLE ongoing_jobs (
 CREATE UNIQUE INDEX idx_ongoing_jobs_one_active
   ON ongoing_jobs(relationship_id) WHERE status = 'active';
 CREATE INDEX idx_ongoing_jobs_rel ON ongoing_jobs(relationship_id, created_at_ms, id);
+
+CREATE TABLE policy_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+INSERT INTO policy_meta (key, value) VALUES ('policy_epoch', '2');
+INSERT INTO policy_meta (key, value) VALUES ('description', 'human_approval_only');
+
+CREATE TABLE submission_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    relationship_id TEXT NOT NULL REFERENCES relationships(id),
+    source TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX idx_submission_attempts_rel_time
+    ON submission_attempts(relationship_id, created_at_ms);
+
+CREATE TABLE idempotency_keys (
+    relationship_id TEXT NOT NULL REFERENCES relationships(id),
+    key TEXT NOT NULL,
+    draft_hash TEXT NOT NULL,
+    outcome_json TEXT NOT NULL,
+    claim_id TEXT NOT NULL DEFAULT '',
+    created_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (relationship_id, key)
+);
+CREATE INDEX idx_idempotency_expires ON idempotency_keys(expires_at_ms);
 "#;
 
 /// A claimed in-flight approval (`pending -> sending`).
@@ -753,6 +852,7 @@ impl Store {
         let mut store = Self { conn, lock_dir };
         store.configure(true)?;
         store.migrate()?;
+        store.validate_policy_epoch()?;
         Ok(store)
     }
 
@@ -782,6 +882,21 @@ impl Store {
                 "unsupported schema version {version}"
             )));
         }
+        let epoch: Option<String> = conn
+            .query_row(
+                "SELECT value FROM policy_meta WHERE key = 'policy_epoch'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let epoch_ok =
+            epoch.as_deref().and_then(|value| value.parse::<u32>().ok()) == Some(POLICY_EPOCH);
+        if !epoch_ok {
+            return Err(StoreError::Corrupt(format!(
+                "unsupported policy epoch {}",
+                epoch.as_deref().unwrap_or("missing")
+            )));
+        }
         Ok(Self {
             conn,
             lock_dir: None,
@@ -797,6 +912,7 @@ impl Store {
         };
         store.configure(false)?;
         store.migrate()?;
+        store.validate_policy_epoch()?;
         Ok(store)
     }
 
@@ -853,6 +969,7 @@ impl Store {
                 Self::migrate_v5_to_v6(&tx)?;
                 Self::migrate_v6_to_v7(&tx)?;
                 Self::migrate_v7_to_v8(&tx)?;
+                Self::migrate_v8_to_v9(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -863,6 +980,7 @@ impl Store {
                 Self::migrate_v5_to_v6(&tx)?;
                 Self::migrate_v6_to_v7(&tx)?;
                 Self::migrate_v7_to_v8(&tx)?;
+                Self::migrate_v8_to_v9(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -872,6 +990,7 @@ impl Store {
                 Self::migrate_v5_to_v6(&tx)?;
                 Self::migrate_v6_to_v7(&tx)?;
                 Self::migrate_v7_to_v8(&tx)?;
+                Self::migrate_v8_to_v9(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -880,6 +999,7 @@ impl Store {
                 Self::migrate_v5_to_v6(&tx)?;
                 Self::migrate_v6_to_v7(&tx)?;
                 Self::migrate_v7_to_v8(&tx)?;
+                Self::migrate_v8_to_v9(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -887,17 +1007,25 @@ impl Store {
                 Self::migrate_v5_to_v6(&tx)?;
                 Self::migrate_v6_to_v7(&tx)?;
                 Self::migrate_v7_to_v8(&tx)?;
+                Self::migrate_v8_to_v9(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
             6 => {
                 Self::migrate_v6_to_v7(&tx)?;
                 Self::migrate_v7_to_v8(&tx)?;
+                Self::migrate_v8_to_v9(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
             7 => {
                 Self::migrate_v7_to_v8(&tx)?;
+                Self::migrate_v8_to_v9(&tx)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.commit()?;
+            }
+            8 => {
+                Self::migrate_v8_to_v9(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -910,6 +1038,145 @@ impl Store {
                 )));
             }
         }
+        Ok(())
+    }
+
+    /// v8 -> v9: Phase 0 downgrade guard, submission attempt ledger, MCP
+    /// idempotency, and legacy pending-approval cleanup.
+    ///
+    /// Legacy pending approvals remain pending, but their review trigger is
+    /// mapped into the closed Phase 0 hold-trigger set and any old
+    /// reviewer/human prose in `reason` is stripped so it cannot re-enter the
+    /// approval flow as trusted context. Drafts/hashes are untouched.
+    fn migrate_v8_to_v9(tx: &Connection) -> Result<(), StoreError> {
+        tx.execute_batch(
+            "CREATE TABLE policy_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+             );
+             INSERT OR IGNORE INTO policy_meta (key, value) VALUES ('policy_epoch', '2');
+             INSERT OR IGNORE INTO policy_meta (key, value) VALUES ('description', 'human_approval_only');
+             CREATE TABLE submission_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                source TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+             );
+             CREATE INDEX idx_submission_attempts_rel_time
+                ON submission_attempts(relationship_id, created_at_ms);
+             CREATE TABLE idempotency_keys (
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                key TEXT NOT NULL,
+                draft_hash TEXT NOT NULL,
+                outcome_json TEXT NOT NULL,
+                claim_id TEXT NOT NULL DEFAULT '',
+                created_at_ms INTEGER NOT NULL,
+                expires_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (relationship_id, key)
+             );
+             CREATE INDEX idx_idempotency_expires ON idempotency_keys(expires_at_ms);",
+        )?;
+        // Add and backfill the indexed draft_hash column on approvals.
+        tx.execute_batch("ALTER TABLE approvals ADD COLUMN draft_hash TEXT NOT NULL DEFAULT '';")?;
+        // Read every approval payload once; corrupt legacy rows fail the
+        // migration transaction closed rather than being silently dropped.
+        let all_approvals: Vec<(String, String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, status, payload_json FROM approvals
+                 ORDER BY created_at_ms ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        let mut seen_active_holds: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        for (id, status, payload) in all_approvals {
+            let mut approval: Approval = serde_json::from_str(&payload).map_err(|e| {
+                StoreError::Corrupt(format!("stored approval is invalid JSON: {e}"))
+            })?;
+            let is_active_hold = status == "pending" || status == "sending";
+            if !is_active_hold {
+                // Resolved historical rows are untouched except for the new
+                // indexed draft_hash column; audit/history stays intact.
+                tx.execute(
+                    "UPDATE approvals SET draft_hash = ?1 WHERE id = ?2",
+                    params![approval.draft_hash, id],
+                )?;
+                continue;
+            }
+            // Legacy pending AND sending rows are active holds: normalize their
+            // trigger/prose, clear any stale claim, close inactive links and
+            // deduplicate identical drafts (keep oldest by created_at_ms, id).
+            if !CLOSED_APPROVAL_TRIGGERS.contains(&approval.trigger.as_str()) {
+                approval.trigger = "human_approval_required".to_string();
+            }
+            approval.reason = None;
+            let rel_state: Option<String> = tx
+                .query_row(
+                    "SELECT state FROM relationships WHERE id = ?1",
+                    params![approval.relationship_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let inactive = !matches!(rel_state.as_deref(), Some("active") | Some("paused"));
+            let duplicate = !seen_active_holds.insert((
+                approval.relationship_id.clone(),
+                approval.draft_hash.clone(),
+            ));
+            let mut new_status = "pending".to_string();
+            let mut resolved_at_ms: Option<u64> = None;
+            if inactive || duplicate {
+                approval.status = ApprovalStatus::Dropped;
+                new_status = "dropped".to_string();
+                if approval.resolved_at_ms.is_none() {
+                    approval.resolved_at_ms = Some(approval.created_at_ms);
+                }
+                resolved_at_ms = approval.resolved_at_ms;
+            } else {
+                // A recovered legacy `sending` row becomes pending again; no
+                // live resolver exists across the v8→v9 upgrade.
+                approval.status = ApprovalStatus::Pending;
+            }
+            let updated = serde_json::to_string(&approval)?;
+            tx.execute(
+                "UPDATE approvals
+                 SET status = ?1, draft_hash = ?2, payload_json = ?3,
+                     claimed_at_ms = NULL, claim_id = NULL, resolved_at_ms = ?4
+                 WHERE id = ?5",
+                params![
+                    new_status,
+                    approval.draft_hash,
+                    updated,
+                    resolved_at_ms.map(u64_to_i64).transpose()?,
+                    id
+                ],
+            )?;
+        }
+        tx.execute_batch(
+            "CREATE UNIQUE INDEX idx_approvals_pending_draft
+                ON approvals(relationship_id, draft_hash)
+                WHERE status IN ('pending', 'sending');",
+        )?;
+        // Legacy queued deliveries were authorized under the pre-v9 policy.
+        // Never let the v9 daemon deposit them: pending rows are dropped and
+        // already-deposited rows are scheduled for withdrawal.
+        tx.execute("DELETE FROM postbox_outbox WHERE state = 'pending'", [])?;
+        tx.execute(
+            "UPDATE postbox_outbox
+             SET state = 'withdraw_pending', next_attempt_at_ms = 0
+             WHERE state = 'deposited'",
+            [],
+        )?;
         Ok(())
     }
 
@@ -1939,20 +2206,100 @@ impl Store {
 
     /// Persist a pending approval.
     pub fn create_approval(&mut self, approval: &Approval) -> Result<(), StoreError> {
+        Self::validate_approval_write(approval)?;
         let payload_json = serde_json::to_string(approval)?;
         self.conn.execute(
-            "INSERT INTO approvals (id, relationship_id, status, created_at_ms, resolved_at_ms, payload_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO approvals (id, relationship_id, status, created_at_ms, resolved_at_ms, draft_hash, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 approval.id,
                 approval.relationship_id,
                 approval_status_str(approval.status),
                 u64_to_i64(approval.created_at_ms)?,
                 approval.resolved_at_ms.map(u64_to_i64).transpose()?,
+                approval.draft_hash,
                 payload_json,
             ],
         )?;
         Ok(())
+    }
+
+    /// Atomically coalesce or create a pending approval under per-peer/global
+    /// caps. Checks and insert happen in one immediate transaction so
+    /// concurrent requests cannot exceed the caps or create duplicate pending
+    /// drafts for the same relationship.
+    pub fn hold_approval_atomic(
+        &mut self,
+        approval: &Approval,
+    ) -> Result<HoldApprovalOutcome, StoreError> {
+        if approval.status != ApprovalStatus::Pending {
+            return Err(StoreError::Corrupt(
+                "hold_approval_atomic requires a pending approval".to_string(),
+            ));
+        }
+        Self::validate_approval_write(approval)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = tx
+            .query_row(
+                "SELECT status, payload_json FROM approvals
+                 WHERE status IN ('pending', 'sending')
+                   AND relationship_id = ?1 AND draft_hash = ?2
+                 ORDER BY created_at_ms ASC, id ASC LIMIT 1",
+                params![approval.relationship_id, approval.draft_hash],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        if let Some((status, payload)) = existing {
+            if status == "sending" {
+                tx.commit()?;
+                return Ok(HoldApprovalOutcome::InFlight);
+            }
+            let found: Approval = Self::parse_approval_json(&payload)?;
+            tx.commit()?;
+            return Ok(HoldApprovalOutcome::Coalesced(found));
+        }
+        let per_relationship: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM approvals
+             WHERE relationship_id = ?1 AND status IN ('pending', 'sending')",
+            params![approval.relationship_id],
+            |row| row.get(0),
+        )?;
+        if usize::try_from(per_relationship).unwrap_or(usize::MAX) >= MAX_PENDING_APPROVALS_PER_PEER
+        {
+            tx.commit()?;
+            return Ok(HoldApprovalOutcome::LimitPerPeer);
+        }
+        let global: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM approvals
+             WHERE status IN ('pending', 'sending')
+               AND relationship_id IN (
+                   SELECT id FROM relationships WHERE state NOT IN ('revoked', 'expired')
+               )",
+            [],
+            |row| row.get(0),
+        )?;
+        if usize::try_from(global).unwrap_or(usize::MAX) >= MAX_PENDING_APPROVALS_GLOBAL {
+            tx.commit()?;
+            return Ok(HoldApprovalOutcome::LimitGlobal);
+        }
+        let payload_json = serde_json::to_string(approval)?;
+        tx.execute(
+            "INSERT INTO approvals (id, relationship_id, status, created_at_ms, resolved_at_ms, draft_hash, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                approval.id,
+                approval.relationship_id,
+                approval_status_str(approval.status),
+                u64_to_i64(approval.created_at_ms)?,
+                approval.resolved_at_ms.map(u64_to_i64).transpose()?,
+                approval.draft_hash,
+                payload_json,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(HoldApprovalOutcome::Created(approval.clone()))
     }
 
     /// Fetch an approval by id.
@@ -2009,6 +2356,338 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// Number of pending approvals for one relationship.
+    pub fn count_pending_approvals_for_relationship(
+        &self,
+        relationship_id: &str,
+    ) -> Result<usize, StoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM approvals
+             WHERE status IN ('pending', 'sending') AND relationship_id = ?1",
+            params![relationship_id],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(usize::MAX))
+    }
+
+    /// Number of pending approvals across the whole store.
+    pub fn count_pending_approvals_global(&self) -> Result<usize, StoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM approvals
+             WHERE status IN ('pending', 'sending')
+               AND relationship_id IN (
+                   SELECT id FROM relationships WHERE state NOT IN ('revoked', 'expired')
+               )",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(usize::MAX))
+    }
+
+    /// Find the oldest pending approval for a relationship with this exact
+    /// draft hash. Used to coalesce repeated identical untrusted drafts.
+    pub fn find_pending_approval_by_hash(
+        &self,
+        relationship_id: &str,
+        draft_hash: &str,
+    ) -> Result<Option<Approval>, StoreError> {
+        let payload = self
+            .conn
+            .query_row(
+                "SELECT payload_json FROM approvals
+                 WHERE status = 'pending' AND relationship_id = ?1 AND draft_hash = ?2
+                 ORDER BY created_at_ms ASC, id ASC LIMIT 1",
+                params![relationship_id, draft_hash],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        match payload {
+            Some(payload) => Ok(Some(Self::parse_approval_json(&payload)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Read the Phase 0 policy epoch stored in the database.
+    pub fn policy_epoch(&self) -> Result<u32, StoreError> {
+        let value: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM policy_meta WHERE key = 'policy_epoch'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(value) = value else {
+            return Err(StoreError::Corrupt(
+                "policy_epoch missing from policy_meta".to_string(),
+            ));
+        };
+        value
+            .parse::<u32>()
+            .map_err(|_| StoreError::Corrupt(format!("invalid policy_epoch value '{value}'")))
+    }
+
+    fn validate_policy_epoch(&self) -> Result<(), StoreError> {
+        let epoch = self.policy_epoch()?;
+        if epoch != POLICY_EPOCH {
+            return Err(StoreError::Corrupt(format!(
+                "unsupported policy epoch {epoch}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_approval_write(approval: &Approval) -> Result<(), StoreError> {
+        if !CLOSED_APPROVAL_TRIGGERS.contains(&approval.trigger.as_str()) {
+            return Err(StoreError::Corrupt(format!(
+                "unknown approval trigger '{}'",
+                approval.trigger
+            )));
+        }
+        let expected = compute_draft_hash(&approval.relationship_id, &approval.draft);
+        if approval.draft_hash != expected {
+            return Err(StoreError::Corrupt(
+                "approval draft_hash does not match its draft/relationship".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Atomically record one untrusted submission attempt if the sliding
+    /// window still has capacity. Over-limit attempts are not stored, so a
+    /// client cannot extend its own lockout indefinitely or grow the table
+    /// without bound.
+    pub fn record_submission_attempt(
+        &mut self,
+        relationship_id: &str,
+        source: &str,
+        now_ms: u64,
+    ) -> Result<SubmissionAttemptOutcome, StoreError> {
+        let now = u64_to_i64(now_ms)?;
+        let window = u64_to_i64(UNTRUSTED_SUBMISSION_WINDOW_MS)?;
+        let threshold = now.saturating_sub(window);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM submission_attempts
+             WHERE relationship_id = ?1 AND created_at_ms < ?2",
+            params![relationship_id, threshold],
+        )?;
+        let count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM submission_attempts
+             WHERE relationship_id = ?1 AND created_at_ms >= ?2 AND created_at_ms <= ?3",
+            params![relationship_id, threshold, now],
+            |row| row.get(0),
+        )?;
+        let count = usize::try_from(count).unwrap_or(usize::MAX);
+        if count >= UNTRUSTED_SUBMISSION_MAX_PER_WINDOW {
+            tx.commit()?;
+            return Ok(SubmissionAttemptOutcome::RateLimited);
+        }
+        tx.execute(
+            "INSERT INTO submission_attempts (relationship_id, source, created_at_ms)
+             VALUES (?1, ?2, ?3)",
+            params![relationship_id, source, now],
+        )?;
+        tx.commit()?;
+        Ok(SubmissionAttemptOutcome::Allowed {
+            count_in_window: count + 1,
+        })
+    }
+
+    /// Count untrusted attempts currently inside the window without consuming
+    /// budget. Used to reject expensive broker/ACP generation early.
+    pub fn submission_attempts_in_window(
+        &self,
+        relationship_id: &str,
+        now_ms: u64,
+    ) -> Result<usize, StoreError> {
+        let now = u64_to_i64(now_ms)?;
+        let threshold = now.saturating_sub(u64_to_i64(UNTRUSTED_SUBMISSION_WINDOW_MS)?);
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM submission_attempts
+             WHERE relationship_id = ?1 AND created_at_ms >= ?2 AND created_at_ms <= ?3",
+            params![relationship_id, threshold, now],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(usize::MAX))
+    }
+
+    /// Atomically claim an idempotency key for an in-flight MCP submission.
+    /// Same key + same draft returns `InProgress` while another caller holds
+    /// the reservation; same key + different draft returns `Conflict`; an
+    /// expired completed or stale reservation is replaced.
+    pub fn claim_idempotency(
+        &mut self,
+        relationship_id: &str,
+        key: &str,
+        draft_hash: &str,
+        now_ms: u64,
+    ) -> Result<IdempotencyClaimOutcome, StoreError> {
+        let now = u64_to_i64(now_ms)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = tx
+            .query_row(
+                "SELECT draft_hash, outcome_json, expires_at_ms FROM idempotency_keys
+                 WHERE relationship_id = ?1 AND key = ?2",
+                params![relationship_id, key],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((stored_hash, outcome_json, expires_at)) = existing {
+            let expires_at_ms = i64_to_u64(expires_at)?;
+            if expires_at_ms > now_ms {
+                if stored_hash != draft_hash {
+                    tx.commit()?;
+                    return Ok(IdempotencyClaimOutcome::Conflict);
+                }
+                if outcome_json == IDEMPOTENCY_IN_PROGRESS {
+                    tx.commit()?;
+                    return Ok(IdempotencyClaimOutcome::InProgress);
+                }
+                tx.commit()?;
+                return Ok(IdempotencyClaimOutcome::Replay(StoredIdempotency {
+                    draft_hash: stored_hash,
+                    outcome_json,
+                    expires_at_ms,
+                }));
+            }
+            tx.execute(
+                "DELETE FROM idempotency_keys WHERE relationship_id = ?1 AND key = ?2",
+                params![relationship_id, key],
+            )?;
+        }
+        let reservation_expires = now_ms
+            .checked_add(IDEMPOTENCY_RESERVATION_MS)
+            .ok_or_else(|| StoreError::Corrupt("idempotency reservation expiry overflow".into()))?;
+        let claim_id = format!("idem_{}", uuid::Uuid::new_v4().simple());
+        tx.execute(
+            "INSERT INTO idempotency_keys
+                (relationship_id, key, draft_hash, outcome_json, claim_id, created_at_ms, expires_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                relationship_id,
+                key,
+                draft_hash,
+                IDEMPOTENCY_IN_PROGRESS,
+                claim_id,
+                now,
+                u64_to_i64(reservation_expires)?,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(IdempotencyClaimOutcome::Reserved { claim_id })
+    }
+
+    /// Complete an owned in-progress reservation with its serialized outcome
+    /// and extend its TTL to the full retention window. Returns false when the
+    /// reservation was lost (expired and reclaimed, aborted, or already done).
+    pub fn complete_idempotency(
+        &mut self,
+        relationship_id: &str,
+        key: &str,
+        claim_id: &str,
+        outcome_json: &str,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let expires = now_ms
+            .checked_add(IDEMPOTENCY_TTL_MS)
+            .ok_or_else(|| StoreError::Corrupt("idempotency expiry overflow".into()))?;
+        let changed = self.conn.execute(
+            "UPDATE idempotency_keys
+             SET outcome_json = ?4, expires_at_ms = ?5
+             WHERE relationship_id = ?1 AND key = ?2 AND claim_id = ?3
+               AND outcome_json = ?6",
+            params![
+                relationship_id,
+                key,
+                claim_id,
+                outcome_json,
+                u64_to_i64(expires)?,
+                IDEMPOTENCY_IN_PROGRESS,
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Abort an owned in-progress reservation after an internal/retryable
+    /// outcome, removing it so a retry can make progress immediately. Returns
+    /// false when the reservation was already lost/reclaimed.
+    pub fn abort_idempotency(
+        &mut self,
+        relationship_id: &str,
+        key: &str,
+        claim_id: &str,
+    ) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "DELETE FROM idempotency_keys
+             WHERE relationship_id = ?1 AND key = ?2 AND claim_id = ?3
+               AND outcome_json = ?4",
+            params![relationship_id, key, claim_id, IDEMPOTENCY_IN_PROGRESS],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Fetch a non-expired, completed idempotency record.
+    pub fn get_idempotency(
+        &mut self,
+        relationship_id: &str,
+        key: &str,
+        now_ms: u64,
+    ) -> Result<Option<StoredIdempotency>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT draft_hash, outcome_json, expires_at_ms FROM idempotency_keys
+                 WHERE relationship_id = ?1 AND key = ?2",
+                params![relationship_id, key],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((draft_hash, outcome_json, expires_at)) = row else {
+            return Ok(None);
+        };
+        let expires_at_ms = i64_to_u64(expires_at)?;
+        if expires_at_ms <= now_ms || outcome_json == IDEMPOTENCY_IN_PROGRESS {
+            if expires_at_ms <= now_ms {
+                self.conn.execute(
+                    "DELETE FROM idempotency_keys WHERE relationship_id = ?1 AND key = ?2",
+                    params![relationship_id, key],
+                )?;
+            }
+            return Ok(None);
+        }
+        Ok(Some(StoredIdempotency {
+            draft_hash,
+            outcome_json,
+            expires_at_ms,
+        }))
+    }
+
+    /// Delete idempotency records whose TTL has elapsed.
+    pub fn prune_idempotency(&mut self, now_ms: u64) -> Result<usize, StoreError> {
+        let deleted = self.conn.execute(
+            "DELETE FROM idempotency_keys WHERE expires_at_ms <= ?1",
+            params![u64_to_i64(now_ms)?],
+        )?;
+        Ok(deleted)
     }
 
     fn parse_approval_json(payload: &str) -> Result<Approval, StoreError> {

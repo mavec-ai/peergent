@@ -1,7 +1,7 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { ApprovalView, UserMessageView } from "@/lib/types";
+import type { ApprovalView } from "@/lib/types";
 import {
   EMPTY_STATUS,
   TEST_SESSION,
@@ -24,8 +24,8 @@ function makeApproval(overrides: Partial<ApprovalView> = {}): ApprovalView {
     capability: "chat.send",
     dataClasses: ["message"],
     parts: [{ type: "text", text: LONG_DRAFT }],
-    trigger: "no_reviewer",
-    reason: "strict hold-all",
+    trigger: "human_approval_required",
+    reason: "Human approval required.",
     status: "pending",
     createdAtMs: Date.UTC(2026, 11, 28, 9, 0, 0),
     resolvedAtMs: null,
@@ -35,23 +35,8 @@ function makeApproval(overrides: Partial<ApprovalView> = {}): ApprovalView {
   };
 }
 
-function makeUserMessage(overrides: Partial<UserMessageView> & { text: string }): UserMessageView {
-  return {
-    id: `umsg_${Math.random().toString(36).slice(2)}`,
-    relationshipId: "rel_1",
-    peerAgentId: "prg_bob",
-    kind: "chat_message",
-    createdAtMs: Date.UTC(2026, 11, 28, 9, 0, 0),
-    replyToApprovalId: null,
-    replyToProposalId: null,
-    quoteHash: "sha256:quote",
-    ...overrides,
-  };
-}
-
 interface BackendOptions {
   approvals?: ApprovalView[];
-  messages?: UserMessageView[];
   onApprove?: (body: Record<string, unknown>, approval: ApprovalView) => Response;
   onTerminal?: (decision: string, body: Record<string, unknown>, approval: ApprovalView) => Response;
   onApprovalsGet?: (callIndex: number) => Promise<Response> | Response | undefined;
@@ -59,7 +44,6 @@ interface BackendOptions {
 
 function installBackend(options: BackendOptions = {}) {
   let approvals = [...(options.approvals ?? [makeApproval()])];
-  const messages = options.messages ?? [];
   let approvalsGetCount = 0;
   const fetchMock = vi.fn().mockImplementation(async (path: string, init?: RequestInit) => {
     const method = init?.method ?? "GET";
@@ -78,10 +62,6 @@ function installBackend(options: BackendOptions = {}) {
       if (peer) list = list.filter((approval) => approval.peerAgentId === peer);
       return jsonResponse(200, { approvals: list });
     }
-    const userMessages = path.match(/^\/api\/peers\/([^/]+)\/user-messages$/);
-    if (userMessages && method === "GET") {
-      return jsonResponse(200, { messages });
-    }
     const action = path.match(/^\/api\/approvals\/([^/]+)\/(approve|deny|drop)$/);
     if (action && method === "POST") {
       const id = decodeURIComponent(action[1]);
@@ -91,10 +71,7 @@ function installBackend(options: BackendOptions = {}) {
       if (decision === "approve") {
         const response = options.onApprove
           ? options.onApprove(body, approval)
-          : jsonResponse(200, {
-              outcome: { status: "sent", messageId: "msg_sent_1" },
-              recordedMessage: null,
-            });
+          : jsonResponse(200, { outcome: { status: "sent", messageId: "msg_sent_1" } });
         if (response.ok) approvals = approvals.filter((entry) => entry.approvalId !== id);
         return response;
       }
@@ -128,10 +105,9 @@ describe("Approvals center", () => {
           createdAtMs: Date.UTC(2026, 11, 28, 10, 0, 0),
           blockedReason: "relationship_paused",
           reason: null,
-          trigger: "broker_auto",
+          trigger: "flagged_inbound",
         }),
       ],
-      messages: [],
     });
     const user = userEvent.setup();
     const writeText = installClipboard();
@@ -143,11 +119,15 @@ describe("Approvals center", () => {
     expect(screen.getByText("sha256:11112222333344445555666677778888")).toBeInTheDocument();
     expect(screen.getByText("capability: chat.send")).toBeInTheDocument();
     expect(screen.getByText("message")).toBeInTheDocument();
-    expect(screen.getByText("no_reviewer")).toBeInTheDocument();
-    expect(screen.getByText("strict hold-all")).toBeInTheDocument();
+    expect(screen.getByText("human_approval_required")).toBeInTheDocument();
+    expect(screen.getByText("Human approval required.")).toBeInTheDocument();
     expect(screen.getByText("PENDING")).toBeInTheDocument();
     expect(screen.getByText("Pending queue")).toBeInTheDocument();
     expect(screen.getByText(/oldest first · 2/)).toBeInTheDocument();
+    // No citation or reply-text controls anywhere in the human approval UI.
+    expect(screen.queryByRole("tab", { name: "Cite a message" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: "Write approval reply" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Approval reply/)).not.toBeInTheDocument();
     // Second (paused) approval is selectable and shows its blocked banner.
     await user.click(screen.getByRole("button", { name: /Carol/ }));
     expect(await screen.findByText("sha256:carol")).toBeInTheDocument();
@@ -158,6 +138,7 @@ describe("Approvals center", () => {
     await user.click(screen.getByRole("button", { name: "Copy draft hash" }));
     expect(writeText).toHaveBeenCalledWith("sha256:carol");
     expect(fetchMock.mock.calls.some(([path]) => String(path).startsWith("/api/approvals"))).toBe(true);
+    expect(fetchMock.mock.calls.some(([path]) => String(path).includes("/user-messages"))).toBe(false);
   });
 
   it("supports peer-filtered empty state and shows empty inbox", async () => {
@@ -170,114 +151,60 @@ describe("Approvals center", () => {
     expect(fetchMock.mock.calls.some(([path]) => path === "/api/approvals?peer=prg_bob")).toBe(true);
   });
 
-  it("approves with a typed reply citation through a confirmation dialog", async () => {
+  it("approves the exact displayed draft through one confirmation dialog and sends only expectedDraftHash", async () => {
     const recorded: Record<string, unknown>[] = [];
     const { fetchMock } = installBackend({
       onApprove: (body) => {
         recorded.push(body);
-        return jsonResponse(200, {
-          outcome: { status: "sent", messageId: "msg_sent_1" },
-          recordedMessage: {
-            ...makeUserMessage({ text: "Yes, approve and send it." }),
-            kind: "approval_reply",
-            replyToApprovalId: "appr_1",
-          },
-        });
+        return jsonResponse(200, { outcome: { status: "sent", messageId: "msg_sent_1" } });
       },
     });
     const user = userEvent.setup();
     renderAppAt("/approvals");
     await screen.findByText(/SENSITIVE_DRAFT_TAIL_98765/);
     const approveButton = screen.getByRole("button", { name: /Approve & send/ });
-    expect(approveButton).toBeDisabled();
-    const reply = screen.getByLabelText(/Approval reply/);
-    await user.type(reply, "  Yes, approve and send it.  ");
     expect(approveButton).toBeEnabled();
     await user.click(approveButton);
     const dialog = await screen.findByRole("alertdialog");
     expect(within(dialog).getByText("Approve and deliver this exact draft?")).toBeInTheDocument();
     expect(within(dialog).getByText("sha256:11112222333344445555666677778888")).toBeInTheDocument();
-    expect(within(dialog).getByText("Yes, approve and send it.")).toBeInTheDocument();
+    expect(within(dialog).getByText(/SENSITIVE_DRAFT_TAIL_98765/).textContent).toBe(LONG_DRAFT);
+    expect(within(dialog).queryByText(/citation/i)).not.toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: "Approve & send" }));
     await waitFor(() => expect(recorded).toHaveLength(1));
     expect(recorded[0]).toEqual({
       expectedDraftHash: "sha256:11112222333344445555666677778888",
-      replyText: "Yes, approve and send it.",
     });
+    expect(Object.keys(recorded[0]).sort()).toEqual(["expectedDraftHash"]);
+    expect(recorded[0]).not.toHaveProperty("replyText");
+    expect(recorded[0]).not.toHaveProperty("citationIds");
     expect(fetchMock.mock.calls.filter(([path]) => String(path).endsWith("/approve"))).toHaveLength(1);
+    expect(await screen.findByText("Draft sent.")).toBeInTheDocument();
   });
 
-  it("supports citation mode, filters eligible kinds/bindings, caps at 3, and sends citationIds", async () => {
+  it("sends optional reason with expectedDraftHash after trimming", async () => {
     const recorded: Record<string, unknown>[] = [];
-    const messages: UserMessageView[] = [
-      makeUserMessage({ id: "umsg_1", text: "Yes, I approve sending that." }),
-      makeUserMessage({
-        id: "umsg_2",
-        text: "Yes, approve it.",
-        kind: "approval_reply",
-        replyToApprovalId: "appr_1",
-      }),
-      makeUserMessage({
-        id: "umsg_3",
-        text: "Reply bound to another approval",
-        kind: "approval_reply",
-        replyToApprovalId: "appr_other",
-      }),
-      makeUserMessage({ id: "umsg_4", text: "Allow messages for 1 day", kind: "rule_request" }),
-      makeUserMessage({
-        id: "umsg_bound_chat",
-        text: "Bound chat message must not be eligible",
-        kind: "chat_message",
-        replyToApprovalId: "appr_1",
-      }),
-      makeUserMessage({ id: "umsg_5", text: "Yes, go ahead and send." }),
-      makeUserMessage({ id: "umsg_6", text: "Sure, send it." }),
-    ];
     installBackend({
-      messages,
       onApprove: (body) => {
         recorded.push(body);
-        return jsonResponse(200, { outcome: { status: "sent", messageId: "m" }, recordedMessage: null });
+        return jsonResponse(200, { outcome: { status: "queued", messageId: "msg_queued_1", expiresAtMs: 1 } });
       },
     });
     const user = userEvent.setup();
     renderAppAt("/approvals");
     await screen.findByText(/SENSITIVE_DRAFT_TAIL_98765/);
-    await user.click(screen.getByRole("tab", { name: "Cite a message" }));
-    expect(await screen.findByText("Yes, I approve sending that.")).toBeInTheDocument();
-    expect(screen.getByText("Yes, approve it.")).toBeInTheDocument();
-    expect(screen.queryByText("Reply bound to another approval")).not.toBeInTheDocument();
-    expect(screen.queryByText("Allow messages for 1 day")).not.toBeInTheDocument();
-    expect(screen.queryByText("Bound chat message must not be eligible")).not.toBeInTheDocument();
-    // Rows show the message ID with copy.
-    expect(screen.getByText(/id umsg_1/)).toBeInTheDocument();
-    const checkboxes = screen.getAllByRole("checkbox");
-    expect(checkboxes).toHaveLength(4); // 1 unbound chat + 1 bound approval_reply + 2 unbound chat_message
-    const writeText = installClipboard();
-    await user.click(screen.getAllByRole("button", { name: "Copy message ID" })[0]);
-    expect(writeText).toHaveBeenCalledWith("umsg_1");
-    const approveButton = screen.getByRole("button", { name: /Approve & send/ });
-    expect(approveButton).toBeDisabled();
-    await user.click(checkboxes[0]);
-    await user.click(checkboxes[1]);
-    await user.click(checkboxes[2]);
-    expect(screen.getByText("3/3 selected")).toBeInTheDocument();
-    expect(checkboxes[3]).toBeDisabled();
-    await user.click(checkboxes[2]); // deselect umsg_5
-    expect(checkboxes[3]).toBeEnabled();
-    await user.click(checkboxes[3]); // select umsg_6
-    expect(screen.getByText("3/3 selected")).toBeInTheDocument();
-    await user.click(approveButton);
+    await user.click(screen.getByRole("button", { name: /Approve & send/ }));
     const dialog = await screen.findByRole("alertdialog");
-    expect(within(dialog).getByText("Yes, I approve sending that.")).toBeInTheDocument();
-    expect(within(dialog).getByText("Yes, approve it.")).toBeInTheDocument();
-    expect(within(dialog).getByText("Sure, send it.")).toBeInTheDocument();
+    await user.type(within(dialog).getByLabelText(/Approval reason/), "  Approved for launch  ");
     await user.click(within(dialog).getByRole("button", { name: "Approve & send" }));
     await waitFor(() => expect(recorded).toHaveLength(1));
     expect(recorded[0]).toEqual({
       expectedDraftHash: "sha256:11112222333344445555666677778888",
-      citationIds: ["umsg_1", "umsg_2", "umsg_6"],
+      reason: "Approved for launch",
     });
+    expect(recorded[0]).not.toHaveProperty("replyText");
+    expect(recorded[0]).not.toHaveProperty("citationIds");
+    expect(await screen.findByText("Draft queued in Postbox.")).toBeInTheDocument();
   });
 
   it("denies with an optional reason and shows a terminal toast", async () => {
@@ -325,28 +252,33 @@ describe("Approvals center", () => {
     expect(await screen.findByText("Draft dropped.")).toBeInTheDocument();
   });
 
-  it("handles stale approval 409, preserves reply input, and shows the citation rejection code", async () => {
+  it("handles stale approval 409, refetches, preserves optional reason, and retries cleanly", async () => {
     let attempts = 0;
+    const recorded: Record<string, unknown>[] = [];
     const { fetchMock } = installBackend({
-      onApprove: () => {
+      onApprove: (body) => {
         attempts += 1;
+        recorded.push(body);
         if (attempts === 1) {
           return errorResponse(409, "approval_stale", "Approval changed; refresh the card before approving.");
         }
-        return errorResponse(422, "missing_affirmative_cue", "citation lacks an affirmative approval cue");
+        if (attempts === 2) {
+          return errorResponse(422, "invalid_request", "Request rejected.");
+        }
+        return jsonResponse(200, { outcome: { status: "sent", messageId: "msg_sent_1" } });
       },
     });
     const user = userEvent.setup();
     renderAppAt("/approvals");
     await screen.findByText(/SENSITIVE_DRAFT_TAIL_98765/);
-    const reply = screen.getByLabelText(/Approval reply/);
-    await user.type(reply, "Yes, approve and send it.");
     await user.click(screen.getByRole("button", { name: /Approve & send/ }));
     let dialog = await screen.findByRole("alertdialog");
+    const reason = within(dialog).getByLabelText(/Approval reason/);
+    await user.type(reason, "Approved after review");
     await user.click(within(dialog).getByRole("button", { name: "Approve & send" }));
     expect(await within(dialog).findByText("This approval changed; refreshed.")).toBeInTheDocument();
     expect(within(dialog).getByText(/approval_stale/)).toBeInTheDocument();
-    expect((reply as HTMLTextAreaElement).value).toBe("Yes, approve and send it.");
+    expect((reason as HTMLTextAreaElement).value).toBe("Approved after review");
     // Conflict triggered a refetch of the approvals query.
     const approvalGetsAfter = fetchMock.mock.calls.filter(
       ([path]) => String(path).startsWith("/api/approvals") && !String(path).includes("/approve"),
@@ -355,14 +287,31 @@ describe("Approvals center", () => {
     await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
 
-    // Second attempt: citation-style rejection on reply text (server checks cue).
-    await waitFor(() => expect(screen.getByRole("button", { name: /Approve & send/ })).toBeEnabled());
+    // Reopen: non-conflict server rejection surfaces inline and keeps the optional reason.
     await user.click(screen.getByRole("button", { name: /Approve & send/ }));
     dialog = await screen.findByRole("alertdialog");
+    expect((within(dialog).getByLabelText(/Approval reason/) as HTMLTextAreaElement).value).toBe(
+      "Approved after review",
+    );
     await user.click(within(dialog).getByRole("button", { name: "Approve & send" }));
     expect(await within(dialog).findByText("Approval was not sent")).toBeInTheDocument();
-    expect(within(dialog).getByText(/missing_affirmative_cue/)).toBeInTheDocument();
-    expect((reply as HTMLTextAreaElement).value).toBe("Yes, approve and send it.");
+    expect(within(dialog).getByText(/invalid_request/)).toBeInTheDocument();
+    expect((within(dialog).getByLabelText(/Approval reason/) as HTMLTextAreaElement).value).toBe(
+      "Approved after review",
+    );
+    // Third attempt succeeds with only expectedDraftHash + reason.
+    await user.click(within(dialog).getByRole("button", { name: "Approve & send" }));
+    await waitFor(() => expect(attempts).toBe(3));
+    expect(recorded).toHaveLength(3);
+    for (const body of recorded) {
+      expect(body).toEqual({
+        expectedDraftHash: "sha256:11112222333344445555666677778888",
+        reason: "Approved after review",
+      });
+      expect(body).not.toHaveProperty("replyText");
+      expect(body).not.toHaveProperty("citationIds");
+    }
+    expect(await screen.findByText("Draft sent.")).toBeInTheDocument();
   });
 
   it("blocks approval for paused relationships and failed integrity while keeping deny/drop available", async () => {
@@ -375,15 +324,14 @@ describe("Approvals center", () => {
         }),
       ],
     });
-    const user = userEvent.setup();
     renderAppAt("/approvals");
     await screen.findByText(/SENSITIVE_DRAFT_TAIL_98765/);
     expect(screen.getByText("Relationship is paused (detached)")).toBeInTheDocument();
     expect(screen.getByText("Draft integrity check failed")).toBeInTheDocument();
-    await user.type(screen.getByLabelText(/Approval reply/), "Yes, approve and send it.");
     expect(screen.getByRole("button", { name: /Approve & send/ })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Deny…" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Drop…" })).toBeEnabled();
+    expect(screen.queryByLabelText(/Approval reply/)).not.toBeInTheDocument();
   });
 
   it("disables stale resolution buttons while the 409 refresh is in flight", async () => {
@@ -400,9 +348,9 @@ describe("Approvals center", () => {
     const user = userEvent.setup();
     renderAppAt("/approvals");
     await screen.findByText(/SENSITIVE_DRAFT_TAIL_98765/);
-    await user.type(screen.getByLabelText(/Approval reply/), "Yes, approve and send it.");
     await user.click(screen.getByRole("button", { name: /Approve & send/ }));
     const dialog = await screen.findByRole("alertdialog");
+    await user.type(within(dialog).getByLabelText(/Approval reason/), "Retry note");
     await user.click(within(dialog).getByRole("button", { name: "Approve & send" }));
     expect(await within(dialog).findByText("This approval changed; refreshed.")).toBeInTheDocument();
     // Refetch is held open: the confirm action is disabled while stale.
@@ -417,10 +365,12 @@ describe("Approvals center", () => {
     releaseRefetch!();
     await waitFor(() => expect(screen.getByRole("button", { name: "Deny…" })).toBeEnabled());
     expect(screen.getByRole("button", { name: /Approve & send/ })).toBeEnabled();
-    expect((screen.getByLabelText(/Approval reply/) as HTMLTextAreaElement).value).toBe("Yes, approve and send it.");
+    await user.click(screen.getByRole("button", { name: /Approve & send/ }));
+    const reopened = await screen.findByRole("alertdialog");
+    expect((within(reopened).getByLabelText(/Approval reason/) as HTMLTextAreaElement).value).toBe("Retry note");
   });
 
-  it("shows delivery failure as draft remains pending, refreshes, and keeps input for retry", async () => {
+  it("shows delivery failure as draft remains pending, refreshes, and keeps the reason for retry", async () => {
     const { fetchMock } = installBackend({
       onApprove: () =>
         errorResponse(503, "delivery_failed", "Draft delivery failed; the draft remains pending."),
@@ -428,15 +378,15 @@ describe("Approvals center", () => {
     const user = userEvent.setup();
     renderAppAt("/approvals");
     await screen.findByText(/SENSITIVE_DRAFT_TAIL_98765/);
-    const reply = screen.getByLabelText(/Approval reply/);
-    await user.type(reply, "Yes, approve and send it.");
     await user.click(screen.getByRole("button", { name: /Approve & send/ }));
     const dialog = await screen.findByRole("alertdialog");
+    const reason = within(dialog).getByLabelText(/Approval reason/);
+    await user.type(reason, "Send once reachable");
     await user.click(within(dialog).getByRole("button", { name: "Approve & send" }));
     expect(await within(dialog).findByText("Draft remains pending")).toBeInTheDocument();
     expect(within(dialog).getByText(/The draft remains pending\. Refresh and retry/)).toBeInTheDocument();
     expect(within(dialog).getByText(/delivery_failed/)).toBeInTheDocument();
-    expect((reply as HTMLTextAreaElement).value).toBe("Yes, approve and send it.");
+    expect((reason as HTMLTextAreaElement).value).toBe("Send once reachable");
     const approvalGets = fetchMock.mock.calls.filter(
       ([path]) => String(path).startsWith("/api/approvals") && !String(path).includes("/approve"),
     );

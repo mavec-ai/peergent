@@ -51,8 +51,6 @@ const PEER_BOB: PeerView = {
   relationshipId: "rel_new",
   state: "active",
   preset: "restricted",
-  mode: "mediated",
-  lowerSecurityTier: false,
   keyState: "v3",
   legacyV2: false,
   peerKeyGeneration: 1,

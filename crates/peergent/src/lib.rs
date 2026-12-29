@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
-//! Peergent daemon library: pairing, outbound pipeline (Mediated review/hold and
-//! Direct mode), approvals, inbound verification, rules, audit, and persistence wiring.
+//! Peergent daemon library: pairing, structural outbound authorization
+//! (local exact send / human approval hold / tightening triage), approvals,
+//! inbound verification, rules, audit, and persistence wiring.
 
 pub mod acp;
+mod agent;
 pub mod broker;
 pub mod chat;
 pub mod daemon;
@@ -18,6 +20,7 @@ pub mod util;
 pub mod wire;
 
 pub use acp::AcpAsk;
+pub use agent::AgentHandle;
 pub use broker::{
     AUTO_DRAFT_MAX_ATTEMPTS_PER_WINDOW, AUTO_DRAFT_MAX_PER_WINDOW, AUTO_DRAFT_TASK,
     AUTO_DRAFT_WINDOW_MS, BrokerDraft, BrokerDraftOutcome, BrokerOptions,

@@ -36,7 +36,7 @@ pub use identity::{
     ED25519_SIGNATURE_LEN, Identity, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN,
     ML_KEM_768_PUBLIC_KEY_LEN, PeerKeyState, PeerPublicKeys, PqKeyOrigin, PublicIdentity,
     RootPublicKeys, SignatureDomain, agent_id_for, classify_peer_pins, decode_root_public_keys,
-    ml_dsa_fingerprint, verify_hybrid_signature,
+    is_valid_agent_id, ml_dsa_fingerprint, verify_hybrid_signature,
 };
 pub use invite::{
     DecodedInvite, INVITE_PREFIX, INVITE_VERSION, InvitePayload, MAX_INVITE_CODE_BYTES,

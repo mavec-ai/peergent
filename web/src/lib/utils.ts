@@ -55,11 +55,11 @@ export function effectLabel(effect: "allow" | "deny" | "ask"): string {
 export function effectMeaning(effect: "allow" | "deny" | "ask"): string {
   switch (effect) {
     case "allow":
-      return "The reviewer may allow matching drafts without holding for approval.";
+      return "Records consent for matching scope. Rules never authorize or auto-send a message; every free-text draft still waits for human approval.";
     case "deny":
-      return "Matching drafts are blocked automatically.";
+      return "Records that matching scope is not permitted. It never authorizes sending.";
     case "ask":
-      return "Matching drafts are held for human approval; they never auto-send.";
+      return "Marks matching drafts for human review. Every free-text draft already waits for human approval; nothing auto-sends.";
   }
 }
 

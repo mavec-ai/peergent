@@ -1,15 +1,15 @@
-//! Daemon-side ACP runtime wiring: explicit `ask_acp` drafts through precheck and
-//! the Mediated reviewer/hold pipeline (or direct delivery for Direct-mode
-//! relationships, except flagged-inbound turns which always hold for human approval),
-//! with audit events for permission denials, drafts, no-replies and failures.
+//! Daemon-side ACP runtime wiring: explicit `ask_acp` drafts through precheck,
+//! tightening reviewer triage, and human approval holds. ACP free text is
+//! always held or denied, never sent automatically, with audit events for
+//! permission denials, drafts, no-replies and failures.
 
 use peergent_acp::{AcpDraftRequest, AcpDraftText, AcpRunReport, AcpRuntime};
-use peergent_core::{InboundAssessment, Part, RelationshipState, Rule};
+use peergent_core::{InboundAssessment, Part, ProposalSource, RelationshipState};
 use serde_json::json;
 
 use crate::{
     broker::{BrokerDraftOutcome, MAX_BROKER_TASK_CHARS},
-    daemon::{Daemon, DraftOrigin},
+    daemon::Daemon,
     error::DaemonError,
     util::now_ms,
 };
@@ -17,9 +17,8 @@ use crate::{
 /// Result of one explicit `ask` through the ACP runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpAsk {
-    /// Pipeline outcome (or `NoReply`): Mediated relationships review/hold; Direct
-    /// relationships send directly after precheck with origin `acp_ask` audited,
-    /// except flagged-inbound turns which hold as `flagged_inbound`.
+    /// Pipeline outcome (or `NoReply`): ACP free text is always held for human
+    /// approval or denied by tightening triage; it is never sent automatically.
     pub outcome: BrokerDraftOutcome,
     /// Agent label (`opencode`, `claude`, `codex`, `gemini`, or `custom`).
     pub agent: String,
@@ -38,14 +37,12 @@ impl Daemon {
     /// Ask the configured ACP harness for a draft to `peer_agent_id`.
     ///
     /// The relationship's latest stored inbound message is used as untrusted peer
-    /// context and the relationship's rules are passed as trusted local context. The
-    /// harness runs in an isolated workspace without `PEERGENT_*` env vars and with all
-    /// permission requests denied; its text-only reply is submitted to precheck and
-    /// then either the Mediated reviewer → hold/approve → deliver pipeline or direct
-    /// delivery for a Direct-mode relationship, with origin `acp_ask` and pinned to the
-    /// relationship id resolved before the run. Deterministic inbound flags are passed
-    /// to the harness, and a flagged latest inbound turn is always held as
-    /// `flagged_inbound` (even in Direct mode or after a reviewer allow).
+    /// context; rules are not sent to the harness. The harness runs in an isolated
+    /// workspace without `PEERGENT_*` env vars and with all permission requests denied;
+    /// its text-only reply is submitted to precheck and tightening reviewer triage and
+    /// then always held for human approval or denied (origin `acp_ask`, pinned to the
+    /// relationship id resolved before the run). Deterministic inbound flags are passed
+    /// to the harness; a flagged latest inbound turn is held as `flagged_inbound`.
     pub async fn ask_acp(&self, peer_agent_id: &str, task: &str) -> Result<AcpAsk, DaemonError> {
         let Some(runtime) = self.inner.acp.clone() else {
             return Err(DaemonError::Acp(
@@ -70,9 +67,28 @@ impl Daemon {
             )));
         }
         let rel_id = peer.relationship.id;
+        if !self.untrusted_submission_budget_available(&rel_id, now_ms())? {
+            self.audit(
+                "draft_blocked",
+                json!({
+                    "rel_id": rel_id,
+                    "kind": "rate_limit",
+                    "reason": "rate limit exceeded",
+                    "origin": "acp_ask",
+                }),
+                now_ms(),
+            )?;
+            return Ok(AcpAsk {
+                outcome: BrokerDraftOutcome::Denied {
+                    reason: "rate limit exceeded".to_string(),
+                },
+                agent: runtime.agent_label().to_string(),
+                tool_calls: 0,
+                permissions_denied: 0,
+            });
+        }
         let context = self.latest_inbound_context(&rel_id)?;
         let peer_message = context.peer_message;
-        let rules = self.rules_context(&rel_id)?;
         let agent = runtime.agent_label().to_string();
         self.acp_draft(
             &runtime,
@@ -80,16 +96,10 @@ impl Daemon {
             &rel_id,
             task,
             &peer_message,
-            &rules,
             &agent,
             context.assessment,
         )
         .await
-    }
-
-    fn rules_context(&self, relationship_id: &str) -> Result<String, DaemonError> {
-        let rules = self.lock_store()?.list_rules(relationship_id)?;
-        rules_to_json(&rules)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -100,7 +110,6 @@ impl Daemon {
         rel_id: &str,
         task: &str,
         peer_message: &str,
-        rules: &str,
         agent: &str,
         assessment: InboundAssessment,
     ) -> Result<AcpAsk, DaemonError> {
@@ -109,7 +118,7 @@ impl Daemon {
             .run(&AcpDraftRequest {
                 task,
                 peer_message,
-                context: Some(rules),
+                context: None,
                 inbound_flags: &flag_codes,
             })
             .await;
@@ -136,8 +145,7 @@ impl Daemon {
                     "rel_id": rel_id,
                     "peer_agent_id": peer_agent_id,
                     "agent": agent,
-                    "title": denial.title,
-                    "kind": denial.kind,
+                    "kind": "permission_request",
                     "decision": denial.decision.as_str(),
                 }),
                 now_ms(),
@@ -156,7 +164,7 @@ impl Daemon {
                         "rel_id": rel_id,
                         "peer_agent_id": peer_agent_id,
                         "agent": agent,
-                        "error": message,
+                        "error_code": err.code(),
                     }),
                     now_ms(),
                 );
@@ -187,13 +195,13 @@ impl Daemon {
             AcpDraftText::Reply(text) => {
                 let now_after = now_ms();
                 let submitted = self
-                    .submit_draft_with_context(
+                    .submit_untrusted_draft(
                         peer_agent_id,
                         vec![Part::Text { text }],
-                        task,
+                        ProposalSource::Acp,
+                        "acp_ask",
                         peer_message,
                         assessment.flags(),
-                        DraftOrigin::AcpAsk,
                         Some(rel_id),
                         now_after,
                     )
@@ -201,14 +209,13 @@ impl Daemon {
                 let outcome = match submitted {
                     Ok(outcome) => BrokerDraftOutcome::from(outcome),
                     Err(err) => {
-                        let message = err.to_string();
                         let _ = self.audit(
                             "acp_failed",
                             json!({
                                 "rel_id": rel_id,
                                 "peer_agent_id": peer_agent_id,
                                 "agent": agent,
-                                "error": message,
+                                "error_code": "draft_submission_failed",
                             }),
                             now_ms(),
                         );
@@ -247,23 +254,4 @@ impl Daemon {
             }
         }
     }
-}
-
-fn rules_to_json(rules: &[Rule]) -> Result<String, DaemonError> {
-    let values: Vec<_> = rules
-        .iter()
-        .map(|rule| {
-            json!({
-                "id": rule.id,
-                "effect": rule.effect,
-                "capabilities": rule.capabilities,
-                "data_classes": rule.data_classes,
-                "text": rule.text,
-                "constraints": rule.constraints,
-                "expires_at_ms": rule.expires_at_ms,
-            })
-        })
-        .collect();
-    serde_json::to_string(&values)
-        .map_err(|err| DaemonError::Acp(format!("failed to serialize rules: {err}")))
 }

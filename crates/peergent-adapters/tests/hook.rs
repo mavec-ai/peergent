@@ -63,7 +63,7 @@ fn approval(id: &str, rel: &str, peer: &str, status: ApprovalStatus) -> Approval
         peer_agent_id: peer.to_string(),
         draft_hash: draft_hash(rel, &draft),
         draft,
-        trigger: "no_reviewer".to_string(),
+        trigger: "human_approval_required".to_string(),
         status,
         reason: None,
         created_at_ms: 100,

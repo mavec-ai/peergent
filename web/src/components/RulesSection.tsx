@@ -191,7 +191,8 @@ export function RulesSection({ peer }: { peer: PeerView }) {
         </h2>
         <p className="mt-0.5 text-[12px] leading-5 text-muted">
           Rules are deterministic, scoped to outbound <code className="font-mono">chat.send</code>, and hash-pinned.
-          Natural language only produces a pending preview; nothing is active until you type a confirmation.
+          They record consent and reviewer context but never auto-send: every free-text draft still waits for your
+          approval. Natural language only produces a pending preview; nothing is active until you type a confirmation.
         </p>
       </div>
       <div className="space-y-5 px-4 py-4 sm:px-5">
@@ -273,7 +274,6 @@ export function RulesSection({ peer }: { peer: PeerView }) {
                   <Badge tone={summary.expiredPendingCount > 0 ? "warning" : "outline"}>
                     expired pending {summary.expiredPendingCount}
                   </Badge>
-                  {summary.directModeWarning ? <Badge tone="warning">Direct mode warning</Badge> : null}
                 </div>
               ) : null}
             </div>
@@ -395,8 +395,8 @@ export function RulesSection({ peer }: { peer: PeerView }) {
           </h3>
           {activeRules.length === 0 ? (
             <p className="rounded-[10px] border border-dashed border-border px-3.5 py-3 text-[12px] text-muted">
-              No active rules for this connection. Strict hold-all stays in effect: every non-Direct draft is held for
-              approval.
+              No active rules for this connection. Every free-text draft is still held for human approval; rules never
+              auto-send.
             </p>
           ) : (
             <div className="space-y-2">
@@ -678,7 +678,7 @@ export function RulesSection({ peer }: { peer: PeerView }) {
           <AlertDialogHeader>
             <AlertDialogTitle>Delete this rule?</AlertDialogTitle>
             <AlertDialogDescription>
-              The rule is removed from future reviewer lookups. Audit history and the transcript are preserved. Editing
+              The rule is removed from future reviewer context. Audit history and the transcript are preserved. Editing
               an active rule is delete + new preview + explicit confirmation, never a silent overwrite.
             </AlertDialogDescription>
           </AlertDialogHeader>

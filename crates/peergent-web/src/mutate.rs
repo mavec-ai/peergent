@@ -7,9 +7,9 @@ use axum::{
 };
 use peergent::{DaemonError, ResolveOutcome, StoredRelationship};
 use peergent_core::{
-    ApprovalDecision, ApprovalStatus, JobValidationError, OngoingJobKind, RelationshipMode,
-    RelationshipState, RuleProposal, RuleProposalStatus, TrustPreset, UserMessageKind,
-    parse_rule_request, validate_user_message_text,
+    ApprovalDecision, ApprovalStatus, JobValidationError, OngoingJobKind, RelationshipState,
+    RuleProposal, RuleProposalStatus, TrustPreset, UserMessageKind, parse_rule_request,
+    validate_user_message_text,
 };
 use serde::Deserialize;
 
@@ -18,7 +18,7 @@ use crate::{
     dto::{
         ApproveResponse, ConfirmProposalResponse, JobResponse, OutcomeResponse, PeerResponse,
         ProposalResponse, ResolveOutcomeView, RuleDeleteResponse, SetupOptionView, SetupResponse,
-        SetupView, UserMessageView,
+        SetupView,
     },
     error::{ApiError, parse_json},
     util::now_ms,
@@ -46,8 +46,6 @@ pub struct ConfirmRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApproveRequest {
     pub expected_draft_hash: String,
-    pub reply_text: Option<String>,
-    pub citation_ids: Option<Vec<String>>,
     pub reason: Option<String>,
 }
 
@@ -75,13 +73,6 @@ pub struct ConfirmFlagRequest {
 pub struct PresetRequest {
     pub preset: String,
     pub confirm: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModeRequest {
-    pub mode: String,
-    pub confirm: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -399,10 +390,8 @@ pub async fn setup_create(
         peer_agent_id: view.peer_agent_id,
         peer_display_name: view.peer_display_name,
         preset: view.preset.as_str().to_string(),
-        mode: view.mode.as_str().to_string(),
         existing_rule_count: view.existing_rule_count,
         pending_approval_count: view.pending_approval_count,
-        direct_mode_warning: view.direct_mode_warning,
         expired_pending_count: view.expired_pending_count,
         options,
     };
@@ -485,51 +474,6 @@ pub async fn approval_approve(
         }
     }
     let reason = validate_reason(request.reason)?;
-    let reply_text = request
-        .reply_text
-        .map(|text| text.trim().to_string())
-        .filter(|text| !text.is_empty());
-    let citation_ids = request.citation_ids.unwrap_or_default();
-    let (citations, recorded_message): (Vec<String>, Option<UserMessageView>) =
-        match (reply_text, citation_ids.is_empty()) {
-            (Some(text), true) => {
-                let normalized = validate_user_message_text(&text).map_err(|err| {
-                    ApiError::new(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        err.code(),
-                        err.to_string(),
-                    )
-                })?;
-                let message = state.daemon.record_user_message(
-                    &approval.peer_agent_id,
-                    &normalized,
-                    UserMessageKind::ApprovalReply,
-                    Some(&approval.id),
-                    None,
-                    now,
-                )?;
-                let view = views::user_message_view(&message);
-                (vec![message.id], Some(view))
-            }
-            (None, false) => {
-                if citation_ids.len() > 3 {
-                    return Err(ApiError::bad_request(
-                        "invalid_request",
-                        "Select at most 3 citations.",
-                    ));
-                }
-                for citation in &citation_ids {
-                    check_id(citation, "citation")?;
-                }
-                (citation_ids, None)
-            }
-            _ => {
-                return Err(ApiError::bad_request(
-                    "invalid_request",
-                    "Provide exactly one of replyText or citationIds.",
-                ));
-            }
-        };
 
     // Server-owned task: a dropped client connection cannot cancel delivery or wedge
     // the approval in `sending`.
@@ -542,7 +486,6 @@ pub async fn approval_approve(
             .resolve_approval(
                 &approval_id,
                 ApprovalDecision::Approve,
-                &citations,
                 reason.as_deref(),
                 now,
             )
@@ -557,7 +500,6 @@ pub async fn approval_approve(
     };
     Ok(Json(ApproveResponse {
         outcome: resolve_outcome_view(outcome),
-        recorded_message,
     }))
 }
 
@@ -572,7 +514,7 @@ async fn resolve_without_citations(
     let now = now_ms();
     let outcome = state
         .daemon
-        .resolve_approval(id, decision, &[], reason.as_deref(), now)
+        .resolve_approval(id, decision, reason.as_deref(), now)
         .await?;
     state.events.notify();
     Ok(Json(OutcomeResponse {
@@ -682,34 +624,6 @@ pub async fn peer_preset(
         )
     })?;
     let stored = state.daemon.set_preset(&peer, preset, now_ms())?;
-    state.events.notify();
-    Ok(Json(peer_response(&state, &stored)?))
-}
-
-pub async fn peer_mode(
-    State(state): State<Arc<WebState>>,
-    Path(peer): Path<String>,
-    payload: Result<Json<ModeRequest>, JsonRejection>,
-) -> Result<Json<PeerResponse>, ApiError> {
-    check_id(&peer, "peer")?;
-    let request = parse_json(payload)?;
-    let (mode, required) = match request.mode.as_str() {
-        "mediated" => (RelationshipMode::Mediated, "MEDIATED"),
-        "direct" => (RelationshipMode::Direct, "DIRECT"),
-        _ => {
-            return Err(ApiError::bad_request(
-                "invalid_request",
-                "mode must be mediated or direct.",
-            ));
-        }
-    };
-    if request.confirm != required {
-        return Err(ApiError::bad_request(
-            "confirmation_required",
-            format!("Type {required} to confirm the mode change."),
-        ));
-    }
-    let stored = state.daemon.set_mode(&peer, mode, now_ms())?;
     state.events.notify();
     Ok(Json(peer_response(&state, &stored)?))
 }

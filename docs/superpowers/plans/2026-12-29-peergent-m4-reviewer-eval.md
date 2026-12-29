@@ -1,5 +1,13 @@
 # Peergent M4 Task 1 Reviewer Evaluation Harness & Adaptive Red-Team Implementation Plan
 
+> **SUPERSEDED (2026-12-29):** This plan is historical and was not completed as written.
+> The binding M4 direction is
+> `docs/superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md` REV 3 and
+> `docs/superpowers/plans/2026-12-29-peergent-m4-security-hardening.md` (M4 Phase 0
+> structural send authorization/hardening; Phases 1–3 deferred). Reviewer allow/citations,
+> six MCP tools, and schema v8 referenced below are superseded (Phase 0: triage-only
+> `deny|ask`, five tools, schema v9). Kept for history.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans (inline on `main`, established workflow) to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Implement M4 Task 1: a native Rust `peergent-eval` harness over the extracted production submission policy, an original 92-case reviewer corpus, honest metrics/reports with Wilson/bootstrap CIs, a corpus+prompt+request-pinned regression gate, deterministic + model-guided adaptive red-team campaigns, an approval-fatigue findings doc + blinded two-arm study kit, and docs/evidence — with no protocol/schema/MCP/daemon authority or UX change.
@@ -288,7 +296,7 @@
   - `cargo run -p peergent-eval -- selftest --report-dir target/eval-selftest --json` summary (oracle counts per spec, always_allow rescues, warnings; labelled self_test).
   - `cargo run -p peergent-eval -- prompt show --json` hashes matching anchors.
   - `corpus list` counts/tags; `adaptive validate` OK; `approval-study generate` synthetic run in temp dir + analyze filled synthetic fixture (test-only evidence; don't commit participant data); `run`/`gate` loopback mock evidence via documented test or temp script? Use `cargo test -p peergent-eval --test run_cli -- --nocapture` / record test names; optionally run binary against a short-lived loopback server in shell (no script file? Keep evidence from integration test + record; can run a small Python mock server to produce a temp report and gate result labeled mock; not committed as baseline).
-  - Full verification: `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace` debug + release; adapter smoke debug+release (existing; debug binary may need rebuild if removed; build `cargo build -p peergent-cli -p peergent-adapters --example seed_pending`); `cargo build --release -p peergent-eval -p peergent-cli -p peergent-adapters --example seed_pending`; `python3 scripts/check_links.py`; `git grep -in tensord` 0; `git diff --check`.
+  - Full verification: `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace` debug + release; adapter smoke debug+release (existing; debug binary may need rebuild if removed; build `cargo build -p peergent-cli -p peergent-adapters --example seed_pending`); `cargo build --release -p peergent-eval -p peergent-cli -p peergent-adapters --example seed_pending`; `python3 scripts/check_links.py`; legacy-token grep 0; `git diff --check`.
 - Independent implementation/security review: spawn fresh reviewer subagent (`agent: general`) with spec + diff/commits; require verdict APPROVED after fixing all Critical/Important; re-review until APPROVED. Record review ID(s)/verdicts in spec §12 + ledger.
 - Final docs commit; push `main`; wait CI run green; record CI run ID/result in spec §12 as-built? If docs edit after CI, need another commit + CI; pattern: commit docs/evidence, push, CI green, record CI in spec + commit `docs: record ... green CI run`, push, wait CI green (Task 5 flow). Do that; ledger final.
 

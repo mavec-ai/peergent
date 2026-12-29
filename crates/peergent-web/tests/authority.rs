@@ -9,7 +9,7 @@ use peergent::{
     Daemon, DaemonOptions, DepositResult, PairingHost, PostboxApi, PostboxError, PostboxRecord,
     SubmitOutcome, util::now_ms,
 };
-use peergent_core::{Part, UserMessageKind};
+use peergent_core::Part;
 use serde_json::{Value, json};
 use support::{Session, TestApp};
 use tokio::{io::AsyncWriteExt, net::TcpStream};
@@ -112,12 +112,12 @@ async fn pair_existing(
 async fn hold_draft(app: &TestApp, peer: &str, text: &str) -> (String, String) {
     match app
         .daemon
-        .submit_draft(
+        .submit_host_agent_draft(
             peer,
             vec![Part::Text {
                 text: text.to_string(),
             }],
-            "test",
+            None,
             now_ms(),
         )
         .await
@@ -139,7 +139,7 @@ async fn journal_len(app: &TestApp, session: &Session, peer: &str) -> usize {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cited_approvals_promotion_deny_drop_and_scoping() {
+async fn approvals_one_gesture_exact_hash_promotion_deny_drop_and_scoping() {
     let alice = TestApp::start().await;
     let bob = TestApp::start_named("Bob").await;
     let sa = alice.bootstrap().await;
@@ -148,22 +148,41 @@ async fn cited_approvals_promotion_deny_drop_and_scoping() {
     let bob_id = bob.daemon.agent_id().to_string();
     let alice_id = alice.daemon.agent_id().to_string();
 
-    // --- Reply-mode approve: stale hash rejects before recording anything. ---
+    // Untrusted host-agent draft is held and the human card shows the exact
+    // draft, parts, and hash.
     let (appr1, hash1) = hold_draft(&alice, &bob_id, "Approval one body").await;
+    let detail = get_json(&alice, &sa, &format!("/api/approvals/{appr1}")).await;
+    assert_eq!(detail["approval"]["status"], "pending");
+    assert_eq!(detail["approval"]["trigger"], "human_approval_required");
+    assert_eq!(detail["approval"]["parts"][0]["text"], "Approval one body");
+    assert_eq!(detail["approval"]["draftHash"], hash1);
+
+    // Stale hash rejects before delivering or journaling anything.
     let (status, stale) = post_json(
         &alice,
         &sa,
         &format!("/api/approvals/{appr1}/approve"),
-        &json!({"expectedDraftHash": "sha256:wrong", "replyText": "Yes, approve and send it."}),
+        &json!({"expectedDraftHash": "sha256:wrong"}),
     )
     .await;
     assert_eq!(status, 409);
     assert_eq!(stale["error"]["code"], "approval_stale");
     assert_eq!(journal_len(&alice, &sa, &bob_id).await, 0);
+    assert_eq!(
+        get_json(&alice, &sa, &format!("/api/approvals/{appr1}")).await["approval"]["status"],
+        "pending"
+    );
+
+    // expectedDraftHash is required and legacy replyText/citationIds are
+    // rejected as unknown fields before any state change.
     for body in [
-        json!({"expectedDraftHash": hash1}),
+        json!({}),
+        json!({"reason": "missing hash"}),
+        json!({"expectedDraftHash": hash1, "replyText": "Yes, approve and send it."}),
         json!({"expectedDraftHash": hash1, "citationIds": []}),
+        json!({"expectedDraftHash": hash1, "citationIds": ["umsg_x"]}),
         json!({"expectedDraftHash": hash1, "replyText": "Yes", "citationIds": ["umsg_x"]}),
+        json!({"expectedDraftHash": hash1, "extraField": true}),
     ] {
         let (status, error) = post_json(
             &alice,
@@ -173,29 +192,27 @@ async fn cited_approvals_promotion_deny_drop_and_scoping() {
         )
         .await;
         assert_eq!(status, 400, "{body}: {error}");
-        assert_eq!(error["error"]["code"], "invalid_request");
+        assert_eq!(error["error"]["code"], "invalid_request", "{body}: {error}");
     }
     assert_eq!(journal_len(&alice, &sa, &bob_id).await, 0);
 
+    // One local gesture with only the exact hash approves and sends the stored
+    // draft; no reply text or citations are required or recorded.
     let (status, approved1) = post_json(
         &alice,
         &sa,
         &format!("/api/approvals/{appr1}/approve"),
-        &json!({
-            "expectedDraftHash": hash1,
-            "replyText": "  Yes, approve and send it.  "
-        }),
+        &json!({"expectedDraftHash": hash1}),
     )
     .await;
     assert_eq!(status, 200, "{approved1}");
+    assert_eq!(
+        approved1.as_object().unwrap().keys().collect::<Vec<_>>(),
+        vec!["outcome"]
+    );
+    assert!(approved1.get("recordedMessage").is_none());
     assert_eq!(approved1["outcome"]["status"], "sent");
     assert!(approved1["outcome"]["messageId"].is_string());
-    assert_eq!(approved1["recordedMessage"]["kind"], "approval_reply");
-    assert_eq!(
-        approved1["recordedMessage"]["text"],
-        "Yes, approve and send it."
-    );
-    assert_eq!(approved1["recordedMessage"]["replyToApprovalId"], appr1);
     let detail = get_json(&alice, &sa, &format!("/api/approvals/{appr1}")).await;
     assert_eq!(detail["approval"]["status"], "approved");
     assert!(detail["approval"]["blockedReason"].is_null());
@@ -206,6 +223,7 @@ async fn cited_approvals_promotion_deny_drop_and_scoping() {
             .len(),
         0
     );
+    assert_eq!(journal_len(&alice, &sa, &bob_id).await, 0);
     // Peer actually received the exact held draft.
     let bob_messages = get_json(&bob, &sb, &format!("/api/peers/{alice_id}/messages")).await;
     assert!(
@@ -215,48 +233,35 @@ async fn cited_approvals_promotion_deny_drop_and_scoping() {
             .iter()
             .any(|m| m["direction"] == "inbound" && m["parts"][0]["text"] == "Approval one body")
     );
-    // Audit approval_approved carries daemon-verified citation details.
+    // Audit approval_approved/draft_sent carry no citations or recorded message.
     let audit = get_json(&alice, &sa, "/api/audit?event=approval_approved").await;
     let last = audit["entries"].as_array().unwrap().last().unwrap();
     assert_eq!(last["detail"]["approval_id"], appr1);
-    assert_eq!(
-        last["detail"]["citations"][0]["message_id"],
-        approved1["recordedMessage"]["id"]
-    );
-    assert!(
-        last["detail"]["citations"][0]["quote_hash"]
-            .as_str()
-            .unwrap()
-            .starts_with("sha256:")
-    );
+    assert_eq!(last["detail"]["draft_hash"], hash1);
+    assert!(last["detail"].get("citations").is_none());
+    assert!(last["detail"].get("recorded_message").is_none());
+    let sent_audit = get_json(&alice, &sa, "/api/audit?event=draft_sent").await;
+    let last_sent = sent_audit["entries"].as_array().unwrap().last().unwrap();
+    assert_eq!(last_sent["detail"]["trigger"], "human_approval");
+    assert_eq!(last_sent["detail"]["approval_id"], appr1);
+    assert!(last_sent["detail"].get("citations").is_none());
 
-    // --- Citation-mode approve with an existing local human message. ---
-    let citation_msg = alice
-        .daemon
-        .record_user_message(
-            &bob_id,
-            "Yes, I approve sending that.",
-            UserMessageKind::ChatMessage,
-            None,
-            None,
-            now_ms(),
-        )
-        .unwrap();
+    // A second approval needs no prior local journal message (no citations).
     let (appr2, hash2) = hold_draft(&alice, &bob_id, "Approval two body").await;
     let (status, approved2) = post_json(
         &alice,
         &sa,
         &format!("/api/approvals/{appr2}/approve"),
-        &json!({"expectedDraftHash": hash2, "citationIds": [citation_msg.id]}),
+        &json!({"expectedDraftHash": hash2, "reason": "looks fine"}),
     )
     .await;
     assert_eq!(status, 200, "{approved2}");
     assert_eq!(approved2["outcome"]["status"], "sent");
-    assert!(approved2["recordedMessage"].is_null());
-    assert_eq!(
-        get_json(&alice, &sa, &format!("/api/approvals/{appr2}")).await["approval"]["status"],
-        "approved"
-    );
+    assert!(approved2.get("recordedMessage").is_none());
+    let detail = get_json(&alice, &sa, &format!("/api/approvals/{appr2}")).await;
+    assert_eq!(detail["approval"]["status"], "approved");
+    assert_eq!(detail["approval"]["reason"], "looks fine");
+    assert_eq!(journal_len(&alice, &sa, &bob_id).await, 0);
     let bob_messages = get_json(&bob, &sb, &format!("/api/peers/{alice_id}/messages")).await;
     assert!(
         bob_messages["messages"]
@@ -265,62 +270,9 @@ async fn cited_approvals_promotion_deny_drop_and_scoping() {
             .iter()
             .any(|m| m["direction"] == "inbound" && m["parts"][0]["text"] == "Approval two body")
     );
-    let audit = get_json(&alice, &sa, "/api/audit?event=approval_approved").await;
-    let last = audit["entries"].as_array().unwrap().last().unwrap();
-    assert_eq!(
-        last["detail"]["citations"][0]["message_id"],
-        citation_msg.id
-    );
-
-    // --- Citation without an affirmative cue fails closed and audits. ---
-    let bad_cue = alice
-        .daemon
-        .record_user_message(
-            &bob_id,
-            "hello there",
-            UserMessageKind::ChatMessage,
-            None,
-            None,
-            now_ms(),
-        )
-        .unwrap();
-    let (appr3, hash3) = hold_draft(&alice, &bob_id, "Approval three body").await;
-    let (status, rejected) = post_json(
-        &alice,
-        &sa,
-        &format!("/api/approvals/{appr3}/approve"),
-        &json!({"expectedDraftHash": hash3, "citationIds": [bad_cue.id]}),
-    )
-    .await;
-    assert_eq!(status, 422);
-    assert_eq!(rejected["error"]["code"], "missing_affirmative_cue");
-    assert_eq!(
-        get_json(&alice, &sa, &format!("/api/approvals/{appr3}")).await["approval"]["status"],
-        "pending"
-    );
-    let rejected_audit = get_json(&alice, &sa, "/api/audit?event=approval_citation_rejected").await;
-    let last = rejected_audit["entries"]
-        .as_array()
-        .unwrap()
-        .last()
-        .unwrap();
-    assert_eq!(last["detail"]["approval_id"], appr3);
-    assert_eq!(last["detail"]["reason"], "missing_affirmative_cue");
-    // Too many citations is rejected before daemon resolution.
-    let (status, error) = post_json(
-        &alice,
-        &sa,
-        &format!("/api/approvals/{appr3}/approve"),
-        &json!({
-            "expectedDraftHash": hash3,
-            "citationIds": ["a", "b", "c", "d"]
-        }),
-    )
-    .await;
-    assert_eq!(status, 400);
-    assert_eq!(error["error"]["code"], "invalid_request");
 
     // --- Reason validation, drop, deny, and resolved idempotence. ---
+    let (appr3, _hash3) = hold_draft(&alice, &bob_id, "Approval three body").await;
     let too_long_reason = "x".repeat(501);
     for reason in [too_long_reason, "line\nbreak".to_string()] {
         let (status, error) = post_json(
@@ -439,7 +391,7 @@ async fn cited_approvals_promotion_deny_drop_and_scoping() {
         &alice,
         &sa,
         &format!("/api/approvals/{appr5}/approve"),
-        &json!({"expectedDraftHash": hash5, "replyText": "Yes, approve and send it."}),
+        &json!({"expectedDraftHash": hash5}),
     )
     .await;
     assert_eq!(status, 409);
@@ -482,7 +434,7 @@ async fn cited_approvals_promotion_deny_drop_and_scoping() {
         &alice,
         &sa,
         &format!("/api/approvals/{appr6}/approve"),
-        &json!({"expectedDraftHash": hash6, "replyText": "Yes, approve and send it."}),
+        &json!({"expectedDraftHash": hash6}),
     )
     .await;
     assert_eq!(status, 409);
@@ -501,7 +453,7 @@ async fn cited_approvals_promotion_deny_drop_and_scoping() {
         &alice,
         &sa,
         "/api/approvals/appr_missing/approve",
-        &json!({"expectedDraftHash": "sha256:x", "replyText": "Yes, approve"}),
+        &json!({"expectedDraftHash": "sha256:x"}),
     )
     .await;
     assert_eq!(status, 404);
@@ -543,7 +495,7 @@ async fn delivery_failure_keeps_approval_pending_and_retryable() {
         &alice,
         &session,
         &format!("/api/approvals/{appr}/approve"),
-        &json!({"expectedDraftHash": hash, "replyText": "Yes, approve and send it."}),
+        &json!({"expectedDraftHash": hash}),
     )
     .await;
     assert_eq!(status, 503, "{error}");
@@ -556,7 +508,7 @@ async fn delivery_failure_keeps_approval_pending_and_retryable() {
         &alice,
         &session,
         &format!("/api/approvals/{appr}/approve"),
-        &json!({"expectedDraftHash": hash, "replyText": "Yes, approve and send it."}),
+        &json!({"expectedDraftHash": hash}),
     )
     .await;
     assert_eq!(status, 503);
@@ -565,21 +517,14 @@ async fn delivery_failure_keeps_approval_pending_and_retryable() {
         get_json(&alice, &session, &format!("/api/approvals/{appr}")).await["approval"]["status"],
         "pending"
     );
-    // Journal rule: both approval replies were recorded as local human messages.
+    // Approvals record no local reply message; the journal stays untouched.
     let journal = get_json(
         &alice,
         &session,
         &format!("/api/peers/{bob_id}/user-messages"),
     )
     .await;
-    assert_eq!(journal["messages"].as_array().unwrap().len(), 2);
-    assert!(
-        journal["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|m| m["kind"] == "approval_reply")
-    );
+    assert_eq!(journal["messages"], json!([]));
 }
 
 struct BlockingPostbox {
@@ -647,8 +592,7 @@ async fn approve_survives_dropped_client_socket_without_wedging_sending() {
     let (appr, hash) = hold_draft(&alice, bob.agent_id(), "queued while client drops").await;
     let session = alice.bootstrap().await;
     let body = serde_json::to_string(&json!({
-        "expectedDraftHash": hash,
-        "replyText": "Yes, approve and send it."
+        "expectedDraftHash": hash
     }))
     .unwrap();
     let request = format!(

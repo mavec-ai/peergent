@@ -60,8 +60,6 @@ pub struct PeerView {
     pub relationship_id: String,
     pub state: String,
     pub preset: String,
-    pub mode: String,
-    pub lower_security_tier: bool,
     pub key_state: String,
     pub legacy_v2: bool,
     pub peer_key_generation: u32,
@@ -196,7 +194,6 @@ pub struct ProposalView {
     pub confirmed_rule_id: Option<String>,
     pub expired: bool,
     pub existing_rule_covers: bool,
-    pub direct_mode: bool,
     pub actionable: bool,
     pub source_message: Option<UserMessageView>,
 }
@@ -222,7 +219,6 @@ pub struct SetupSummaryView {
     pub existing_rule_count: usize,
     pub pending_approval_count: usize,
     pub expired_pending_count: usize,
-    pub direct_mode_warning: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -239,10 +235,8 @@ pub struct SetupView {
     pub peer_agent_id: String,
     pub peer_display_name: String,
     pub preset: String,
-    pub mode: String,
     pub existing_rule_count: usize,
     pub pending_approval_count: usize,
-    pub direct_mode_warning: bool,
     pub expired_pending_count: usize,
     pub options: Vec<SetupOptionView>,
 }
@@ -370,12 +364,12 @@ pub struct StatusView {
     pub legacy_root_keys: bool,
     pub protocol_version: u32,
     pub version: String,
+    pub outbound_policy: String,
     pub review_mode: String,
     pub broker_mode: String,
     pub acp_mode: String,
     pub postbox_mode: String,
     pub postbox_outbox: PostboxOutboxDto,
-    pub direct_peers: usize,
     pub peer_count: usize,
     pub active_peer_count: usize,
     pub pending_approvals: usize,
@@ -536,7 +530,6 @@ pub struct ResolveOutcomeView {
 #[serde(rename_all = "camelCase")]
 pub struct ApproveResponse {
     pub outcome: ResolveOutcomeView,
-    pub recorded_message: Option<UserMessageView>,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -22,8 +22,6 @@ export const BASE_PEER: PeerView = {
   relationshipId: "rel_1",
   state: "active",
   preset: "restricted",
-  mode: "mediated",
-  lowerSecurityTier: false,
   keyState: "v3",
   legacyV2: false,
   peerKeyGeneration: 0,
@@ -93,7 +91,6 @@ export function makeProposal(overrides: Partial<ProposalView> = {}): ProposalVie
     confirmedRuleId: null,
     expired: false,
     existingRuleCovers: false,
-    directMode: false,
     actionable: true,
     sourceMessage: {
       id: "umsg_source",
@@ -115,7 +112,6 @@ export function makeRulesResponse(overrides: Partial<RulesResponse> = {}): Rules
     existingRuleCount: 1,
     pendingApprovalCount: 0,
     expiredPendingCount: 0,
-    directModeWarning: false,
   };
   return {
     rules: [makeRule()],
@@ -128,7 +124,6 @@ export function makeRulesResponse(overrides: Partial<RulesResponse> = {}): Rules
         setupGroup: "setup_group_1",
         ruleText: "Allow chat messages for 24 hours",
         expiryBasis: "default_24h",
-        directMode: true,
         existingRuleCovers: true,
         effect: "ask",
       }),
@@ -209,10 +204,8 @@ export function installSettingsBackend(options: BackendOptions = {}) {
           peerAgentId: "prg_bob",
           peerDisplayName: "Bob",
           preset: "restricted",
-          mode: "mediated",
           existingRuleCount: 1,
           pendingApprovalCount: 0,
-          directModeWarning: false,
           expiredPendingCount: 0,
           options: [],
         },

@@ -28,7 +28,6 @@ function makeDoctor(overrides: Partial<DoctorView> = {}): DoctorView {
       acpMode: "off",
       postboxMode: "on",
       postboxOutbox: { pending: 1, deposited: 2, withdrawPending: 3 },
-      directPeers: 1,
       peerCount: 2,
       activePeerCount: 1,
       pendingApprovals: 4,
@@ -56,7 +55,7 @@ function makeDoctor(overrides: Partial<DoctorView> = {}): DoctorView {
       },
       { id: "postbox", label: "Postbox", status: "ok", detail: "Postbox on." },
     ],
-    warnings: ["Direct mode is enabled for 1 peer.", "Legacy peer \u202E name present."],
+    warnings: ["Legacy v2 peer present.", "Legacy peer \u202E name present."],
     ...overrides,
   };
 }
@@ -115,8 +114,13 @@ describe("System page", () => {
 
     // Runtime modes and explanations.
     expect(screen.getByRole("heading", { name: "Runtime modes" })).toBeInTheDocument();
+    expect(screen.getByText("Outbound policy")).toBeInTheDocument();
+    expect(screen.getByText("human_approval_only")).toBeInTheDocument();
+    expect(screen.getByText(/Every free-text draft waits for your explicit approval/)).toBeInTheDocument();
     expect(screen.getByText("reviewer")).toBeInTheDocument();
-    expect(screen.getByText(/Reviewer model configured/)).toBeInTheDocument();
+    expect(screen.getByText(/Reviewer triage configured \(tightening only\)/)).toBeInTheDocument();
+    expect(screen.queryByText("Direct peers")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Direct mode/)).not.toBeInTheDocument();
     expect(screen.getByText(/outbox pending 1 · deposited 2 · withdraw pending 3/)).toBeInTheDocument();
 
     // Counts and inbound listener.
@@ -138,7 +142,7 @@ describe("System page", () => {
     expect(screen.getAllByText("ok").length).toBeGreaterThan(0);
     expect(screen.getByText("warn")).toBeInTheDocument();
     expect(screen.getByText("Warnings (2)")).toBeInTheDocument();
-    expect(screen.getByText("Direct mode is enabled for 1 peer.")).toBeInTheDocument();
+    expect(screen.getByText("Legacy v2 peer present.")).toBeInTheDocument();
     expect(screen.getByText(/Legacy peer \\u\{202E\} name present\./)).toBeInTheDocument();
     expect(screen.getByText(/12 entries/)).toBeInTheDocument();
 
@@ -192,7 +196,9 @@ describe("System page", () => {
     expect(await screen.findByText("Could not load system status")).toBeInTheDocument();
     expect(screen.getByText(/Keystore unavailable/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByText(/Strict hold-all: no reviewer model configured/)).toBeInTheDocument();
+    expect(
+      await screen.findByText(/No reviewer configured: every free-text draft is held for human approval/),
+    ).toBeInTheDocument();
     expect(screen.getByText(/No inbound listeners are active in this web process/)).toBeInTheDocument();
     expect(screen.getByText("No doctor checks were reported.")).toBeInTheDocument();
     expect(screen.getByText("No warnings reported.")).toBeInTheDocument();

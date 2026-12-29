@@ -23,24 +23,6 @@ use tokio::{
 
 const PASS: &str = "iroh-flow-test-passphrase";
 
-fn approve_citation(daemon: &Daemon, approval_id: &str, now: u64) -> &'static [String] {
-    let approval = daemon
-        .approval(approval_id)
-        .unwrap()
-        .expect("approval must exist for test citation");
-    let message = daemon
-        .record_user_message(
-            &approval.peer_agent_id,
-            "Yes, approve and send it.",
-            peergent_core::UserMessageKind::ApprovalReply,
-            Some(approval_id),
-            None,
-            now,
-        )
-        .unwrap();
-    Box::leak(vec![message.id].into_boxed_slice())
-}
-
 fn text(body: &str) -> Part {
     Part::Text {
         text: body.to_string(),
@@ -183,12 +165,7 @@ async fn pair_and_deliver_over_iroh_relay_only_simulated_nat() {
 
     // A -> B delivery over iroh.
     let approval_id = match a
-        .submit_draft(
-            b.agent_id(),
-            vec![text("Hello over iroh")],
-            "Coordinate",
-            2_000,
-        )
+        .submit_host_agent_draft(b.agent_id(), vec![text("Hello over iroh")], None, 2_000)
         .await
         .unwrap()
     {
@@ -199,7 +176,6 @@ async fn pair_and_deliver_over_iroh_relay_only_simulated_nat() {
         a.resolve_approval(
             &approval_id,
             peergent::ApprovalDecision::Approve,
-            approve_citation(&a, &approval_id, 2_100),
             Some("ok"),
             2_100
         ),
@@ -213,12 +189,7 @@ async fn pair_and_deliver_over_iroh_relay_only_simulated_nat() {
 
     // B -> A reply over iroh (host.listener() is the iroh-only listener A kept).
     let reply_id = match b
-        .submit_draft(
-            a.agent_id(),
-            vec![text("Reply over iroh")],
-            "Coordinate",
-            3_000,
-        )
+        .submit_host_agent_draft(a.agent_id(), vec![text("Reply over iroh")], None, 3_000)
         .await
         .unwrap()
     {
@@ -229,7 +200,6 @@ async fn pair_and_deliver_over_iroh_relay_only_simulated_nat() {
         b.resolve_approval(
             &reply_id,
             peergent::ApprovalDecision::Approve,
-            approve_citation(&b, &reply_id, 3_100),
             Some("ok"),
             3_100
         ),
@@ -300,12 +270,7 @@ async fn dual_transport_invite_falls_back_to_iroh_and_delivers() {
 
     // B -> A delivery must skip the dead TCP endpoint and succeed over iroh.
     let reply_id = match b
-        .submit_draft(
-            a.agent_id(),
-            vec![text("Fallback delivery")],
-            "Coordinate",
-            4_000,
-        )
+        .submit_host_agent_draft(a.agent_id(), vec![text("Fallback delivery")], None, 4_000)
         .await
         .unwrap()
     {
@@ -316,7 +281,6 @@ async fn dual_transport_invite_falls_back_to_iroh_and_delivers() {
         b.resolve_approval(
             &reply_id,
             peergent::ApprovalDecision::Approve,
-            approve_citation(&b, &reply_id, 4_100),
             Some("ok"),
             4_100
         ),
@@ -433,7 +397,7 @@ async fn relay_proxy_sees_only_ciphertext_during_full_iroh_flow() {
 
     let marker = "PEERGENT-FULL-FLOW-PLAINTEXT-MARKER-5c1e7b";
     let approval_id = match a
-        .submit_draft(b.agent_id(), vec![text(marker)], "Coordinate", 5_000)
+        .submit_host_agent_draft(b.agent_id(), vec![text(marker)], None, 5_000)
         .await
         .unwrap()
     {
@@ -444,7 +408,6 @@ async fn relay_proxy_sees_only_ciphertext_during_full_iroh_flow() {
         a.resolve_approval(
             &approval_id,
             peergent::ApprovalDecision::Approve,
-            approve_citation(&a, &approval_id, 5_100),
             Some("ok"),
             5_100
         ),
@@ -616,7 +579,7 @@ async fn concurrent_inbound_deliveries_are_both_accepted_over_iroh() {
 
     // Bob and Carol hold one draft each and deliver them concurrently.
     let id_b = match b
-        .submit_draft(a.agent_id(), vec![text("from bob")], "Coordinate", 6_000)
+        .submit_host_agent_draft(a.agent_id(), vec![text("from bob")], None, 6_000)
         .await
         .unwrap()
     {
@@ -624,7 +587,7 @@ async fn concurrent_inbound_deliveries_are_both_accepted_over_iroh() {
         other => panic!("expected held, got {other:?}"),
     };
     let id_c = match c
-        .submit_draft(a.agent_id(), vec![text("from carol")], "Coordinate", 6_000)
+        .submit_host_agent_draft(a.agent_id(), vec![text("from carol")], None, 6_000)
         .await
         .unwrap()
     {
@@ -645,14 +608,12 @@ async fn concurrent_inbound_deliveries_are_both_accepted_over_iroh() {
         b.resolve_approval(
             &id_b,
             peergent::ApprovalDecision::Approve,
-            approve_citation(&b, &id_b, 6_100),
             Some("ok"),
             6_100
         ),
         c.resolve_approval(
             &id_c,
             peergent::ApprovalDecision::Approve,
-            approve_citation(&c, &id_c, 6_100),
             Some("ok"),
             6_100
         ),
@@ -863,12 +824,11 @@ async fn iroh_direct_delivery_rejects_bad_ml_dsa_channel_auth_before_envelope() 
     });
 
     let err = alice
-        .submit_draft(
+        .submit_local_draft(
             &bob_agent_id,
             vec![Part::Text {
                 text: "hello".to_string(),
             }],
-            "req",
             peergent::util::now_ms(),
         )
         .await

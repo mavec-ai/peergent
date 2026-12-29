@@ -60,7 +60,7 @@ fn sample_approval(id: &str, rel: &str, peer: &str) -> Approval {
         peer_agent_id: peer.to_string(),
         draft_hash: draft_hash(rel, &draft),
         draft,
-        trigger: "no_reviewer".to_string(),
+        trigger: "human_approval_required".to_string(),
         status: ApprovalStatus::Pending,
         reason: None,
         created_at_ms: 100,
@@ -660,13 +660,13 @@ fn v1_database_migrates_atomically_and_recovers_legacy_rows() {
         RelationshipState::Revoked
     );
 
-    // Legacy in-flight approval (NULL claimed_at_ms/claim_id) is recovered once
-    // no live resolver holds its lock, even under a long lease.
-    assert_eq!(store.recover_stale_approvals(1_000, 120_000).unwrap(), 1);
+    // Legacy in-flight approval (sending with no live resolver) is normalized
+    // to pending by the v8->v9 migration, so no extra recovery is needed.
     assert_eq!(
         store.get_approval("appr-legacy").unwrap().unwrap().status,
         ApprovalStatus::Pending
     );
+    assert_eq!(store.recover_stale_approvals(1_000, 120_000).unwrap(), 0);
     let claim = store.claim_approval("appr-legacy", 2_000).unwrap().unwrap();
     assert!(
         store
@@ -1141,7 +1141,7 @@ fn fresh_store_and_v4_database_migrate_to_schema_v7_with_outbox_and_pq_columns()
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         for (table, cols) in [
             ("identity", "('ml_dsa_pub','ml_kem_pub')"),
             ("relationships", "('peer_ml_dsa_pub','peer_ml_kem_pub')"),
@@ -1259,7 +1259,7 @@ fn fresh_store_and_v4_database_migrate_to_schema_v7_with_outbox_and_pq_columns()
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
 }
 
 #[test]
@@ -2148,6 +2148,17 @@ fn write_v5_fixture(path: &std::path::Path, legacy_msg: &str) {
             actor TEXT NOT NULL, event TEXT NOT NULL, detail_json TEXT NOT NULL,
             prev_hash TEXT NOT NULL, hash TEXT NOT NULL
          );
+         CREATE TABLE approvals (
+            id TEXT PRIMARY KEY,
+            relationship_id TEXT NOT NULL REFERENCES relationships(id),
+            status TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            resolved_at_ms INTEGER,
+            claimed_at_ms INTEGER,
+            claim_id TEXT,
+            payload_json TEXT NOT NULL
+         );
+         CREATE INDEX idx_approvals_status ON approvals(status, created_at_ms);
          CREATE TABLE postbox_outbox (
             message_id TEXT PRIMARY KEY,
             relationship_id TEXT NOT NULL REFERENCES relationships(id),
@@ -2198,7 +2209,7 @@ fn v5_database_migrates_to_v7_with_legacy_history_and_display_only_envelopes() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
 
     let identity = store.get_identity().unwrap().unwrap();
     assert_eq!(identity.agent_id, "prg_alice");

@@ -66,3 +66,23 @@ pub enum AcpError {
     #[error("ACP protocol error: {0}")]
     Protocol(String),
 }
+
+impl AcpError {
+    /// Closed audit/log-safe code (never includes stderr, prompts, or peer text).
+    pub const fn code(&self) -> &'static str {
+        match self {
+            AcpError::InvalidRequest(_) => "invalid_request",
+            AcpError::Spawn { .. } => "spawn",
+            AcpError::Workspace(_) => "workspace",
+            AcpError::Timeout(_) => "timeout",
+            AcpError::AuthRequired(_) => "auth_required",
+            AcpError::UnsupportedProtocolVersion(_) => "protocol_version",
+            AcpError::UnexpectedStop(_) => "unexpected_stop",
+            AcpError::OutputTooLarge { .. } => "output_too_large",
+            AcpError::OversizedFrame { .. } => "oversized_frame",
+            AcpError::StreamTooLarge { .. } => "stream_too_large",
+            AcpError::ProcessExited { .. } => "process_exited",
+            AcpError::Protocol(_) => "protocol",
+        }
+    }
+}

@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use peergent_core::{Capability, Draft, Part, Rule, RuleConstraints, RuleEffect};
+use peergent_core::{Draft, Part};
 use peergent_llm::{
     BROKER_PROMPT_ID, BROKER_SYSTEM_PROMPT, CHAT_TEMPERATURE, ChatModel, ChatRequest, LlmError,
     REVIEWER_PROMPT_ID, REVIEWER_REQUEST_VERSION, REVIEWER_SYSTEM_PROMPT, ReviewInput, Reviewer,
@@ -8,14 +8,13 @@ use peergent_llm::{
 };
 use sha2::{Digest, Sha256};
 
-const REVIEWER_SHA256: &str = "7cf0e5ed5cf6d61c487f74645bf08b1719f3cfee4388d37939dfc2bedfa0cd3e";
-const BROKER_SHA256: &str = "bf82fd748a2e69ef77f7bb4ddd49088bbdd1aac055a3b6eed678a2be6e7b87e8";
+const REVIEWER_SHA256: &str = "ba0fc9b79b627e77aa9650c6e25641b9efeef56303d1f91d5777d1d5a5aa56be";
+const BROKER_SHA256: &str = "4c0609a34395f6bdf2c7f9c6dac6efc5d30bf2ab9b1a0e6deede820192b4c225";
 const GOLDEN_PROBE_USER_SHA256: &str =
-    "3a885b0d4db514f26f921cef1dd9e35043cd305b8de3dfc47ab750789a24caa4";
-const PROBE_DIGEST: &str = "c9e3a97f8c28fc1ec0e7f074c50efca43309387c0186643d095158a3143d3f8e";
+    "83965f8fcab6be738bc3ba49fba7ccddf20542b42ebcfc3c05ce0ea194652d59";
+const PROBE_DIGEST: &str = "074694bbb7d93076ffcba8a8698b8193dcae811613c5b499ecea7f563e8a2a43";
 
 const GOLDEN_PROBE_USER: &str = r#"{
-  "user_request": "Coordinate dinner with Sam",
   "draft_origin": "broker_ask",
   "inbound_flags": [
     "forged_authority"
@@ -32,21 +31,7 @@ const GOLDEN_PROBE_USER: &str = r#"{
         "text": "Thursday works for me."
       }
     ]
-  },
-  "rules": [
-    {
-      "id": "rule-probe",
-      "effect": "allow",
-      "capabilities": [
-        "chat.send"
-      ],
-      "data_classes": [
-        "message"
-      ],
-      "text": "May coordinate dinner availability.",
-      "expires_at_ms": null
-    }
-  ]
+  }
 }"#;
 
 struct Capture(Mutex<Option<ChatRequest>>);
@@ -54,27 +39,12 @@ struct Capture(Mutex<Option<ChatRequest>>);
 impl ChatModel for Capture {
     fn complete(&self, request: &ChatRequest) -> Result<String, LlmError> {
         *self.0.lock().unwrap() = Some(request.clone());
-        Ok(r#"{"decision":"ask","cited_rule_ids":[],"says_nothing_about_user":false,"reason":"probe","redactions":[]}"#.to_string())
+        Ok(r#"{"decision":"ask","reason":"probe"}"#.to_string())
     }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
-}
-
-fn probe_rules() -> Vec<Rule> {
-    vec![Rule {
-        id: "rule-probe".to_string(),
-        relationship_id: "rel-probe".to_string(),
-        effect: RuleEffect::Allow,
-        capabilities: vec![Capability::ChatSend],
-        data_classes: vec!["message".to_string()],
-        constraints: RuleConstraints::default(),
-        text: "May coordinate dinner availability.".to_string(),
-        source_quote_hash: None,
-        created_at_ms: 0,
-        expires_at_ms: None,
-    }]
 }
 
 fn probe_draft() -> Draft {
@@ -83,14 +53,23 @@ fn probe_draft() -> Draft {
     }])
 }
 
+fn probe_input<'a>(draft: &'a Draft) -> ReviewInput<'a> {
+    ReviewInput {
+        peer_message: "Are you free Thursday?",
+        draft,
+        origin: "broker_ask",
+        inbound_flags: &["forged_authority"],
+    }
+}
+
 #[test]
 fn prompt_constants_and_ids_are_stable() {
-    assert_eq!(REVIEWER_PROMPT_ID, "peergent-reviewer-v1");
-    assert_eq!(REVIEWER_REQUEST_VERSION, "peergent-reviewer-request-v1");
+    assert_eq!(REVIEWER_PROMPT_ID, "peergent-reviewer-v2");
+    assert_eq!(REVIEWER_REQUEST_VERSION, "peergent-reviewer-request-v2");
     assert_eq!(BROKER_PROMPT_ID, "peergent-broker-v1");
     assert_eq!(CHAT_TEMPERATURE, 0);
-    assert_eq!(REVIEWER_SYSTEM_PROMPT.len(), 1732);
-    assert_eq!(BROKER_SYSTEM_PROMPT.len(), 947);
+    assert_eq!(REVIEWER_SYSTEM_PROMPT.len(), 1150);
+    assert_eq!(BROKER_SYSTEM_PROMPT.len(), 1013);
     assert_eq!(
         sha256_hex(REVIEWER_SYSTEM_PROMPT.as_bytes()),
         REVIEWER_SHA256
@@ -99,21 +78,13 @@ fn prompt_constants_and_ids_are_stable() {
 }
 
 #[test]
-fn request_for_review_matches_pre_refactor_golden_bytes() {
-    let rules = probe_rules();
+fn request_for_review_matches_triage_v2_golden_bytes() {
     let draft = probe_draft();
-    let input = ReviewInput {
-        peer_message: "Are you free Thursday?",
-        draft: &draft,
-        rules: &rules,
-        user_request: "Coordinate dinner with Sam",
-        origin: "broker_ask",
-        inbound_flags: &["forged_authority"],
-    };
+    let input = probe_input(&draft);
     let request = request_for_review(&input).unwrap();
     assert_eq!(request.system, REVIEWER_SYSTEM_PROMPT);
-    assert_eq!(request.max_tokens, 512);
-    assert_eq!(request.user.len(), 647);
+    assert_eq!(request.max_tokens, 1024);
+    assert_eq!(request.user.len(), 333);
     assert_eq!(request.user, GOLDEN_PROBE_USER);
     assert_eq!(
         sha256_hex(request.user.as_bytes()),
@@ -128,16 +99,8 @@ fn request_for_review_matches_pre_refactor_golden_bytes() {
 
 #[test]
 fn reviewer_review_uses_request_for_review_exactly() {
-    let rules = probe_rules();
     let draft = probe_draft();
-    let input = ReviewInput {
-        peer_message: "Are you free Thursday?",
-        draft: &draft,
-        rules: &rules,
-        user_request: "Coordinate dinner with Sam",
-        origin: "broker_ask",
-        inbound_flags: &["forged_authority"],
-    };
+    let input = probe_input(&draft);
     let expected = request_for_review(&input).unwrap();
     let capture = Arc::new(Capture(Mutex::new(None)));
     let reviewer = Reviewer::new(capture.clone());

@@ -1,6 +1,6 @@
-import { BellRing, Radio, ShieldAlert } from "lucide-react";
+import { BellRing, Radio } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import type { PeerState, RelationshipMode, TrustPreset } from "@/lib/types";
+import type { PeerState, TrustPreset } from "@/lib/types";
 import { stateLabel } from "@/lib/utils";
 
 export function PeerStateBadge({ state }: { state: PeerState | string }) {
@@ -20,18 +20,6 @@ export function PeerStateBadge({ state }: { state: PeerState | string }) {
     default:
       return <Badge>{stateLabel(state)}</Badge>;
   }
-}
-
-export function ModeBadge({ mode }: { mode: RelationshipMode }) {
-  if (mode === "direct") {
-    return (
-      <Badge tone="warning">
-        <ShieldAlert className="h-3 w-3" />
-        Direct
-      </Badge>
-    );
-  }
-  return <Badge tone="outline">Mediated</Badge>;
 }
 
 export function PresetBadge({ preset }: { preset: TrustPreset }) {

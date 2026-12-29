@@ -8,12 +8,12 @@
 
 **Tech Stack:** Rust 2024 / MSRV 1.96; existing workspace crates (no new runtime crate in Phase 0); serde/serde_json, rusqlite, tokio, thiserror, tempfile tests; `#![forbid(unsafe_code)]`, zero warnings.
 
-**Spec:** `docs/superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md` (binding for every type, code, matrix, and test).
+**Spec:** `docs/superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md` (REV 2; §15 adversarial review #1 resolutions are binding for every type, code, matrix, and test).
 
 ## Global Constraints
 
 - Workspace version stays `0.1.0-alpha.3`; `PROTOCOL_VERSION = 3`; schema becomes **9**; Phase 0 MCP tools are exactly **five** (`peergent_status`, `peergent_list_peers`, `peergent_send_draft`, `peergent_pending`, `peergent_audit_verify`).
-- `#![forbid(unsafe_code)]`; zero warnings; no legacy pre-rename tokens (`tensord`, etc.); no `cargo` shortcuts; every production change test-first (RED→GREEN).
+- `#![forbid(unsafe_code)]`; zero warnings; no legacy pre-rename tokens (legacy pre-rename tokens); no `cargo` shortcuts; every production change test-first (RED→GREEN).
 - Only three authorization bases exist (`LocalInteractive`, `HumanApproval`, `TypedTemplate` reserved Phase 2); no untrusted free-text send path; reviewer is triage-only, never authority; no `says_nothing_about_user`, no citation-based send, no Direct/Mediated send semantics.
 - Reviewer/broker prose is never stored, audited, returned via MCP, or logged; MCP never sees draft parts/reviewer reason/rule text.
 - All protocol v3 framing/signing unchanged; schema v9 migration is transactional and old binaries must fail closed on v9.
@@ -168,3 +168,42 @@
 - [ ] **Step 4: Full verification** run fresh and record exact output: `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace`; release `cargo test --workspace --release`; `python3 scripts/check_links.py`; legacy token grep; `git diff --check`; optionally adapter smoke if build environment supports.
 - [ ] **Step 5: Independent adversarial review** of full diff against spec/red-team; fix Critical/Important with RED→GREEN tests + ledger; re-run full verification; commit.
 - [ ] **Step 6: Commit** `docs: record M4 Phase 0 policy inversion security hardening` (or split docs/tests as appropriate).
+
+
+## Revision 2 — adversarial review #1 amendments (binding)
+
+- **Task 1 follow-up (must land before Task 4 commit):** add
+  `peergent_crypto::is_valid_agent_id` (`prg_` + 26 lowercase base32 chars),
+  validate expected agent id before side effects, narrow dial mapping to
+  transport/timeout/closed/iroh errors (preserve RemoteKeyMismatch/Noise/Json/
+  Protocol/channel-auth), document mismatch oracle and breaking API in
+  CHANGELOG. Tests: invalid format, wrong-secret EOF, RemoteKeyMismatch
+  preserved.
+- **Task 2:** keep new reviewer prompt defaults at 1024 for reviewer (anchor
+  update belongs to Task 6); no other change.
+- **Task 3:** already revised to atomic `hold_approval_atomic` (coalesces pending, returns `InFlight` on sending), partial unique index over `pending|sending`, `claim_idempotency` returning `Reserved { claim_id }` with ownership-fenced `complete_idempotency`/`abort_idempotency`, bounded attempts, v8→v9 normalization of pending AND sending legacy approvals, dedup oldest `(created_at_ms,id)`, inactive close, postbox cancellation, policy_epoch=2 enforcement, closed trigger/draft_hash validation. Tests cover duplicate/sending dedup, inactive cleanup, outbox cancellation, in-flight hold, stale claim ownership, epoch mismatch and invalid writes.
+- **Task 4:** `AuthorizedSend` lives in private `authorized` child module of
+  daemon; MCP facade `AgentHandle`; audit only `LlmError::code()` /
+  `AcpError::code()` (never raw error bodies/stderr); order as spec §15.3;
+  broker/ACP pre-generation window peek; `SubmitOutcome` serde tagged
+  `status`; MCP held/denied closed codes; review outcomes never store prose;
+  approval prompts no citations; local TTY gate in CLI.
+- **Task 5:** add explicit frontend task: update `web/src` components/types/
+  tests/e2e (remove mode controls/labels, Direct badges/warnings, citation/
+  reply approval paths; keep required expected_draft_hash; drop
+  recorded_message; add outbound_policy), rebuild `web/dist`, run bun
+  typecheck/test/build (and e2e if feasible). Update adapter read-only hook
+  tests for schema v9. Keep MCP `AgentHandle`. Status `review_mode` stays
+  reviewer/strict; add `outbound_policy: "human_approval_only"` across MCP/
+  CLI/web.
+- **Task 6:** defaults reviewer 1024/broker 4096 (supersedes older Task 6 line saying 512/512; `Reviewer::with_max_tokens`, `BrokerOptions::with_max_tokens`, `DaemonOptions.reviewer_max_tokens`); env parsing at CLI build time; header map validation (reject reserved/control, cap 16/8192, redacted Debug); F-06 exact regex; stdout AND stderr bounded emitters on serve/join path (test fills both pipes + queues).
+- **Task 7:** docs checklist includes `docs/ADAPTERS.md`, hook docs,
+  superseded headers on old M4 spec/plan and M2 Direct design; self-contained
+  redacted report; verification adds bun checks, adapter smoke, asset
+  fallback/real tests, schema v9 hook, red-team regression suite; historical
+  Direct/Mediated wording allowed only in marked historical docs/CHANGELOG.
+- Ledger ruling: Tasks 2–4 (core+llm, store, daemon) will be committed
+  together as one workspace-green change because the core policy API change
+  crosses crate boundaries; task completion is recorded only after
+  `cargo check --workspace --all-targets` is green (or all crates/tests
+  updated). No broken commit.

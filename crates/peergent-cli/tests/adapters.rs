@@ -163,7 +163,7 @@ impl DbFixture {
             peer_agent_id: peer.to_string(),
             draft_hash: draft_hash(rel, &draft),
             draft,
-            trigger: "no_reviewer".to_string(),
+            trigger: "human_approval_required".to_string(),
             status: ApprovalStatus::Pending,
             reason: None,
             created_at_ms: 100,

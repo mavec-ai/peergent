@@ -218,7 +218,7 @@ fn approval(id: &str, rel: &str, peer: &str) -> Approval {
         peer_agent_id: peer.to_string(),
         draft_hash: draft_hash(rel, &draft),
         draft,
-        trigger: "no_reviewer".to_string(),
+        trigger: "human_approval_required".to_string(),
         status: ApprovalStatus::Pending,
         reason: None,
         created_at_ms: NOW,
@@ -268,7 +268,7 @@ fn fresh_schema_is_v8_and_v7_migration_preserves_data() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         for table in ["user_messages", "rule_proposals", "ongoing_jobs"] {
             let count: i64 = conn
                 .query_row(
@@ -282,6 +282,11 @@ fn fresh_schema_is_v8_and_v7_migration_preserves_data() {
         // Downgrade shape to a v7 database (new tables did not exist in v7).
         conn.execute_batch(
             "DROP TABLE ongoing_jobs; DROP TABLE rule_proposals; DROP TABLE user_messages;
+             DROP INDEX idx_approvals_pending_draft;
+             ALTER TABLE approvals DROP COLUMN draft_hash;
+             DROP TABLE submission_attempts;
+             DROP TABLE idempotency_keys;
+             DROP TABLE policy_meta;
              PRAGMA user_version = 7;",
         )
         .unwrap();
@@ -302,7 +307,7 @@ fn fresh_schema_is_v8_and_v7_migration_preserves_data() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
 }
 
 #[test]

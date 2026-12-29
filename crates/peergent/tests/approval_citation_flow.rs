@@ -1,5 +1,15 @@
-use std::sync::Arc;
-use std::time::Duration;
+//! Phase 0 approval tests (kept at the historical filename).
+//!
+//! Approvals are one local human gesture on an exact stored draft hash. They no
+//! longer require or accept citations: legacy `ApprovalReply` citations are not
+//! consulted, `resolve_approval` has no citations parameter, and approval audit
+//! records never carry citations.
+
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use peergent::{
@@ -7,10 +17,7 @@ use peergent::{
     PairingHost, PostboxApi, PostboxError, PostboxRecord, ResolveOutcome, SubmitOutcome,
     TransportListener, util::now_ms,
 };
-use peergent_core::{
-    Capability, CitationError, MAX_CITATION_AGE_MS, Part, RuleEffect, RuleProposalOrigin,
-    RuleProposalStatus, UserMessageKind,
-};
+use peergent_core::{ApprovalStatus, Part, UserMessageKind, draft_hash};
 use peergent_llm::{ChatModel, ChatRequest, LlmError};
 use serde_json::Value;
 use tempfile::TempDir;
@@ -27,6 +34,27 @@ fn init_with_options(name: &str, options: DaemonOptions) -> (TempDir, Daemon) {
     let dir = tempfile::tempdir().unwrap();
     let daemon = Daemon::init_with_options(dir.path(), name, PASS, options).unwrap();
     (dir, daemon)
+}
+
+#[derive(Default)]
+struct QueueModel {
+    responses: Mutex<VecDeque<String>>,
+}
+
+impl QueueModel {
+    fn push(&self, raw: &str) {
+        self.responses.lock().unwrap().push_back(raw.to_string());
+    }
+}
+
+impl ChatModel for QueueModel {
+    fn complete(&self, _request: &ChatRequest) -> Result<String, LlmError> {
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| LlmError::Model("no scripted response".to_string()))
+    }
 }
 
 struct PairGuard {
@@ -57,16 +85,15 @@ fn base_time() -> u64 {
     now_ms().saturating_sub(30_000)
 }
 
-async fn hold(a: &Daemon, b: &Daemon, text: &str, now: u64) -> String {
+fn text(body: &str) -> Part {
+    Part::Text {
+        text: body.to_string(),
+    }
+}
+
+async fn hold(a: &Daemon, b: &Daemon, body: &str, now: u64) -> String {
     match a
-        .submit_draft(
-            b.agent_id(),
-            vec![Part::Text {
-                text: text.to_string(),
-            }],
-            "request",
-            now,
-        )
+        .submit_host_agent_draft(b.agent_id(), vec![text(body)], None, now)
         .await
         .unwrap()
     {
@@ -80,11 +107,11 @@ async fn approve_and_accept(
     b: &Daemon,
     guard: &PairGuard,
     approval_id: &str,
-    citations: &[String],
+    reason: Option<&str>,
     now: u64,
 ) -> (ResolveOutcome, InboundMessage) {
     let (resolved, inbound) = tokio::join!(
-        a.resolve_approval(approval_id, ApprovalDecision::Approve, citations, None, now),
+        a.resolve_approval(approval_id, ApprovalDecision::Approve, reason, now),
         async {
             tokio::time::timeout(
                 Duration::from_secs(5),
@@ -108,414 +135,190 @@ fn audit_details(daemon: &Daemon, event: &str) -> Vec<Value> {
         .collect()
 }
 
-fn last_citation_rejection(daemon: &Daemon) -> Value {
-    audit_details(daemon, "approval_citation_rejected")
-        .pop()
-        .expect("expected approval_citation_rejected audit")
-}
-
-async fn assert_citation_rejected(
-    daemon: &Daemon,
-    approval_id: &str,
-    rel_id: &str,
-    citations: &[String],
-    now: u64,
-    expected: CitationError,
-) {
-    let err = daemon
-        .resolve_approval(approval_id, ApprovalDecision::Approve, citations, None, now)
-        .await
-        .unwrap_err();
-    match err {
-        DaemonError::ApprovalCitation(actual) => assert_eq!(actual, expected),
-        other => panic!("expected ApprovalCitation({expected:?}), got {other:?}"),
-    }
-    let audit = last_citation_rejection(daemon);
-    assert_eq!(audit["approval_id"], approval_id);
-    assert_eq!(audit["rel_id"], rel_id);
-    assert_eq!(audit["reason"], expected.code());
-    assert_eq!(
-        daemon.approval(approval_id).unwrap().unwrap().status,
-        peergent_core::ApprovalStatus::Pending
-    );
-}
-
 #[tokio::test]
-async fn approval_citations_fail_closed_for_every_invalid_context() {
-    let (_da, a) = init("Alice");
-    let (_db, b) = init("Bob");
-    let (_dc, c) = init("Carol");
-    let guard = pair(&a, &b).await;
-    let _guard_ac = pair(&a, &c).await;
-    let base = base_time();
-
-    let approval1 = hold(&a, &b, "Draft one", base).await;
-    let approval2 = hold(&a, &b, "Draft two", base).await;
-    let rel_id = a
-        .pending_approvals()
-        .unwrap()
-        .into_iter()
-        .find(|ap| ap.id == approval1)
-        .unwrap()
-        .relationship_id;
-    let now = base + 100;
-
-    let record = |text: &str, kind: UserMessageKind, created: u64| {
-        a.record_user_message(
-            b.agent_id(),
-            text,
-            kind,
-            if kind == UserMessageKind::ApprovalReply {
-                Some(approval2.as_str())
-            } else {
-                None
-            },
-            None,
-            created,
-        )
-        .unwrap()
-    };
-
-    // Empty and unknown citations.
-    assert_citation_rejected(
-        &a,
-        &approval1,
-        &rel_id,
-        &[],
-        now,
-        CitationError::MissingCitations,
-    )
-    .await;
-    assert_citation_rejected(
-        &a,
-        &approval1,
-        &rel_id,
-        &["umsg_missing".to_string()],
-        now,
-        CitationError::UnknownCitation,
-    )
-    .await;
-
-    // A peer-envelope-shaped ID is still not a user message.
-    assert_citation_rejected(
-        &a,
-        &approval1,
-        &rel_id,
-        &["m_peer_envelope".to_string()],
-        now,
-        CitationError::UnknownCitation,
-    )
-    .await;
-
-    // Wrong relationship: a real Carol-side human message.
-    let other_rel = a
-        .record_user_message(
-            c.agent_id(),
-            "yes, go ahead",
-            UserMessageKind::ChatMessage,
-            None,
-            None,
-            base,
-        )
-        .unwrap();
-    assert_citation_rejected(
-        &a,
-        &approval1,
-        &rel_id,
-        std::slice::from_ref(&other_rel.id),
-        now,
-        CitationError::WrongRelationship,
-    )
-    .await;
-
-    // Rule/setup/promotion/confirmation contexts never approve a draft.
-    let rule_request = record(
-        "allow messages for 1 day",
-        UserMessageKind::RuleRequest,
-        base + 1,
-    );
-    assert_citation_rejected(
-        &a,
-        &approval1,
-        &rel_id,
-        std::slice::from_ref(&rule_request.id),
-        now,
-        CitationError::WrongKind,
-    )
-    .await;
-    let proposal = a
-        .propose_rule_from_message(b.agent_id(), &rule_request.id, base + 2)
-        .unwrap();
-    let rule_confirm = a
-        .record_user_message(
-            b.agent_id(),
-            "confirm yes",
-            UserMessageKind::RuleConfirmation,
-            None,
-            Some(&proposal.id),
-            base + 3,
-        )
-        .unwrap();
-    assert_citation_rejected(
-        &a,
-        &approval1,
-        &rel_id,
-        std::slice::from_ref(&rule_confirm.id),
-        now,
-        CitationError::WrongKind,
-    )
-    .await;
-    let setup = record("setup", UserMessageKind::SetupRequest, base + 4);
-    assert_citation_rejected(
-        &a,
-        &approval1,
-        &rel_id,
-        std::slice::from_ref(&setup.id),
-        now,
-        CitationError::WrongKind,
-    )
-    .await;
-    let promotion = record("promote sug_x", UserMessageKind::PromotionRequest, base + 5);
-    assert_citation_rejected(
-        &a,
-        &approval1,
-        &rel_id,
-        std::slice::from_ref(&promotion.id),
-        now,
-        CitationError::WrongKind,
-    )
-    .await;
-    let wrong_proposal_kind = a
-        .record_user_message(
-            b.agent_id(),
-            "allow links for 1 day",
-            UserMessageKind::RuleEditRequest,
-            None,
-            Some(&proposal.id),
-            base + 6,
-        )
-        .unwrap();
-    assert_citation_rejected(
-        &a,
-        &approval1,
-        &rel_id,
-        std::slice::from_ref(&wrong_proposal_kind.id),
-        now,
-        CitationError::WrongKind,
-    )
-    .await;
-
-    // approval_reply bound to a different approval.
-    let other_reply = record(
-        "yes, approve and send it",
-        UserMessageKind::ApprovalReply,
-        base + 7,
-    );
-    assert_eq!(
-        other_reply.reply_to_approval_id.as_deref(),
-        Some(approval2.as_str())
-    );
-    assert_citation_rejected(
-        &a,
-        &approval1,
-        &rel_id,
-        std::slice::from_ref(&other_reply.id),
-        now,
-        CitationError::ReplyMismatch,
-    )
-    .await;
-
-    // Semantic text checks.
-    let negative = record(
-        "No, do not send it.",
-        UserMessageKind::ChatMessage,
-        base + 8,
-    );
-    assert_citation_rejected(
-        &a,
-        &approval1,
-        &rel_id,
-        std::slice::from_ref(&negative.id),
-        now,
-        CitationError::NegativeIntent,
-    )
-    .await;
-    let neutral = record("I hate this draft.", UserMessageKind::ChatMessage, base + 9);
-    assert_citation_rejected(
-        &a,
-        &approval1,
-        &rel_id,
-        std::slice::from_ref(&neutral.id),
-        now,
-        CitationError::MissingAffirmativeCue,
-    )
-    .await;
-
-    // Timestamp bounds.
-    let future = record("yes, approve", UserMessageKind::ChatMessage, now + 1);
-    assert_citation_rejected(
-        &a,
-        &approval1,
-        &rel_id,
-        std::slice::from_ref(&future.id),
-        now,
-        CitationError::FutureTimestamp,
-    )
-    .await;
-    let stale = record(
-        "yes, approve",
-        UserMessageKind::ChatMessage,
-        base + 100 - MAX_CITATION_AGE_MS - 1,
-    );
-    assert_citation_rejected(
-        &a,
-        &approval1,
-        &rel_id,
-        std::slice::from_ref(&stale.id),
-        now,
-        CitationError::StaleCitation,
-    )
-    .await;
-    // Duplicate and too many citations.
-    let yes_a = record("yes", UserMessageKind::ChatMessage, base + 10);
-    let yes_b = record("go ahead", UserMessageKind::ChatMessage, base + 11);
-    let yes_c = record("ok, send it", UserMessageKind::ChatMessage, base + 12);
-    let yes_d = record("approve", UserMessageKind::ChatMessage, base + 13);
-    assert_citation_rejected(
-        &a,
-        &approval1,
-        &rel_id,
-        &[yes_a.id.clone(), yes_a.id.clone()],
-        now,
-        CitationError::DuplicateCitation,
-    )
-    .await;
-    assert_citation_rejected(
-        &a,
-        &approval1,
-        &rel_id,
-        &[
-            yes_a.id.clone(),
-            yes_b.id.clone(),
-            yes_c.id.clone(),
-            yes_d.id.clone(),
-        ],
-        now,
-        CitationError::TooManyCitations,
-    )
-    .await;
-
-    // Nothing was delivered while citations were invalid.
-    assert!(
-        a.audit_events()
-            .unwrap()
-            .iter()
-            .all(|e| e.event != "approval_approved")
-    );
-    assert!(matches!(
-        tokio::time::timeout(
-            Duration::from_millis(150),
-            b.accept_inbound(&guard.listener, Duration::from_millis(150)),
-        )
-        .await,
-        Err(_) | Ok(Err(_))
-    ));
-}
-
-#[tokio::test]
-async fn valid_citations_deliver_reuse_generic_chat_and_report_audit() {
+async fn approval_succeeds_without_citation_via_single_local_gesture() {
     let (_da, a) = init("Alice");
     let (_db, b) = init("Bob");
     let guard = pair(&a, &b).await;
     let base = base_time();
 
-    let approval1 = hold(&a, &b, "Draft one", base).await;
-    let approval2 = hold(&a, &b, "Draft two", base + 1).await;
-    let approval3 = hold(&a, &b, "Draft three", base + 2).await;
+    let approval_id = hold(&a, &b, "Draft one", base).await;
+    let stored = a.approval(&approval_id).unwrap().unwrap();
+    assert_eq!(stored.status, ApprovalStatus::Pending);
+    assert_eq!(stored.trigger, "human_approval_required");
+    assert_eq!(
+        stored.reason.as_deref(),
+        Some("Human approval required before sending.")
+    );
+    assert_eq!(
+        stored.draft_hash,
+        draft_hash(&stored.relationship_id, &stored.draft)
+    );
+    stored.verify_integrity().unwrap();
+    assert!(a.pending_approvals().unwrap().iter().any(|ap| {
+        ap.id == approval_id
+            && ap.status == ApprovalStatus::Pending
+            && ap.draft.parts == vec![text("Draft one")]
+    }));
 
-    // One generic human statement supports two separate approvals ("recent message").
-    let generic = a
-        .record_user_message(
-            b.agent_id(),
-            "Yes, go ahead and send it.",
-            UserMessageKind::ChatMessage,
-            None,
-            None,
-            base + 10,
-        )
-        .unwrap();
-    let (resolved1, inbound1) = approve_and_accept(
-        &a,
-        &b,
-        &guard,
-        &approval1,
-        std::slice::from_ref(&generic.id),
-        base + 20,
-    )
-    .await;
-    assert!(matches!(resolved1, ResolveOutcome::Sent { .. }));
-    assert_eq!(
-        inbound1.envelope.parts,
-        vec![Part::Text {
-            text: "Draft one".to_string()
-        }]
-    );
-    let (resolved2, inbound2) = approve_and_accept(
-        &a,
-        &b,
-        &guard,
-        &approval2,
-        std::slice::from_ref(&generic.id),
-        base + 30,
-    )
-    .await;
-    assert!(matches!(resolved2, ResolveOutcome::Sent { .. }));
-    assert_eq!(
-        inbound2.envelope.parts,
-        vec![Part::Text {
-            text: "Draft two".to_string()
-        }]
-    );
+    let (resolved, inbound) =
+        approve_and_accept(&a, &b, &guard, &approval_id, Some("ok"), base + 20).await;
+    assert!(matches!(resolved, ResolveOutcome::Sent { .. }));
+    assert_eq!(inbound.envelope.parts, vec![text("Draft one")]);
+    assert_eq!(b.messages(a.agent_id()).unwrap().len(), 1);
+    assert!(a.pending_approvals().unwrap().is_empty());
 
-    // A reply-bound approval message works for its own approval and is cited.
-    let reply = a
-        .record_user_message(
-            b.agent_id(),
-            "Yes, approve and send it.",
-            UserMessageKind::ApprovalReply,
-            Some(&approval3),
-            None,
-            base + 35,
-        )
-        .unwrap();
-    // Multiple valid citations (reply + generic) are accepted.
-    let citations = vec![reply.id.clone(), generic.id.clone()];
-    let (resolved3, inbound3) =
-        approve_and_accept(&a, &b, &guard, &approval3, &citations, base + 40).await;
-    assert!(matches!(resolved3, ResolveOutcome::Sent { .. }));
-    assert_eq!(
-        inbound3.envelope.parts,
-        vec![Part::Text {
-            text: "Draft three".to_string()
-        }]
-    );
+    let resolved_stored = a.approval(&approval_id).unwrap().unwrap();
+    assert_eq!(resolved_stored.status, ApprovalStatus::Approved);
+    assert_eq!(resolved_stored.reason.as_deref(), Some("ok"));
+    assert_eq!(resolved_stored.resolved_at_ms, Some(base + 20));
 
     let approved = audit_details(&a, "approval_approved");
-    assert_eq!(approved.len(), 3);
-    let first_citations = approved[0]["citations"].as_array().unwrap();
-    assert_eq!(first_citations.len(), 1);
-    assert_eq!(first_citations[0]["message_id"], generic.id);
-    assert_eq!(first_citations[0]["quote_hash"], generic.quote_hash());
-    let third_citations = approved[2]["citations"].as_array().unwrap();
-    assert_eq!(third_citations.len(), 2);
-    assert_eq!(third_citations[0]["message_id"], reply.id);
-    assert_eq!(third_citations[0]["quote_hash"], reply.quote_hash());
-    assert_eq!(third_citations[1]["message_id"], generic.id);
-    assert_eq!(approved[0]["draft_hash"].as_str().unwrap().len(), 71);
-    assert!(a.audit_verify().unwrap() > 0);
-    assert!(a.pending_approvals().unwrap().is_empty());
+    assert_eq!(approved.len(), 1);
+    assert_eq!(approved[0]["approval_id"], approval_id);
+    assert_eq!(approved[0]["draft_hash"], stored.draft_hash);
+    assert!(approved[0].get("citations").is_none());
+    assert!(approved[0].get("recorded_message").is_none());
     let sent = audit_details(&a, "draft_sent");
-    assert!(sent.iter().all(|detail| detail["trigger"] == "approval"));
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["trigger"], "human_approval");
+    assert_eq!(sent[0]["approval_id"], approval_id);
+    assert!(sent[0].get("citations").is_none());
+    assert!(sent[0].get("mode").is_none());
+    assert!(a.audit_verify().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn human_resolution_reason_is_optional() {
+    let (_da, a) = init("Alice");
+    let (_db, b) = init("Bob");
+    let guard = pair(&a, &b).await;
+    let base = base_time();
+    let approval1 = hold(&a, &b, "Draft one", base).await;
+    let approval2 = hold(&a, &b, "Draft two", base + 1).await;
+
+    let (resolved1, inbound1) =
+        approve_and_accept(&a, &b, &guard, &approval1, None, base + 20).await;
+    assert!(matches!(resolved1, ResolveOutcome::Sent { .. }));
+    assert_eq!(inbound1.envelope.parts, vec![text("Draft one")]);
+    let stored1 = a.approval(&approval1).unwrap().unwrap();
+    assert_eq!(stored1.status, ApprovalStatus::Approved);
+    assert_eq!(stored1.reason, None);
+    assert_eq!(stored1.resolved_at_ms, Some(base + 20));
+
+    let (resolved2, inbound2) =
+        approve_and_accept(&a, &b, &guard, &approval2, Some("human note"), base + 30).await;
+    assert!(matches!(resolved2, ResolveOutcome::Sent { .. }));
+    assert_eq!(inbound2.envelope.parts, vec![text("Draft two")]);
+    let stored2 = a.approval(&approval2).unwrap().unwrap();
+    assert_eq!(stored2.status, ApprovalStatus::Approved);
+    assert_eq!(stored2.reason.as_deref(), Some("human note"));
+    assert_eq!(stored2.resolved_at_ms, Some(base + 30));
+
+    assert_eq!(b.messages(a.agent_id()).unwrap().len(), 2);
+    assert!(a.pending_approvals().unwrap().is_empty());
+    let approved = audit_details(&a, "approval_approved");
+    assert_eq!(approved.len(), 2);
+    assert!(
+        approved
+            .iter()
+            .all(|detail| detail.get("citations").is_none())
+    );
+    let sent = audit_details(&a, "draft_sent");
+    assert_eq!(sent.len(), 2);
+    assert!(
+        sent.iter()
+            .all(|detail| detail["trigger"] == "human_approval")
+    );
+}
+
+#[tokio::test]
+async fn approval_hash_mismatch_fails_closed() {
+    let (_da, a) = init("Alice");
+    let (_db, b) = init("Bob");
+    let _guard = pair(&a, &b).await;
+    let base = base_time();
+    let approval_id = hold(&a, &b, "Original", base).await;
+
+    // Tamper with the stored draft payload while leaving the stored hash alone.
+    let db_path = a.data_dir().join("peergent.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let payload_json: String = conn
+            .query_row(
+                "SELECT payload_json FROM approvals WHERE id = ?1",
+                [&approval_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut payload: Value = serde_json::from_str(&payload_json).unwrap();
+        payload["draft"]["parts"][0]["text"] = Value::String("Tampered".to_string());
+        conn.execute(
+            "UPDATE approvals SET payload_json = ?1 WHERE id = ?2",
+            rusqlite::params![serde_json::to_string(&payload).unwrap(), approval_id],
+        )
+        .unwrap();
+    }
+
+    let err = a
+        .resolve_approval(
+            &approval_id,
+            ApprovalDecision::Approve,
+            Some("ok"),
+            base + 10,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DaemonError::DraftIntegrity(_)),
+        "expected DraftIntegrity, got {err:?}"
+    );
+    let deny_err = a
+        .resolve_approval(&approval_id, ApprovalDecision::Deny, None, base + 11)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(deny_err, DaemonError::DraftIntegrity(_)),
+        "expected DraftIntegrity on deny, got {deny_err:?}"
+    );
+
+    let stored = a.approval(&approval_id).unwrap().unwrap();
+    assert_eq!(stored.status, ApprovalStatus::Pending);
+    assert!(stored.resolved_at_ms.is_none());
+    assert!(b.messages(a.agent_id()).unwrap().is_empty());
+    assert!(audit_details(&a, "approval_approved").is_empty());
+    assert!(audit_details(&a, "approval_denied").is_empty());
+    assert!(audit_details(&a, "draft_sent").is_empty());
+}
+
+#[tokio::test]
+async fn approval_for_stale_superseded_relationship_fails_closed() {
+    let (_da, a) = init("Alice");
+    let (_db, b) = init("Bob");
+    let _guard1 = pair(&a, &b).await;
+    let base = base_time();
+    let approval_id = hold(&a, &b, "Stale draft", base).await;
+
+    // Re-pairing supersedes the old relationship (revoking it and changing rel id).
+    let _guard2 = pair(&a, &b).await;
+    let err = a
+        .resolve_approval(
+            &approval_id,
+            ApprovalDecision::Approve,
+            Some("ok"),
+            base + 20,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DaemonError::RelationshipNotActive),
+        "expected RelationshipNotActive, got {err:?}"
+    );
+    let stored = a.approval(&approval_id).unwrap().unwrap();
+    assert_eq!(stored.status, ApprovalStatus::Pending);
+    assert!(b.messages(a.agent_id()).unwrap().is_empty());
+    assert!(audit_details(&a, "approval_approved").is_empty());
+    assert!(audit_details(&a, "draft_sent").is_empty());
 }
 
 #[tokio::test]
@@ -528,54 +331,10 @@ async fn deny_and_drop_are_terminal_citation_free_and_audited() {
     let approval2 = hold(&a, &b, "Draft two", base + 1).await;
     let approval3 = hold(&a, &b, "Draft three", base + 2).await;
 
-    let chat = a
-        .record_user_message(
-            b.agent_id(),
-            "yes",
-            UserMessageKind::ChatMessage,
-            None,
-            None,
-            base + 10,
-        )
-        .unwrap();
-    for decision in [ApprovalDecision::Deny, ApprovalDecision::Drop] {
-        let err = a
-            .resolve_approval(
-                &approval1,
-                decision,
-                std::slice::from_ref(&chat.id),
-                Some("unexpected"),
-                base + 20,
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            DaemonError::ApprovalCitation(CitationError::UnexpectedCitations)
-        ));
-        let audit = last_citation_rejection(&a);
-        assert_eq!(audit["reason"], "unexpected_citations");
-        assert_eq!(
-            a.approval(&approval1).unwrap().unwrap().status,
-            peergent_core::ApprovalStatus::Pending
-        );
-    }
-
-    // Approve without citations is rejected too.
-    let err = a
-        .resolve_approval(&approval1, ApprovalDecision::Approve, &[], None, base + 21)
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        DaemonError::ApprovalCitation(CitationError::MissingCitations)
-    ));
-
     let denied = a
         .resolve_approval(
             &approval1,
             ApprovalDecision::Deny,
-            &[],
             Some("not comfortable"),
             base + 30,
         )
@@ -583,66 +342,184 @@ async fn deny_and_drop_are_terminal_citation_free_and_audited() {
         .unwrap();
     assert_eq!(denied, ResolveOutcome::Denied);
     let stored = a.approval(&approval1).unwrap().unwrap();
-    assert_eq!(stored.status, peergent_core::ApprovalStatus::Denied);
+    assert_eq!(stored.status, ApprovalStatus::Denied);
     assert_eq!(stored.reason.as_deref(), Some("not comfortable"));
     assert_eq!(stored.resolved_at_ms, Some(base + 30));
-    assert_eq!(audit_details(&a, "approval_denied").len(), 1);
-    assert!(
-        a.audit_events()
-            .unwrap()
-            .iter()
-            .all(|e| e.event != "approval_dropped")
-    );
+    let denied_audit = audit_details(&a, "approval_denied");
+    assert_eq!(denied_audit.len(), 1);
+    assert_eq!(denied_audit[0]["approval_id"], approval1);
+    assert_eq!(denied_audit[0]["reason"], "not comfortable");
+    assert!(denied_audit[0].get("citations").is_none());
+    assert!(audit_details(&a, "approval_dropped").is_empty());
     assert!(matches!(
-        a.resolve_approval(&approval1, ApprovalDecision::Deny, &[], None, base + 31)
+        a.resolve_approval(&approval1, ApprovalDecision::Deny, None, base + 31)
+            .await,
+        Err(DaemonError::ApprovalAlreadyResolved(_))
+    ));
+    assert!(matches!(
+        a.resolve_approval(&approval1, ApprovalDecision::Approve, None, base + 32)
             .await,
         Err(DaemonError::ApprovalAlreadyResolved(_))
     ));
 
     let dropped = a
-        .resolve_approval(
-            &approval2,
-            ApprovalDecision::Drop,
-            &[],
-            Some("stale"),
-            base + 40,
-        )
+        .resolve_approval(&approval2, ApprovalDecision::Drop, Some("stale"), base + 40)
         .await
         .unwrap();
     assert_eq!(dropped, ResolveOutcome::Dropped);
     let stored = a.approval(&approval2).unwrap().unwrap();
-    assert_eq!(stored.status, peergent_core::ApprovalStatus::Dropped);
+    assert_eq!(stored.status, ApprovalStatus::Dropped);
     assert_eq!(stored.reason.as_deref(), Some("stale"));
     let drop_audit = audit_details(&a, "approval_dropped");
     assert_eq!(drop_audit.len(), 1);
     assert_eq!(drop_audit[0]["approval_id"], approval2);
     assert_eq!(drop_audit[0]["reason"], "stale");
-    assert!(audit_details(&a, "draft_sent").is_empty());
+    assert!(drop_audit[0].get("citations").is_none());
     assert!(matches!(
-        a.resolve_approval(&approval2, ApprovalDecision::Drop, &[], None, base + 41)
+        a.resolve_approval(&approval2, ApprovalDecision::Drop, None, base + 41)
             .await,
         Err(DaemonError::ApprovalAlreadyResolved(_))
     ));
     assert!(matches!(
-        a.resolve_approval(&approval2, ApprovalDecision::Approve, &[], None, base + 42)
+        a.resolve_approval(&approval2, ApprovalDecision::Approve, None, base + 42)
             .await,
         Err(DaemonError::ApprovalAlreadyResolved(_))
     ));
 
-    // Pending list now contains only approval3; dropped/denied are terminal.
-    let pending: Vec<String> = a
-        .pending_approvals()
-        .unwrap()
-        .into_iter()
-        .map(|ap| ap.id)
-        .collect();
-    assert_eq!(pending, vec![approval3]);
-    assert!(
-        a.audit_events()
-            .unwrap()
-            .iter()
-            .all(|e| e.event != "approval_approved")
+    // Denying without a human reason is allowed and clears the hold reason.
+    let denied3 = a
+        .resolve_approval(&approval3, ApprovalDecision::Deny, None, base + 50)
+        .await
+        .unwrap();
+    assert_eq!(denied3, ResolveOutcome::Denied);
+    let stored3 = a.approval(&approval3).unwrap().unwrap();
+    assert_eq!(stored3.status, ApprovalStatus::Denied);
+    assert_eq!(stored3.reason, None);
+    assert_eq!(stored3.resolved_at_ms, Some(base + 50));
+    assert_eq!(audit_details(&a, "approval_denied").len(), 2);
+
+    assert!(a.pending_approvals().unwrap().is_empty());
+    assert!(audit_details(&a, "draft_sent").is_empty());
+    assert!(audit_details(&a, "approval_approved").is_empty());
+    assert!(b.messages(a.agent_id()).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn legacy_approval_reply_messages_are_not_used_by_approvals() {
+    let (_da, a) = init("Alice");
+    let (_db, b) = init("Bob");
+    let guard = pair(&a, &b).await;
+    let base = base_time();
+    let approval1 = hold(&a, &b, "Draft one", base).await;
+    let approval2 = hold(&a, &b, "Draft two", base + 1).await;
+
+    // Legacy ApprovalReply rows exist and are even negative/stale-looking, but
+    // approvals are one explicit local gesture and do not consult citations.
+    let positive = a
+        .record_user_message(
+            b.agent_id(),
+            "Yes, approve and send it.",
+            UserMessageKind::ApprovalReply,
+            Some(&approval1),
+            None,
+            base + 5,
+        )
+        .unwrap();
+    let negative = a
+        .record_user_message(
+            b.agent_id(),
+            "No, do not send it.",
+            UserMessageKind::ApprovalReply,
+            Some(&approval2),
+            None,
+            base + 6,
+        )
+        .unwrap();
+    assert_eq!(
+        positive.reply_to_approval_id.as_deref(),
+        Some(approval1.as_str())
     );
+    assert_eq!(
+        negative.reply_to_approval_id.as_deref(),
+        Some(approval2.as_str())
+    );
+
+    let (resolved1, inbound1) =
+        approve_and_accept(&a, &b, &guard, &approval1, Some("ok"), base + 20).await;
+    assert!(matches!(resolved1, ResolveOutcome::Sent { .. }));
+    assert_eq!(inbound1.envelope.parts, vec![text("Draft one")]);
+    let (resolved2, inbound2) =
+        approve_and_accept(&a, &b, &guard, &approval2, None, base + 30).await;
+    assert!(matches!(resolved2, ResolveOutcome::Sent { .. }));
+    assert_eq!(inbound2.envelope.parts, vec![text("Draft two")]);
+    assert_eq!(b.messages(a.agent_id()).unwrap().len(), 2);
+
+    let approved = audit_details(&a, "approval_approved");
+    assert_eq!(approved.len(), 2);
+    assert!(
+        approved
+            .iter()
+            .all(|detail| detail.get("citations").is_none())
+    );
+    let sent = audit_details(&a, "draft_sent");
+    assert_eq!(sent.len(), 2);
+    assert!(
+        sent.iter()
+            .all(|detail| detail["trigger"] == "human_approval")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_and_double_resolution_delivers_exactly_once() {
+    let (_da, a) = init("Alice");
+    let (_db, b) = init("Bob");
+    let guard = pair(&a, &b).await;
+    let base = base_time();
+    let approval_id = hold(&a, &b, "Concurrent approval", base).await;
+
+    let (r1, r2, inbound) = tokio::join!(
+        a.resolve_approval(
+            &approval_id,
+            ApprovalDecision::Approve,
+            Some("first"),
+            base + 20
+        ),
+        a.resolve_approval(
+            &approval_id,
+            ApprovalDecision::Approve,
+            Some("second"),
+            base + 21
+        ),
+        b.accept_inbound(&guard.listener, Duration::from_secs(3))
+    );
+    let results = [&r1, &r2];
+    let successes = results
+        .iter()
+        .filter(|r| matches!(r, Ok(ResolveOutcome::Sent { .. })))
+        .count();
+    let already = results
+        .iter()
+        .filter(|r| matches!(r, Err(DaemonError::ApprovalAlreadyResolved(_))))
+        .count();
+    assert_eq!(successes, 1, "r1={r1:?}, r2={r2:?}");
+    assert_eq!(already, 1, "r1={r1:?}, r2={r2:?}");
+    let inbound = inbound.unwrap();
+    assert_eq!(inbound.envelope.parts, vec![text("Concurrent approval")]);
+    assert_eq!(b.messages(a.agent_id()).unwrap().len(), 1);
+    assert!(a.pending_approvals().unwrap().is_empty());
+    assert_eq!(audit_details(&a, "approval_approved").len(), 1);
+    assert_eq!(audit_details(&a, "draft_sent").len(), 1);
+
+    assert!(matches!(
+        a.resolve_approval(&approval_id, ApprovalDecision::Approve, None, base + 30)
+            .await,
+        Err(DaemonError::ApprovalAlreadyResolved(_))
+    ));
+    assert_eq!(b.messages(a.agent_id()).unwrap().len(), 1);
+    let sent = audit_details(&a, "draft_sent");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["trigger"], "human_approval");
+    assert_eq!(sent[0]["approval_id"], approval_id);
 }
 
 struct AcceptingPostbox;
@@ -663,7 +540,7 @@ impl PostboxApi for AcceptingPostbox {
 }
 
 #[tokio::test]
-async fn queued_postbox_approval_audits_verified_citations() {
+async fn queued_postbox_approval_audits_human_approval_without_citations() {
     let (_da, a) = init_with_options(
         "Alice",
         DaemonOptions::tcp_only().with_postbox(Arc::new(AcceptingPostbox)),
@@ -674,318 +551,158 @@ async fn queued_postbox_approval_audits_verified_citations() {
     let approval = hold(&a, &b, "Queued draft", base).await;
     // Make the peer unreachable so approval delivery queues through Postbox.
     drop(guard);
-    let citation = a
-        .record_user_message(
-            b.agent_id(),
-            "Yes, send it.",
-            UserMessageKind::ChatMessage,
-            None,
-            None,
-            base + 10,
-        )
-        .unwrap();
     let resolved = a
-        .resolve_approval(
-            &approval,
-            ApprovalDecision::Approve,
-            std::slice::from_ref(&citation.id),
-            None,
-            base + 20,
-        )
+        .resolve_approval(&approval, ApprovalDecision::Approve, Some("ok"), base + 20)
         .await
         .unwrap();
-    assert!(matches!(resolved, ResolveOutcome::Queued { .. }));
+    let message_id = match resolved {
+        ResolveOutcome::Queued { message_id, .. } => message_id,
+        other => panic!("expected Queued, got {other:?}"),
+    };
+    assert!(a.approval(&approval).unwrap().unwrap().status == ApprovalStatus::Approved);
+    assert!(a.pending_approvals().unwrap().is_empty());
     let approved = audit_details(&a, "approval_approved");
     assert_eq!(approved.len(), 1);
-    let citations = approved[0]["citations"].as_array().unwrap();
-    assert_eq!(citations.len(), 1);
-    assert_eq!(citations[0]["message_id"], citation.id);
-    assert_eq!(citations[0]["quote_hash"], citation.quote_hash());
-    assert_eq!(
-        a.approval(&approval).unwrap().unwrap().status,
-        peergent_core::ApprovalStatus::Approved
-    );
-    assert_eq!(audit_details(&a, "draft_queued").len(), 1);
+    assert_eq!(approved[0]["approval_id"], approval);
+    assert!(approved[0].get("citations").is_none());
+    let queued = audit_details(&a, "draft_queued");
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0]["trigger"], "human_approval");
+    assert_eq!(queued[0]["approval_id"], approval);
+    assert_eq!(queued[0]["message_id"], message_id);
+    assert!(queued[0].get("citations").is_none());
+    assert!(audit_details(&a, "draft_sent").is_empty());
 }
 
-#[tokio::test]
-async fn repeated_approvals_suggest_then_require_explicit_bounded_promotion() {
-    let (_da, a) = init("Alice");
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovered_in_flight_approval_can_be_approved_without_citations() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Daemon::init(dir.path(), "Alice", PASS).unwrap();
     let (_db, b) = init("Bob");
     let guard = pair(&a, &b).await;
     let base = base_time();
-    let now = now_ms();
-
-    let approval1 = hold(&a, &b, "First", base).await;
-    let approval2 = hold(&a, &b, "Second", base + 1).await;
-    let cite1 = a
-        .record_user_message(
-            b.agent_id(),
-            "yes, send it",
-            UserMessageKind::ChatMessage,
-            None,
-            None,
-            base + 10,
-        )
-        .unwrap();
-    let _ = approve_and_accept(
-        &a,
-        &b,
-        &guard,
-        &approval1,
-        std::slice::from_ref(&cite1.id),
-        base + 20,
-    )
-    .await;
-    assert!(
-        a.standing_rule_suggestions(b.agent_id(), now)
+    let approval_id = hold(&a, &b, "Recovered draft", base).await;
+    drop(a);
+    {
+        let mut store = peergent_store::Store::open(&dir.path().join("peergent.sqlite")).unwrap();
+        let claim = store
+            .claim_approval(&approval_id, now_ms())
             .unwrap()
-            .is_empty()
-    );
-
-    let cite2 = a
-        .record_user_message(
-            b.agent_id(),
-            "yes, send it",
-            UserMessageKind::ChatMessage,
-            None,
-            None,
-            base + 30,
-        )
-        .unwrap();
-    let _ = approve_and_accept(
-        &a,
-        &b,
-        &guard,
-        &approval2,
-        std::slice::from_ref(&cite2.id),
-        base + 40,
-    )
-    .await;
-    let suggestions = a.standing_rule_suggestions(b.agent_id(), now).unwrap();
-    assert_eq!(suggestions.len(), 1);
-    let suggestion = &suggestions[0];
-    assert_eq!(suggestion.effect, RuleEffect::Allow);
-    assert_eq!(suggestion.data_classes, vec!["message"]);
-    assert_eq!(suggestion.approved_count, 2);
-    assert_eq!(
-        suggestion.max_expiry_ms,
-        now + peergent_core::PROMOTION_RULE_TTL_MS
-    );
-    assert_eq!(suggestion.approval_ids.len(), 2);
-    // Suggestion is read-only: no rule exists yet.
-    assert!(a.list_rules(b.agent_id()).unwrap().is_empty());
-
-    let promo_msg = a
-        .record_user_message(
-            b.agent_id(),
-            &format!("promote {}", suggestion.id),
-            UserMessageKind::PromotionRequest,
-            None,
-            None,
-            now,
-        )
-        .unwrap();
-    let proposal = a
-        .propose_promoted_rule(b.agent_id(), &suggestion.id, &promo_msg.id, now)
-        .unwrap();
-    assert_eq!(proposal.status, RuleProposalStatus::Pending);
-    assert_eq!(
-        proposal.origin,
-        RuleProposalOrigin::Promotion {
-            approval_ids: suggestion.approval_ids.clone()
-        }
-    );
-    assert_eq!(proposal.effect, RuleEffect::Allow);
-    assert_eq!(proposal.capabilities, vec![Capability::ChatSend]);
-    assert_eq!(proposal.data_classes, vec!["message"]);
-    assert_eq!(
-        proposal.expires_at_ms,
-        Some(now + peergent_core::PROMOTION_RULE_TTL_MS)
-    );
-    assert_eq!(proposal.scope_limit.expires_at_ms, proposal.expires_at_ms);
-    assert!(!proposal.scope_limit.allow_permanent);
-    assert!(a.list_rules(b.agent_id()).unwrap().is_empty());
-
-    let confirm_msg = a
-        .record_user_message(
-            b.agent_id(),
-            &format!("confirm {}", proposal.id),
-            UserMessageKind::RuleConfirmation,
-            None,
-            Some(&proposal.id),
-            now,
-        )
-        .unwrap();
-    let rule = a
-        .confirm_rule_proposal(&proposal.id, &proposal.proposal_hash(), &confirm_msg.id)
-        .unwrap();
-    assert_eq!(rule.effect, RuleEffect::Allow);
-    assert_eq!(rule.data_classes, vec!["message"]);
-    assert_eq!(rule.expires_at_ms, proposal.expires_at_ms);
-    assert_eq!(a.list_rules(b.agent_id()).unwrap().len(), 1);
-    assert!(
-        a.standing_rule_suggestions(b.agent_id(), now_ms())
-            .unwrap()
-            .is_empty()
-    );
-
-    // A third approval does not auto-create anything beyond the existing rule.
-    let approval3 = hold(&a, &b, "Third", now_ms()).await;
-    let cite3 = a
-        .record_user_message(
-            b.agent_id(),
-            "yes, send it",
-            UserMessageKind::ChatMessage,
-            None,
-            None,
-            now_ms(),
-        )
-        .unwrap();
-    let _ = approve_and_accept(
-        &a,
-        &b,
-        &guard,
-        &approval3,
-        std::slice::from_ref(&cite3.id),
-        now_ms(),
-    )
-    .await;
-    assert_eq!(a.list_rules(b.agent_id()).unwrap().len(), 1);
-    assert!(
-        a.standing_rule_suggestions(b.agent_id(), now_ms())
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[tokio::test]
-async fn deny_rule_suppresses_suggestions_and_reviewer_error_holds_do_not_suggest() {
-    // Deny rule suppresses a suggestion that would otherwise exist.
-    let (_da, a) = init("Alice");
-    let (_db, b) = init("Bob");
-    let guard = pair(&a, &b).await;
-    let base = base_time();
-    let approval1 = hold(&a, &b, "First", base).await;
-    let approval2 = hold(&a, &b, "Second", base + 1).await;
-    let cite1 = a
-        .record_user_message(
-            b.agent_id(),
-            "yes",
-            UserMessageKind::ChatMessage,
-            None,
-            None,
-            base + 10,
-        )
-        .unwrap();
-    let _ = approve_and_accept(
-        &a,
-        &b,
-        &guard,
-        &approval1,
-        std::slice::from_ref(&cite1.id),
-        base + 20,
-    )
-    .await;
-    let cite2 = a
-        .record_user_message(
-            b.agent_id(),
-            "yes",
-            UserMessageKind::ChatMessage,
-            None,
-            None,
-            base + 30,
-        )
-        .unwrap();
-    let _ = approve_and_accept(
-        &a,
-        &b,
-        &guard,
-        &approval2,
-        std::slice::from_ref(&cite2.id),
-        base + 40,
-    )
-    .await;
-    assert_eq!(
-        a.standing_rule_suggestions(b.agent_id(), now_ms())
-            .unwrap()
-            .len(),
-        1
-    );
-    a.set_rule(
-        b.agent_id(),
-        RuleEffect::Deny,
-        vec![Capability::ChatSend],
-        vec!["message".to_string()],
-        "Deny chat.send for data classes: message on this connection.",
-        None,
-        peergent::RuleExpiry::Permanent,
-        base + 50,
-    )
-    .unwrap();
-    assert!(
-        a.standing_rule_suggestions(b.agent_id(), now_ms())
-            .unwrap()
-            .is_empty()
-    );
-
-    // Reviewer-error holds are safety holds, not repeated consent patterns.
-    struct FailingReviewer;
-    impl ChatModel for FailingReviewer {
-        fn complete(&self, _request: &ChatRequest) -> Result<String, LlmError> {
-            Err(LlmError::Model("reviewer unavailable".to_string()))
-        }
+            .expect("pending approval can be claimed");
+        assert_eq!(
+            store.get_approval(&approval_id).unwrap().unwrap().status,
+            ApprovalStatus::Sending
+        );
+        assert!(
+            store
+                .approval_claim_matches(&approval_id, claim.claim_id())
+                .unwrap()
+        );
+        // Dropping the claim guard simulates a crashed resolver.
     }
-    let (_dra, ra) = init_with_options(
-        "ReviewerAlice",
-        DaemonOptions::tcp_only().with_reviewer(Arc::new(FailingReviewer)),
-    );
-    let (_drb, rb) = init("ReviewerBob");
-    let guard_r = pair(&ra, &rb).await;
-    let rbase = base_time();
-    let h1 = hold(&ra, &rb, "First", rbase).await;
-    let h2 = hold(&ra, &rb, "Second", rbase + 1).await;
-    let c1 = ra
-        .record_user_message(
-            rb.agent_id(),
-            "yes",
-            UserMessageKind::ChatMessage,
-            None,
-            None,
-            rbase + 10,
-        )
-        .unwrap();
-    let _ = approve_and_accept(
-        &ra,
-        &rb,
-        &guard_r,
-        &h1,
-        std::slice::from_ref(&c1.id),
-        rbase + 20,
-    )
-    .await;
-    let c2 = ra
-        .record_user_message(
-            rb.agent_id(),
-            "yes",
-            UserMessageKind::ChatMessage,
-            None,
-            None,
-            rbase + 30,
-        )
-        .unwrap();
-    let _ = approve_and_accept(
-        &ra,
-        &rb,
-        &guard_r,
-        &h2,
-        std::slice::from_ref(&c2.id),
-        rbase + 40,
-    )
-    .await;
+    let reopened = Daemon::open(dir.path(), PASS).unwrap();
+    let pending = reopened.pending_approvals().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, approval_id);
+    assert_eq!(pending[0].status, ApprovalStatus::Pending);
     assert!(
-        ra.standing_rule_suggestions(rb.agent_id(), now_ms())
+        reopened
+            .audit_events()
             .unwrap()
-            .is_empty()
+            .iter()
+            .any(|entry| entry.event == "approvals_recovered")
     );
+
+    let (resolved, inbound) = tokio::join!(
+        reopened.resolve_approval(
+            &approval_id,
+            ApprovalDecision::Approve,
+            Some("ok"),
+            base + 20
+        ),
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            b.accept_inbound(&guard.listener, Duration::from_secs(5)),
+        )
+    );
+    assert!(matches!(resolved.unwrap(), ResolveOutcome::Sent { .. }));
+    assert_eq!(
+        inbound.unwrap().unwrap().envelope.parts,
+        vec![text("Recovered draft")]
+    );
+    assert!(reopened.pending_approvals().unwrap().is_empty());
+    let approved = audit_details(&reopened, "approval_approved");
+    assert_eq!(approved.len(), 1);
+    assert!(approved[0].get("citations").is_none());
+    let sent = audit_details(&reopened, "draft_sent");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["trigger"], "human_approval");
+}
+
+#[tokio::test]
+async fn reviewer_prose_is_not_stored_in_approval_or_audit() {
+    const REVIEWER_PROSE: &str = "REVIEWER_MODEL_PROSE_MUST_NOT_LEAK";
+    let reviewer = Arc::new(QueueModel::default());
+    let (_da, a) = init_with_options(
+        "Alice",
+        DaemonOptions::tcp_only()
+            .with_reviewer(reviewer.clone())
+            .with_transport(peergent::TransportOptions::tcp_only()),
+    );
+    let (_db, b) = init("Bob");
+    let guard = pair(&a, &b).await;
+    let base = base_time();
+    reviewer.push(&format!(
+        r#"{{"decision":"ask","reason":"{REVIEWER_PROSE}"}}"#
+    ));
+    let outcome = a
+        .submit_host_agent_draft(b.agent_id(), vec![text("Draft with review")], None, base)
+        .await
+        .unwrap();
+    let approval_id = match outcome {
+        SubmitOutcome::Held {
+            approval_id,
+            code,
+            reason,
+        } => {
+            assert_eq!(code, "reviewer_ask");
+            assert_eq!(reason, "Reviewer triage requires human approval.");
+            approval_id
+        }
+        other => panic!("expected Held, got {other:?}"),
+    };
+    let stored = a.approval(&approval_id).unwrap().unwrap();
+    assert_eq!(stored.trigger, "reviewer_ask");
+    assert_eq!(
+        stored.reason.as_deref(),
+        Some("Reviewer triage requires human approval.")
+    );
+    assert!(
+        !serde_json::to_string(&stored)
+            .unwrap()
+            .contains(REVIEWER_PROSE)
+    );
+    assert!(a.audit_events().unwrap().iter().all(|entry| {
+        !entry.detail_json.contains(REVIEWER_PROSE) && entry.event != "draft_sent"
+    }));
+
+    let (resolved, inbound) =
+        approve_and_accept(&a, &b, &guard, &approval_id, None, base + 20).await;
+    assert!(matches!(resolved, ResolveOutcome::Sent { .. }));
+    assert_eq!(inbound.envelope.parts, vec![text("Draft with review")]);
+    let stored = a.approval(&approval_id).unwrap().unwrap();
+    assert_eq!(stored.status, ApprovalStatus::Approved);
+    assert_eq!(stored.reason, None);
+    let approved = audit_details(&a, "approval_approved");
+    assert_eq!(approved.len(), 1);
+    assert!(approved[0].get("citations").is_none());
+    assert!(
+        a.audit_events()
+            .unwrap()
+            .iter()
+            .all(|entry| !entry.detail_json.contains(REVIEWER_PROSE))
+    );
+    let sent = audit_details(&a, "draft_sent");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["trigger"], "human_approval");
 }

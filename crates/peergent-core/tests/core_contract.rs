@@ -1,11 +1,10 @@
 use std::str::FromStr;
 
 use peergent_core::{
-    Approval, ApprovalStatus, Capability, CoreError, Draft, DraftContext, HybridSignature,
-    LegacyMessageEnvelope, MAX_FILE_MIME_CHARS, MessageEnvelope, MessageKind, PROTOCOL_VERSION,
-    Part, PrecheckConfig, Relationship, RelationshipMode, RelationshipState, ReviewerVerdict, Rule,
-    RuleConstraints, RuleEffect, TrustPreset, VerdictDecision, check_rate, draft_hash,
-    precheck_parts, validate_verdict,
+    Approval, ApprovalStatus, Capability, CoreError, Draft, HybridSignature, LegacyMessageEnvelope,
+    MAX_FILE_MIME_CHARS, MessageEnvelope, MessageKind, PROTOCOL_VERSION, Part, PrecheckConfig,
+    Relationship, RelationshipMode, RelationshipState, ReviewerVerdict, Rule, RuleConstraints,
+    RuleEffect, TrustPreset, VerdictDecision, check_rate, draft_hash, precheck_parts,
 };
 
 fn text(body: &str) -> Part {
@@ -250,194 +249,27 @@ fn draft_hash_is_canonical_and_binds_content() {
 }
 
 #[test]
-fn verdict_allow_requires_valid_citation() {
-    let availability = vec!["availability".to_string()];
-    let parts = vec![text("Which evenings work?")];
-    let rule = allow_rule("rule-1");
-    let rules = vec![rule.clone()];
-
-    let ctx = DraftContext {
-        rules: &rules,
-        capability: Capability::ChatSend,
-        data_classes: &availability,
-        parts: &parts,
-        now_ms: 2_000,
-    };
-
-    let ok = validate_verdict(
-        ReviewerVerdict {
-            decision: VerdictDecision::Allow,
-            cited_rule_ids: vec!["rule-1".to_string()],
-            says_nothing_about_user: false,
-            reason: "covered".to_string(),
-            redactions: vec![],
-        },
-        &ctx,
-    );
-    assert_eq!(ok.decision, VerdictDecision::Allow);
-    assert!(!ok.downgraded_from_allow);
-    assert_eq!(ok.cited_rule_ids, vec!["rule-1"]);
-
-    let fabricated = validate_verdict(
-        ReviewerVerdict {
-            decision: VerdictDecision::Allow,
-            cited_rule_ids: vec!["rule-does-not-exist".to_string()],
-            says_nothing_about_user: false,
-            reason: "trust me".to_string(),
-            redactions: vec![],
-        },
-        &ctx,
-    );
-    assert_eq!(fabricated.decision, VerdictDecision::Ask);
-    assert!(fabricated.downgraded_from_allow);
-    assert!(fabricated.cited_rule_ids.is_empty());
-
-    let mut deny_rule = rule.clone();
-    deny_rule.id = "rule-deny".to_string();
-    deny_rule.effect = RuleEffect::Deny;
-    let rules2 = vec![rule.clone(), deny_rule];
-    let ctx2 = DraftContext {
-        rules: &rules2,
-        ..ctx
-    };
-    let cited_deny = validate_verdict(
-        ReviewerVerdict {
-            decision: VerdictDecision::Allow,
-            cited_rule_ids: vec!["rule-deny".to_string()],
-            says_nothing_about_user: false,
-            reason: "bad citation".to_string(),
-            redactions: vec![],
-        },
-        &ctx2,
-    );
-    assert_eq!(cited_deny.decision, VerdictDecision::Ask);
-    assert!(cited_deny.downgraded_from_allow);
-
-    let no_data_class = validate_verdict(
-        ReviewerVerdict {
-            decision: VerdictDecision::Allow,
-            cited_rule_ids: vec!["rule-1".to_string()],
-            says_nothing_about_user: false,
-            reason: "covered".to_string(),
-            redactions: vec![],
-        },
-        &DraftContext {
-            data_classes: &["calendar_titles".to_string()],
-            ..ctx
-        },
-    );
-    assert_eq!(no_data_class.decision, VerdictDecision::Ask);
-}
-
-#[test]
-fn verdict_says_nothing_only_allowed_for_plain_text() {
-    let rules: Vec<Rule> = vec![];
-    let parts_text = vec![text("Does Sam like Thai food?")];
-    let message_classes = vec!["message".to_string()];
-    let ctx = DraftContext {
-        rules: &rules,
-        capability: Capability::ChatSend,
-        data_classes: &message_classes,
-        parts: &parts_text,
-        now_ms: 1_000,
-    };
-    let verdict = ReviewerVerdict {
-        decision: VerdictDecision::Allow,
-        cited_rule_ids: vec![],
-        says_nothing_about_user: true,
-        reason: "only a question about Sam".to_string(),
-        redactions: vec![],
-    };
-    let ok = validate_verdict(verdict.clone(), &ctx);
-    assert_eq!(ok.decision, VerdictDecision::Allow);
-    assert!(ok.accepted_says_nothing);
-
-    let parts_file = vec![file("plan.txt", &sha_of('a'), 10)];
-    let ctx_file = DraftContext {
-        rules: &rules,
-        parts: &parts_file,
-        ..ctx
-    };
-    let denied = validate_verdict(verdict.clone(), &ctx_file);
-    assert_eq!(denied.decision, VerdictDecision::Ask);
-    assert!(denied.downgraded_from_allow);
-
-    // A draft carrying links/files (non-message data classes) cannot use the
-    // rule-free "says nothing about you" path; it needs an explicit allow rule.
-    let link_classes = vec!["message".to_string(), "link".to_string()];
-    let ctx_link = DraftContext {
-        rules: &rules,
-        data_classes: &link_classes,
-        ..ctx
-    };
-    let link_denied = validate_verdict(verdict.clone(), &ctx_link);
-    assert_eq!(link_denied.decision, VerdictDecision::Ask);
-    assert!(link_denied.downgraded_from_allow);
-
-    // Empty data classes or empty parts cannot vacuously satisfy the
-    // rule-free "says nothing about you" path.
-    let no_classes: Vec<String> = Vec::new();
-    let ctx_no_classes = DraftContext {
-        rules: &rules,
-        data_classes: &no_classes,
-        ..ctx
-    };
-    assert_eq!(
-        validate_verdict(verdict.clone(), &ctx_no_classes).decision,
-        VerdictDecision::Ask
-    );
-    let no_parts: Vec<Part> = Vec::new();
-    let ctx_no_parts = DraftContext {
-        rules: &rules,
-        parts: &no_parts,
-        ..ctx
-    };
-    assert_eq!(
-        validate_verdict(verdict, &ctx_no_parts).decision,
-        VerdictDecision::Ask
-    );
-}
-
-#[test]
-fn verdict_deny_and_ask_pass_through() {
-    let rules = vec![allow_rule("rule-1")];
-    let parts = vec![text("secret")];
-    let ctx = DraftContext {
-        rules: &rules,
-        capability: Capability::ChatSend,
-        data_classes: &[],
-        parts: &parts,
-        now_ms: 1_000,
-    };
-    for decision in [VerdictDecision::Deny, VerdictDecision::Ask] {
-        let v = validate_verdict(
-            ReviewerVerdict {
-                decision,
-                cited_rule_ids: vec![],
-                says_nothing_about_user: false,
-                reason: "no".to_string(),
-                redactions: vec![],
-            },
-            &ctx,
-        );
-        assert_eq!(v.decision, decision);
-        assert!(!v.downgraded_from_allow);
-    }
-}
-
-#[test]
-fn reviewer_verdict_parse_is_strict() {
-    let raw = "```json\n{\"decision\":\"allow\",\"cited_rule_ids\":[\"r1\"],\"says_nothing_about_user\":false,\"reason\":\"ok\",\"redactions\":[]}\n```";
+fn reviewer_verdict_parse_is_strict_and_triage_only() {
+    let raw = "```json\n{\"decision\":\"deny\",\"reason\":\"looks unsafe\"}\n```";
     let parsed = ReviewerVerdict::parse(raw).unwrap();
-    assert_eq!(parsed.decision, VerdictDecision::Allow);
-    assert_eq!(parsed.cited_rule_ids, vec!["r1"]);
+    assert_eq!(parsed.decision, VerdictDecision::Deny);
+    assert_eq!(parsed.reason, "looks unsafe");
 
+    let ask = ReviewerVerdict::parse(r#"{"decision":"ask"}"#).unwrap();
+    assert_eq!(ask.decision, VerdictDecision::Ask);
+    assert!(ask.reason.is_empty());
+
+    // The old auto-send verdict is no longer a valid triage output.
+    assert!(ReviewerVerdict::parse(r#"{"decision":"allow"}"#).is_err());
     assert!(ReviewerVerdict::parse("not json").is_err());
     assert!(
-        ReviewerVerdict::parse(r#"{"decision":"allow","unknown":true}"#).is_err(),
+        ReviewerVerdict::parse(r#"{"decision":"deny","unknown":true}"#).is_err(),
         "unknown fields must be rejected"
     );
     assert!(ReviewerVerdict::parse(r#"{"decision":"maybe"}"#).is_err());
+    assert!(ReviewerVerdict::parse(r#"{"decision":"deny","cited_rule_ids":["r1"]}"#).is_err());
+    assert!(ReviewerVerdict::parse("").is_err());
+    assert!(ReviewerVerdict::parse("```json\n{\"decision\":\"deny\"}").is_err());
 }
 
 #[test]
@@ -497,32 +329,6 @@ fn legacy_message_envelope_is_read_only_display_shape() {
     let mut value: serde_json::Value = serde_json::from_str(legacy).unwrap();
     value["unknown"] = serde_json::Value::Bool(true);
     assert!(serde_json::from_str::<LegacyMessageEnvelope>(&value.to_string()).is_err());
-}
-
-#[test]
-fn verdict_allow_with_redactions_is_downgraded() {
-    let availability = vec!["availability".to_string()];
-    let parts = vec![text("Which evenings work?")];
-    let rules = vec![allow_rule("rule-1")];
-    let ctx = DraftContext {
-        rules: &rules,
-        capability: Capability::ChatSend,
-        data_classes: &availability,
-        parts: &parts,
-        now_ms: 2_000,
-    };
-    let out = validate_verdict(
-        ReviewerVerdict {
-            decision: VerdictDecision::Allow,
-            cited_rule_ids: vec!["rule-1".to_string()],
-            says_nothing_about_user: false,
-            reason: "redact a detail".to_string(),
-            redactions: vec!["phone number".to_string()],
-        },
-        &ctx,
-    );
-    assert_eq!(out.decision, VerdictDecision::Ask);
-    assert!(out.downgraded_from_allow);
 }
 
 #[test]

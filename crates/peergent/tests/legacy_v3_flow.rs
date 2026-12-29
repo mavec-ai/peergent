@@ -265,7 +265,7 @@ async fn v1_keystore_and_v5_store_migrate_identity_preserve_legacy_history_and_r
 
     // All active cryptographic/transport operations fail closed with re-pair error.
     let err = daemon
-        .submit_draft(bob.agent_id(), vec![text("hello")], "req", 5_000)
+        .submit_local_draft(bob.agent_id(), vec![text("hello")], 5_000)
         .await
         .unwrap_err();
     assert!(matches!(err, DaemonError::LegacyRelationship), "{err:?}");

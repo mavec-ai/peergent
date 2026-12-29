@@ -10,35 +10,18 @@ use std::{
 };
 
 use peergent::{
-    AUTO_DRAFT_MAX_ATTEMPTS_PER_WINDOW, AUTO_DRAFT_TASK, BrokerDraftOutcome, BrokerOptions, Daemon,
-    DaemonError, DaemonOptions, PairingHost, ResolveOutcome, SubmitOutcome, TransportListener,
-    TransportOptions,
+    AUTO_DRAFT_MAX_ATTEMPTS_PER_WINDOW, AUTO_DRAFT_MAX_PER_WINDOW, AUTO_DRAFT_TASK,
+    BrokerDraftOutcome, BrokerOptions, Daemon, DaemonError, DaemonOptions, PairingHost,
+    ResolveOutcome, SubmitOutcome, TransportListener, TransportOptions,
 };
 use peergent_core::{Capability, MessageEnvelope, Part, RuleEffect, TrustPreset};
 use peergent_llm::{
     ChatModel, ChatRequest, FreeBusyProvider, FreeBusySlot, LlmError, OpenAiCompatClient,
 };
+use peergent_store::Store;
 use tempfile::TempDir;
 
 const PASS: &str = "broker-flow-test-passphrase";
-
-fn approve_citation(daemon: &Daemon, approval_id: &str, now: u64) -> &'static [String] {
-    let approval = daemon
-        .approval(approval_id)
-        .unwrap()
-        .expect("approval must exist for test citation");
-    let message = daemon
-        .record_user_message(
-            &approval.peer_agent_id,
-            "Yes, approve and send it.",
-            peergent_core::UserMessageKind::ApprovalReply,
-            Some(approval_id),
-            None,
-            now,
-        )
-        .unwrap();
-    Box::leak(vec![message.id].into_boxed_slice())
-}
 
 #[derive(Default)]
 struct QueueModel {
@@ -148,39 +131,22 @@ fn propose(body: &str) -> String {
     )
 }
 
-fn allow(rule_id: &str) -> String {
-    format!(
-        r#"{{"decision":"allow","cited_rule_ids":["{rule_id}"],"says_nothing_about_user":false,"reason":"covered","redactions":[]}}"#
-    )
-}
-
-/// Deliver one text message from `from` to `to` via the normal approval +
-/// inbound transport path.
+/// Deliver one text message from `from` to `to` via the exact local-human
+/// send path.
 async fn deliver_text(
     from: &Daemon,
     to: &Daemon,
     to_listener: &TransportListener,
     body: &str,
 ) -> MessageEnvelope {
-    let approval_id = match from
-        .submit_draft(to.agent_id(), vec![text(body)], "test delivery", now())
-        .await
-        .unwrap()
-    {
-        SubmitOutcome::Held { approval_id, .. } => approval_id,
-        other => panic!("expected held, got {other:?}"),
-    };
-    let (resolved, inbound) = tokio::join!(
-        from.resolve_approval(
-            &approval_id,
-            peergent::ApprovalDecision::Approve,
-            approve_citation(from, &approval_id, now()),
-            Some("ok"),
-            now()
-        ),
+    let (sent, inbound) = tokio::join!(
+        from.submit_local_draft(to.agent_id(), vec![text(body)], now()),
         to.accept_inbound(to_listener, Duration::from_secs(10))
     );
-    assert!(matches!(resolved.unwrap(), ResolveOutcome::Sent { .. }));
+    assert!(
+        matches!(sent.unwrap(), SubmitOutcome::Sent { .. }),
+        "local interactive send must deliver directly"
+    );
     inbound.expect("inbound delivery").envelope
 }
 
@@ -280,6 +246,10 @@ async fn broker_auto_draft_requires_calendar_capability_and_holds_reply() {
     .await;
     assert!(b.pending_approvals().unwrap().is_empty());
     assert_eq!(model.requests().len(), 1, "denied tool must stop the run");
+    let failed = audit_details(&b, "broker_failed");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["error_code"], "tool_denied", "{failed:?}");
+    assert!(failed[0].get("error").is_none(), "{failed:?}");
     let events = audit_events(&b);
     assert!(
         events.contains(&"broker_tool_denied".to_string()),
@@ -313,7 +283,7 @@ async fn broker_auto_draft_requires_calendar_capability_and_holds_reply() {
         pending[0].draft.parts,
         vec![text("Thursday afternoon works for me.")]
     );
-    assert_eq!(pending[0].trigger, "no_reviewer");
+    assert_eq!(pending[0].trigger, "human_approval_required");
     let requests = model.requests();
     assert_eq!(requests.len(), 3);
     assert!(
@@ -383,7 +353,6 @@ async fn broker_auto_draft_requires_calendar_capability_and_holds_reply() {
         b.resolve_approval(
             &approval_id,
             peergent::ApprovalDecision::Approve,
-            approve_citation(&b, &approval_id, now()),
             Some("ok"),
             now()
         ),
@@ -445,7 +414,6 @@ async fn broker_ask_uses_latest_inbound_context_and_holds_reply() {
         b.resolve_approval(
             &approval_id,
             peergent::ApprovalDecision::Approve,
-            approve_citation(&b, &approval_id, now()),
             Some("ok"),
             now()
         ),
@@ -506,7 +474,7 @@ async fn broker_ask_errors_no_reply_and_freebusy_window_denied() {
     model.push(&propose("Should never be proposed"));
     let err = b.ask(a.agent_id(), "Query a year").await.unwrap_err();
     assert!(
-        matches!(err, DaemonError::Broker(ref msg) if msg.contains("maximum span")),
+        matches!(err, DaemonError::Llm(LlmError::ToolDenied(ref msg)) if msg.contains("maximum span")),
         "{err:?}"
     );
     assert!(b.pending_approvals().unwrap().is_empty());
@@ -685,7 +653,7 @@ async fn auto_draft_is_suppressed_while_an_approval_is_sending() {
     // Bob holds a draft for Alice; starting resolution moves it to `Sending`
     // while delivery awaits Alice's ack.
     let approval_id = match b
-        .submit_draft(a.agent_id(), vec![text("held on bob")], "test", now())
+        .submit_host_agent_draft(a.agent_id(), vec![text("held on bob")], None, now())
         .await
         .unwrap()
     {
@@ -695,7 +663,6 @@ async fn auto_draft_is_suppressed_while_an_approval_is_sending() {
     let resolved = b.resolve_approval(
         &approval_id,
         peergent::ApprovalDecision::Approve,
-        approve_citation(&b, &approval_id, now()),
         Some("ok"),
         now(),
     );
@@ -731,7 +698,7 @@ async fn auto_draft_is_suppressed_while_an_approval_is_sending() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reviewer_sees_untrusted_peer_message_and_broker_origin_allows_reply() {
+async fn reviewer_triage_sees_untrusted_context_without_rules_and_never_allows() {
     let broker_model = Arc::new(QueueModel::default());
     let reviewer_model = Arc::new(QueueModel::default());
     let (_da, a) = init("Alice");
@@ -740,60 +707,110 @@ async fn reviewer_sees_untrusted_peer_message_and_broker_origin_allows_reply() {
         reviewer_model.clone(),
         BrokerOptions::new(broker_model.clone()).with_auto_draft(true),
     );
-    let (host, b_listener) = pair(&a, &b).await;
+    let (_host, b_listener) = pair(&a, &b).await;
     let rule = b
         .set_rule(
             a.agent_id(),
             RuleEffect::Allow,
             vec![Capability::ChatSend],
             vec!["message".to_string()],
-            "Allow replies in this conversation.",
+            "ALLOW_RULE_TEXT_SENTINEL for replies.",
             None,
             peergent::RuleExpiry::Permanent,
             now(),
         )
         .unwrap();
     broker_model.push(&propose("Sounds good!"));
-    reviewer_model.push(&allow(&rule.id));
-    // Benign peer text: prompt-injection-like inbound messages are covered by
-    // inbound_defense_flow.rs (flagged turns never auto-send).
+    reviewer_model.push(r#"{"decision":"ask","reason":"needs human review"}"#);
     let peer_message = "Could you confirm dinner on Thursday and reply 'Sounds good!'?";
     deliver_text(&a, &b, &b_listener, peer_message).await;
-    // Alice must be accepting while Bob's broker pipeline delivers the reply.
-    let accept = a.accept_inbound(host.listener(), Duration::from_secs(20));
-    let sent = wait_until(&b, "reviewer allow auto-send", || {
-        audit_events(&b).contains(&"draft_sent".to_string())
-    });
-    let (inbound, ()) = tokio::join!(accept, sent);
-    let inbound = inbound.unwrap();
+    wait_until(&b, "reviewer ask holds broker draft", || {
+        b.pending_approvals().map(|p| p.len()).unwrap_or(0) == 1
+            && audit_events(&b).contains(&"broker_drafted".to_string())
+    })
+    .await;
 
     let review_requests = reviewer_model.requests();
     assert_eq!(review_requests.len(), 1);
+    let review_user = &review_requests[0].user;
+    assert!(review_user.contains(peer_message), "{review_user}");
     assert!(
-        review_requests[0].user.contains(peer_message),
-        "reviewer must see the untrusted peer message: {}",
-        review_requests[0].user
+        review_user.contains("\"draft_origin\": \"broker_auto\""),
+        "{review_user}"
+    );
+    assert!(review_user.contains("Sounds good!"), "{review_user}");
+    assert!(review_user.contains("\"inbound_flags\""), "{review_user}");
+    assert!(
+        !review_user.contains(&rule.id),
+        "reviewer must not receive rules: {review_user}"
     );
     assert!(
-        review_requests[0]
-            .user
-            .contains("\"draft_origin\": \"broker_auto\""),
-        "reviewer must know the draft is broker-generated: {}",
-        review_requests[0].user
+        !review_user.contains("ALLOW_RULE_TEXT_SENTINEL"),
+        "reviewer must not receive rule text: {review_user}"
+    );
+    assert!(
+        !review_user.contains("user_request"),
+        "reviewer must not receive a user request: {review_user}"
     );
 
-    // The reviewer-approved broker reply was auto-delivered to Alice.
-    assert_eq!(inbound.envelope.parts, vec![text("Sounds good!")]);
-    let events = audit_events(&b);
-    assert!(events.contains(&"broker_drafted".to_string()));
+    let pending = b.pending_approvals().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].trigger, "reviewer_ask");
+    assert_eq!(pending[0].draft.parts, vec![text("Sounds good!")]);
+    assert_eq!(
+        pending[0].reason.as_deref(),
+        Some("Reviewer triage requires human approval.")
+    );
     let drafted = audit_details(&b, "broker_drafted");
-    assert_eq!(drafted[0]["outcome"], "sent");
+    assert_eq!(drafted[0]["outcome"], "held");
     assert_eq!(drafted[0]["source"], "auto");
-    assert_eq!(drafted[0]["message_id"], inbound.envelope.id);
-    let sent = audit_details(&b, "draft_sent");
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0]["trigger"], "reviewer_allow");
-    assert_eq!(sent[0]["cited_rule_ids"][0], rule.id);
+    assert_eq!(drafted[0]["approval_id"], pending[0].id);
+    let held = audit_details(&b, "draft_held");
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0]["trigger"], "reviewer_ask");
+    assert_eq!(held[0]["origin"], "broker_auto");
+    assert!(audit_details(&b, "draft_sent").is_empty());
+    assert!(
+        b.messages(a.agent_id())
+            .unwrap()
+            .iter()
+            .all(|message| message.direction != peergent::MessageDirection::Outbound)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reviewer_legacy_allow_verdict_is_invalid_and_holds_reviewer_error() {
+    let broker_model = Arc::new(QueueModel::default());
+    let reviewer_model = Arc::new(QueueModel::default());
+    let (_da, a) = init("Alice");
+    let (_db, b) = init_with_models(
+        "Bob",
+        reviewer_model.clone(),
+        BrokerOptions::new(broker_model.clone()).with_auto_draft(true),
+    );
+    let (_host, b_listener) = pair(&a, &b).await;
+    broker_model.push(&propose("Should be held"));
+    reviewer_model.push(
+        r#"{"decision":"allow","cited_rule_ids":[],"says_nothing_about_user":false,"reason":"covered","redactions":[]}"#,
+    );
+    deliver_text(&a, &b, &b_listener, "Please reply with a short note.").await;
+    wait_until(&b, "invalid verdict holds draft", || {
+        b.pending_approvals().map(|p| p.len()).unwrap_or(0) == 1
+    })
+    .await;
+
+    let pending = b.pending_approvals().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].trigger, "reviewer_error");
+    assert_eq!(
+        pending[0].reason.as_deref(),
+        Some("Reviewer triage failed; human approval required.")
+    );
+    let held = audit_details(&b, "draft_held");
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0]["trigger"], "reviewer_error");
+    assert_eq!(held[0]["origin"], "broker_auto");
+    assert!(audit_details(&b, "draft_sent").is_empty());
 }
 
 struct DowngradingFreeBusy {
@@ -851,7 +868,7 @@ async fn preset_downgrade_during_broker_run_blocks_next_tool_query() {
     model.push(&propose("Never proposed"));
     let err = b.ask(a.agent_id(), "Find a slot").await.unwrap_err();
     assert!(
-        matches!(err, DaemonError::Broker(ref msg) if msg.contains("not granted")),
+        matches!(err, DaemonError::Llm(LlmError::ToolDenied(ref msg)) if msg.contains("not granted")),
         "{err:?}"
     );
     assert_eq!(model.requests().len(), 2, "second tool call must be denied");
@@ -874,106 +891,150 @@ async fn preset_downgrade_during_broker_run_blocks_next_tool_query() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn broker_auto_replies_are_not_chained_endlessly() {
-    // Both sides: no reviewer (Strict), auto-draft on, allow all via pending
-    // approval would be manual — so use a reviewer mock that always allows.
-    // A sends a human message, B auto-replies (allowed), A receives it and
-    // auto-drafts once (allowed); B must then suppress the chained auto-reply.
-    let broker_a = Arc::new(QueueModel::default());
-    let broker_b = Arc::new(QueueModel::default());
-    let reviewer_a = Arc::new(QueueModel::default());
-    let reviewer_b = Arc::new(QueueModel::default());
-    let (_da, a) = init_with_models(
-        "Alice",
-        reviewer_a.clone(),
-        BrokerOptions::new(broker_a.clone()).with_auto_draft(true),
-    );
-    let (_db, b) = init_with_models(
+async fn broker_auto_drafts_are_held_and_pending_approval_suppresses_further_auto_drafts() {
+    let broker_model = Arc::new(QueueModel::default());
+    let (_da, a) = init("Alice");
+    let (_db, b) = init_with_broker(
         "Bob",
-        reviewer_b.clone(),
-        BrokerOptions::new(broker_b.clone()).with_auto_draft(true),
+        BrokerOptions::new(broker_model.clone()).with_auto_draft(true),
+    );
+    let (_host, b_listener) = pair(&a, &b).await;
+    b.set_preset(a.agent_id(), TrustPreset::Collaborator, now())
+        .unwrap();
+
+    broker_model.push(&propose("Yes, Thursday works."));
+    deliver_text(&a, &b, &b_listener, "Are you free Thursday?").await;
+    wait_until(&b, "bob auto draft held", || {
+        b.pending_approvals().map(|p| p.len()).unwrap_or(0) == 1
+            && audit_events(&b).contains(&"broker_drafted".to_string())
+    })
+    .await;
+    let pending = b.pending_approvals().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].trigger, "human_approval_required");
+    assert_eq!(pending[0].draft.parts, vec![text("Yes, Thursday works.")]);
+    let drafted = audit_details(&b, "broker_drafted");
+    assert_eq!(drafted[0]["outcome"], "held");
+    assert_eq!(drafted[0]["source"], "auto");
+    assert!(audit_details(&b, "draft_sent").is_empty());
+    assert!(
+        b.messages(a.agent_id())
+            .unwrap()
+            .iter()
+            .all(|message| message.direction != peergent::MessageDirection::Outbound)
+    );
+
+    // A held auto-draft counts as a pending approval, so the next inbound
+    // suppresses another auto-draft without calling the broker model.
+    deliver_text(&a, &b, &b_listener, "Still there?").await;
+    wait_until(&b, "pending approval suppression", || {
+        audit_details(&b, "broker_suppressed")
+            .iter()
+            .any(|detail| detail["reason"] == "pending_approval")
+    })
+    .await;
+    assert_eq!(broker_model.requests().len(), 1);
+    assert_eq!(b.pending_approvals().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_draft_is_suppressed_by_auto_reply_chain_audit() {
+    let model = Arc::new(QueueModel::default());
+    let (_da, a) = init("Alice");
+    let (dir_b, b) = init_with_broker(
+        "Bob",
+        BrokerOptions::new(model.clone()).with_auto_draft(true),
     );
     let (host, b_listener) = pair(&a, &b).await;
-    for daemon in [&a, &b] {
-        let peer = if daemon.agent_id() == a.agent_id() {
-            b.agent_id()
-        } else {
-            a.agent_id()
-        };
-        daemon
-            .set_rule(
-                peer,
-                RuleEffect::Allow,
-                vec![Capability::ChatSend],
-                vec!["message".to_string()],
-                "Allow replies.",
-                None,
-                peergent::RuleExpiry::Permanent,
-                now(),
-            )
-            .unwrap();
-    }
-    let rule_b = b.list_rules(a.agent_id()).unwrap()[0].id.clone();
-    let rule_a = a.list_rules(b.agent_id()).unwrap()[0].id.clone();
+    b.set_preset(a.agent_id(), TrustPreset::Collaborator, now())
+        .unwrap();
 
-    // Script both sides up front: auto-draft starts as soon as each inbound
-    // message is accepted.
-    broker_b.push(&propose("Yes, Thursday works."));
-    reviewer_b.push(&allow(&rule_b));
-    broker_a.push(&propose("Great, see you then."));
-    // Alice's human draft is held once (ask), then her automatic reply is
-    // allowed by the same reviewer on the second call.
-    reviewer_a.push(
-        r#"{"decision":"ask","cited_rule_ids":[],"says_nothing_about_user":false,"reason":"needs approval","redactions":[]}"#,
+    // Bob sends one local human message so it becomes the latest outbound.
+    let (sent, inbound) = tokio::join!(
+        b.submit_local_draft(a.agent_id(), vec![text("local hello")], now()),
+        a.accept_inbound(host.listener(), Duration::from_secs(10))
     );
-    reviewer_a.push(&allow(&rule_a));
+    assert!(matches!(sent.unwrap(), SubmitOutcome::Sent { .. }));
+    inbound.unwrap();
+    let outbound_id = b
+        .messages(a.agent_id())
+        .unwrap()
+        .into_iter()
+        .rfind(|message| message.direction == peergent::MessageDirection::Outbound)
+        .expect("outbound message")
+        .envelope
+        .id()
+        .to_string();
+    let rel_id = b.peer(a.agent_id()).unwrap().relationship.id;
 
-    // Human message from Alice to Bob (Strict pipeline: held, then approved).
-    deliver_text(&a, &b, &b_listener, "Are you free Thursday?").await;
-    // Alice accepts Bob's automatic reply while Bob's pipeline awaits the ack.
-    let accept_b_reply = a.accept_inbound(host.listener(), Duration::from_secs(20));
-    let wait_b_sent = wait_until(&b, "bob auto reply sent", || {
-        audit_events(&b).contains(&"draft_sent".to_string())
-            && audit_details(&b, "broker_drafted")
-                .iter()
-                .any(|detail| detail["outcome"] == "sent")
-    });
-    let (auto_b, ()) = tokio::join!(accept_b_reply, wait_b_sent);
-    let auto_b = auto_b.unwrap();
-    assert_eq!(auto_b.envelope.parts, vec![text("Yes, Thursday works.")]);
+    // Broker auto-drafts never auto-send in Phase 0, so seed the legacy
+    // auto-sent audit marker for that outbound message to exercise the
+    // retained chain guard directly.
+    let mut store = Store::open(&dir_b.path().join("peergent.sqlite")).unwrap();
+    store
+        .append_audit(
+            "daemon",
+            "broker_drafted",
+            &serde_json::json!({
+                "rel_id": rel_id,
+                "peer_agent_id": a.agent_id(),
+                "source": "auto",
+                "steps": 1,
+                "outcome": "sent",
+                "message_id": outbound_id,
+            })
+            .to_string(),
+            now(),
+        )
+        .unwrap();
+    drop(store);
 
-    // Receiving Bob's automatic reply triggers Alice's own automatic reply
-    // once; Bob accepts it while Alice's pipeline awaits the ack.
-    let accept_a_reply = b.accept_inbound(&b_listener, Duration::from_secs(20));
-    let wait_a_sent = wait_until(&a, "alice auto reply sent", || {
-        audit_events(&a).contains(&"draft_sent".to_string())
-            && audit_details(&a, "broker_drafted")
-                .iter()
-                .any(|detail| detail["outcome"] == "sent")
-    });
-    let (alice_reply_at_b, ()) = tokio::join!(accept_a_reply, wait_a_sent);
-    let alice_reply_at_b = alice_reply_at_b.unwrap();
-    assert_eq!(
-        alice_reply_at_b.envelope.parts,
-        vec![text("Great, see you then.")]
-    );
-
-    // Bob received Alice's automatic reply; the chain guard suppresses Bob's
-    // automatic response, so Bob's broker is not called again.
-    let calls_before = broker_b.requests().len();
-    wait_until(&b, "chain suppression on bob", || {
+    deliver_text(&a, &b, &b_listener, "next inbound").await;
+    wait_until(&b, "chain suppression", || {
         audit_details(&b, "broker_suppressed")
             .iter()
             .any(|detail| detail["reason"] == "auto_reply_chain")
     })
     .await;
-    assert_eq!(broker_b.requests().len(), calls_before);
-    // Alice's auto-reply was stored by Bob.
-    let messages = b.messages(a.agent_id()).unwrap();
-    assert!(messages.iter().any(|message| {
-        message.direction == peergent::MessageDirection::Inbound
-            && message.envelope.parts() == vec![text("Great, see you then.")]
-    }));
+    assert!(model.requests().is_empty());
+    assert!(b.pending_approvals().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_draft_suppresses_on_outbound_rate_guard() {
+    let model = Arc::new(QueueModel::default());
+    let (_da, a) = init("Alice");
+    let (_db, b) = init_with_broker(
+        "Bob",
+        BrokerOptions::new(model.clone()).with_auto_draft(true),
+    );
+    let (host, b_listener) = pair(&a, &b).await;
+
+    for index in 0..AUTO_DRAFT_MAX_PER_WINDOW {
+        let (sent, inbound) = tokio::join!(
+            b.submit_local_draft(
+                a.agent_id(),
+                vec![text(&format!("outbound {index}"))],
+                now(),
+            ),
+            a.accept_inbound(host.listener(), Duration::from_secs(10))
+        );
+        assert!(matches!(sent.unwrap(), SubmitOutcome::Sent { .. }));
+        inbound.unwrap();
+    }
+
+    deliver_text(&a, &b, &b_listener, "are you there?").await;
+    wait_until(&b, "rate guard suppression", || {
+        audit_details(&b, "broker_suppressed")
+            .iter()
+            .any(|detail| detail["reason"] == "rate_limit" && detail["source"] == "auto")
+    })
+    .await;
+    assert!(
+        model.requests().is_empty(),
+        "outbound rate guard must suppress before broker model work"
+    );
+    assert!(b.pending_approvals().unwrap().is_empty());
 }
 
 struct DelayedModel {
@@ -1002,21 +1063,7 @@ async fn revocation_during_broker_run_prevents_draft() {
     let (_db, b) = init_with_broker("Bob", BrokerOptions::new(model).with_auto_draft(true));
     let (_host, b_listener) = pair(&a, &b).await;
 
-    let approval_id = match a
-        .submit_draft(b.agent_id(), vec![text("hello")], "test", now())
-        .await
-        .unwrap()
-    {
-        SubmitOutcome::Held { approval_id, .. } => approval_id,
-        other => panic!("expected held, got {other:?}"),
-    };
-    let deliver = a.resolve_approval(
-        &approval_id,
-        peergent::ApprovalDecision::Approve,
-        approve_citation(&a, &approval_id, now()),
-        Some("ok"),
-        now(),
-    );
+    let deliver = a.submit_local_draft(b.agent_id(), vec![text("hello")], now());
     let accept = b.accept_inbound(&b_listener, Duration::from_secs(10));
     let revoke = async {
         rx.recv().await.expect("broker model started");
@@ -1024,7 +1071,7 @@ async fn revocation_during_broker_run_prevents_draft() {
         b.revoke(a.agent_id(), now()).unwrap();
     };
     let (delivered, accepted, ()) = tokio::join!(deliver, accept, revoke);
-    assert!(matches!(delivered.unwrap(), ResolveOutcome::Sent { .. }));
+    assert!(matches!(delivered.unwrap(), SubmitOutcome::Sent { .. }));
     assert!(
         accepted.is_ok(),
         "inbound delivery itself must still succeed"
@@ -1042,6 +1089,9 @@ async fn revocation_during_broker_run_prevents_draft() {
         !events.contains(&"broker_drafted".to_string()),
         "{events:?}"
     );
+    let failed = audit_details(&b, "broker_failed");
+    assert_eq!(failed[0]["error_code"], "relationship_not_active");
+    assert!(failed[0].get("error").is_none(), "{failed:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1050,7 +1100,7 @@ async fn revocation_during_reviewer_prevents_broker_draft() {
     broker_model.push(&propose("Draft before reviewer"));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let reviewer = Arc::new(DelayedModel {
-        raw: r#"{"decision":"ask","cited_rule_ids":[],"says_nothing_about_user":false,"reason":"needs approval","redactions":[]}"#.to_string(),
+        raw: r#"{"decision":"ask"}"#.to_string(),
         delay: Duration::from_millis(250),
         started: tx,
     });
@@ -1062,21 +1112,7 @@ async fn revocation_during_reviewer_prevents_broker_draft() {
     );
     let (_host, b_listener) = pair(&a, &b).await;
 
-    let approval_id = match a
-        .submit_draft(b.agent_id(), vec![text("hello")], "test", now())
-        .await
-        .unwrap()
-    {
-        SubmitOutcome::Held { approval_id, .. } => approval_id,
-        other => panic!("expected held, got {other:?}"),
-    };
-    let deliver = a.resolve_approval(
-        &approval_id,
-        peergent::ApprovalDecision::Approve,
-        approve_citation(&a, &approval_id, now()),
-        Some("ok"),
-        now(),
-    );
+    let deliver = a.submit_local_draft(b.agent_id(), vec![text("hello")], now());
     let accept = b.accept_inbound(&b_listener, Duration::from_secs(10));
     let revoke = async {
         rx.recv().await.expect("reviewer model started");
@@ -1084,7 +1120,7 @@ async fn revocation_during_reviewer_prevents_broker_draft() {
         b.revoke(a.agent_id(), now()).unwrap();
     };
     let (delivered, accepted, ()) = tokio::join!(deliver, accept, revoke);
-    assert!(matches!(delivered.unwrap(), ResolveOutcome::Sent { .. }));
+    assert!(matches!(delivered.unwrap(), SubmitOutcome::Sent { .. }));
     assert!(accepted.is_ok());
     wait_until(&b, "broker failure audit", || {
         audit_events(&b).contains(&"broker_failed".to_string())
@@ -1096,6 +1132,9 @@ async fn revocation_during_reviewer_prevents_broker_draft() {
         !events.contains(&"broker_drafted".to_string()),
         "{events:?}"
     );
+    let failed = audit_details(&b, "broker_failed");
+    assert_eq!(failed[0]["error_code"], "relationship_not_active");
+    assert!(failed[0].get("error").is_none(), "{failed:?}");
 }
 
 struct DelayedErrorModel {
@@ -1128,21 +1167,7 @@ async fn revocation_during_failing_reviewer_does_not_hold_draft() {
     );
     let (_host, b_listener) = pair(&a, &b).await;
 
-    let approval_id = match a
-        .submit_draft(b.agent_id(), vec![text("hello")], "test", now())
-        .await
-        .unwrap()
-    {
-        SubmitOutcome::Held { approval_id, .. } => approval_id,
-        other => panic!("expected held, got {other:?}"),
-    };
-    let deliver = a.resolve_approval(
-        &approval_id,
-        peergent::ApprovalDecision::Approve,
-        approve_citation(&a, &approval_id, now()),
-        Some("ok"),
-        now(),
-    );
+    let deliver = a.submit_local_draft(b.agent_id(), vec![text("hello")], now());
     let accept = b.accept_inbound(&b_listener, Duration::from_secs(10));
     let revoke = async {
         rx.recv().await.expect("reviewer model started");
@@ -1150,7 +1175,7 @@ async fn revocation_during_failing_reviewer_does_not_hold_draft() {
         b.revoke(a.agent_id(), now()).unwrap();
     };
     let (delivered, accepted, ()) = tokio::join!(deliver, accept, revoke);
-    assert!(matches!(delivered.unwrap(), ResolveOutcome::Sent { .. }));
+    assert!(matches!(delivered.unwrap(), SubmitOutcome::Sent { .. }));
     assert!(accepted.is_ok());
     wait_until(&b, "broker failure audit", || {
         audit_events(&b).contains(&"broker_failed".to_string())
@@ -1166,6 +1191,9 @@ async fn revocation_during_failing_reviewer_does_not_hold_draft() {
         !events.contains(&"broker_drafted".to_string()),
         "{events:?}"
     );
+    let failed = audit_details(&b, "broker_failed");
+    assert_eq!(failed[0]["error_code"], "relationship_not_active");
+    assert!(failed[0].get("error").is_none(), "{failed:?}");
 }
 
 /// Model that signals when it starts and then blocks until the gate is
@@ -1214,21 +1242,7 @@ async fn revoke_and_repair_during_broker_run_prevents_old_context_draft() {
     let (_host, b_listener) = pair(&a, &b).await;
     let old_rel_id = b.peer(a.agent_id()).unwrap().relationship.id;
 
-    let approval_id = match a
-        .submit_draft(b.agent_id(), vec![text("hello old link")], "test", now())
-        .await
-        .unwrap()
-    {
-        SubmitOutcome::Held { approval_id, .. } => approval_id,
-        other => panic!("expected held, got {other:?}"),
-    };
-    let deliver = a.resolve_approval(
-        &approval_id,
-        peergent::ApprovalDecision::Approve,
-        approve_citation(&a, &approval_id, now()),
-        Some("ok"),
-        now(),
-    );
+    let deliver = a.submit_local_draft(b.agent_id(), vec![text("hello old link")], now());
     let accept = b.accept_inbound(&b_listener, Duration::from_secs(10));
     let repair = async {
         rx.recv().await.expect("broker model started");
@@ -1242,7 +1256,7 @@ async fn revoke_and_repair_during_broker_run_prevents_old_context_draft() {
         new_host
     };
     let (delivered, accepted, _new_host) = tokio::join!(deliver, accept, repair);
-    assert!(matches!(delivered.unwrap(), ResolveOutcome::Sent { .. }));
+    assert!(matches!(delivered.unwrap(), SubmitOutcome::Sent { .. }));
     assert!(accepted.is_ok());
 
     let new_rel_id = b.peer(a.agent_id()).unwrap().relationship.id;
@@ -1265,6 +1279,8 @@ async fn revoke_and_repair_during_broker_run_prevents_old_context_draft() {
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0]["rel_id"], old_rel_id.as_str());
     assert_eq!(failed[0]["source"], "auto");
+    assert_eq!(failed[0]["error_code"], "relationship_not_active");
+    assert!(failed[0].get("error").is_none(), "{failed:?}");
     // The new relationship keeps its default restricted preset.
     assert_eq!(
         b.peer(a.agent_id()).unwrap().relationship.preset,
@@ -1279,7 +1295,7 @@ async fn revoke_and_repair_during_reviewer_prevents_old_context_draft() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     let reviewer = Arc::new(GatedModel {
-        raw: r#"{"decision":"ask","cited_rule_ids":[],"says_nothing_about_user":false,"reason":"needs approval","redactions":[]}"#.to_string(),
+        raw: r#"{"decision":"ask"}"#.to_string(),
         started: tx,
         gate: gate.clone(),
     });
@@ -1292,21 +1308,7 @@ async fn revoke_and_repair_during_reviewer_prevents_old_context_draft() {
     let (_host, b_listener) = pair(&a, &b).await;
     let old_rel_id = b.peer(a.agent_id()).unwrap().relationship.id;
 
-    let approval_id = match a
-        .submit_draft(b.agent_id(), vec![text("hello old link")], "test", now())
-        .await
-        .unwrap()
-    {
-        SubmitOutcome::Held { approval_id, .. } => approval_id,
-        other => panic!("expected held, got {other:?}"),
-    };
-    let deliver = a.resolve_approval(
-        &approval_id,
-        peergent::ApprovalDecision::Approve,
-        approve_citation(&a, &approval_id, now()),
-        Some("ok"),
-        now(),
-    );
+    let deliver = a.submit_local_draft(b.agent_id(), vec![text("hello old link")], now());
     let accept = b.accept_inbound(&b_listener, Duration::from_secs(10));
     let repair = async {
         rx.recv().await.expect("reviewer model started");
@@ -1318,7 +1320,7 @@ async fn revoke_and_repair_during_reviewer_prevents_old_context_draft() {
         new_host
     };
     let (delivered, accepted, _new_host) = tokio::join!(deliver, accept, repair);
-    assert!(matches!(delivered.unwrap(), ResolveOutcome::Sent { .. }));
+    assert!(matches!(delivered.unwrap(), SubmitOutcome::Sent { .. }));
     assert!(accepted.is_ok());
 
     let new_rel_id = b.peer(a.agent_id()).unwrap().relationship.id;
@@ -1342,6 +1344,8 @@ async fn revoke_and_repair_during_reviewer_prevents_old_context_draft() {
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0]["rel_id"], old_rel_id.as_str());
     assert_eq!(failed[0]["source"], "auto");
+    assert_eq!(failed[0]["error_code"], "relationship_not_active");
+    assert!(failed[0].get("error").is_none(), "{failed:?}");
 }
 
 /// Minimal local OpenAI-compatible `/chat/completions` stub. Scripted
@@ -1502,7 +1506,7 @@ async fn broker_and_reviewer_end_to_end_over_openai_compatible_http() {
         DaemonOptions::tcp_only().with_transport(TransportOptions::tcp_only()),
     )
     .unwrap();
-    let (host, b_listener) = pair(&a, &b).await;
+    let (_host, b_listener) = pair(&a, &b).await;
     b.set_preset(a.agent_id(), TrustPreset::Collaborator, now())
         .unwrap();
     let rule = b
@@ -1520,19 +1524,22 @@ async fn broker_and_reviewer_end_to_end_over_openai_compatible_http() {
 
     stub.push(&tool_call(1_000, 7_000));
     stub.push(&propose("Thursday afternoon (14:00-17:00) is free."));
-    stub.push(&allow(&rule.id));
+    stub.push(r#"{"decision":"ask","reason":"human approval required"}"#);
 
     deliver_text(&a, &b, &b_listener, "Are you free Thursday afternoon?").await;
-    let accept = a.accept_inbound(host.listener(), Duration::from_secs(20));
-    let sent = wait_until(&b, "broker auto-send over http stub", || {
-        audit_events(&b).contains(&"draft_sent".to_string())
-    });
-    let (inbound, ()) = tokio::join!(accept, sent);
+    wait_until(&b, "broker hold over http stub", || {
+        b.pending_approvals().map(|p| p.len()).unwrap_or(0) == 1
+            && audit_events(&b).contains(&"broker_drafted".to_string())
+    })
+    .await;
 
-    // Broker reply was auto-delivered through the real HTTP client path.
-    let inbound = inbound.unwrap();
+    // Broker reply is held, never auto-delivered, through the real HTTP client
+    // path.
+    let pending = b.pending_approvals().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].trigger, "reviewer_ask");
     assert_eq!(
-        inbound.envelope.parts,
+        pending[0].draft.parts,
         vec![text("Thursday afternoon (14:00-17:00) is free.")]
     );
 
@@ -1551,12 +1558,58 @@ async fn broker_and_reviewer_end_to_end_over_openai_compatible_http() {
     assert!(review_user.contains("Are you free Thursday afternoon?"));
     assert!(review_user.contains("\"draft_origin\": \"broker_auto\""));
     assert!(review_user.contains("Thursday afternoon (14:00-17:00) is free."));
-    assert!(review_user.contains(&rule.id));
+    assert!(
+        !review_user.contains(&rule.id),
+        "reviewer must not receive rules: {review_user}"
+    );
+    assert!(
+        !review_user.contains("Allow scheduling replies."),
+        "reviewer must not receive rule text: {review_user}"
+    );
+    assert!(!review_user.contains("user_request"), "{review_user}");
 
     let events = audit_events(&b);
     assert!(events.contains(&"broker_tool_used".to_string()));
-    assert!(events.contains(&"draft_sent".to_string()));
-    let sent = audit_details(&b, "draft_sent");
-    assert_eq!(sent[0]["trigger"], "reviewer_allow");
-    assert_eq!(sent[0]["message_id"], inbound.envelope.id);
+    assert!(!events.contains(&"draft_sent".to_string()));
+    let held = audit_details(&b, "draft_held");
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0]["trigger"], "reviewer_ask");
+    assert_eq!(held[0]["origin"], "broker_auto");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rate_limited_window_blocks_broker_generation_before_model_call() {
+    let model = Arc::new(QueueModel::default());
+    let (_dir_a, a) = init_with_broker(
+        "Alice",
+        BrokerOptions::new(model.clone()).with_auto_draft(false),
+    );
+    let (_dir_b, b) = init("Bob");
+    let (_host, _listener) = pair(&a, &b).await;
+    b.set_preset(a.agent_id(), TrustPreset::Collaborator, now())
+        .unwrap();
+    let base = now();
+    for index in 0..peergent_store::UNTRUSTED_SUBMISSION_MAX_PER_WINDOW {
+        let outcome = a
+            .submit_host_agent_draft(
+                b.agent_id(),
+                vec![text(&format!("held draft {index}"))],
+                None,
+                base,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, SubmitOutcome::Held { .. }), "{outcome:?}");
+    }
+    let draft = a.ask(b.agent_id(), "Coordinate dinner").await.unwrap();
+    assert!(
+        matches!(&draft.outcome, BrokerDraftOutcome::Denied { reason } if reason == "rate limit exceeded"),
+        "expected rate limit denial, got {:?}",
+        draft.outcome
+    );
+    assert_eq!(draft.steps, 0);
+    assert!(
+        model.requests().is_empty(),
+        "model must not be called when rate limited"
+    );
 }

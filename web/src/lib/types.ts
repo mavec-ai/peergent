@@ -34,16 +34,12 @@ export interface UserMessageView {
 
 export type PeerState = "pending" | "accepted" | "connecting" | "active" | "paused" | "revoked" | "expired";
 export type TrustPreset = "restricted" | "collaborator" | "trusted";
-export type RelationshipMode = "mediated" | "direct";
-
 export interface PeerView {
   agentId: string;
   displayName: string;
   relationshipId: string;
   state: PeerState;
   preset: TrustPreset;
-  mode: RelationshipMode;
-  lowerSecurityTier: boolean;
   keyState: string;
   legacyV2: boolean;
   peerKeyGeneration: number;
@@ -143,7 +139,6 @@ export interface ProposalView {
   confirmedRuleId: string | null;
   expired: boolean;
   existingRuleCovers: boolean;
-  directMode: boolean;
   actionable: boolean;
   sourceMessage: UserMessageView | null;
 }
@@ -165,7 +160,6 @@ export interface SetupSummaryView {
   existingRuleCount: number;
   pendingApprovalCount: number;
   expiredPendingCount: number;
-  directModeWarning: boolean;
 }
 
 export interface RulesResponse {
@@ -185,10 +179,8 @@ export interface SetupView {
   peerAgentId: string;
   peerDisplayName: string;
   preset: TrustPreset;
-  mode: RelationshipMode;
   existingRuleCount: number;
   pendingApprovalCount: number;
-  directModeWarning: boolean;
   expiredPendingCount: number;
   options: SetupOptionView[];
 }
@@ -269,12 +261,12 @@ export interface StatusView {
   legacyRootKeys: boolean;
   protocolVersion: number;
   version: string;
+  outboundPolicy: string;
   reviewMode: "reviewer" | "strict";
   brokerMode: string;
   acpMode: string;
   postboxMode: "on" | "off";
   postboxOutbox: { pending: number; deposited: number; withdrawPending: number };
-  directPeers: number;
   peerCount: number;
   activePeerCount: number;
   pendingApprovals: number;
@@ -394,7 +386,6 @@ export interface SetupResponse {
 }
 export interface ApproveResponse {
   outcome: ResolveOutcomeView;
-  recordedMessage: UserMessageView | null;
 }
 export interface OutcomeResponse {
   outcome: ResolveOutcomeView;

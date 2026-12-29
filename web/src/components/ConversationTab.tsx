@@ -53,8 +53,8 @@ export function ConversationTab({ peer }: { peer: PeerView }) {
         <Notice tone="warning" title={`${pendingApprovals.length} draft(s) awaiting your approval`}>
           <div className="flex flex-wrap items-center gap-2">
             <span>
-              Approving still requires a daemon-verified citation from your own words. Nothing is sent until you
-              approve.
+              Open an approval to review the exact draft and its hash. Nothing is sent until you explicitly approve
+              the displayed draft.
             </span>
             <Link
               to={`/approvals?peer=${encodeURIComponent(peer.agentId)}`}

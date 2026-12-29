@@ -226,6 +226,10 @@ impl Daemon {
     /// an approval) approval finish were committed atomically; callers only
     /// audit their pipeline outcome (`draft_queued` / approval audit) and return
     /// `Queued`. On `Direct`, callers perform the existing storage/audit path.
+    /// Crate-internal transport helper. Production callers are restricted by
+    /// convention and review to the daemon module's authorized send paths
+    /// (`send_authorized_local` and `resolve_approval`); the token boundary is
+    /// enforced at those entry points.
     pub(crate) async fn deliver_with_postbox(
         &self,
         peer: &StoredRelationship,

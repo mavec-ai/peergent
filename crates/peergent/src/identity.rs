@@ -201,6 +201,10 @@ fn build_daemon(
             keystore_version,
             store: Mutex::new(store),
             reviewer: options.reviewer,
+            reviewer_max_tokens: options
+                .reviewer_max_tokens
+                .unwrap_or(peergent_llm::DEFAULT_REVIEWER_MAX_TOKENS)
+                .max(1),
             transport: options.transport,
             iroh: tokio::sync::Mutex::new(None),
             broker: options.broker,

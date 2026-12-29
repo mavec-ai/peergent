@@ -29,3 +29,24 @@ pub enum LlmError {
     #[error("model error: {0}")]
     Model(String),
 }
+
+impl LlmError {
+    /// Closed audit/log-safe code for this error. Raw provider response bodies,
+    /// model text and transport strings must never be persisted in audit.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            LlmError::InvalidEndpoint(_) => "invalid_endpoint",
+            LlmError::Http { .. } => "http_error",
+            LlmError::Transport(_) => "transport",
+            LlmError::Timeout => "timeout",
+            LlmError::UnexpectedResponse(_) => "unexpected_response",
+            LlmError::InvalidJson(_) => "invalid_json",
+            LlmError::InvalidVerdict(_) => "invalid_verdict",
+            LlmError::InvalidAction(_) => "invalid_action",
+            LlmError::ToolDenied(_) => "tool_denied",
+            LlmError::NoDraft => "no_draft",
+            LlmError::StepLimit(_) => "step_limit",
+            LlmError::Model(_) => "model_error",
+        }
+    }
+}

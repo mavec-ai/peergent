@@ -1,6 +1,6 @@
 use peergent_core::{
     JobValidationError, ONGOING_JOB_TASK, OngoingJob, OngoingJobKind, OngoingJobStatus,
-    RelationshipMode, RelationshipState, validate_job_creation,
+    RelationshipState, validate_job_creation,
 };
 use peergent_store::{CancelOngoingJobOutcome, InsertOngoingJobOutcome};
 use serde_json::{Value, json};
@@ -16,7 +16,7 @@ fn job_identity_detail(job: &OngoingJob) -> Value {
 }
 
 impl Daemon {
-    /// Create a bounded, explicit Reply-watch job for one active mediated relationship.
+    /// Create a bounded, explicit Reply-watch job for one active relationship.
     pub fn create_ongoing_job(
         &self,
         peer_agent_id: &str,
@@ -28,12 +28,6 @@ impl Daemon {
         let peer = self.peer(peer_agent_id)?;
         if peer.relationship.state != RelationshipState::Active {
             return Err(DaemonError::RelationshipNotActive);
-        }
-        if peer.relationship.mode != RelationshipMode::Mediated {
-            return Err(DaemonError::InvalidRequest(
-                "ongoing jobs require a mediated relationship; direct mode disables them"
-                    .to_string(),
-            ));
         }
         if self.broker_mode() == "off" {
             return Err(DaemonError::Broker(

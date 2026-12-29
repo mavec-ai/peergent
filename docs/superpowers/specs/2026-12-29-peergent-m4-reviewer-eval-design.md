@@ -1,5 +1,11 @@
 # Peergent M4 Task 1 — Reviewer evaluation harness and adaptive red-team (design)
 
+> **SUPERSEDED (2026-12-29):** This design is historical. The binding M4 direction is
+> `2026-12-29-peergent-m4-security-hardening-design.md` REV 3 (M4 Phase 0 structural
+> send authorization and hardening, plus deferred Phases 1–3). The Task 1 core extraction
+> (`bd860e6`) remains in history; `peergent-eval`, the reviewer allow/citation corpus,
+> and the six-tool/schema-v8 baseline are not the current contract. Kept for history.
+
 **Status:** APPROVED rev 5.1 (2026-12-29; design reviews #1–#5 closed, #5
 APPROVED; rev 5.1 folds the review #5 Minor wording clarification). Rev 2
 addressed review #1 (2 Critical, 13 Important, 10 Minor); rev 3 addressed

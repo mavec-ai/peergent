@@ -3,7 +3,7 @@ import { ArrowRight, GitBranch, RefreshCw } from "lucide-react";
 import { Link } from "react-router-dom";
 import { PageHeader } from "@/components/PageHeader";
 import { EffectBadge, RuleCard } from "@/components/RuleCard";
-import { InboundListenerBadge, ModeBadge, PeerStateBadge, PresetBadge } from "@/components/ConnectionBadges";
+import { InboundListenerBadge, PeerStateBadge, PresetBadge } from "@/components/ConnectionBadges";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Notice } from "@/components/ui/notice";
@@ -111,7 +111,6 @@ export function RulesPage() {
                           {displaySafeLine(peer.agentId, 64)}
                         </span>
                         <PeerStateBadge state={peer.state} />
-                        <ModeBadge mode={peer.mode} />
                         <PresetBadge preset={peer.preset} />
                         <InboundListenerBadge active={peer.inboundListenerActive} />
                       </div>
@@ -196,9 +195,7 @@ export function RulesPage() {
                             <p className="rounded-[10px] border border-dashed border-border px-3.5 py-3 text-[12px] leading-5 text-muted">
                               {expiredRules.length > 0
                                 ? "No active standing rules for this connection; expired rules are kept for history below."
-                                : peer.mode === "direct"
-                                  ? "No standing rules. Direct mode is on: benign outbound drafts bypass the reviewer and human hold/approval."
-                                  : "No standing rules. Strict hold-all applies: every non-Direct draft is held for human approval."}
+                                : "No standing rules. Every free-text draft is still held for human approval; rules never auto-send."}
                             </p>
                           ) : (
                             <div className="space-y-2">

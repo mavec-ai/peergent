@@ -222,14 +222,14 @@ describe("Activity audit page", () => {
       seq: 9,
       tsMs: 0,
       actor: "human",
-      event: "relationship_mode_changed",
-      detailJson: '{"mode":"direct","reason":"user chose direct"}',
-      detail: { mode: "direct", reason: "user chose direct" },
+      event: "relationship_preset_changed",
+      detailJson: '{"preset":"collaborator","reason":"user chose collaborator"}',
+      detail: { preset: "collaborator", reason: "user chose collaborator" },
       prevHash: "p",
       hash: "h",
     };
     expect(humanizeAuditEntry(entry)).toBe(
-      "Outbound mode changed — mode direct · reason user chose direct",
+      "Trust preset changed — preset collaborator · reason user chose collaborator",
     );
     expect(humanizeAuditEntry({ ...entry, event: "brand_new_event", detail: null })).toBe("brand_new_event");
     expect(

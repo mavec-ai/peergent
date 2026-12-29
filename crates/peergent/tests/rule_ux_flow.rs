@@ -343,12 +343,12 @@ async fn record_user_message_enforces_closed_consent_context_table() {
         Err(DaemonError::ApprovalNotFound(_))
     ));
     let held = a
-        .submit_draft(
+        .submit_host_agent_draft(
             b.agent_id(),
             vec![peergent_core::Part::Text {
                 text: "Held draft".to_string(),
             }],
-            "request",
+            None,
             base,
         )
         .await
@@ -618,7 +618,6 @@ async fn setup_options_are_pending_at_most_one_and_long_edit_chain_stays_setup_r
     assert_eq!(view.peer_display_name, "Bob");
     assert_eq!(view.existing_rule_count, 0);
     assert_eq!(view.pending_approval_count, 0);
-    assert!(!view.direct_mode_warning);
     assert_eq!(view.expired_pending_count, 0);
     assert_eq!(view.options.len(), 3);
     assert!(view.options.iter().all(|o| !o.already_covered));
@@ -835,7 +834,7 @@ async fn setup_options_are_pending_at_most_one_and_long_edit_chain_stays_setup_r
 }
 
 #[tokio::test]
-async fn direct_mode_setup_warning_and_promotion_without_suggestion() {
+async fn stored_direct_mode_setup_has_no_effect_and_promotion_without_suggestion() {
     let (_da, a) = init("Alice");
     let (_db, b) = init("Bob");
     let _guard = pair(&a, &b).await;
@@ -855,7 +854,6 @@ async fn direct_mode_setup_warning_and_promotion_without_suggestion() {
     let view = a
         .create_setup_options(b.agent_id(), &setup_msg.id, base + 2)
         .unwrap();
-    assert!(view.direct_mode_warning);
     assert!((2..=3).contains(&view.options.len()));
     assert!(
         a.standing_rule_suggestions(b.agent_id(), base + 3)

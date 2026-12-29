@@ -162,9 +162,6 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
                   aria-hidden
                 />
                 <span className="min-w-0 flex-1 truncate">{displaySafeLine(peer.displayName, 80)}</span>
-                {peer.mode === "direct" ? (
-                  <span className="font-mono text-[9px] tracking-[0.06em] text-warning uppercase">Direct</span>
-                ) : null}
               </NavLink>
             ))}
           </div>

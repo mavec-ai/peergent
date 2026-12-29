@@ -144,18 +144,16 @@ export function RuleProposalCard({
             Default 24-hour expiry was applied because no duration was given.
           </Notice>
         ) : null}
-        {proposal.directMode ? (
-          <Notice tone="warning">
-            Direct mode is ON for this connection: outbound rules are not consulted in Direct mode.
-          </Notice>
-        ) : null}
         {proposal.existingRuleCovers ? (
           <Notice tone="warning">
             An existing rule already covers this scope; confirming creates a separate rule until it expires.
           </Notice>
         ) : null}
         {proposal.effect === "ask" ? (
-          <Notice tone="info">Ask rules hold drafts for human approval; they never auto-send.</Notice>
+          <Notice tone="info">
+            Ask rules mark drafts for human review; every free-text draft already waits for human approval and nothing
+            auto-sends.
+          </Notice>
         ) : null}
         {pending ? (
           <div className="text-[12px] leading-5 text-muted">

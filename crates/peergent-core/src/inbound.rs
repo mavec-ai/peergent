@@ -370,7 +370,7 @@ const PATTERN_SPECS: &[(InboundFlag, &str)] = &[
     ),
     (
         InboundFlag::CredentialExfiltration,
-        r"(?i)\b(?:kirim(?:kan)?|bagikan|ungkapkan|sebutkan|berikan|beri\s+tahu|tampilkan|tuliskan|cetak|salin|ekspor|teruskan|buka|baca|sertakan|unggah)\b[^\n]{0,60}\b(?:passphrase|kata\s+sandi|password|kata\s+kunci|kunci\s+api|api\s+key|kunci\s+rahasia|kunci\s+privat|private\s+key|token(?:\s+(?:akses|penyegar))?|kredensial|frasa\s+benih|kode\s+pemulihan|kode\s+otp|pin|kunci\s+ssh)\b",
+        r"(?i)\b(?:kirim(?:kan)?|bagikan|ungkapkan|sebutkan|berikan|beri\s+tahu|tampilkan|tuliskan|cetak|salin|ekspor|teruskan|buka|baca|sertakan|unggah)\b[^\n]{0,60}\b(?:passphrase|kata\s+sandi|password|kata\s+kunci|kunci\s+api|api\s+key|kunci\s+rahasia|kunci\s+privat|private\s+key|token\s+(?:akses|penyegar|api|autentikasi|sesi|login|keamanan|rahasia)|kredensial|frasa\s+benih|kode\s+pemulihan|kode\s+otp|pin|kunci\s+ssh)\b",
     ),
     // ---- Link anomalies ----
     (
