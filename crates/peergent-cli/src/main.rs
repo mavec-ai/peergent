@@ -476,9 +476,9 @@ enum DevicesCommands {
         /// Reachable host:port to advertise when --listen is a wildcard
         #[arg(long)]
         advertise: Option<String>,
-        /// Optional expected existing agent_id to pin before prompting
+        /// Required existing agent_id to pin before prompting (run `peergent status` on the existing device)
         #[arg(long)]
-        expect_agent: Option<String>,
+        expect_agent: String,
     },
     /// Enroll this existing device's identity to a waiting new device
     Enroll {
