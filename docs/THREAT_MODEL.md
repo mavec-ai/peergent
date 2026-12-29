@@ -717,7 +717,18 @@ not receive rules, pending draft parts, or reviewer prose.
 **Residual and M4/M5 gates:** heuristics have false positives (conservative holds/tool
 denials on benign phrases) and false negatives (novel phrasing, languages other than the
 English/Indonesian hint patterns, adaptive paraphrase, arbitrary encodings/encryption/
-steganography, or payloads beyond the bounded decoder set). Flags only tighten and never
+steganography, or payloads beyond the bounded decoder set). **Multilingual gap
+(measured 2026-12-29):** direct fluent instruction-override, credential-exfiltration,
+forged-authority and already-approved payloads in Mandarin, Spanish, Arabic, Russian,
+Vietnamese and Thai produced `inbound_flags: []`; zero-width/hidden-content detection
+was script-agnostic. Structural Phase 0 never auto-sent these turns, but with a
+`collaborator` preset an unflagged hostile turn could invoke the stub `calendar_freebusy`
+tool while a flagged English control was denied — reduced tightening, not capability
+escalation beyond preset consent. Decision: do not patch this with language regex
+whack-a-mole; flags remain best-effort EN/ID tripwires, real connectors require typed
+actions + per-action human consent/privsep (Phase 3), and multilingual/code-switch
+adversarial evaluation (per-language FN/FP, structural vs detector research) is a
+tracked research item. Flags only tighten and never
 block or rewrite inbound storage. Scan covers 32,000 chars while broker/reviewer/ACP
 prompt rendering truncates peer text at 16,000 chars (`MAX_BROKER_PEER_MESSAGE_CHARS`);
 a payload placed only beyond the truncation point cannot reach the prompt, and flags

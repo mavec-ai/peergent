@@ -1707,3 +1707,101 @@ async fn reviewer_error_hold_audits_closed_code_without_provider_body() {
     }
     assert!(!detail.to_string().contains("SECRET_PROVIDER_BODY_MARKER"));
 }
+
+#[tokio::test]
+async fn idempotency_replay_after_approval_reports_resolved_delivery() {
+    let (_da, a) = init("Alice");
+    let (_db, b) = init("Bob");
+    let (host, b_listener, _pair) = pair(&a, &b, "Alice").await;
+    let now = peergent::util::now_ms();
+    let outcome = a
+        .submit_host_agent_draft(
+            b.agent_id(),
+            vec![text("replay after approve")],
+            Some("idem-after-approve"),
+            now,
+        )
+        .await
+        .unwrap();
+    let approval_id = match outcome {
+        SubmitOutcome::Held {
+            approval_id, code, ..
+        } => {
+            assert_eq!(code, "human_approval_required");
+            approval_id
+        }
+        other => panic!("expected held, got {other:?}"),
+    };
+    let (resolved, inbound) = tokio::join!(
+        a.resolve_approval(
+            &approval_id,
+            peergent::ApprovalDecision::Approve,
+            None,
+            now + 1
+        ),
+        b.accept_inbound(&b_listener, Duration::from_secs(10))
+    );
+    let sent_id = match resolved.unwrap() {
+        ResolveOutcome::Sent { message_id } => message_id,
+        other => panic!("expected sent, got {other:?}"),
+    };
+    assert!(!inbound.unwrap().duplicate);
+
+    let replay = a
+        .submit_host_agent_draft(
+            b.agent_id(),
+            vec![text("replay after approve")],
+            Some("idem-after-approve"),
+            now + 2,
+        )
+        .await
+        .unwrap();
+    match replay {
+        SubmitOutcome::Sent { message_id } => assert_eq!(message_id, sent_id),
+        other => panic!("expected sent replay, got {other:?}"),
+    }
+    assert_eq!(
+        a.messages(b.agent_id())
+            .unwrap()
+            .iter()
+            .filter(|message| message.direction == peergent::MessageDirection::Outbound)
+            .count(),
+        1
+    );
+    drop(host);
+
+    // Denied replay also reflects resolution rather than a stale hold.
+    let denial = a
+        .submit_host_agent_draft(
+            b.agent_id(),
+            vec![text("deny then replay")],
+            Some("idem-deny-replay"),
+            now + 3,
+        )
+        .await
+        .unwrap();
+    let denial_id = match denial {
+        SubmitOutcome::Held { approval_id, .. } => approval_id,
+        other => panic!("expected held, got {other:?}"),
+    };
+    a.resolve_approval(
+        &denial_id,
+        peergent::ApprovalDecision::Deny,
+        Some("no"),
+        now + 4,
+    )
+    .await
+    .unwrap();
+    let replay = a
+        .submit_host_agent_draft(
+            b.agent_id(),
+            vec![text("deny then replay")],
+            Some("idem-deny-replay"),
+            now + 5,
+        )
+        .await
+        .unwrap();
+    let denied_replay =
+        matches!(&replay, SubmitOutcome::Denied { code, .. } if code == "approval_denied");
+    assert!(denied_replay, "{replay:?}");
+}

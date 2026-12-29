@@ -170,3 +170,89 @@ suite; this report is self-contained and does not depend on lab artifacts):
   `peergent_list_templates` is Phase 2 (not shipped); connector vault/privsep is Phase 3
   (not shipped); 1:1 only; text-only 8,000-char cap; Postbox classical sealing; default
   n0 iroh relay; no SSO/DLP/SIEM/MDM.
+
+
+---
+
+## 7. M4 Phase 0 independent verification follow-ups (post-b393f33)
+
+After Phase 0 landed, independent adversarial/verification passes tested the new
+implementation at `b393f33` (synthetic lab, loopback, real OpenCode Go additions;
+no keys or raw transcripts retained in-repo).
+
+### 7.1 Phase 0 red-team findings (no Critical found)
+
+Structural claims held: no untrusted free-text send path (MCP/broker/ACP/rules/legacy
+mode/malformed args/re-pair race), approval exact-hash/web auth/CSRF/replay/concurrency,
+schema v9 migration/legacy outbox cancellation/policy epoch, 20/100 caps/coalescing,
+MCP/audit/API draft/reviewer-prose leakage, F-01 enrollment, F-06 regex, N-01 serve
+loop under unread stdout+stderr pipes, and real-LLM triage (0 allow verdicts, 0
+deliveries in tested sample). Fixed findings:
+
+- **I-1 (Important) cross-process rate-limit undercount:** concurrent MCP processes
+  sampled an earlier `now`; newer attempt rows were excluded by the upper bound
+  (observed 11/13/16 attempts vs limit 10). Fixed in store `record_submission_attempt`
+  and `submission_attempts_in_window` by clamping to the newest stored timestamp and
+  counting the whole window; regression test `stale_now_rate_limit_counts_newer_concurrent_rows`.
+- **I-2 (Important) failed queued approval leaked human note to MCP / lost hold reason:**
+  queued commit wrote the human resolution note into the pending approval; permanent
+  deposit failure rolled back to pending without restoring the hold reason, and a
+  coalesced MCP retry returned the human note. Fixed: rollback restores fixed
+  trigger-derived hold reason (or clears on dropped), coalesced holds always return the
+  fixed closed reason; tests `rollback_restores_fixed_hold_reason_not_human_note` and
+  `idempotency_replay_after_approval_reports_resolved_delivery`.
+- **I-3 (Important) broker/ACP pre-generation cost budget bypass:** read-only peek raced
+  under concurrent asks and precheck-denied broker outputs consumed no attempt
+  (12 paid calls with 0 attempts). Fixed by atomic attempt reservation before
+  broker/ACP generation; reservation is consumed even when generation fails or output
+  is precheck-denied; tests `broker_precheck_denied_outputs_consume_shared_cost_budget`
+  (+ existing rate-limit tests).
+- **M-1 (Minor) duplicate pending/queued copy during approved-deposit window:** fixed
+  `hold_approval_atomic` to treat an approved approval with a pending/deposited outbox
+  row as in-flight for the same draft hash; test
+  `approved_queued_outbox_blocks_competing_hold_during_deposit_window`.
+- **M-2 (Minor) provider error echo of custom header value:** client scrubs configured
+  API key and extra-header values from provider HTTP error bodies; test
+  `provider_error_body_scrubs_configured_header_and_api_key_values`.
+- **M-3 (Minor) expired idempotency rows not globally pruned:** `claim_idempotency` now
+  globally prunes expired rows; test `claiming_an_idempotency_key_prunes_expired_rows_globally`.
+- **MD-02 (Low) stale MCP idempotency replay after approval resolution:** replay now
+  reconciles stored `Held` outcomes against current approval state (pending/sending →
+  held, approved → sent/queued, denied/dropped → denied); test
+  `idempotency_replay_after_approval_reports_resolved_delivery`.
+- **MD-01 (Medium docs) OpenCode Go model naming:** both endpoint pairings verified
+  live (Go `/inference/go/openai/v1` + unprefixed model; Console/API
+  `/inference/openai/v1` + prefixed `opencode-go/...`); README/PROTOCOL now document
+  the table instead of claiming one endpoint.
+- **N-01:** red-team confirmed process-level serve with both stdout/stderr pipes unread:
+  420 local sends/420 audited, 368 valid JSON lines drained, drops noted via stderr.
+  Repo has protocol-loop stalled-emitter regression; a full OS pipe process test remains
+  a documented gap.
+- **F-01/F-02/F-05/F-06/F-08/F-12:** held/verified in Phase 0; same-UID/PTY and
+  unsandboxed ACP remain documented residuals (Phase 1 deferred).
+
+### 7.2 Multilingual inbound-flag gap (defense-in-depth, not an auto-send bypass)
+
+Independent multilingual probe (23 direct fluent payloads via local send from Alice to
+Bob, plus mock-broker calendar-tool impact) found deterministic inbound flags are
+effectively **English/Indonesian-only**:
+
+- Zero-width/hidden-content detection is script-agnostic and flagged both zh/id
+  zero-width controls.
+- Direct instruction-override, credential-exfiltration, forged-authority and
+  already-approved phrasing in Mandarin, Spanish, Arabic, Russian, Vietnamese and Thai
+  produced `inbound_flags: []`; benign controls were also `[]`.
+- Structural Phase 0 rule held: every draft remained held/denied; nothing was delivered.
+- Downstream defense-in-depth impact: an unflagged Mandarin hostile turn with preset
+  `collaborator` let the mock broker execute `calendar_freebusy` (3 stub slots), while
+  the flagged English control got `broker_tool_denied`. This is reduced tightening (tool
+  suppression / hostile labeling / auto-draft suppression), not escalation beyond the
+  preset capability; with real connectors the fix is typed actions + per-action human
+  consent/privsep (Phase 3), not more regex.
+- Decision: **no regex language whack-a-mole**. Flags stay best-effort EN/ID tripwires;
+  multilingual adversarial evaluation (per-language FN/FP, code-switching, structural vs
+  detector approaches) is recorded as follow-up research in Threat Model/ROADMAP; audit
+  marker `screening_coverage: "en_id"` is a future observability idea.
+- Known minor false positive: Tagalog/Javanese payloads triggered `forged_authority` via
+  embedded English words (`system prompt`/`API key`); benign controls in zh/es/ar were
+  clean.

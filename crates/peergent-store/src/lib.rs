@@ -47,6 +47,25 @@ pub const CLOSED_APPROVAL_TRIGGERS: [&str; 4] = [
     "reviewer_error",
 ];
 
+fn approval_message_id_for_store(approval_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"peergent/approval-message/v1\0");
+    hasher.update(approval_id.as_bytes());
+    let digest = hasher.finalize();
+    format!("apmsg_{}", hex::encode(&digest[..16]))
+}
+
+fn hold_reason_for_trigger(trigger: &str) -> &'static str {
+    match trigger {
+        "flagged_inbound" => {
+            "Inbound message was flagged for prompt injection; human approval required."
+        }
+        "reviewer_ask" => "Reviewer triage requires human approval.",
+        "reviewer_error" => "Reviewer triage failed; human approval required.",
+        _ => "Human approval required before sending.",
+    }
+}
+
 /// How long an in-progress idempotency reservation stays alive before it can
 /// be retried (covers a crashed request without waiting the full TTL).
 pub const IDEMPOTENCY_RESERVATION_MS: u64 = 120_000;
@@ -2260,6 +2279,43 @@ impl Store {
             tx.commit()?;
             return Ok(HoldApprovalOutcome::Coalesced(found));
         }
+        // A queued approval is marked `approved` before its immediate relay
+        // deposit completes. While its outbox row is still pending/deposited,
+        // treat the identical draft as in-flight so a competing hold cannot
+        // enqueue a second plaintext copy during that window.
+        let approved_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM approvals
+                 WHERE relationship_id = ?1 AND draft_hash = ?2 AND status = 'approved'
+                 ORDER BY created_at_ms ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(
+                params![approval.relationship_id, approval.draft_hash],
+                |row| row.get::<_, String>(0),
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        for approved_id in approved_ids {
+            let message_id = approval_message_id_for_store(&approved_id);
+            let outbox_state: Option<String> = tx
+                .query_row(
+                    "SELECT state FROM postbox_outbox WHERE message_id = ?1",
+                    params![message_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if matches!(
+                outbox_state.as_deref(),
+                Some("pending") | Some("deposited") | Some("withdraw_pending")
+            ) {
+                tx.commit()?;
+                return Ok(HoldApprovalOutcome::InFlight);
+            }
+        }
         let per_relationship: i64 = tx.query_row(
             "SELECT COUNT(*) FROM approvals
              WHERE relationship_id = ?1 AND status IN ('pending', 'sending')",
@@ -2465,12 +2521,26 @@ impl Store {
         source: &str,
         now_ms: u64,
     ) -> Result<SubmissionAttemptOutcome, StoreError> {
-        let now = u64_to_i64(now_ms)?;
         let window = u64_to_i64(UNTRUSTED_SUBMISSION_WINDOW_MS)?;
-        let threshold = now.saturating_sub(window);
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Concurrent processes sample their own `now` before entering the
+        // transaction. A row inserted milliseconds later would look like a
+        // "future" timestamp and be excluded by an upper bound, letting a burst
+        // exceed the limit. Clamp to the newest stored timestamp for this
+        // relationship and count all rows inside the window from there.
+        let newest: Option<i64> = tx
+            .query_row(
+                "SELECT MAX(created_at_ms) FROM submission_attempts WHERE relationship_id = ?1",
+                params![relationship_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let requested_now = u64_to_i64(now_ms)?;
+        let now = newest.map_or(requested_now, |value| requested_now.max(value));
+        let threshold = now.saturating_sub(window);
         tx.execute(
             "DELETE FROM submission_attempts
              WHERE relationship_id = ?1 AND created_at_ms < ?2",
@@ -2478,8 +2548,8 @@ impl Store {
         )?;
         let count: i64 = tx.query_row(
             "SELECT COUNT(*) FROM submission_attempts
-             WHERE relationship_id = ?1 AND created_at_ms >= ?2 AND created_at_ms <= ?3",
-            params![relationship_id, threshold, now],
+             WHERE relationship_id = ?1 AND created_at_ms >= ?2",
+            params![relationship_id, threshold],
             |row| row.get(0),
         )?;
         let count = usize::try_from(count).unwrap_or(usize::MAX);
@@ -2505,12 +2575,22 @@ impl Store {
         relationship_id: &str,
         now_ms: u64,
     ) -> Result<usize, StoreError> {
-        let now = u64_to_i64(now_ms)?;
+        let requested_now = u64_to_i64(now_ms)?;
+        let newest: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT MAX(created_at_ms) FROM submission_attempts WHERE relationship_id = ?1",
+                params![relationship_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let now = newest.map_or(requested_now, |value| requested_now.max(value));
         let threshold = now.saturating_sub(u64_to_i64(UNTRUSTED_SUBMISSION_WINDOW_MS)?);
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM submission_attempts
-             WHERE relationship_id = ?1 AND created_at_ms >= ?2 AND created_at_ms <= ?3",
-            params![relationship_id, threshold, now],
+             WHERE relationship_id = ?1 AND created_at_ms >= ?2",
+            params![relationship_id, threshold],
             |row| row.get(0),
         )?;
         Ok(usize::try_from(count).unwrap_or(usize::MAX))
@@ -2531,6 +2611,12 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Opportunistically prune expired rows globally before claiming; this
+        // is the production GC path for completed/in-progress idempotency keys.
+        tx.execute(
+            "DELETE FROM idempotency_keys WHERE expires_at_ms <= ?1",
+            params![now],
+        )?;
         let existing = tx
             .query_row(
                 "SELECT draft_hash, outcome_json, expires_at_ms FROM idempotency_keys
@@ -3768,6 +3854,12 @@ impl Store {
         if new_status == "pending" {
             approval.status = ApprovalStatus::Pending;
             approval.resolved_at_ms = None;
+            // The human resolution note must not survive a failed queue:
+            // restore the fixed hold reason for the pending approval so a
+            // coalesced MCP retry never receives human-entered prose.
+            approval.reason = Some(hold_reason_for_trigger(&approval.trigger).to_string());
+        } else {
+            approval.reason = None;
         }
         let new_payload = serde_json::to_string(&approval)?;
         let resolved_at = if new_status == "pending" {

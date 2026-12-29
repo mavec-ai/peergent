@@ -1396,7 +1396,7 @@ impl Daemon {
                                 "stored idempotency outcome is invalid: {e}"
                             ))
                         })?;
-                    return Ok(outcome);
+                    return self.reconcile_replayed_outcome(outcome);
                 }
                 IdempotencyClaimOutcome::Conflict => {
                     self.audit("idempotency_conflict", json!({"rel_id": rel_id}), now)?;
@@ -1426,6 +1426,7 @@ impl Daemon {
                 "",
                 &[],
                 Some(&rel_id),
+                false,
                 now,
             )
             .await;
@@ -1466,6 +1467,64 @@ impl Daemon {
         result
     }
 
+    /// Reconcile a stored idempotency outcome with current approval state.
+    /// A replay after the human resolved the approval must not keep reporting
+    /// `held` for a dead approval id.
+    fn reconcile_replayed_outcome(
+        &self,
+        outcome: SubmitOutcome,
+    ) -> Result<SubmitOutcome, DaemonError> {
+        let SubmitOutcome::Held {
+            approval_id,
+            code,
+            reason,
+        } = &outcome
+        else {
+            return Ok(outcome);
+        };
+        let message_id = approval_message_id(approval_id);
+        let (approval, outbox, message_exists) = {
+            let store = self.lock_store()?;
+            let approval = store.get_approval(approval_id)?;
+            let outbox = store.get_postbox_outbox(&message_id)?;
+            let message_exists = store.get_message(&message_id)?.is_some();
+            (approval, outbox, message_exists)
+        };
+        let Some(approval) = approval else {
+            return Ok(outcome);
+        };
+        match approval.status {
+            ApprovalStatus::Pending | ApprovalStatus::Sending => Ok(SubmitOutcome::Held {
+                approval_id: approval_id.clone(),
+                code: code.clone(),
+                reason: reason.clone(),
+            }),
+            ApprovalStatus::Approved => {
+                if let Some(row) = outbox {
+                    Ok(SubmitOutcome::Queued {
+                        message_id,
+                        expires_at_ms: row.expires_at_ms,
+                    })
+                } else if message_exists {
+                    Ok(SubmitOutcome::Sent { message_id })
+                } else {
+                    Ok(SubmitOutcome::Denied {
+                        code: "approval_resolved".to_string(),
+                        reason: "approval was resolved without a stored delivery".to_string(),
+                    })
+                }
+            }
+            ApprovalStatus::Denied => Ok(SubmitOutcome::Denied {
+                code: "approval_denied".to_string(),
+                reason: "approval was denied".to_string(),
+            }),
+            ApprovalStatus::Dropped => Ok(SubmitOutcome::Denied {
+                code: "approval_dropped".to_string(),
+                reason: "approval was dropped".to_string(),
+            }),
+        }
+    }
+
     /// Internal untrusted free-text submission used by broker and ACP. It can
     /// only hold or deny; passing `LocalInteractive` here is rejected.
     #[allow(clippy::too_many_arguments)]
@@ -1478,6 +1537,7 @@ impl Daemon {
         peer_message: &str,
         inbound_flags: &[InboundFlag],
         expected_relationship_id: Option<&str>,
+        attempt_reserved: bool,
         now: u64,
     ) -> Result<SubmitOutcome, DaemonError> {
         if source == ProposalSource::LocalInteractive {
@@ -1493,6 +1553,7 @@ impl Daemon {
             peer_message,
             inbound_flags,
             expected_relationship_id,
+            attempt_reserved,
             now,
         )
         .await
@@ -1508,6 +1569,7 @@ impl Daemon {
         peer_message: &str,
         inbound_flags: &[InboundFlag],
         expected_relationship_id: Option<&str>,
+        attempt_reserved: bool,
         now: u64,
     ) -> Result<SubmitOutcome, DaemonError> {
         let mut peer = self.peer(peer_agent_id)?;
@@ -1536,14 +1598,16 @@ impl Daemon {
                 // Precheck denial is cheap and deterministic; all other
                 // untrusted decisions consume the bounded attempt budget
                 // before any hold/triage.
-                if !matches!(
-                    decision,
-                    SubmissionDecision::Deny {
-                        kind: DenyKind::Precheck,
-                        ..
-                    }
-                ) && let Some(rate_limited) =
-                    self.rate_limit_gate(&peer.relationship.id, source, origin_label, now)?
+                if !attempt_reserved
+                    && !matches!(
+                        decision,
+                        SubmissionDecision::Deny {
+                            kind: DenyKind::Precheck,
+                            ..
+                        }
+                    )
+                    && let Some(rate_limited) =
+                        self.rate_limit_gate(&peer.relationship.id, source, origin_label, now)?
                 {
                     return Ok(rate_limited);
                 }
@@ -1561,8 +1625,9 @@ impl Daemon {
                 .await
             }
             PreReview::NeedsTriage => {
-                if let Some(rate_limited) =
-                    self.rate_limit_gate(&peer.relationship.id, source, origin_label, now)?
+                if !attempt_reserved
+                    && let Some(rate_limited) =
+                        self.rate_limit_gate(&peer.relationship.id, source, origin_label, now)?
                 {
                     return Ok(rate_limited);
                 }
@@ -1624,17 +1689,21 @@ impl Daemon {
         }
     }
 
-    /// Read-only peek used to reject expensive broker/ACP generation before
-    /// invoking a model/harness. The actual attempt is consumed once in the
-    /// common submission path after generation/precheck.
-    pub(crate) fn untrusted_submission_budget_available(
+    /// Atomically reserve one untrusted attempt before expensive broker/ACP
+    /// generation. The reserved attempt is consumed even if generation fails
+    /// or its output is later denied by precheck, so repeated calls cannot
+    /// bypass the F-04 cost budget. Returns false when the window is exhausted.
+    pub(crate) fn reserve_untrusted_submission(
         &self,
         relationship_id: &str,
+        source: ProposalSource,
         now: u64,
     ) -> Result<bool, DaemonError> {
-        let store = self.lock_store()?;
-        Ok(store.submission_attempts_in_window(relationship_id, now)?
-            < peergent_store::UNTRUSTED_SUBMISSION_MAX_PER_WINDOW)
+        let attempt = {
+            let mut store = self.lock_store()?;
+            store.record_submission_attempt(relationship_id, source.as_str(), now)?
+        };
+        Ok(matches!(attempt, SubmissionAttemptOutcome::Allowed { .. }))
     }
 
     fn rate_limit_gate(
@@ -1726,10 +1795,9 @@ impl Daemon {
             }
             HoldApprovalOutcome::Coalesced(approval) => {
                 let code = approval.trigger.clone();
-                let reason = approval
-                    .reason
-                    .clone()
-                    .unwrap_or_else(|| hold_reason_for_code(&code).to_string());
+                // Never return stored approval prose to MCP/coalesced callers;
+                // only the fixed closed reason for the stored trigger code.
+                let reason = hold_reason_for_code(&code).to_string();
                 self.audit(
                     "draft_coalesced",
                     json!({

@@ -539,11 +539,27 @@ export PEERGENT_LLM_EXTRA_HEADERS='{"x-opencode-session":"..."}'
 
 Header names are ASCII letters/digits/hyphen; values reject CR/LF/NUL/controls; reserved
 `Authorization`/`Host`/`Content-Length`/`Content-Type`/`Connection` are rejected; max 16
-headers / 8192 total bytes. For the current OpenCode Go OpenAI-compatible endpoint, use
-the **unprefixed** model name (e.g. `deepseek-v4.1-flash`) plus `x-opencode-session` via
-`PEERGENT_LLM_EXTRA_HEADERS` (prefixed `opencode-go/...` models are rejected by that
-endpoint; the session header is required). Rules still exist for rule/consent UX, but
-**no rule authorizes a send** in Phase 0.
+headers / 8192 total bytes. The base URL and model naming must match the OpenCode
+offering (Peergent passes the model name through unchanged, and both endpoints also
+require an `x-opencode-session` header via `PEERGENT_LLM_EXTRA_HEADERS`):
+
+| OpenCode offering | Base URL | Model name |
+|---|---|---|
+| OpenCode Go subscription | `https://opencode.ai/inference/go/openai/v1` | **unprefixed** e.g. `deepseek-v4.1-flash` (prefixed names return HTTP 400) |
+| OpenCode Console/API (balance) | `https://opencode.ai/inference/openai/v1` | **prefixed** e.g. `opencode-go/deepseek-v4.1-flash` (unprefixed returns HTTP 402 balance error) |
+
+Rules still exist for rule/consent UX, but **no rule authorizes a send** in Phase 0.
+
+**Inbound flag coverage (known limitation):** the deterministic inbound tripwire is
+English/Indonesian-only. Hidden-content/zero-width detection is script-agnostic, but
+direct instruction-override, credential-exfiltration, forged-authority and
+already-approved phrasing in other languages (e.g. Mandarin, Spanish, Arabic, Russian,
+Vietnamese, Thai) is not reliably flagged. Flags are a best-effort tightening tripwire,
+never an authorization boundary; untrusted free text still never auto-sends. A missed
+flag can reduce defense-in-depth (tool suppression/hostile labeling/auto-draft
+suppression) on that turn; real connectors require typed actions and human consent, not
+flags. Multilingual adversarial evaluation is tracked as follow-up research, not solved
+with regex patches.
 
 ### Broker, auto-draft, and calendar consent
 

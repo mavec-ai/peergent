@@ -134,6 +134,7 @@ impl ChatModel for OpenAiCompatClient {
             Ok(response) => response,
             Err(ureq::Error::Status(status, response)) => {
                 let body = response.into_string().unwrap_or_default();
+                let body = scrub_secrets(&body, &self.api_key, &self.extra_headers);
                 return Err(LlmError::Http {
                     status,
                     body: truncate(&body, 512),
@@ -165,6 +166,36 @@ impl ChatModel for OpenAiCompatClient {
             })?;
         Ok(content.to_string())
     }
+}
+
+fn scrub_secrets(
+    body: &str,
+    api_key: &Option<String>,
+    extra_headers: &[(String, String)],
+) -> String {
+    let mut scrubbed = body.to_string();
+    let mut secrets: Vec<&str> = extra_headers
+        .iter()
+        .map(|(_, value)| value.as_str())
+        .filter(|value| !value.is_empty())
+        .collect();
+    if let Some(key) = api_key.as_deref()
+        && !key.is_empty()
+    {
+        secrets.push(key);
+    }
+    for secret in secrets {
+        if scrubbed.contains(secret) {
+            scrubbed = scrubbed.replace(secret, "[redacted]");
+        }
+        // Also scrub the JSON-escaped form if the provider echoed it escaped.
+        let escaped = serde_json::to_string(secret).unwrap_or_default();
+        let escaped = escaped.trim_matches('"');
+        if !escaped.is_empty() && escaped != secret && scrubbed.contains(escaped) {
+            scrubbed = scrubbed.replace(escaped, "[redacted]");
+        }
+    }
+    scrubbed
 }
 
 fn truncate(value: &str, max: usize) -> String {

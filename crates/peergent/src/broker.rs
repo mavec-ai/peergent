@@ -538,7 +538,7 @@ impl Daemon {
             )));
         }
         let rel_id = peer.relationship.id;
-        if !self.untrusted_submission_budget_available(&rel_id, now_ms())? {
+        if !self.reserve_untrusted_submission(&rel_id, ProposalSource::Broker, now_ms())? {
             let _ = self.audit(
                 "broker_suppressed",
                 json!({
@@ -565,6 +565,7 @@ impl Daemon {
             Some(&rel_id),
             context.assessment,
             None,
+            true,
         )
         .await
     }
@@ -746,7 +747,7 @@ impl Daemon {
         // Reject expensive model generation up front when the shared
         // untrusted submission window is exhausted; the actual attempt is
         // consumed once in the common submission path.
-        match self.untrusted_submission_budget_available(&rel_id, now) {
+        match self.reserve_untrusted_submission(&rel_id, ProposalSource::Broker, now) {
             Ok(true) => {}
             Ok(false) => {
                 if let Some(job_id) = &job_id {
@@ -902,6 +903,7 @@ impl Daemon {
                 Some(&rel_id),
                 assessment,
                 job_context,
+                true,
             )
             .await;
     }
@@ -916,6 +918,7 @@ impl Daemon {
         expected_relationship_id: Option<&str>,
         assessment: InboundAssessment,
         job: Option<(String, u32, u32)>,
+        attempt_reserved: bool,
     ) -> Result<BrokerDraft, DaemonError> {
         let result = self
             .broker_draft_inner(
@@ -926,6 +929,7 @@ impl Daemon {
                 expected_relationship_id,
                 assessment,
                 job.clone(),
+                attempt_reserved,
             )
             .await;
         if let Err(err) = &result {
@@ -962,6 +966,7 @@ impl Daemon {
         expected_relationship_id: Option<&str>,
         assessment: InboundAssessment,
         job: Option<(String, u32, u32)>,
+        attempt_reserved: bool,
     ) -> Result<BrokerDraft, DaemonError> {
         let Some(options) = self.inner.broker.clone() else {
             return Err(DaemonError::Broker(
@@ -1062,6 +1067,7 @@ impl Daemon {
                 &peer_message_for_review,
                 assessment.flags(),
                 Some(&rel_id),
+                attempt_reserved,
                 now_after,
             )
             .await?;

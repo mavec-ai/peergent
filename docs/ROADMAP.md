@@ -933,9 +933,13 @@ redacted baseline: [`security/2026-12-29-redteam-alpha3.md`](security/2026-12-29
   harness support; **Phase 2** typed quick replies/templates UX, schema v10,
   `peergent_list_templates` (MCP back to six tools), broker/MCP invocation, TTL/caps/
   atomic reserve; **Phase 3** calendar connector credential vault/privilege separation/
-  typed action. Also deferred: local multilingual classifier, taint-aware policy/Rule of
-  Two, full CaMeL-style interpreter/classifier corpus/DLP, enterprise SSO/SIEM, TLS
-  MITM/SOCKS proxy, containers/gVisor, same-UID host isolation.
+  typed action. Also deferred: **multilingual/code-switch inbound-flag research** —
+  Phase 0 flags are measured EN/ID-only; non-EN/ID hostile turns can miss
+  tool-suppression/hostile labeling, so research must evaluate per-language FN/FP,
+  code-switching, and structural vs detector approaches before any classifier/connector
+  relies on flags (no regex language whack-a-mole); local multilingual classifier,
+  taint-aware policy/Rule of Two, full CaMeL-style interpreter/classifier corpus/DLP,
+  enterprise SSO/SIEM, TLS MITM/SOCKS proxy, containers/gVisor, same-UID host isolation.
 - **Explicit residuals today:** precheck is not DLP; same-UID host/terminal and PTY gates
   are not an OS sandbox; ACP remains same-UID/unsandboxed with inherited provider env;
   Postbox sealing stays classical; default iroh uses n0 relay; 1:1 only; text-only 8,000

@@ -1613,3 +1613,38 @@ async fn rate_limited_window_blocks_broker_generation_before_model_call() {
         "model must not be called when rate limited"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn broker_precheck_denied_outputs_consume_shared_cost_budget() {
+    let model = Arc::new(QueueModel::default());
+    for _ in 0..12 {
+        model.push(&propose("my secret is sk-abcdefghijklmnopqrstuvwxyz123456"));
+    }
+    let (_dir_a, a) = init_with_broker("Alice", BrokerOptions::new(model.clone()));
+    let (_dir_b, b) = init("Bob");
+    let (_host, _listener) = pair(&a, &b).await;
+    let base = now();
+    for index in 0..10 {
+        let draft = a.ask(b.agent_id(), &format!("task {index}")).await.unwrap();
+        assert!(
+            matches!(&draft.outcome, BrokerDraftOutcome::Denied { reason } if reason.starts_with("precheck failed")),
+            "expected precheck denial, got {:?}",
+            draft.outcome
+        );
+    }
+    assert_eq!(model.requests().len(), 10);
+    for index in 10..12 {
+        let draft = a.ask(b.agent_id(), &format!("task {index}")).await.unwrap();
+        assert!(
+            matches!(&draft.outcome, BrokerDraftOutcome::Denied { reason } if reason == "rate limit exceeded"),
+            "expected rate limit denial, got {:?}",
+            draft.outcome
+        );
+    }
+    assert_eq!(
+        model.requests().len(),
+        10,
+        "precheck-denied broker outputs must count against the shared cost budget"
+    );
+    let _ = base;
+}

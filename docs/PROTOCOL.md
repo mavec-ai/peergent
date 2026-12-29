@@ -2797,10 +2797,15 @@ MCP tools, schema v8, cited approvals, old web approve/mode routes, old hook sch
   name+value bytes ≤8192. Values never appear in logs, errors, audit, or MCP output;
   `Debug` is manually redacted. Provider HTTP error bodies may remain inside `LlmError`
   for direct caller diagnostics but are never audited (only closed `LlmError::code()`).
-- Model name is passed through unchanged. Current OpenCode Go OpenAI-compatible endpoint
-  requires an unprefixed model name (e.g. `deepseek-v4.1-flash`) plus an
-  `x-opencode-session` header supplied via `PEERGENT_LLM_EXTRA_HEADERS`; prefixed
-  `opencode-go/...` names are rejected by that endpoint (red-team round 2 F-05).
+- Model name is passed through unchanged. Base URL and model naming must match the
+  OpenCode offering: `https://opencode.ai/inference/go/openai/v1` (Go subscription) uses
+  unprefixed `deepseek-v4.1-flash` (prefixed names return HTTP 400);
+  `https://opencode.ai/inference/openai/v1` (Console/API balance) uses prefixed
+  `opencode-go/deepseek-v4.1-flash` (unprefixed returns HTTP 402 balance error). Both
+  require `x-opencode-session` via `PEERGENT_LLM_EXTRA_HEADERS`. Provider HTTP error
+  bodies may echo configured header/API-key values; the client scrubs configured secret
+  values from the error body before display/storage (only closed `LlmError::code()` is
+  audited).
 
 ### 17.5 CLI / web / approval UX and enrollment
 

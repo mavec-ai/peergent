@@ -67,7 +67,7 @@ impl Daemon {
             )));
         }
         let rel_id = peer.relationship.id;
-        if !self.untrusted_submission_budget_available(&rel_id, now_ms())? {
+        if !self.reserve_untrusted_submission(&rel_id, ProposalSource::Acp, now_ms())? {
             self.audit(
                 "draft_blocked",
                 json!({
@@ -98,6 +98,7 @@ impl Daemon {
             &peer_message,
             &agent,
             context.assessment,
+            true,
         )
         .await
     }
@@ -112,6 +113,7 @@ impl Daemon {
         peer_message: &str,
         agent: &str,
         assessment: InboundAssessment,
+        attempt_reserved: bool,
     ) -> Result<AcpAsk, DaemonError> {
         let flag_codes = assessment.codes();
         let report = runtime
@@ -203,6 +205,7 @@ impl Daemon {
                         peer_message,
                         assessment.flags(),
                         Some(rel_id),
+                        attempt_reserved,
                         now_after,
                     )
                     .await;

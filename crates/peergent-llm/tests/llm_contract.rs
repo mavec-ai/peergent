@@ -569,3 +569,31 @@ fn reviewer_and_broker_max_tokens_are_configurable() {
         .unwrap();
     assert_eq!(broker_model.requests()[0].max_tokens, 8192);
 }
+
+#[test]
+fn provider_error_body_scrubs_configured_header_and_api_key_values() {
+    let (base_url, handle) = spawn_http_stub(
+        "400 Bad Request",
+        r#"{"error":"echo HEADER_ECHO_SECRET and sk-api-secret"}"#,
+        0,
+    );
+    let client = OpenAiCompatClient::new(&base_url, Some("sk-api-secret".to_string()), "m")
+        .unwrap()
+        .with_extra_headers(vec![(
+            "x-test-session".to_string(),
+            "HEADER_ECHO_SECRET".to_string(),
+        )])
+        .unwrap();
+    let err = client
+        .complete(&ChatRequest {
+            system: "s".to_string(),
+            user: "u".to_string(),
+            max_tokens: 16,
+        })
+        .unwrap_err();
+    handle.join().unwrap();
+    let text = err.to_string();
+    assert!(!text.contains("HEADER_ECHO_SECRET"), "{text}");
+    assert!(!text.contains("sk-api-secret"), "{text}");
+    assert!(text.contains("[redacted]"), "{text}");
+}

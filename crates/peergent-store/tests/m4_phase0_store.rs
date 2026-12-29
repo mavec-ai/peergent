@@ -673,3 +673,182 @@ fn epoch_mismatch_and_invalid_approval_writes_fail_closed() {
         Err(StoreError::Corrupt(_))
     ));
 }
+
+#[test]
+fn stale_now_rate_limit_counts_newer_concurrent_rows() {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .upsert_relationship(&stored_relationship("rel-1", "prg_peer"))
+        .unwrap();
+    let base = 2_000_000u64;
+    for i in 0..UNTRUSTED_SUBMISSION_MAX_PER_WINDOW {
+        assert!(matches!(
+            store
+                .record_submission_attempt("rel-1", "host_agent_mcp", base + i as u64)
+                .unwrap(),
+            SubmissionAttemptOutcome::Allowed { .. }
+        ));
+    }
+    // A concurrent caller sampled an earlier `now`; newer rows must still count.
+    assert_eq!(
+        store
+            .record_submission_attempt("rel-1", "host_agent_mcp", base)
+            .unwrap(),
+        SubmissionAttemptOutcome::RateLimited
+    );
+    assert_eq!(
+        store.submission_attempts_in_window("rel-1", base).unwrap(),
+        UNTRUSTED_SUBMISSION_MAX_PER_WINDOW
+    );
+}
+
+#[test]
+fn rollback_restores_fixed_hold_reason_not_human_note() {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .upsert_relationship(&stored_relationship("rel-1", "prg_peer"))
+        .unwrap();
+    let mut approval = sample_approval("appr-1", "rel-1", "prg_peer", "reviewer_ask");
+    approval.reason = Some("Reviewer triage requires human approval.".to_string());
+    store.create_approval(&approval).unwrap();
+    let claim = store.claim_approval("appr-1", 1_000).unwrap().unwrap();
+    let item = sample_outbox_item("appr-msg-1", "rel-1", "prg_peer");
+    assert!(matches!(
+        store
+            .commit_queued_postbox_approval_with_reason(
+                &item,
+                "appr-1",
+                claim.claim_id(),
+                Some("HUMAN_SECRET_NOTE_DO_NOT_LEAK"),
+                2_000,
+            )
+            .unwrap(),
+        peergent_store::PostboxCommitOutcome::Committed { .. }
+    ));
+    assert!(
+        store
+            .rollback_queued_postbox_approval("appr-1", "appr-msg-1", true)
+            .unwrap()
+    );
+    let restored = store.get_approval("appr-1").unwrap().unwrap();
+    assert_eq!(restored.status, ApprovalStatus::Pending);
+    assert_eq!(
+        restored.reason.as_deref(),
+        Some("Reviewer triage requires human approval.")
+    );
+}
+
+#[test]
+fn claiming_an_idempotency_key_prunes_expired_rows_globally() {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .upsert_relationship(&stored_relationship("rel-1", "prg_peer"))
+        .unwrap();
+    let now = 10_000u64;
+    let claim = match store
+        .claim_idempotency("rel-1", "old", "sha256:a", now)
+        .unwrap()
+    {
+        IdempotencyClaimOutcome::Reserved { claim_id } => claim_id,
+        other => panic!("expected reserved, got {other:?}"),
+    };
+    assert!(
+        store
+            .complete_idempotency("rel-1", "old", &claim, "{}", now)
+            .unwrap()
+    );
+    let later = now + IDEMPOTENCY_TTL_MS + 1;
+    assert!(matches!(
+        store
+            .claim_idempotency("rel-1", "new", "sha256:b", later)
+            .unwrap(),
+        IdempotencyClaimOutcome::Reserved { .. }
+    ));
+    assert!(
+        store
+            .get_idempotency("rel-1", "old", now)
+            .unwrap()
+            .is_none()
+    );
+}
+
+fn sample_outbox_item(id: &str, rel: &str, peer: &str) -> peergent_store::NewPostboxOutbox {
+    let mut envelope = peergent_core::MessageEnvelope::new(
+        rel,
+        1,
+        "conv",
+        "prg_self",
+        peer,
+        1_000,
+        peergent_core::MessageKind::Message,
+        vec![text("hello postbox")],
+    );
+    envelope.id = id.to_string();
+    peergent_store::NewPostboxOutbox {
+        message_id: id.to_string(),
+        relationship_id: rel.to_string(),
+        generation: 1,
+        routing_id: format!("route-{id}"),
+        deposit_id: format!("deposit-{id}"),
+        expires_at_ms: 999_999,
+        record_json: format!("{{\"record\":\"{id}\"}}"),
+        envelope,
+        next_attempt_at_ms: 1_000,
+        created_at_ms: 1_000,
+    }
+}
+
+#[test]
+fn approved_queued_outbox_blocks_competing_hold_during_deposit_window() {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .upsert_relationship(&stored_relationship("rel-1", "prg_peer"))
+        .unwrap();
+    let approval = sample_approval_text(
+        "appr-1",
+        "rel-1",
+        "prg_peer",
+        "human_approval_required",
+        "queued duplicate",
+    );
+    assert!(matches!(
+        store.hold_approval_atomic(&approval).unwrap(),
+        HoldApprovalOutcome::Created(_)
+    ));
+    let claim = store.claim_approval("appr-1", 1_000).unwrap().unwrap();
+    let digest = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"peergent/approval-message/v1\0");
+        h.update(b"appr-1");
+        format!("apmsg_{}", hex::encode(&h.finalize()[..16]))
+    };
+    let item = sample_outbox_item(&digest, "rel-1", "prg_peer");
+    let committed = store
+        .commit_queued_postbox_approval_with_reason(
+            &item,
+            "appr-1",
+            claim.claim_id(),
+            Some("ok"),
+            2_000,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            committed,
+            peergent_store::PostboxCommitOutcome::Committed { .. }
+        ),
+        "unexpected commit outcome: {committed:?}"
+    );
+    let competing = sample_approval_text(
+        "appr-2",
+        "rel-1",
+        "prg_peer",
+        "human_approval_required",
+        "queued duplicate",
+    );
+    assert_eq!(
+        store.hold_approval_atomic(&competing).unwrap(),
+        HoldApprovalOutcome::InFlight
+    );
+}
