@@ -8,6 +8,7 @@ members = [
     "crates/peergent-store",
     "crates/peergent-transport",
     "crates/peergent-llm",
+    "crates/peergent-sandbox",
     "crates/peergent-acp",
     "crates/peergent",
     "crates/peergent-mcp",
@@ -32,6 +33,7 @@ peergent-postbox = { path = "crates/peergent-postbox" }
 peergent-store = { path = "crates/peergent-store" }
 peergent-transport = { path = "crates/peergent-transport" }
 peergent-llm = { path = "crates/peergent-llm" }
+peergent-sandbox = { path = "crates/peergent-sandbox" }
 peergent-acp = { path = "crates/peergent-acp" }
 peergent = { path = "crates/peergent" }
 peergent-mcp = { path = "crates/peergent-mcp" }

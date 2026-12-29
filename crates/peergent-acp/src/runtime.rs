@@ -1,6 +1,7 @@
 //! Process supervision and ACP v1 client loop for one drafting run.
 
 use std::{
+    path::PathBuf,
     process::{ExitStatus, Stdio},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
@@ -25,13 +26,18 @@ use tokio::{
 };
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
+use peergent_sandbox::{EgressProxy, EgressReport, SandboxConfig};
+
+#[cfg(feature = "test-support")]
+use crate::workspace::filtered_child_env;
 use crate::{
     collector::{RunCollector, sanitize_agent_info},
     config::AcpRuntime,
     error::AcpError,
     prompt::{AcpDraftRequest, build_prompt, sanitize_error_text, sanitize_text, sanitize_trimmed},
+    staging::stage_opencode_home,
     types::AcpRunReport,
-    workspace::{Workspace, filtered_child_env},
+    workspace::{LaunchControl, Workspace},
 };
 
 /// Maximum bytes in one newline-delimited ACP message read from the harness.
@@ -42,6 +48,7 @@ pub const MAX_ACP_STREAM_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_ACP_STDERR_BYTES: usize = 2_048;
 
 const NATURAL_EXIT_WAIT: Duration = Duration::from_secs(1);
+#[cfg(unix)]
 const TERM_GRACE: Duration = Duration::from_secs(1);
 const KILL_GRACE: Duration = Duration::from_secs(5);
 const ERROR_PROBE_WAIT: Duration = Duration::from_millis(200);
@@ -50,6 +57,7 @@ const PUMP_DRAIN_WAIT: Duration = Duration::from_millis(200);
 const STDOUT_CHUNK: usize = 8 * 1024;
 const DUPLEX_BUFFER: usize = 64 * 1024;
 const MAX_STDERR_IN_ERROR_CHARS: usize = 400;
+#[cfg(feature = "test-support")]
 const MAX_COMMAND_DISPLAY_CHARS: usize = 120;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -61,21 +69,204 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl AcpRuntime {
     /// Run one drafting turn against the configured ACP agent.
     ///
-    /// Never panics on harness behavior: every failure, timeout, or protocol error is
-    /// reported in [`AcpRunReport::outcome`] together with the telemetry collected so
-    /// far. Dropping the returned future cancels the run and kills the child's process
-    /// group via the child guard.
+    /// Production runs require the strict Linux bubblewrap sandbox and fail
+    /// closed everywhere else. Never panics on harness behavior: every failure,
+    /// timeout, or protocol error is reported in [`AcpRunReport::outcome`] with
+    /// telemetry collected so far.
     pub async fn run(&self, request: &AcpDraftRequest<'_>) -> AcpRunReport {
         let label = self.agent_label().to_string();
         let prompt = match build_prompt(request) {
             Ok(prompt) => prompt,
-            Err(err) => return empty_report(label, err),
+            Err(err) => return empty_report_with(label, err, "none", EgressReport::default()),
+        };
+        #[cfg(feature = "test-support")]
+        if self.is_unsandboxed_for_tests() {
+            return self.run_unsandboxed(label, prompt).await;
+        }
+        self.run_sandboxed(label, prompt).await
+    }
+
+    fn validate_sandbox_spec(&self) -> Result<(), AcpError> {
+        let spec = self.agent();
+        if spec.label() == "opencode" && spec.command() == "opencode" && spec.args() == ["acp"] {
+            Ok(())
+        } else {
+            Err(AcpError::UnsupportedHarness(
+                "Phase 1 supports only the `opencode` preset (`opencode acp`) under the strict Linux bubblewrap sandbox"
+                    .to_string(),
+            ))
+        }
+    }
+
+    fn resolve_opencode_binary(&self) -> Result<PathBuf, AcpError> {
+        let path_var = std::env::var_os("PATH").ok_or_else(|| {
+            AcpError::UnsupportedHarness(
+                "opencode executable not found: PATH is not set".to_string(),
+            )
+        })?;
+        crate::staging::find_opencode_in_path(&path_var).ok_or_else(|| {
+            AcpError::UnsupportedHarness("opencode executable not found in PATH".to_string())
+        })
+    }
+
+    async fn run_sandboxed(&self, label: String, prompt: String) -> AcpRunReport {
+        if let Err(err) = self.validate_sandbox_spec() {
+            return empty_report_with(label, err, "none", EgressReport::default());
+        }
+        let diagnostics = peergent_sandbox::diagnose();
+        if !diagnostics.available {
+            return empty_report_with(
+                label,
+                AcpError::SandboxUnavailable(format!(
+                    "{} — {}",
+                    diagnostics.reason, diagnostics.remediation
+                )),
+                "none",
+                EgressReport::default(),
+            );
+        }
+        let harness_path = match self.resolve_opencode_binary() {
+            Ok(path) => path,
+            Err(err) => return empty_report_with(label, err, "none", EgressReport::default()),
+        };
+        let harness = match peergent_sandbox::validate_linux_elf_executable(&harness_path) {
+            Ok(path) => path,
+            Err(err) => {
+                return empty_report_with(
+                    label,
+                    AcpError::UnsupportedHarness(format!(
+                        "invalid opencode executable: {} ({err})",
+                        err.code()
+                    )),
+                    "none",
+                    EgressReport::default(),
+                );
+            }
         };
         let workspace = match Workspace::create() {
             Ok(workspace) => workspace,
-            Err(err) => return empty_report(label, err),
+            Err(err) => return empty_report_with(label, err, "none", EgressReport::default()),
         };
+        let control = match LaunchControl::create() {
+            Ok(control) => control,
+            Err(err) => return empty_report_with(label, err, "none", EgressReport::default()),
+        };
+        let staged = match stage_opencode_home(
+            &workspace.home_path(),
+            self.auth_path(),
+            self.auth_providers(),
+            self.model(),
+            None,
+        ) {
+            Ok(staged) => staged,
+            Err(err) => return empty_report_with(label, err, "none", EgressReport::default()),
+        };
+        let _ = (staged.source, &staged.providers, &staged.model);
+        let proxy_socket = control.path().join("proxy.sock");
+        let proxy = match EgressProxy::start_unix(self.allowed_hosts().to_vec(), &proxy_socket) {
+            Ok(proxy) => proxy,
+            Err(err) => {
+                return empty_report_with(
+                    label,
+                    AcpError::EgressProxy(err.to_string()),
+                    "none",
+                    EgressReport::default(),
+                );
+            }
+        };
+        if let Err(err) = proxy.write_token_file(&control.path().join("token")) {
+            let egress = proxy.shutdown();
+            return empty_report_with(
+                label,
+                AcpError::EgressProxy(err.to_string()),
+                "bubblewrap",
+                egress,
+            );
+        }
+        let relay = match self.relay_binary() {
+            Some(path) => path.to_path_buf(),
+            None => {
+                let egress = proxy.shutdown();
+                return empty_report_with(
+                    label,
+                    AcpError::SandboxLaunch(
+                        "Linux sandbox relay binary is not configured".to_string(),
+                    ),
+                    "bubblewrap",
+                    egress,
+                );
+            }
+        };
+        let config = SandboxConfig {
+            workspace_host: workspace.path().to_path_buf(),
+            harness_host: harness,
+            harness_args: vec!["acp".to_string()],
+            relay_host: relay,
+            control_dir_host: control.path().to_path_buf(),
+        };
+        let launch = match peergent_sandbox::prepare_launch(&config) {
+            Ok(launch) => launch,
+            Err(err) => {
+                let egress = proxy.shutdown();
+                return empty_report_with(
+                    label,
+                    AcpError::SandboxLaunch(format!("{}: {err}", err.code())),
+                    "bubblewrap",
+                    egress,
+                );
+            }
+        };
+        let guest_cwd = launch.guest_cwd.clone();
+        let backend = launch.backend.to_string();
+        let mut command = Command::new(&launch.program);
+        command.args(&launch.args);
+        command.env_clear();
+        command.current_dir(&launch.host_cwd);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        command.process_group(0);
+        let spawn_result = command.spawn();
+        drop(launch);
+        let child = match spawn_result {
+            Ok(child) => child,
+            Err(err) => {
+                let egress = proxy.shutdown();
+                return empty_report_with(
+                    label,
+                    AcpError::Spawn {
+                        command: "bwrap".to_string(),
+                        message: sanitize_text(&err.to_string(), 240),
+                    },
+                    &backend,
+                    egress,
+                );
+            }
+        };
+        let mut report = supervise_acp_run(
+            child,
+            label,
+            prompt,
+            self.timeout(),
+            guest_cwd,
+            backend,
+            EgressReport::default(),
+        )
+        .await;
+        report.egress = proxy.shutdown();
+        drop(control);
+        drop(workspace);
+        report
+    }
 
+    #[cfg(feature = "test-support")]
+    async fn run_unsandboxed(&self, label: String, prompt: String) -> AcpRunReport {
+        let workspace = match Workspace::create() {
+            Ok(workspace) => workspace,
+            Err(err) => return empty_report_with(label, err, "none", EgressReport::default()),
+        };
         let spec = self.agent();
         let mut command = Command::new(spec.command());
         command.args(spec.args());
@@ -88,49 +279,76 @@ impl AcpRuntime {
             .stderr(Stdio::piped());
         #[cfg(unix)]
         command.process_group(0);
-
-        let mut child = match command.spawn() {
+        let child = match command.spawn() {
             Ok(child) => child,
             Err(err) => {
-                return empty_report(
+                return empty_report_with(
                     label,
                     AcpError::Spawn {
                         command: sanitize_text(spec.command(), MAX_COMMAND_DISPLAY_CHARS),
                         message: sanitize_text(&err.to_string(), 240),
                     },
+                    "none",
+                    EgressReport::default(),
                 );
             }
         };
-        let (Some(stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
-            let _ = child.start_kill();
-            return empty_report(
-                label,
-                AcpError::Spawn {
-                    command: sanitize_text(spec.command(), MAX_COMMAND_DISPLAY_CHARS),
-                    message: "failed to capture agent stdio pipes".to_string(),
-                },
-            );
-        };
+        let report = supervise_acp_run(
+            child,
+            label,
+            prompt,
+            self.timeout(),
+            workspace.path().to_path_buf(),
+            "none".to_string(),
+            EgressReport::default(),
+        )
+        .await;
+        drop(workspace);
+        report
+    }
+}
 
-        let mut guard = ChildGuard::new(child);
-        let collector = Arc::new(Mutex::new(RunCollector::new()));
-        let stderr_tail = Arc::new(Mutex::new(StderrTail::default()));
+async fn supervise_acp_run(
+    mut child: Child,
+    label: String,
+    prompt: String,
+    timeout_duration: Duration,
+    session_cwd: PathBuf,
+    backend: String,
+    egress: EgressReport,
+) -> AcpRunReport {
+    let (Some(stdin), Some(stdout), Some(stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        let _ = child.start_kill();
+        return empty_report_with(
+            label,
+            AcpError::Spawn {
+                command: "agent".to_string(),
+                message: "failed to capture agent stdio pipes".to_string(),
+            },
+            &backend,
+            egress,
+        );
+    };
 
-        let (duplex_reader, duplex_writer) = tokio::io::duplex(DUPLEX_BUFFER);
-        let transport = ByteStreams::new(stdin.compat_write(), duplex_reader.compat());
-        let mut stdout_task = tokio::spawn(pump_stdout(stdout, duplex_writer, collector.clone()));
-        let mut stderr_task = tokio::spawn(read_stderr(stderr, stderr_tail.clone()));
+    let mut guard = ChildGuard::new(child);
+    let collector = Arc::new(Mutex::new(RunCollector::new()));
+    let stderr_tail = Arc::new(Mutex::new(StderrTail::default()));
 
-        let workspace_for_session = workspace.path().to_path_buf();
-        let notify_collector = collector.clone();
-        let permission_collector = collector.clone();
-        let init_collector = collector.clone();
-        let session_collector = collector.clone();
-        let prompt_collector = collector.clone();
+    let (duplex_reader, duplex_writer) = tokio::io::duplex(DUPLEX_BUFFER);
+    let transport = ByteStreams::new(stdin.compat_write(), duplex_reader.compat());
+    let mut stdout_task = tokio::spawn(pump_stdout(stdout, duplex_writer, collector.clone()));
+    let mut stderr_task = tokio::spawn(read_stderr(stderr, stderr_tail.clone()));
 
-        let connection = Client
+    let notify_collector = collector.clone();
+    let permission_collector = collector.clone();
+    let init_collector = collector.clone();
+    let session_collector = collector.clone();
+    let prompt_collector = collector.clone();
+
+    let connection =
+        Client
             .v1()
             .name("peergent")
             .on_receive_notification(
@@ -166,8 +384,7 @@ impl AcpRuntime {
                     }
                     let session = cx
                         .send_request(
-                            NewSessionRequest::new(workspace_for_session.clone())
-                                .mcp_servers(Vec::new()),
+                            NewSessionRequest::new(session_cwd.clone()).mcp_servers(Vec::new()),
                         )
                         .block_task()
                         .await?;
@@ -184,117 +401,114 @@ impl AcpRuntime {
                 },
             );
 
-        let (timed_out, connection_result) = match timeout(self.timeout(), connection).await {
-            Ok(result) => (false, Some(result)),
-            Err(_) => (true, None),
-        };
+    let (timed_out, connection_result) = match timeout(timeout_duration, connection).await {
+        Ok(result) => (false, Some(result)),
+        Err(_) => (true, None),
+    };
 
-        // Supervise child exit. Process-group signals are only sent while the child is
-        // known unreaped; a wait error moves the guard to an unknown state that never
-        // signals.
-        let mut natural_exit: Option<ExitStatus> = None;
-        let peer_error: Option<Error>;
-        if timed_out {
-            if let WaitOutcome::Exited(status) = guard.wait_bounded(ERROR_PROBE_WAIT).await {
-                natural_exit = Some(status);
-            }
-            guard.terminate_and_reap().await;
-            peer_error = None;
-        } else {
-            match connection_result {
-                Some(Ok(())) => {
-                    if let WaitOutcome::Exited(status) = guard.wait_bounded(NATURAL_EXIT_WAIT).await
-                    {
-                        natural_exit = Some(status);
-                    }
-                    guard.terminate_and_reap().await;
-                    peer_error = None;
+    let mut natural_exit: Option<ExitStatus> = None;
+    let peer_error: Option<Error>;
+    if timed_out {
+        if let WaitOutcome::Exited(status) = guard.wait_bounded(ERROR_PROBE_WAIT).await {
+            natural_exit = Some(status);
+        }
+        guard.terminate_and_reap().await;
+        peer_error = None;
+    } else {
+        match connection_result {
+            Some(Ok(())) => {
+                if let WaitOutcome::Exited(status) = guard.wait_bounded(NATURAL_EXIT_WAIT).await {
+                    natural_exit = Some(status);
                 }
-                Some(Err(err)) => {
-                    // Give a crashing child a short window to become waitable so its
-                    // exit status and stderr tail can be reported; a live agent that
-                    // answered with an error simply waits out the probe and is then
-                    // terminated.
-                    if let WaitOutcome::Exited(status) = guard.wait_bounded(ERROR_PROBE_WAIT).await
-                    {
-                        natural_exit = Some(status);
-                    }
-                    guard.terminate_and_reap().await;
-                    peer_error = Some(err);
-                }
-                None => unreachable!("timeout is handled above"),
+                guard.terminate_and_reap().await;
+                peer_error = None;
             }
+            Some(Err(err)) => {
+                if let WaitOutcome::Exited(status) = guard.wait_bounded(ERROR_PROBE_WAIT).await {
+                    natural_exit = Some(status);
+                }
+                guard.terminate_and_reap().await;
+                peer_error = Some(err);
+            }
+            None => unreachable!("timeout is handled above"),
         }
+    }
 
-        // Drain stderr to EOF briefly (detached descendants may hold the pipe open).
-        let stderr_text = if timeout(STDERR_DRAIN_WAIT, &mut stderr_task).await.is_ok() {
-            lock(&stderr_tail).text()
-        } else {
-            stderr_task.abort();
-            lock(&stderr_tail).text()
-        };
-        if timeout(PUMP_DRAIN_WAIT, &mut stdout_task).await.is_err() {
-            stdout_task.abort();
-        }
+    let stderr_text = if timeout(STDERR_DRAIN_WAIT, &mut stderr_task).await.is_ok() {
+        lock(&stderr_tail).text()
+    } else {
+        stderr_task.abort();
+        lock(&stderr_tail).text()
+    };
+    if timeout(PUMP_DRAIN_WAIT, &mut stdout_task).await.is_err() {
+        stdout_task.abort();
+    }
 
-        let (
-            classified,
-            oversized_frame,
-            stream_overflow,
-            protocol_mismatch,
-            tool_calls,
-            denials,
-            denial_count,
-        ) = {
-            let collected = lock(&collector);
-            (
-                collected.classify(),
-                collected.oversized_frame,
-                collected.stream_overflow,
-                collected.protocol_version_mismatch,
-                collected.tool_calls(),
-                collected.permission_denials.clone(),
-                collected.permission_denied_count,
-            )
-        };
+    let (
+        classified,
+        oversized_frame,
+        stream_overflow,
+        protocol_mismatch,
+        tool_calls,
+        denials,
+        denial_count,
+    ) = {
+        let collected = lock(&collector);
+        (
+            collected.classify(),
+            collected.oversized_frame,
+            collected.stream_overflow,
+            collected.protocol_version_mismatch,
+            collected.tool_calls(),
+            collected.permission_denials.clone(),
+            collected.permission_denied_count,
+        )
+    };
 
-        let outcome = if oversized_frame {
-            Err(AcpError::OversizedFrame {
-                limit: MAX_ACP_FRAME_BYTES,
-            })
-        } else if stream_overflow {
-            Err(AcpError::StreamTooLarge {
-                limit: MAX_ACP_STREAM_BYTES,
-            })
-        } else if let Some(version) = protocol_mismatch {
-            Err(AcpError::UnsupportedProtocolVersion(version))
-        } else if timed_out {
-            Err(AcpError::Timeout(self.timeout()))
-        } else if let Some(err) = peer_error {
-            Err(map_peer_error(err, natural_exit, &stderr_text))
-        } else {
-            classified
-        };
+    let outcome = if oversized_frame {
+        Err(AcpError::OversizedFrame {
+            limit: MAX_ACP_FRAME_BYTES,
+        })
+    } else if stream_overflow {
+        Err(AcpError::StreamTooLarge {
+            limit: MAX_ACP_STREAM_BYTES,
+        })
+    } else if let Some(version) = protocol_mismatch {
+        Err(AcpError::UnsupportedProtocolVersion(version))
+    } else if timed_out {
+        Err(AcpError::Timeout(timeout_duration))
+    } else if let Some(err) = peer_error {
+        Err(map_peer_error(err, natural_exit, &stderr_text))
+    } else {
+        classified
+    };
 
-        drop(guard);
-        drop(workspace);
-        AcpRunReport {
-            agent: label,
-            outcome,
-            tool_calls,
-            permission_denials: denials,
-            permission_denied_count: denial_count,
-        }
+    drop(guard);
+    AcpRunReport {
+        agent: label,
+        outcome,
+        tool_calls,
+        permission_denials: denials,
+        permission_denied_count: denial_count,
+        backend,
+        egress,
     }
 }
 
-fn empty_report(agent: String, error: AcpError) -> AcpRunReport {
+fn empty_report_with(
+    agent: String,
+    error: AcpError,
+    backend: &str,
+    egress: EgressReport,
+) -> AcpRunReport {
     AcpRunReport {
         agent,
         outcome: Err(error),
         tool_calls: 0,
         permission_denials: Vec::new(),
         permission_denied_count: 0,
+        backend: backend.to_string(),
+        egress,
     }
 }
 
@@ -473,15 +687,18 @@ enum ChildState {
 /// Owns the child process and enforces PID-reuse-safe cleanup.
 struct ChildGuard {
     child: Option<Child>,
+    #[cfg(unix)]
     pid: Option<u32>,
     state: ChildState,
 }
 
 impl ChildGuard {
     fn new(child: Child) -> Self {
+        #[cfg(unix)]
         let pid = child.id();
         Self {
             child: Some(child),
+            #[cfg(unix)]
             pid,
             state: ChildState::Unreaped,
         }

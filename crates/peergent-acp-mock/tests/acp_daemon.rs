@@ -63,7 +63,8 @@ impl ChatModel for QueueModel {
 fn acp_runtime(mode: &str, extra: &[String], timeout: Duration) -> AcpRuntime {
     let mut args = vec!["--mode".to_string(), mode.to_string()];
     args.extend(extra.iter().cloned());
-    AcpRuntime::new(AcpAgentSpec::new("custom", mock_bin(), args)).with_timeout(timeout)
+    AcpRuntime::new_unsandboxed_for_tests(AcpAgentSpec::new("custom", mock_bin(), args))
+        .with_timeout(timeout)
 }
 
 fn options_with_acp(acp: AcpRuntime) -> DaemonOptions {

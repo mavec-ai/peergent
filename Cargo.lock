@@ -2975,8 +2975,13 @@ name = "peergent-acp"
 version = "0.1.0-alpha.3"
 dependencies = [
  "agent-client-protocol",
+ "peergent-sandbox",
+ "rusqlite",
  "rustix",
+ "serde",
+ "serde_json",
  "shell-words",
+ "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
@@ -2988,10 +2993,12 @@ name = "peergent-acp-mock"
 version = "0.1.0-alpha.3"
 dependencies = [
  "agent-client-protocol",
+ "base64 0.22.1",
  "peergent",
  "peergent-acp",
  "peergent-core",
  "peergent-llm",
+ "peergent-sandbox",
  "peergent-transport",
  "rustix",
  "serde_json",
@@ -3119,6 +3126,21 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.24",
  "tokio",
+]
+
+[[package]]
+name = "peergent-sandbox"
+version = "0.1.0-alpha.3"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "rand 0.8.8",
+ "rustix",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.24",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

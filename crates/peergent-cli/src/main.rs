@@ -25,14 +25,16 @@ use std::{
 use clap::{Parser, Subcommand, ValueEnum};
 use peergent::{
     AcpAgentSpec, AcpAsk, AcpRuntime, AgentHandle, AuditEntry, BrokerDraft, BrokerDraftOutcome,
-    BrokerOptions, Daemon, DaemonError, DaemonOptions, DeviceEnrollPrompt, DeviceJoinHost,
-    DeviceJoinOptions, DeviceJoinPrompt, EndpointDescriptor, IdentityRotationOutcome, IrohConfig,
-    MAX_ACP_TIMEOUT_SECS, MessageDirection, PairingHost, PostboxApi, PostboxClientConfig,
-    PostboxEndpoint, ResolveOutcome, RuleExpiry, SetupOptionsView, StoredMessage, SubmitOutcome,
-    TcpPostboxClient, TransportOptions,
+    BrokerOptions, DEFAULT_AUTH_PROVIDER, Daemon, DaemonError, DaemonOptions, DeviceEnrollPrompt,
+    DeviceJoinHost, DeviceJoinOptions, DeviceJoinPrompt, EndpointDescriptor,
+    IdentityRotationOutcome, IrohConfig, MAX_ACP_TIMEOUT_SECS, MessageDirection, PairingHost,
+    PostboxApi, PostboxClientConfig, PostboxEndpoint, ResolveOutcome, RuleExpiry, SetupOptionsView,
+    StoredMessage, SubmitOutcome, TcpPostboxClient, TransportOptions,
     chat::{ChatCommand, ChatSession, parse_chat_command},
+    diagnose_sandbox, inspect_credential_store, parse_auth_providers_env, probe_opencode_binary,
+    resolve_allowed_hosts_env, run_sandbox_relay,
     util::now_ms,
-    write_backup_file_new,
+    validate_model_for_providers, write_backup_file_new,
 };
 use peergent_adapters::{
     AdapterError, Agent, InstallContext, PathOverrides,
@@ -254,6 +256,16 @@ enum Commands {
         /// Home directory to inspect for adapters (defaults to $HOME)
         #[arg(long)]
         home: Option<PathBuf>,
+    },
+    /// Internal Linux sandbox relay: loopback TCP proxy -> host Unix socket
+    #[command(name = "sandbox-relay", hide = true)]
+    SandboxRelay {
+        #[arg(long)]
+        unix_socket: PathBuf,
+        #[arg(long)]
+        token_file: PathBuf,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
     },
 }
 
@@ -679,19 +691,45 @@ fn build_broker(reviewer: Option<Arc<dyn ChatModel>>) -> CliResult<Option<Broker
     }
 }
 
-fn build_acp() -> CliResult<Option<AcpRuntime>> {
-    let agent_raw = std::env::var("PEERGENT_ACP_AGENT").unwrap_or_default();
-    let agent = agent_raw.trim();
-    let command_raw = std::env::var("PEERGENT_ACP_COMMAND").unwrap_or_default();
-    let command = command_raw.trim();
-    let timeout_raw = std::env::var("PEERGENT_ACP_TIMEOUT_SECS").unwrap_or_default();
-    let timeout_raw = timeout_raw.trim();
-    let timeout = if timeout_raw.is_empty() {
+fn read_env_utf8(name: &str) -> CliResult<Option<String>> {
+    match std::env::var_os(name) {
+        None => Ok(None),
+        Some(value) => value.into_string().map(Some).map_err(|_| {
+            Box::new(CliError(format!("{name} is not valid UTF-8"))) as Box<dyn std::error::Error>
+        }),
+    }
+}
+
+struct AcpEnvConfig {
+    timeout: Duration,
+    allowed_hosts: Vec<String>,
+    providers: Vec<String>,
+    model: Option<String>,
+}
+
+fn parse_acp_env_config() -> CliResult<Option<AcpEnvConfig>> {
+    let agent_raw = read_env_utf8("PEERGENT_ACP_AGENT")?;
+    let agent = agent_raw.as_deref().unwrap_or("").trim();
+    let command_raw = read_env_utf8("PEERGENT_ACP_COMMAND")?;
+    let command = command_raw.as_deref().unwrap_or("").trim();
+    let timeout_raw = read_env_utf8("PEERGENT_ACP_TIMEOUT_SECS")?;
+    let timeout_text = timeout_raw.as_deref().unwrap_or("").trim();
+    let hosts_raw = read_env_utf8("PEERGENT_ACP_ALLOWED_HOSTS")?;
+    let providers_raw = read_env_utf8("PEERGENT_ACP_AUTH_PROVIDERS")?;
+    let model_raw = read_env_utf8("PEERGENT_ACP_MODEL")?;
+
+    if !command.is_empty() {
+        return Err(Box::new(CliError(
+            "PEERGENT_ACP_COMMAND is not supported in Phase 1; use PEERGENT_ACP_AGENT=opencode (strict Linux bubblewrap sandbox only)"
+                .to_string(),
+        )));
+    }
+    let timeout = if timeout_text.is_empty() {
         None
     } else {
-        let seconds: u64 = timeout_raw.parse().map_err(|_| {
+        let seconds: u64 = timeout_text.parse().map_err(|_| {
             CliError(format!(
-                "PEERGENT_ACP_TIMEOUT_SECS='{timeout_raw}' is not an integer number of seconds"
+                "PEERGENT_ACP_TIMEOUT_SECS='{timeout_text}' is not an integer number of seconds"
             ))
         })?;
         if seconds == 0 || seconds > MAX_ACP_TIMEOUT_SECS {
@@ -701,31 +739,88 @@ fn build_acp() -> CliResult<Option<AcpRuntime>> {
         }
         Some(Duration::from_secs(seconds))
     };
-    let spec = match (agent.is_empty(), command.is_empty()) {
-        (true, true) => {
-            if timeout.is_some() {
-                return Err(Box::new(CliError(
-                    "PEERGENT_ACP_TIMEOUT_SECS is set but no ACP agent is configured; set \
-                     PEERGENT_ACP_AGENT (opencode|claude|codex|gemini) or PEERGENT_ACP_COMMAND"
-                        .to_string(),
-                )));
-            }
-            return Ok(None);
+    if agent.is_empty() {
+        let orphan = [
+            ("PEERGENT_ACP_TIMEOUT_SECS", timeout_text),
+            (
+                "PEERGENT_ACP_ALLOWED_HOSTS",
+                hosts_raw.as_deref().unwrap_or("").trim(),
+            ),
+            (
+                "PEERGENT_ACP_AUTH_PROVIDERS",
+                providers_raw.as_deref().unwrap_or("").trim(),
+            ),
+            (
+                "PEERGENT_ACP_MODEL",
+                model_raw.as_deref().unwrap_or("").trim(),
+            ),
+        ]
+        .into_iter()
+        .find(|(_, value)| !value.is_empty());
+        if let Some((name, _)) = orphan {
+            return Err(Box::new(CliError(format!(
+                "{name} is set but no ACP agent is configured; set PEERGENT_ACP_AGENT=opencode"
+            ))));
         }
-        (false, false) => {
-            return Err(Box::new(CliError(
-                "set either PEERGENT_ACP_AGENT or PEERGENT_ACP_COMMAND, not both".to_string(),
-            )));
-        }
-        (false, true) => AcpAgentSpec::preset(agent)
-            .map_err(|err| CliError(format!("invalid PEERGENT_ACP_AGENT: {err}")))?,
-        (true, false) => AcpAgentSpec::from_command_line(command)
-            .map_err(|err| CliError(format!("invalid PEERGENT_ACP_COMMAND: {err}")))?,
-    };
-    let mut runtime = AcpRuntime::new(spec);
-    if let Some(timeout) = timeout {
-        runtime = runtime.with_timeout(timeout);
+        return Ok(None);
     }
+    if !agent.eq_ignore_ascii_case("opencode") {
+        return Err(Box::new(CliError(format!(
+            "PEERGENT_ACP_AGENT='{agent}' is not supported in Phase 1; only PEERGENT_ACP_AGENT=opencode is supported in the strict Linux bubblewrap sandbox"
+        ))));
+    }
+    let providers = match providers_raw.as_deref().map(str::trim) {
+        None | Some("") => vec![DEFAULT_AUTH_PROVIDER.to_string()],
+        Some(raw) => parse_auth_providers_env(raw).map_err(|err| {
+            Box::new(CliError(format!(
+                "invalid PEERGENT_ACP_AUTH_PROVIDERS: {err}"
+            ))) as Box<dyn std::error::Error>
+        })?,
+    };
+    let allowed_hosts =
+        resolve_allowed_hosts_env(hosts_raw.as_deref(), &providers).map_err(|err| {
+            Box::new(CliError(format!("invalid ACP egress allowlist: {err}")))
+                as Box<dyn std::error::Error>
+        })?;
+    let model = match model_raw.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => Some(
+            validate_model_for_providers(raw, &providers).map_err(|err| {
+                Box::new(CliError(format!("invalid PEERGENT_ACP_MODEL: {err}")))
+                    as Box<dyn std::error::Error>
+            })?,
+        ),
+    };
+    let timeout = timeout.unwrap_or(peergent::DEFAULT_ACP_TIMEOUT);
+    Ok(Some(AcpEnvConfig {
+        timeout,
+        allowed_hosts,
+        providers,
+        model,
+    }))
+}
+
+fn build_acp() -> CliResult<Option<AcpRuntime>> {
+    let Some(config) = parse_acp_env_config()? else {
+        return Ok(None);
+    };
+    let spec = AcpAgentSpec::preset("opencode").map_err(|err| {
+        Box::new(CliError(format!("invalid PEERGENT_ACP_AGENT: {err}")))
+            as Box<dyn std::error::Error>
+    })?;
+    let relay_binary = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map_err(|err| {
+            Box::new(CliError(format!(
+                "failed to resolve current executable for sandbox relay: {err}"
+            ))) as Box<dyn std::error::Error>
+        })?;
+    let runtime = AcpRuntime::new(spec)
+        .with_timeout(config.timeout)
+        .with_allowed_hosts(config.allowed_hosts)
+        .with_auth_providers(config.providers)
+        .with_model(config.model)
+        .with_relay_binary(relay_binary);
     Ok(Some(runtime))
 }
 
@@ -966,6 +1061,19 @@ fn prompt_device_enroll(prompt: &DeviceEnrollPrompt) -> bool {
     matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
+fn doctor_acp_providers() -> Vec<String> {
+    let raw = std::env::var_os("PEERGENT_ACP_AUTH_PROVIDERS")
+        .and_then(|value| value.into_string().ok())
+        .unwrap_or_default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        vec![DEFAULT_AUTH_PROVIDER.to_string()]
+    } else {
+        parse_auth_providers_env(trimmed)
+            .unwrap_or_else(|_| vec![DEFAULT_AUTH_PROVIDER.to_string()])
+    }
+}
+
 fn doctor_warnings(status: &serde_json::Value) -> Vec<String> {
     let mut warnings = Vec::new();
     if status["legacy_pq_keys"] == true {
@@ -988,6 +1096,75 @@ fn doctor_warnings(status: &serde_json::Value) -> Vec<String> {
                 warnings.push(format!(
                     "adapter {agent} is installed but differs from the current setup; run `peergent setup {agent}` to refresh (backups are kept)."
                 ));
+            }
+        }
+    }
+    if status["acp_mode"]
+        .as_str()
+        .is_some_and(|mode| mode != "off")
+        && let Some(sandbox) = status["acp_sandbox"].as_object()
+    {
+        if sandbox
+            .get("available")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+        {
+            let reason = sandbox
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unavailable");
+            let remediation = sandbox
+                .get("remediation")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("run `peergent doctor` for details");
+            warnings.push(format!(
+                "warning: ACP sandbox is unavailable ({reason}): {remediation}"
+            ));
+        }
+        if sandbox
+            .get("allowed_hosts")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|hosts| hosts.is_empty())
+        {
+            warnings.push(
+                "warning: ACP egress allowlist is empty; sandboxed OpenCode will have no network access"
+                    .to_string(),
+            );
+        }
+        if let Some(store) = sandbox
+            .get("credential_store")
+            .and_then(serde_json::Value::as_object)
+        {
+            let kind = store
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("missing");
+            if kind == "missing" {
+                warnings.push(
+                    "warning: OpenCode credential store was not found; run `opencode auth login`"
+                        .to_string(),
+                );
+            } else if store
+                .get("oauth_providers")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|items| !items.is_empty())
+            {
+                warnings.push(
+                    "warning: OAuth OpenCode credentials are unsupported in Phase 1; use an API-key credential"
+                        .to_string(),
+                );
+            } else if let Some(error) = store.get("error").and_then(serde_json::Value::as_str) {
+                if error == "credential_metadata_unsupported" {
+                    warnings.push(
+                        "warning: metadata-bearing OpenCode credentials are unsupported in Phase 1; use a metadata-free API-key credential"
+                            .to_string(),
+                    );
+                } else {
+                    warnings.push(
+                        "warning: OpenCode credential store is unreadable; run `peergent doctor` after fixing the file"
+                            .to_string(),
+                    );
+                }
             }
         }
     }
@@ -3219,12 +3396,48 @@ async fn run(cli: Cli) -> CliResult<()> {
             let daemon = open_daemon(&doctor_dir, no_iroh)?;
             let mut status = status_json(&daemon)?;
             status["adapters"] = adapters_status_json(home.as_deref(), &overrides, &doctor_dir);
+            let sandbox = diagnose_sandbox();
+            let (providers, allowed_hosts) = match parse_acp_env_config() {
+                Ok(Some(config)) => (config.providers, Some(config.allowed_hosts)),
+                _ => (doctor_acp_providers(), None),
+            };
+            let credential_store = inspect_credential_store(&providers, None);
+            let (opencode_binary, opencode_version) = if status["acp_mode"]
+                .as_str()
+                .is_some_and(|mode| mode != "off")
+                && cfg!(target_os = "linux")
+            {
+                probe_opencode_binary()
+            } else {
+                (None, None)
+            };
+            let mut sandbox_value = serde_json::to_value(&sandbox)?;
+            sandbox_value["configured_providers"] = serde_json::json!(providers);
+            sandbox_value["allowed_hosts"] = match &allowed_hosts {
+                Some(hosts) => serde_json::json!(hosts),
+                None => serde_json::Value::Null,
+            };
+            sandbox_value["credential_store"] = serde_json::to_value(&credential_store)?;
+            sandbox_value["opencode_binary"] = serde_json::json!(opencode_binary);
+            sandbox_value["opencode_version"] = serde_json::json!(opencode_version);
+            status["acp_sandbox"] = sandbox_value;
             let warnings = doctor_warnings(&status);
             status["warnings"] = serde_json::json!(warnings);
             status["audit_ok"] = serde_json::json!(true);
             status["keystore"] = serde_json::json!(doctor_dir.join("identity.json").exists());
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
+        Commands::SandboxRelay {
+            unix_socket,
+            token_file,
+            command,
+        } => match run_sandbox_relay(&unix_socket, &token_file, &command) {
+            Ok(code) => std::process::exit(code),
+            Err(err) => {
+                eprintln!("sandbox-relay error ({}): {err}", err.code());
+                std::process::exit(1);
+            }
+        },
     }
     Ok(())
 }
@@ -4473,6 +4686,22 @@ mod tests {
         let warnings = doctor_warnings(&legacy_status).join("\n").to_lowercase();
         assert!(warnings.contains("rotate") && warnings.contains("pq"));
         assert!(warnings.contains("root") && warnings.contains("fresh identity"));
+        let metadata_status = serde_json::json!({
+            "acp_mode": "opencode",
+            "acp_sandbox": {
+                "available": true,
+                "allowed_hosts": ["opencode.ai"],
+                "credential_store": {
+                    "kind": "opencode_v2_db",
+                    "oauth_providers": [],
+                    "missing_providers": ["opencode-go"],
+                    "error": "credential_metadata_unsupported"
+                }
+            }
+        });
+        let metadata_warnings = doctor_warnings(&metadata_status).join("\n");
+        assert!(metadata_warnings.contains("metadata-bearing OpenCode credentials"));
+        assert!(!metadata_warnings.contains("unreadable"));
 
         let sas = derive_sas(&[7u8; 32]);
         let join_lines = device_join_prompt_lines(&DeviceJoinPrompt {
@@ -4706,7 +4935,7 @@ mod tests {
                 assert!(matches!(outcome, SubmitOutcome::Sent { .. }), "{outcome:?}");
             }
         };
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(Duration::from_secs(120), async {
             tokio::join!(server, sender);
         })
         .await

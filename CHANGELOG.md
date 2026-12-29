@@ -4,19 +4,123 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project follows semantic
 versioning once 1.0 is reached.
 
+## [Unreleased] — M4 Phase 1: strict Linux ACP sandbox, egress mediation, and doctor (on branch `m4-security-hardening`; not tagged)
+
+Implements `docs/superpowers/specs/2026-12-29-peergent-m4-phase1-acp-sandbox-design.md`
+rev 2 (including adversarial review C1–C5/I1–I8). Workspace version stays
+`0.1.0-alpha.3`; protocol v3/wire, store schema v9, MCP five tools, and approval policy
+are unchanged. **macOS fails closed** in Phase 1: OpenCode v2.6.7 `opencode acp`
+unconditionally spawns `opencode serve --stdio --port 0` on an ephemeral loopback port
+that strict Seatbelt cannot confine without exposing host loopback services and
+local-address/LAN listeners; a future microVM backend (Apple Containerization) is
+Phase 1b. Linux is strictly supported; Windows/other platforms are unsupported
+(non-Unix sandbox APIs expose fail-closed stubs; Windows is not a built/tested target).
+
+### Added / Changed (breaking in alpha)
+
+- New crate `peergent-sandbox` (safe Rust): Linux bubblewrap launcher with explicit
+  user/pid/net/ipc/uts/cgroup-try namespaces, `--disable-userns --assert-userns-disabled`,
+  `--die-with-parent --new-session --cap-drop ALL --clearenv`, fresh tmpfs root remounted
+  read-only after mounts, narrow runtime subtrees (`/usr/bin`, `/usr/sbin`, `/usr/lib`,
+  `/usr/lib64`, `/usr/libexec`, `/usr/share`; never whole `/usr` or `/usr/local`) and
+  CA-only TLS/ld paths, `/proc`, minimal `/dev`, synthetic
+  `/etc/passwd|group|hosts|resolv.conf|nsswitch.conf`, fixed `/run/peergent/harness|relay`
+  ELF binds, writable `/workspace`, control dir ro-bind, guest cwd `/workspace/work`;
+  classic-BPF seccomp filter for x86_64/aarch64 (arch/x32 check; EPERM for io_uring_*,
+  ptrace, process_vm_*, kcmp/process_mrelease/pidfd_*, keyctl/add_key/request_key, bpf,
+  perf_event_open, userfaultfd, mount/umount/pivot_root/chroot, open_tree/move_mount/
+  fsopen/fsconfig/fsmount/fspick/mount_setattr, unshare/setns, kexec*, module syscalls,
+  open_by_handle_at/name_to_handle_at, swapon/swapoff/reboot/acct; clone3 → ENOSYS;
+  clone(CLONE_NEW*) denied; socket families allowlisted UNIX/INET/INET6/NETLINK);
+  capability probe exercising the same flags/mounts/seccomp/loopback path with timeout
+  and closed reasons; ELF executable validation (no scripts/setuid).
+- Per-run authenticated HTTP CONNECT egress proxy: strict CRLF/HTTP/1.1 parser (single
+  spaces, no obs-fold/tabs/body headers, bounded 8 KiB/1 KiB/64 headers), Basic/Bearer
+  constant-time 256-bit token, auth-before-target, exact allowlisted DNS `host:443`,
+  public-IP-only validation (all special/private/loopback/link-local/CGNAT/doc/
+  multicast/reserved v4/v6 incl. mapped/NAT64/6to4/Teredo; reject entire DNS answer on
+  any non-public address), isolated/abandonable DNS with cap and stop-aware connect
+  waits so shutdown cannot deadlock, total connect deadline, opaque TLS, max 32
+  connections, bounded 64 events + dropped counter, rejected events never include
+  host/target. Linux in-sandbox relay
+  (`peergent sandbox-relay`, hidden) reads token from 0600 file, binds `127.0.0.1:0`,
+  sets uppercase/lowercase HTTP(S)/ALL proxy env for harness child (no `NO_PROXY`),
+  strips env except fixed allowlist, caps 32 connections, never writes stdout.
+- `peergent-acp` production runtime: only canonical `opencode`/`opencode acp` preset
+  (PATH-resolved canonical ELF; scripts/setuid rejected); fail closed for other
+  presets/custom commands/platforms; OpenCode v2 credential staging reads
+  `opencode.db` `credential` table read-only (bounded busy timeout + JSON byte-size
+  bound, metadata-free key entries only, OpenCode `active DESC, time_created DESC,
+  id DESC` selection), legacy `auth.json` only when no v2 DB exists, OAuth/metadata fail
+  closed; writes per-run 0600 legacy-format `auth.json` + minimal `opencode.json` (optional model
+  from validated env or bounded strict-JSON host config); fixed non-inherited guest env;
+  proxy + token file + sandbox launch + existing ACP loop; report gains `backend` and
+  bounded `egress`; hardened workspace/control cleanup (chmod recovery, stale >24h
+  sweep). `test-support` non-default feature adds only mock constructor; release
+  dependency graph verified free of it.
+- Daemon audits `acp_egress` (canonical host, port 443, bytes), `acp_egress_rejected`
+  (closed reason only), `acp_egress_dropped` (count); `acp_drafted`/`acp_no_reply`/
+  `acp_failed` include `sandbox` backend.
+- CLI: `PEERGENT_ACP_COMMAND` and non-opencode `PEERGENT_ACP_AGENT` rejected fail
+  closed; new `PEERGENT_ACP_ALLOWED_HOSTS` (default exact `opencode.ai` only for default
+  single `opencode-go` provider; explicit empty deny-all; wildcard/IP/port rejected),
+  `PEERGENT_ACP_AUTH_PROVIDERS` (default `opencode-go`, 1..=8 lowercase ids),
+  `PEERGENT_ACP_MODEL` (validated, provider must be staged); ACP-only envs error without
+  an agent; UTF-8 env validation; relay binary = canonical current exe. Hidden
+  `peergent sandbox-relay`. `doctor` adds `acp_sandbox` (probe result/reason/detail/
+  remediation, userns/AppArmor, configured providers/allowed hosts, credential store
+  metadata, Linux OpenCode binary/version when ACP configured; no secrets) and warnings
+  for unavailable sandbox, empty allowlist, missing/unreadable/OAuth/metadata-bearing
+  credential store. `status` fields unchanged.
+- **Independent addendum fixes (P1-FS-01/P1-HARDEN-01/P1-INFO-01):** narrow runtime
+  mounts: no whole `/usr`/`/usr/local`, no whole `/etc/ssl` or `/etc/pki`; only CA trust
+  material (`/etc/ssl/certs`, public bundles, `/etc/ssl/openssl.cnf`,
+  `/etc/ca-certificates`, safe `/etc/pki` CA paths) and runtime subtrees
+  (`/usr/bin|sbin|lib*|libexec|share`); sandbox root remounted read-only
+  (`--remount-ro /`) after mounts while `/workspace`/`/tmp` remain writable; probe/E2E
+  assert `/etc/ssl/private`, `/usr/local/etc`, and `/etc` writes are unavailable; mount
+  list regression test; host-readable `/etc/ssl/private` and `/usr/local/etc` canaries
+  denied in the rebuilt launcher. Mountinfo host-path disclosure documented as residual.
+  Live Linux real-OpenCode/real-model E2E independently verified v2.7.0 through
+  production AcpRuntime/proxy (explicit model, auto-detected model, and no model) under
+  pre-narrowing mounts; after narrowing, a fresh current-code run with active
+  `opencode-go` credential fixture returned `NARROW_MODEL_OK` (backend bubblewrap, only
+  `opencode.ai:443` allowed, startup hosts rejected host-free). Probe/mock runtime
+  tests also cover the narrowed mounts/`--remount-ro /`.
+- Docs/spec/plan/threat model/roadmap/red-team report updated for Phase 1; macOS
+  fail-closed reason, default Ubuntu 24.04 AppArmor availability, and Linux host policy
+  documented honestly.
+- Verification: workspace **debug and release 730 passed / 0 failed / 6 ignored** each
+  (macOS host, 0 warnings); Linux package tests **95 passed / 0 failed** (sandbox 36,
+  acp 32, acp_daemon 12, acp_runtime 12, sandbox_escape 3; Colima Ubuntu 24.04 with
+  userns permitted), including E2E escape probe (secret read/write denial, host TCP/Unix
+  unreachable, env leak, workspace write, proxy 403 path, seccomp AF_VSOCK/unshare,
+  `/etc/ssl/private` and `/usr/local/etc` absent, `/etc` read-only) and production
+  sandboxed fake OpenCode run; default AppArmor restriction produces
+  `userns_unavailable` fail-closed; Linux E2E tests fail by default when the backend is
+  unavailable (developer opt-out `PEERGENT_SANDBOX_SKIP_UNAVAILABLE=1`); host/Linux
+  clippy `-D warnings`, fmt, `scripts/check_links.py` (46 files), adapter smoke,
+  normal dependency tree free of `test-support`, and `peergent-sandbox`/`peergent-acp`
+  check clean for `x86_64-pc-windows-gnu`. Residuals: macOS microVM future; CPU/RSS
+  cgroup budgets/fork limits; OAuth and metadata-bearing credentials unsupported;
+  staged provider key capability; same-UID host compromise; Linux userns/AppArmor host
+  policy.
+
 ## [Unreleased] — M4 Phase 0: structural send authorization and hardening (on branch `m4-security-hardening`; not tagged)
 
 M4 Phase 0 (0A enrollment hotfix + 0B policy inversion and hardening) implementing
 `docs/superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md` REV 3.
 Workspace version stays `0.1.0-alpha.3` during Phase 0 tasks (tag at M4 gate). Protocol
 v3 wire format is unchanged; **store schema v9** is a downgrade guard (old binaries
-reject it). **Phase 1** (ACP kernel sandbox/egress mediation), **Phase 2** (typed quick
-replies/templates, schema v10, `peergent_list_templates`, MCP back to six tools), and
-**Phase 3** (calendar connector credential vault/privilege separation) are deferred and
-**not shipped**. Explicit residuals: precheck is not DLP; same-UID host/terminal and PTY
-gates are not an OS sandbox; ACP remains same-UID/unsandboxed with inherited provider
-env; Postbox sealing stays classical; default iroh uses n0 relays; 1:1 only; text-only
-8,000-char cap; no SSO/DLP/SIEM/MDM; redacted baseline
+reject it). **Phase 1** (ACP kernel sandbox/egress mediation) is implemented in the
+Unreleased entry above (Linux strict, macOS fail-closed). **Phase 2** (typed quick
+replies/templates, schema v10, `peergent_list_templates`, MCP back to six tools) and
+**Phase 3** (calendar connector credential vault/privilege separation) remain deferred
+and **not shipped**. Explicit Phase 0 residuals: precheck is not DLP; same-UID
+host/terminal and PTY gates are not an OS sandbox; without Phase 1, ACP remained
+same-UID/unsandboxed with inherited provider env (superseded for Linux by Phase 1;
+macOS ACP stays fail-closed); Postbox sealing stays classical; default iroh uses n0
+relays; 1:1 only; text-only 8,000-char cap; no SSO/DLP/SIEM/MDM; redacted baseline
 `docs/security/2026-12-29-redteam-alpha3.md`.
 
 ### Security / Changed (breaking; alpha policy)

@@ -426,86 +426,116 @@ and the broker attempt/output guards, but is human-initiated. Audit-derived atte
 counting only covers audits present in the local store. Pre-generation budget peek is an
 availability bound, not an authorization boundary.
 
-### Untrusted model behavior in an external ACP harness (M2 Task 3)
+### Untrusted model behavior in an external ACP harness (M4 Phase 1: strict Linux sandbox)
 
-**Can attempt:** a peer crafts a prompt-injection message that steers an external ACP
-harness (`opencode acp`, `claude-agent-acp`, `codex-acp`, `gemini --acp`, or a custom
-command) run via `peergent ask --runtime acp` into using tools, reading files, leaking
-secrets, or producing a harmful draft; a buggy or hostile harness tries to read/write
-files through Peergent, execute terminals with Peergent's consent, exhaust memory, or
-outlive its run.
+**Can attempt:** a peer crafts a prompt-injection message that steers the OpenCode ACP
+harness run via `peergent ask --runtime acp` into using tools, reading host files/daemon
+store/keychain, leaking credentials, contacting arbitrary network destinations, exhausting
+memory, binding LAN listeners, or outliving its run; a buggy or hostile harness binary
+tries to escape the sandbox or exploit a misconfigured backend.
 
-**Mitigations:**
-- The harness is spawned per run in an ephemeral 0700 random temp workspace under the
-  system temp dir (canonicalized, removed after the run; not the user's repo, though
-  `TMPDIR` is honored if the user points it elsewhere), with its own process group on
-  Unix (macOS/Linux) and `PWD`/`TMPDIR` pointed inside the workspace.
-- All environment variables whose name starts with `PEERGENT_` or equals `PEERGENT`
-  (passphrase, data dir, reviewer/broker keys) are removed from the child environment
-  before spawn, matched case-insensitively (Windows environment names are
-  case-insensitive). The rest of the parent environment (harness auth/config/proxy/CA
-  variables) is inherited.
-- The ACP client advertises default capabilities only: no filesystem read/write, no
-  terminal, no auth.terminal, no elicitation, no plan/subagent/notice extensions.
-  `session/new` passes `mcpServers: []`, so Peergent's MCP surface is not attached to the
-  harness. Every `session/request_permission` is denied (`reject_always` preferred, then
-  `reject_once`, else `cancelled`); allow options are never selected. Unregistered
-  agent→client requests (including `fs/*` and `terminal/*`) are answered with JSON-RPC
-  method-not-found. Denials are audited as `acp_permission_denied` with sanitized,
-  truncated tool title/kind.
-- The drafting prompt labels the peer message untrusted and places it last inside
-  random-nonce BEGIN/END markers; the harness is told not to use tools and to reply with
-  text only. **No rules JSON is passed** in Phase 0 (task, peer message, deterministic
-  flags only). This framing is defense in depth, not injection prevention.
-- Harness output is text-only (`agent_message_chunk` text; thoughts/plans/tool updates
-  ignored), capped at 16,000 chars, and goes through `submit_untrusted_draft` with
-  `ProposalSource::Acp`/origin `acp_ask`, the untrusted peer message and flags, precheck,
-  tightening reviewer triage (if configured), and human hold/deny; **it is never sent
-  automatically**. The relationship id is pinned from before the run and re-checked at
-  submission, so revocation or revoke + re-pair during a run yields no draft. The
-  untrusted submission budget is checked before spawning the harness.
-- Bounded resources: 1 MiB per newline-delimited stdout message and 8 MiB total stdout
-  per run (a pump task closes the stream on overflow before the SDK's line reader, which
-  itself buffers lines unboundedly), 16k draft cap, 256 tracked tool-call ids
-  (truncated), 64 recorded denial events plus a total count, 2 KiB stderr tail,
-  overall timeout (default 120 s), and PID-reuse-safe TERM → KILL escalation that only
-  signals the process group while the child is proven unreaped (a wait error moves the
-  guard to an unknown state that never signals), with a Drop backstop and workspace
-  cleanup on success, failure, timeout, cancellation, and Ctrl-C/SIGTERM.
-- All harness-controlled text (stderr tail, tool titles/kinds, agent info, error data,
-  command names) is sanitized of control and Unicode bidi characters and truncated
-  before reaching CLI output, errors, or audits. **Audit hygiene (M4 Phase 0):**
-  `acp_failed` stores only the closed `AcpError::code()` (never stderr/error text);
-  `acp_permission_denied` stores fixed `kind: "permission_request"` (no harness tool
-  title/kind); `acp_drafted`/`broker_drafted` carry outcome + codes, no model prose.
-  ACP is manual-only (`--runtime acp`); peer-triggered auto-draft never spawns the
-  harness.
-- MCP surface unchanged (only `acp_mode` in `peergent_status`; five tools in Phase 0);
-  host agents cannot trigger ACP runs, approve drafts, change presets, or read raw
-  inbound messages.
+**Mitigations (Phase 1):**
+- **Supported harness/platform only, fail closed:** production runtime accepts only the
+  canonical `opencode` preset (`opencode acp`); `PEERGENT_ACP_COMMAND`, other presets,
+  scripts/setuid binaries, missing sandbox backends, failed staging, proxy failure, or
+  relative/bad paths fail before any harness spawn with closed `AcpError::code()`. There
+  is no unsandboxed fallback. `test-support` is a non-default feature exposing only a
+  mock-test constructor (absent from release dependency graphs).
+- **Linux kernel isolation:** bubblewrap explicit user/pid/net/ipc/uts/cgroup-try
+  namespaces, `--disable-userns --assert-userns-disabled`, `--die-with-parent`,
+  `--new-session`, `--cap-drop ALL`, `--clearenv`, fresh tmpfs root remounted read-only
+  (`--remount-ro /`) after mounts, narrow runtime subtrees (`/usr/bin`, `/usr/sbin`,
+  `/usr/lib`, `/usr/lib64`, `/usr/libexec`, `/usr/share`; never whole `/usr` or `/usr/local`), CA/trust
+  material only (`/etc/ssl/certs`, public bundles, `/etc/ssl/openssl.cnf`,
+  `/etc/ca-certificates`, safe `/etc/pki` CA paths; never `/etc/ssl` root, `/etc/pki`
+  root, `/etc/ssl/private`, `/etc/pki/tls/private`, or `/usr/local/etc`), `/proc`, minimal
+  `/dev`, synthetic `/etc/passwd|group|hosts|resolv.conf|nsswitch.conf`, fixed
+  `/run/peergent/harness|relay` read-only binds, writable ephemeral workspace bind at
+  `/workspace` only, host control dir read-only at `/run/peergent-proxy`. Host `$HOME`,
+  daemon data dir/SQLite store, SSH/keychain files, other temp dirs, and host paths are
+  not mounted/readable; writes outside `/workspace` are impossible; host listeners/Unix
+  sockets are unreachable from the isolated network namespace.
+- **Seccomp BPF (x86_64/aarch64):** arch + x32 check; EPERM for io_uring_*, ptrace,
+  process_vm_*, kcmp, process_mrelease, pidfd_getfd/open, keyctl/add_key/request_key,
+  bpf, perf_event_open, userfaultfd, mount/umount2/pivot_root/chroot, open_tree/move_mount/
+  fsopen/fsconfig/fsmount/fspick/mount_setattr, unshare/setns, kexec*, init/finit/
+  delete_module, open_by_handle_at/name_to_handle_at, swapon/swapoff/reboot/acct;
+  `clone3` returns ENOSYS (libc fallback) and `clone(CLONE_NEW*)` is denied; socket
+  families allowlisted to UNIX/INET/INET6/NETLINK (AF_VSOCK and others denied). Filter
+  loaded via `bwrap --seccomp FD` before exec; failure is fatal.
+- **Minimal staging:** OpenCode v2 credentials come from `opencode.db` read-only
+  (`credential` table, OpenCode `active DESC, time_created DESC, id DESC` selection,
+  metadata-free API-key entries for selected providers only; default `opencode-go`);
+  whole DB/user config never copied/mounted; legacy `auth.json` only when no v2 DB exists;
+  OAuth and metadata-bearing credentials fail closed; per-run `auth.json`/`opencode.json`
+  are 0600 in a 0700 HOME; stale >24h workspaces swept and cleanup force-recovers
+  chmodded dirs.
+- **Egress mediation:** only host path is a per-run authenticated HTTP CONNECT proxy
+  (256-bit token in 0600 file read by in-sandbox relay; never argv/env/audit; token is
+  visible to the harness via proxy URL as its scoped capability). Strict CONNECT
+  HTTP/1.1 parser, auth before target evaluation, exact allowlisted DNS `host:443`
+  (default exact `opencode.ai` only for the single default provider; explicit env
+  override; empty = deny all), public-IP-only resolution (rejects all special/private/
+  loopback/link-local/CGNAT/documentation/multicast/reserved IPv4/IPv6, mapped/NAT64/
+  6to4/Teredo doc ranges), strict `any-nonpublic` DNS rejection, total connect deadline,
+  isolated bounded/abandonable DNS and stop-aware connect waits so shutdown cannot
+  deadlock, opaque TLS (no MITM/SOCKS), generic 400/403, 8 KiB handshake/1 KiB line/64 headers/32 concurrent tunnels,
+  bounded 64 events + dropped counter. Allowed events audit canonical host:443 + byte
+  counts; rejected events audit closed reason only (never raw target/host).
+- **ACP protocol containment unchanged:** default client capabilities only (no fs/terminal/
+  auth/terminal auth/elicitation/plan/subagent/notice), `mcpServers: []`, deny-all
+  permission responses, unregistered requests method-not-found, prompt labels peer message
+  untrusted with nonce markers, no rules JSON, text-only output ≤16k chars through
+  precheck → tightening reviewer → hold/deny with pinned relationship; never auto-sent;
+  manual-only (auto-draft never spawns ACP); untrusted budget pre-checked/reserved before
+  expensive work; process-group TERM→KILL + bwrap pid namespace/die-with-parent cleanup;
+  stdout 1 MiB/message, 8 MiB/run, stderr tail 2 KiB, audit closed codes only, no harness
+  prose/tool titles, no reviewer/model prose stored.
 
-**Residual (still true in Phase 0):** the harness is a user-installed local binary
-running as the **same OS user**, with no kernel sandbox. Peergent contains untrusted
-*model behavior* of a trusted harness, **not** a malicious local binary: OS user
-permissions give no protection against a same-UID process. A same-UID harness can still
-read the plaintext SQLite store, `$HOME` files, SSH/cloud credentials and its own auth
-config, can inspect the parent process's environment where OS policy permits, and is
-not stopped from writing outside the workspace or contacting arbitrary network
-destinations. Kernel-level filesystem/network isolation (bwrap/Landlock/seccomp/cgroup),
-egress mediation, and per-bundle write rules are **M4 Phase 1, deferred and not shipped**.
-Inherited env vars other than `PEERGENT_*` (provider API keys, proxy vars) are visible
-to the harness in Phase 0; harnesses may be configured in auto-approve modes outside
-Peergent's control. Prompt content (task, peer message; no rules JSON in Phase 0) goes
-to whatever model provider the harness is configured with. Process-group cleanup covers
-the direct child and same-group descendants while the leader is unreaped; descendants
-that call `setsid()`/detach, or that outlive a leader which exited naturally, are not
-guaranteed killed (no `PDEATHSIG` without unsafe/Phase 1). SIGINT/SIGTERM of the CLI drop
-the ask future so guards run; SIGKILL of Peergent can leave the child behind.
-Process-group signalling is Unix-only (macOS/Linux); on other platforms only the direct
-child is killed. A crash can leave a temp workspace directory behind (best-effort
-cleanup). Permission denials are audited after `runtime.run()` returns, so denials
-recorded before a Ctrl-C/SIGTERM cancellation (or a run aborted by dropping its future)
-are lost with the in-memory report. Users should install harnesses they trust.
+**Residual and gates (Phase 1):**
+- **macOS is fail-closed in Phase 1** (`opencode_loopback_incompatible`): OpenCode
+  v2.6.7 `opencode acp` unconditionally spawns `opencode serve --stdio --port 0` on an
+  ephemeral loopback port; no CLI/config/env override pins/disables it (`--server` is
+  rejected for `acp`). Seatbelt cannot allow only the egress proxy port; allowing
+  `localhost:*` exposes all host loopback services and local-address/LAN listeners, so
+  no Seatbelt OpenCode backend ships. Apple Containerization microVM is future Phase 1b.
+  Windows/other platforms are unsupported (non-Unix sandbox APIs expose fail-closed
+  stubs; Windows is not a built/tested product target), with no unsandboxed fallback.
+- **Linux host policy:** unprivileged userns may be blocked (e.g. stock Ubuntu 24.04
+  `bubblewrap` 0.9.0 ships no AppArmor profile and `restrict_unprivileged_userns=1`
+  blocks bwrap; `diagnose` reports `userns_unavailable` and ACP refuses). Admins need a
+  distro-supported AppArmor profile/policy for bwrap; globally setting the sysctl to 0 is
+  not a recommended default. No sysctl weakening or fallback is performed by Peergent.
+- **Mountinfo host-path disclosure (residual P1-INFO-01):** `/proc/self/mountinfo` inside
+  the sandbox shows host source paths for `/workspace`, control dir, harness, and relay
+  (e.g. host user's OpenCode binary path/temp layout), though not their contents. Accepted
+  as common container behavior; host path concealment is not claimed. `--remount-ro /`
+  makes sandbox `/` and `/etc` read-only; local mount namespace changes never affect host.
+- **No CPU/RSS/cgroup resource budgets or fork-bomb rate limits**; timeout, pid namespace,
+  die-with-parent, and process-group cleanup bound lifetime but a hostile harness can
+  consume CPU/memory until timeout (~120 s default). No pidfd adoption for detached host
+  descendants (bwrap pid namespace kills all in-sandbox processes on init exit).
+- **Staged provider credential capability:** a sandboxed harness can read its own staged
+  provider API key and use it against allowlisted provider host(s) (inherent to letting it
+  call the provider); host files/other providers are not staged. OAuth refresh flows are
+  unsupported and fail closed. `TMPDIR` is honored for temp workspace placement; a crash/
+  SIGKILL can leave a 0700 workspace with staged credentials until stale sweep (>24h) or
+  manual cleanup (best-effort force cleanup on normal drop/error/timeout/cancel).
+- **SQLite read-only staging sidecars:** opening a clean WAL-mode `opencode.db`
+  read-only may create `-wal`/`-shm` sidecar files (main DB/rows never written); on a
+  read-only data directory opening may fail closed. Proxy shutdown does not wait for DNS
+  lookups or upstream connects: workers poll the stop flag and exit promptly; a detached
+  DNS/connect helper may finish in the background up to its bounded 5 s deadline after
+  proxy drop (it holds no token/events and its late result is dropped).
+- **Same-UID host compromise, malicious provider/proxy, kernel/Seatbelt/macOS bugs, side
+  channels, same-UID daemon web/PTY human-gate attacks, and malicious local `opencode`
+  binary inside its allowed capability are out of scope**; do not treat sandboxed ACP as
+  isolation from a compromised host user. Egress allowlist is host-name based (DNS
+  resolution/connect is host-controlled, TLS end-to-end); no TLS MITM/content inspection,
+  no connector vault/DLP yet. Prompt content still goes to the configured provider.
+- **Same-UID residual for non-ACP surfaces remains** (web/PTY human gates, MCP host agent
+  env, etc.). M4 exit gate still requires classifier/taint/connector hardening outside
+  Phase 1.
 
 ### Replay / duplicate delivery
 
@@ -585,12 +615,13 @@ re-checks active/id/generation/`chat.send`/hash; local sends audit trigger
   negative results are not immunity; structural policy no longer depends on model
   behavior. F-03 reviewer `allow` on flagged inbound was observed in alpha.3 and is
   structurally impossible in Phase 0 (no `allow`; deterministic `flagged_inbound` hold).
-- **Deferred phases (not shipped):** Phase 1 ACP kernel sandbox/egress mediation
-  (ACP remains same-UID/inherited-env), Phase 2 typed quick replies/templates + schema
-  v10 + `peergent_list_templates` (MCP back to six; only model-selectable auto-send
-  path, still human-authored exact reply), Phase 3 calendar connector vault/privsep.
-  M4 also still lacks SSO/SCIM/DLP/SIEM/MDM, hybrid PQ Postbox sealing, default-iroh
-  relay independence (default uses n0 relays), multi-device sync, and an external audit.
+- **Phase 1 shipped Linux ACP sandbox/egress mediation**; **deferred:** macOS microVM
+  ACP backend (macOS fails closed in Phase 1), Phase 2 typed quick replies/templates +
+  schema v10 + `peergent_list_templates` (MCP back to six; only model-selectable
+  auto-send path, still human-authored exact reply), Phase 3 calendar connector
+  vault/privsep. M4 also still lacks SSO/SCIM/DLP/SIEM/MDM, hybrid PQ Postbox sealing,
+  default-iroh relay independence (default uses n0 relays), multi-device sync, and an
+  external audit.
 - **Historical M2 Direct mode** (previously a human TTY opt-in lower-security tier that
   bypassed reviewer/hold for benign turns) is **superseded and removed**: it accepted
   that prompt injection could steer outbound content/links/files without human approval.
@@ -1014,9 +1045,10 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   screening/force-hold/tool-denial, and Postbox queueing/drain/polling with an in-memory
   blind reference relay exist. The deployable durable/TLS/QUIC Postbox Concierge service
   is M6; the ML prompt-injection classifier (M4, deferred), kernel-level sandbox
-  isolation for ACP harnesses (M4 Phase 1, deferred), quick replies/templates (M4 Phase
-  2, schema v10, `peergent_list_templates`, deferred), calendar connector vault/privsep
-  (M4 Phase 3, deferred), and stored-connection pooling are not implemented yet. Without
+  isolation for Linux ACP harnesses is shipped in M4 Phase 1 (macOS microVM deferred),
+  quick replies/templates (M4 Phase 2, schema v10, `peergent_list_templates`, deferred),
+  calendar connector vault/privsep (M4 Phase 3, deferred), and stored-connection pooling
+  are not implemented yet. Without
   a reachable iroh relay/direct path or a configured Postbox relay, a peer still needs a
   reachable TCP listen address (LAN, Tailscale, port-forward, or public host).
 - **M3 Tasks 1–5 hybrid PQ, identity lifecycle, rule/approval UX, local web control
@@ -1037,19 +1069,16 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   `peergent_list_templates` in Phase 2, not shipped). No SSO/SCIM, DLP, SIEM, or MDM
   integration; relationships are 1:1 only; draft text is capped at 8,000 chars and
   text-only.
-- **No kernel-sandboxed agent runtime yet.** The built-in broker is wired into the
-  daemon for manual `ask` and optional auto-draft, but it is not an autonomous
-  multi-turn agent and has no tools beyond `calendar_freebusy`. Its default connector is
-  a deterministic synthetic stub; real calendar connectors (CalDAV/Google) are planned
-  for M5 through the Phase 3 credential vault/privilege separation (not shipped), and no
-  connector can be called without the daemon's per-query consent wrapper. The optional
-  ACP runtime (M2 Task 3) runs external harnesses with process-level isolation
-  (workspace, stripped `PEERGENT_*` env, deny-all permissions, no client fs/terminal
-  capabilities, timeouts, process-group cleanup); **ACP is still same-UID/unsandboxed
-  with inherited provider env**; kernel sandboxing (bwrap/Landlock/seccomp/cgroup) and
-  egress mediation are **M4 Phase 1, deferred** (a same-UID harness is not confined from
-  the rest of the user's files — see the ACP residual above), and Phase 0 ACP free text
-  is always held/denied and receives no rules JSON.
+- **Strict Linux ACP sandbox shipped in Phase 1; macOS fail-closed.** The built-in broker
+  remains a bounded model agent with only `calendar_freebusy` stub/tool and per-query
+  consent wrapper; real calendar connectors (CalDAV/Google) are Phase 3 (credential vault/
+  privilege separation, typed actions, not shipped). The optional ACP runtime runs only
+  `opencode acp` inside Linux bubblewrap + seccomp + per-run CONNECT egress proxy/relay,
+  with OpenCode v2 SQLite credential staging and deny-all ACP permissions; other
+  harnesses/platforms fail closed. macOS fails closed because OpenCode v2 ACP's internal
+  ephemeral loopback server cannot be confined by strict Seatbelt (microVM Phase 1b).
+  CPU/RSS cgroups, OAuth staging, and macOS microVM are not shipped; Phase 1 ACP free
+  text is still always held/denied with no rules JSON and never auto-sent.
 - **No classifier model** for inbound prompt injection yet; deterministic heuristics are
   M2 Task 5 and the classifier model is planned for M4 (not shipped).
 - **No group messaging, Spaces, connectors to real calendars/email, payments, A2A, Poppy,
@@ -1058,16 +1087,22 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   only via reviewer/broker HTTP calls, explicit peer transports (TCP/iroh), the iroh
   relays/discovery chosen by the configured mode (default n0), the configured Postbox
   relay (`PEERGENT_POSTBOX_URL`, plain TCP in the reference relay) when Postbox is
-  enabled, and — only when a human runs `peergent ask --runtime acp` — whatever network
-  destinations the configured ACP harness contacts under its own configuration.
+  enabled, and — only when a human runs `peergent ask --runtime acp` on Linux — only the
+  **exact allowlisted provider host(s):443** via the per-run authenticated CONNECT proxy
+  (default exact `opencode.ai` for the default `opencode-go` provider; explicit override;
+  empty deny-all). The macOS Seatbelt path is not shipped; no harness contacts arbitrary
+  network destinations in Phase 1.
 - **Metadata** (who connects to whom, when, sizes, relay/endpoint ids, Postbox routing/
   deposit IDs, expiry, polling cadence and epoch linkability) is visible to observers,
   relay operators, and — for Postbox over plain TCP — the network path, and is not hidden.
 - **No secure enclave / confidential VM**; local OS compromise is outside the model.
-- **Phase 0 does not include:** Phase 1 ACP sandbox, Phase 2 quick replies/templates
-  schema v10 + `peergent_list_templates`, Phase 3 connector vault/privsep; no Same-UID
-  host isolation, full CaMeL interpreter, DLP, TLS MITM/SOCKS proxy, containers/gVisor,
-  or external security audit.
+- **Phase 1 (delivered on `m4-security-hardening`):** strict Linux bubblewrap/seccomp
+  ACP sandbox + per-run CONNECT egress proxy/relay + OpenCode v2 SQLite credential
+  staging + doctor `acp_sandbox` diagnostics; macOS/unsupported harnesses fail closed
+  (macOS microVM Phase 1b). **Not shipped:** Phase 2 quick replies/templates schema v10
+  + `peergent_list_templates`, Phase 3 connector vault/privsep, CPU/RSS cgroups/containers/gVisor,
+  macOS microVM, full CaMeL interpreter, DLP, TLS MITM/SOCKS proxy, or external security
+  audit.
 
 
 ## Rule, approval, citation, and bounded-job UX (M3 Task 3; approvals updated by M4 Phase 0)

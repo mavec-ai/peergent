@@ -1,5 +1,7 @@
 //! Result types returned by the ACP runtime.
 
+use peergent_sandbox::EgressReport;
+
 use crate::error::AcpError;
 
 /// The agent's proposed draft text, or a deliberate no-reply.
@@ -98,4 +100,9 @@ pub struct AcpRunReport {
     pub permission_denials: Vec<AcpPermissionDenial>,
     /// Total number of denied permission requests (may exceed the recorded list).
     pub permission_denied_count: u32,
+    /// Closed sandbox backend label (`"bubblewrap"` in production, `"none"`
+    /// for test-support unsandboxed mock runs or failures before sandbox selection).
+    pub backend: String,
+    /// Bounded egress proxy telemetry for this run.
+    pub egress: EgressReport,
 }

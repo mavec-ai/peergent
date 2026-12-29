@@ -19,7 +19,8 @@ fn mock_bin() -> &'static str {
 fn runtime_with(mode: &str, extra: &[String], timeout: Duration) -> AcpRuntime {
     let mut args = vec!["--mode".to_string(), mode.to_string()];
     args.extend(extra.iter().cloned());
-    AcpRuntime::new(AcpAgentSpec::new("custom", mock_bin(), args)).with_timeout(timeout)
+    AcpRuntime::new_unsandboxed_for_tests(AcpAgentSpec::new("custom", mock_bin(), args))
+        .with_timeout(timeout)
 }
 
 fn simple_runtime(mode: &str) -> AcpRuntime {
@@ -441,7 +442,7 @@ async fn huge_output_and_oversized_frames_are_bounded() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn missing_binary_and_invalid_requests_fail_cleanly() {
-    let runtime = AcpRuntime::new(AcpAgentSpec::new(
+    let runtime = AcpRuntime::new_unsandboxed_for_tests(AcpAgentSpec::new(
         "custom",
         "/definitely/not/a/real/acp-binary-xyz",
         Vec::<String>::new(),
@@ -523,50 +524,37 @@ async fn concurrent_runs_are_isolated() {
     assert!(!Path::new(cwd_b).exists());
 }
 
-#[test]
-fn runtime_env_scrubs_peergent_variables_end_to_end() {
-    let dir = tempfile::tempdir().unwrap();
-    let report_path = dir.path().join("report.json");
-    let status = std::process::Command::new(env!("CARGO_BIN_EXE_acp-runtime-probe"))
-        .args([
-            "--agent-bin",
-            mock_bin(),
-            "--report",
-            report_path.to_str().unwrap(),
-        ])
-        .env("PEERGENT_PASSPHRASE", "leak-passphrase")
-        .env("PEERGENT_DATA_DIR", "/secret/data")
-        .env("peergent_passphrase", "lowercase-leak")
-        .env("Peergent_Api_Key", "mixed-case-leak")
-        .env("PEERGENT", "bare-leak")
-        .env("peergent", "bare-lowercase-leak")
-        .status()
-        .expect("probe spawn");
-    assert!(status.success(), "probe exited with {status:?}");
-    let json = report_json(&report_path);
-    assert_eq!(
-        json["peergent_env_keys"].as_array().map(Vec::len),
-        Some(0),
-        "PEERGENT_* variables reached the harness: {json}"
-    );
-    assert_eq!(
-        json["env_leak_keys"].as_array().map(Vec::len),
-        Some(0),
-        "case-variant PEERGENT variables reached the harness: {json}"
-    );
-    // Positive control: non-PEERGENT variables from the probe's environment are
-    // inherited (HOME is reported by the mock agent).
-    assert_eq!(
-        json["home"].as_str(),
-        std::env::var("HOME").ok().as_deref(),
-        "non-PEERGENT env vars must be inherited: {json}"
-    );
-    let prompt = json["prompt"].as_str().expect("prompt");
-    assert!(prompt.contains("probe task"));
-    assert!(prompt.contains("probe peer"));
-    let cwd = json["cwd"].as_str().expect("cwd");
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_constructor_rejects_unsupported_harness_before_spawn() {
+    let runtime = AcpRuntime::new(AcpAgentSpec::new(
+        "custom",
+        "/definitely/not/a/real/acp-binary-xyz",
+        Vec::<String>::new(),
+    ));
+    let report = run(&runtime, "task", "peer", None).await;
     assert!(
-        !Path::new(cwd).exists(),
-        "probe workspace must be removed after the run"
+        matches!(report.outcome, Err(AcpError::UnsupportedHarness(_))),
+        "expected UnsupportedHarness, got {:?}",
+        report.outcome
     );
+    assert_eq!(report.backend, "none");
+    assert_eq!(report.egress.events.len(), 0);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandboxed_opencode_fails_closed_on_macos() {
+    let runtime = AcpRuntime::new(AcpAgentSpec::preset("opencode").unwrap());
+    let report = run(&runtime, "task", "peer", None).await;
+    match report.outcome {
+        Err(AcpError::SandboxUnavailable(message)) => {
+            assert!(
+                message.contains("opencode_loopback_incompatible"),
+                "{message}"
+            );
+        }
+        other => panic!("expected SandboxUnavailable, got {other:?}"),
+    }
+    assert_eq!(report.backend, "none");
+    assert_eq!(report.egress.events.len(), 0);
 }

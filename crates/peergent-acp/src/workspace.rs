@@ -1,43 +1,160 @@
-//! Ephemeral workspace and child-environment isolation for ACP runs.
+//! Ephemeral workspace and launch-control directories for ACP runs.
 
 use std::{
-    ffi::OsString,
+    fs,
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
 use crate::error::AcpError;
 
-/// Private per-run workspace directory under the system temp dir, removed on drop.
+const STALE_WORKSPACE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const WORKSPACE_PREFIX: &str = "peergent-acp-";
+const CONTROL_PREFIX: &str = "peergent-acp-ctl-";
+
+#[cfg(unix)]
+fn private_dir_builder() -> fs::DirBuilder {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder
+}
+
+#[cfg(not(unix))]
+fn private_dir_builder() -> fs::DirBuilder {
+    fs::DirBuilder::new()
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    private_dir_builder().create(path)
+}
+
+/// Force-remove a directory tree without following symlinks and while restoring
+/// owner permissions on directories a harness may have chmodded to 000.
+pub(crate) fn remove_tree_force(path: &Path) -> std::io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let file_type = meta.file_type();
+    if file_type.is_symlink() || file_type.is_file() {
+        return fs::remove_file(path);
+    }
+    if file_type.is_dir() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        }
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let _ = remove_tree_force(&entry.path());
+            }
+        }
+        return fs::remove_dir(path);
+    }
+    Ok(())
+}
+
+fn sweep_stale_temp_dirs() {
+    let base = std::env::temp_dir();
+    let Ok(entries) = fs::read_dir(&base) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let Some(uid) = current_uid() else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(WORKSPACE_PREFIX) && !name.starts_with(CONTROL_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() || path_uid(&meta) != Some(uid) {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age >= STALE_WORKSPACE_AGE {
+            let _ = remove_tree_force(&path);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn current_uid() -> Option<u32> {
+    Some(rustix::process::getuid().as_raw())
+}
+
+#[cfg(not(unix))]
+fn current_uid() -> Option<u32> {
+    None
+}
+
+#[cfg(unix)]
+fn path_uid(meta: &fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Some(meta.uid())
+}
+
+#[cfg(not(unix))]
+fn path_uid(_meta: &fs::Metadata) -> Option<u32> {
+    None
+}
+
+/// Private per-run workspace under the system temp dir, removed on drop.
 pub(crate) struct Workspace {
     path: PathBuf,
 }
 
 impl Workspace {
-    /// Create `peergent-acp-<uuid>` (0700 on Unix) with a `tmp/` subdirectory and
-    /// return its canonical path (macOS `/var` vs `/private/var` resolved so `PWD`,
-    /// `TMPDIR`, and `session/new` cwd agree).
+    /// Create `peergent-acp-<uuid>` (0700) with `home/`, `work/`, `tmp/`
+    /// subdirectories and return its canonical path.
     pub(crate) fn create() -> Result<Self, AcpError> {
+        sweep_stale_temp_dirs();
         let base = std::env::temp_dir();
-        let path = base.join(format!("peergent-acp-{}", uuid::Uuid::new_v4().simple()));
+        let path = base.join(format!(
+            "{WORKSPACE_PREFIX}{}",
+            uuid::Uuid::new_v4().simple()
+        ));
         create_private_dir(&path).map_err(|err| AcpError::Workspace(err.to_string()))?;
-        let tmp = path.join("tmp");
-        if let Err(err) = create_private_dir(&tmp) {
-            let _ = std::fs::remove_dir_all(&path);
-            return Err(AcpError::Workspace(err.to_string()));
+        for sub in ["home", "work", "tmp"] {
+            if let Err(err) = create_private_dir(&path.join(sub)) {
+                let _ = remove_tree_force(&path);
+                return Err(AcpError::Workspace(err.to_string()));
+            }
         }
-        let canonical = match std::fs::canonicalize(&path) {
+        let canonical = match fs::canonicalize(&path) {
             Ok(canonical) => canonical,
             Err(err) => {
-                let _ = std::fs::remove_dir_all(&path);
+                let _ = remove_tree_force(&path);
                 return Err(AcpError::Workspace(err.to_string()));
             }
         };
-        // Build the removing guard only after all fallible setup succeeded.
         Ok(Self { path: canonical })
     }
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(crate) fn home_path(&self) -> PathBuf {
+        self.path.join("home")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn work_path(&self) -> PathBuf {
+        self.path.join("work")
     }
 
     #[cfg(test)]
@@ -48,33 +165,56 @@ impl Workspace {
 
 impl Drop for Workspace {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        let _ = remove_tree_force(&self.path);
     }
 }
 
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)
+/// Private launch-control directory (proxy socket/token, synthetic etc files,
+/// seccomp filter) kept outside the writable workspace and removed on drop.
+pub(crate) struct LaunchControl {
+    path: PathBuf,
 }
 
-/// Build the child environment: inherit the parent environment (OsString-safe) minus
-/// every `PEERGENT_*` variable and `PEERGENT` itself, and override `TMPDIR`/`TMP`/`TEMP`
-/// to `<workspace>/tmp` and `PWD` to `<workspace>`.
-pub(crate) fn filtered_child_env<I>(parent: I, workspace: &Path) -> Vec<(OsString, OsString)>
+impl LaunchControl {
+    pub(crate) fn create() -> Result<Self, AcpError> {
+        sweep_stale_temp_dirs();
+        let base = std::env::temp_dir();
+        let path = base.join(format!("{CONTROL_PREFIX}{}", uuid::Uuid::new_v4().simple()));
+        create_private_dir(&path).map_err(|err| AcpError::Workspace(err.to_string()))?;
+        let canonical = match fs::canonicalize(&path) {
+            Ok(canonical) => canonical,
+            Err(err) => {
+                let _ = remove_tree_force(&path);
+                return Err(AcpError::Workspace(err.to_string()));
+            }
+        };
+        Ok(Self { path: canonical })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for LaunchControl {
+    fn drop(&mut self) {
+        let _ = remove_tree_force(&self.path);
+    }
+}
+
+/// Test-support-only legacy environment inheritance (drops `PEERGENT_*`,
+/// overrides temp/PWD). Never used by the production sandboxed runtime.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn filtered_child_env<I>(
+    parent: I,
+    workspace: &Path,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)>
 where
-    I: IntoIterator<Item = (OsString, OsString)>,
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 {
+    use std::ffi::OsString;
     let mut out = Vec::new();
     for (key, value) in parent {
-        // Normalize to ASCII upper case before matching: Windows environment variable
-        // names are case-insensitive and Peergent's own lookups would find e.g.
-        // `peergent_passphrase`, so mixed/lower-case spellings must be stripped too.
-        // On Unix this only removes additional case variants, which is harmless.
         let upper = key.to_string_lossy().to_ascii_uppercase();
         if upper == "PEERGENT" || upper.starts_with("PEERGENT_") {
             continue;
@@ -96,8 +236,8 @@ where
 mod tests {
     use super::*;
 
-    fn os(value: &str) -> OsString {
-        OsString::from(value)
+    fn os(value: &str) -> std::ffi::OsString {
+        std::ffi::OsString::from(value)
     }
 
     #[test]
@@ -119,7 +259,7 @@ mod tests {
             (os("TEMP"), os("/temp-old")),
             (os("PWD"), os("/home/user/project")),
         ];
-        let env: std::collections::BTreeMap<OsString, OsString> =
+        let env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> =
             filtered_child_env(parent, workspace).into_iter().collect();
         for removed in [
             "PEERGENT_PASSPHRASE",
@@ -146,12 +286,12 @@ mod tests {
     #[test]
     fn child_env_preserves_non_utf8_os_strings() {
         use std::os::unix::ffi::OsStringExt;
-        let weird_key = OsString::from_vec(vec![b'X', 0xff, 0xfe]);
-        let weird_value = OsString::from_vec(vec![0xff, b'v']);
+        let weird_key = std::ffi::OsString::from_vec(vec![b'X', 0xff, 0xfe]);
+        let weird_value = std::ffi::OsString::from_vec(vec![0xff, b'v']);
         let parent = vec![
             (weird_key.clone(), weird_value.clone()),
             (
-                OsString::from_vec(b"PEERGENT_PASS\xff".to_vec()),
+                std::ffi::OsString::from_vec(b"PEERGENT_PASS\xff".to_vec()),
                 os("hidden"),
             ),
         ];
@@ -170,23 +310,61 @@ mod tests {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         assert!(name.starts_with("peergent-acp-"), "{name}");
         assert!(path.is_absolute());
-        assert!(path.join("tmp").is_dir());
-        assert_eq!(workspace.tmp_dir(), path.join("tmp"));
+        for dir in [
+            workspace.home_path(),
+            workspace.work_path(),
+            workspace.tmp_dir(),
+        ] {
+            assert!(dir.is_dir());
+            assert_eq!(dir.parent().unwrap(), path);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "workspace mode {mode:o}");
-            let tmp_mode = std::fs::metadata(path.join("tmp"))
+            let home_mode = fs::metadata(workspace.home_path())
                 .unwrap()
                 .permissions()
                 .mode()
                 & 0o777;
-            assert_eq!(tmp_mode, 0o700, "tmp mode {tmp_mode:o}");
+            assert_eq!(home_mode, 0o700, "home mode {home_mode:o}");
         }
-        // Canonical path should not contain a symlinked temp dir component mismatch.
-        assert_eq!(path, std::fs::canonicalize(&path).unwrap());
+        assert_eq!(path, fs::canonicalize(&path).unwrap());
         drop(workspace);
         assert!(!path.exists(), "workspace must be removed on drop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_removes_write_protected_nested_directories() {
+        let workspace = Workspace::create().unwrap();
+        let path = workspace.path().to_path_buf();
+        let nested = workspace.work_path().join("locked/inner");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("secret"), b"data").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(nested.parent().unwrap(), fs::Permissions::from_mode(0o000)).unwrap();
+        drop(workspace);
+        assert!(!path.exists(), "locked workspace must still be removed");
+    }
+
+    #[test]
+    fn launch_control_is_private_outside_workspace_and_removed() {
+        let workspace = Workspace::create().unwrap();
+        let control = LaunchControl::create().unwrap();
+        assert_ne!(workspace.path(), control.path());
+        assert!(!control.path().starts_with(workspace.path()));
+        let name = control
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(name.starts_with("peergent-acp-ctl-"), "{name}");
+        let path = control.path().to_path_buf();
+        drop(control);
+        assert!(!path.exists());
     }
 }

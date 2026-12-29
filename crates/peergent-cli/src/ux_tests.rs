@@ -526,3 +526,51 @@ fn job_window_validation_and_expiry_mode_helpers() {
     );
     let _ = (format_utc_ms(NOW), PROMOTION_RULE_TTL_MS);
 }
+
+#[test]
+fn sandbox_relay_hidden_subcommand_parses_trailing_harness_command() {
+    use clap::Parser;
+    let cli = Cli::try_parse_from([
+        "peergent",
+        "sandbox-relay",
+        "--unix-socket",
+        "/run/peergent-proxy/proxy.sock",
+        "--token-file",
+        "/run/peergent-proxy/token",
+        "--",
+        "/run/peergent/harness",
+        "acp",
+    ])
+    .expect("relay args parse");
+    let Commands::SandboxRelay {
+        unix_socket,
+        token_file,
+        command,
+    } = cli.command
+    else {
+        panic!("expected sandbox-relay");
+    };
+    assert_eq!(unix_socket, PathBuf::from("/run/peergent-proxy/proxy.sock"));
+    assert_eq!(token_file, PathBuf::from("/run/peergent-proxy/token"));
+    assert_eq!(
+        command,
+        vec!["/run/peergent/harness".to_string(), "acp".to_string()]
+    );
+    assert!(
+        Cli::try_parse_from([
+            "peergent",
+            "sandbox-relay",
+            "--unix-socket",
+            "/run/peergent-proxy/proxy.sock",
+            "--token-file",
+            "/run/peergent-proxy/token",
+        ])
+        .is_err(),
+        "relay requires a harness command"
+    );
+    // Hidden status: the subcommand name is not advertised in top-level help.
+    use clap::CommandFactory;
+    let mut command = Cli::command();
+    let help = command.render_help().to_string();
+    assert!(!help.contains("sandbox-relay"), "{help}");
+}

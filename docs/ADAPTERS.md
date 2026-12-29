@@ -320,8 +320,12 @@ and static guidance only.
 
 ## Doctor (`peergent doctor [--home <dir>]`)
 
-Existing doctor JSON is unchanged and gains an `"adapters"` map with keys `opencode`,
-`claude-code`, `codex`, `gemini`, `antigravity`:
+Existing doctor JSON gains an `"acp_sandbox"` object (Phase 1: backend availability/
+closed reason/detail/remediation, Linux bwrap probe + userns/AppArmor detection,
+configured providers/allowed hosts, OpenCode credential store kind/providers/oauth/
+missing, Linux resolved `opencode` binary/version when ACP configured; never secrets) and an `"adapters"` map
+with keys `opencode`, `claude-code`, `codex`, `gemini`, `antigravity` (existing fields
+unchanged):
 
 ```json
 "adapters": {

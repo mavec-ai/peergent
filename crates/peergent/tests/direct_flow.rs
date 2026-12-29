@@ -1042,7 +1042,7 @@ async fn direct_delivery_failure_audits_without_mode_or_direct_trigger() {
 async fn direct_mode_does_not_autosend_acp_draft() {
     let script_dir = tempfile::tempdir().unwrap();
     let script = fake_acp_agent_script(script_dir.path());
-    let runtime = AcpRuntime::new(AcpAgentSpec::new(
+    let runtime = AcpRuntime::new_unsandboxed_for_tests(AcpAgentSpec::new(
         "custom",
         script.to_string_lossy().to_string(),
         Vec::<String>::new(),

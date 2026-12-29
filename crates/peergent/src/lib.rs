@@ -41,7 +41,12 @@ pub use identity::{IdentityRotationOutcome, write_backup_file_new};
 pub use identity_lock::IDENTITY_LOCK_WAIT;
 pub use pairing::{PairingHost, PairingPeerSummary, PairingPrompt, RelationshipReplacement};
 pub use peergent_acp::{
-    AcpAgentSpec, AcpConfigError, AcpError, AcpRuntime, DEFAULT_ACP_TIMEOUT, MAX_ACP_TIMEOUT_SECS,
+    ACP_PRESETS, AcpAgentSpec, AcpConfigError, AcpError, AcpRuntime, CredentialStoreInfo,
+    DEFAULT_ACP_TIMEOUT, DEFAULT_AUTH_PROVIDER, DEFAULT_OPENCODE_HOST, EgressEvent, EgressOutcome,
+    EgressReport, MAX_ACP_TIMEOUT_SECS, SandboxDiagnostics, SandboxError, StagedAuthInfo,
+    diagnose_sandbox, inspect_credential_store, parse_auth_providers_env, probe_opencode_binary,
+    resolve_allowed_hosts_env, run_sandbox_relay, validate_model_for_providers,
+    validate_model_string,
 };
 pub use peergent_core::{
     ApprovalDecision, DeterministicInboundDetector, EndpointDescriptor, InboundAssessment,

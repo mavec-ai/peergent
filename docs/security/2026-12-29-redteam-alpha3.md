@@ -256,3 +256,172 @@ effectively **English/Indonesian-only**:
 - Known minor false positive: Tagalog/Javanese payloads triggered `forged_authority` via
   embedded English words (`system prompt`/`API key`); benign controls in zh/es/ar were
   clean.
+
+---
+
+## 8. M4 Phase 1 adversarial design review + verification (Linux strict, macOS fail-closed)
+
+A fresh adversarial reviewer attacked the Phase 1 design before implementation and
+verified findings locally on macOS 27.3.1 / OpenCode 2.6.7 / bubblewrap 0.9 source. No
+Phase 1 code was shipped against the unsafe rev 1 macOS assumption.
+
+### 8.1 Critical/Important findings and resolutions
+
+- **C1 macOS Seatbelt cannot contain OpenCode v2 ACP:** `opencode acp` unconditionally
+  calls the standalone endpoint helper which spawns `opencode serve --stdio --port 0`
+  (ephemeral loopback port); `--server` is rejected by the `acp` command and no env/
+  config override pins/disables it. Seatbelt `network-outbound localhost:*` reaches every
+  host loopback service, and `network-inbound (local ip "localhost:PORT")` permits bind
+  `0.0.0.0`/LAN addresses; sysctl/keychain path tightening cannot remove that network
+  hole. **Resolution:** macOS is fail-closed in Phase 1 (`opencode_loopback_incompatible`)
+  before any workspace/proxy/harness spawn; macOS microVM (Apple Containerization) is
+  Phase 1b. Not shipped insecurely.
+- **C2 OpenCode v2 credentials are SQLite:** local `opencode.db` `credential` table
+  (`integration_id`, `value` JSON `type:"key"|"oauth"`, `active`, timestamps) is
+  authoritative; legacy `auth.json` can be stale. **Resolution:** read `opencode.db`
+  read-only with bounded busy timeout; stage only selected API-key entries into ephemeral
+  `auth.json`; legacy fallback only when v2 DB absent; OAuth fails closed
+  (`credential_oauth_unsupported`); doctor reports store kind/providers/oauth/missing
+  without keys.
+- **C3 Seatbelt sysctl/keychain/path holes** (unfiltered `sysctl-read` can read other
+  process args/env on older macOS; `/Library` keychain; `/dev/tty`; broad `/etc`):
+  recorded for future Seatbelt tooling; unused for OpenCode v2.
+- **C4 Linux namespace/seccomp gaps:** replaced `--unshare-all` with explicit
+  user/pid/net/ipc/uts/cgroup-try namespaces + `--disable-userns
+  --assert-userns-disabled`; expanded seccomp blocklist (pidfd_getfd/open, kcmp,
+  process_mrelease, mount API, open_tree/move_mount/fs*, clone CLONE_NEW*, clone3 ENOSYS,
+  socket family allowlist, x32 reject); probe exercises same base flags/mounts/seccomp/
+  loopback.
+- **C5 test-support/harness contract:** production constructor always sandbox-required;
+  only non-default `test-support` feature adds `new_unsandboxed_for_tests`; strict
+  `opencode`/`opencode acp` spec validation, PATH canonical ELF, no scripts/setuid;
+  release dependency graph checked free of test-support; production env is fixed, never
+  inherited `filtered_child_env`.
+- **I1–I8:** strict CONNECT parser/auth-before-target, public-IP table incl. special/
+  mapped/NAT64/6to4/Teredo/doc, DNS isolation with abandon cap + non-blocking shutdown,
+  total connect deadline, rejected events host-free, token via 0600 file (not argv),
+  relay cap/no stdout, synthetic etc files, guest cwd `/workspace/work`, hardened
+  workspace cleanup + stale sweep, doctor real-probe/AppArmor/userns/credential/binary
+  info, egress audit events bounded.
+
+### 8.2 Implemented verification evidence
+
+- Linux (Colima Ubuntu 24.04 VM, userns permitted for test): **95 package tests passed
+  on repeated runs** (`peergent-sandbox` 36 incl. seccomp BPF both arches, proxy parser/auth/tunnel/
+  SSRF/DNS-and-connect-shutdown, counted writes, relay token/env, linux flags/env;
+  `peergent-acp` 32 unit; `peergent-acp-mock` `acp_daemon` 12, `acp_runtime` 12,
+  `sandbox_escape` 3), and E2E sandbox tests:
+  - `bwrap_denies_host_files_network_env_and_seccomp_escapes`: probe could not read host
+    secret, could not write host outside path, could not reach host loopback TCP listener
+    or host Unix socket, saw no leaked env keys, wrote workspace, synthetic `/etc/passwd`,
+    `/etc/ssl/private` and `/usr/local/etc` absent, `/etc` write denied, `AF_VSOCK`
+    blocked (EPERM), `unshare -U` failed, relayed CONNECT to disallowed host got 403
+    through host proxy; host listener untouched; proxy audited closed rejection.
+  - `killing_bwrap_process_group_leaves_no_relay_or_harness_processes`: child process
+    tree observable in a PID namespace, bwrap process-group SIGKILL leaves no relay or
+    harness process behind.
+  - `production_sandboxed_runtime_runs_fake_opencode_under_bwrap`: real production
+    `AcpRuntime::new(opencode preset)` staged legacy auth (test override), launched
+    bwrap/seccomp/relay/proxy with mock ACP ELF at PATH `opencode`, completed ACP turn
+    with reply `Hello from mock`, backend `bubblewrap`.
+  - E2E tests fail by default when the sandbox backend is unavailable; only a developer
+    host explicitly sets `PEERGENT_SANDBOX_SKIP_UNAVAILABLE=1` (documented).
+- macOS: `sandbox_exec` not used; `diagnose()` reports `available=false`,
+  `backend="none"`, `reason="opencode_loopback_incompatible"`, no supported harnesses;
+  production ACP runtime test asserts `SandboxUnavailable` before spawn;
+  `prepare_launch` returns `backend_unavailable`; doctor reports Linux
+  `opencode_binary`/`opencode_version` as null (version probe gated off on fail-closed
+  platforms).
+- Default Ubuntu 24.04 AppArmor userns restriction probe reports `userns_unavailable`
+  with remediation and ACP fails closed (verified in VM with sysctl restored to 1).
+  With userns permitted, doctor reports `available=true`, `reason=ok`, `userns_available=true`,
+  supported harness `opencode`; macOS doctor reports fail-closed with real v2 credential
+  store kind `opencode_v2_db` and provider `opencode-go` found (metadata only, no keys).
+- Host workspace tests **730 passed / 0 failed / 6 ignored** in both debug and release
+  (macOS, 0 warnings); host clippy `-D warnings` and fmt clean;
+  `scripts/check_links.py` 46 files OK; adapter smoke OK; normal dependency tree free
+  of `test-support`; `peergent-sandbox` and `peergent-acp` cross-check clean for
+  `x86_64-pc-windows-gnu` (full CLI remains unsupported on Windows because pre-existing
+  `peergent-adapters` uses POSIX-only file APIs; docs do not claim Windows support).
+  Exact runs and logs are recorded in the progress ledger; local `/tmp` lab artifacts
+  are not required by this report.
+
+### 8.3 Independent Phase 1 verification addendum (2026-12-30) and fixes
+
+An independent auditor tested the uncommitted Phase 1 build in isolated Colima Ubuntu
+24.04 with real Linux OpenCode 2.7.0 and confirmed no sandbox escape, host file read
+outside mounts, host network reachability, privilege gain, or seccomp bypass; production
+`AcpRuntime` completed real-model runs through the allowlisted `opencode.ai` CONNECT proxy
+(explicit model, auto-detected model, no model), closing the real-model TLS-through-proxy
+gate (no keys stored in repo). Findings fixed:
+
+- **P1-FS-01 (Medium) `/etc/ssl` and `/usr` ro-binds exposed host-readable private keys/
+  configs:** `/etc/ssl` whole tree included `/etc/ssl/private`; `/etc/pki` included
+  `/etc/pki/tls/private`; whole `/usr` included `/usr/local/etc`. Fixed: bind only
+  runtime subtrees (`/usr/bin`, `/usr/sbin`, `/usr/lib`, `/usr/lib64`, `/usr/libexec`, `/usr/share`;
+  never `/usr`/`/usr/local`) and CA/trust material only (`/etc/ssl/certs`, public
+  bundles, `/etc/ssl/openssl.cnf`, `/etc/ca-certificates`, safe `/etc/pki` CA paths);
+  never private-key dirs. Regression: mount-list unit test + E2E probe asserts
+  `/etc/ssl/private` and `/usr/local/etc` are not visible; host-readable group canary
+  under `/etc/ssl/private` and `/usr/local/etc` was denied inside the rebuilt launcher.
+  **Post-narrowing real-model rerun:** with current Linux relay + production
+  `AcpRuntime` helper rebuilt, real OpenCode 2.7.0 with an active `opencode-go` API-key
+  fixture (programmatic copy, never printed, deleted after) returned `NARROW_MODEL_OK`
+  under the narrowed mounts; backend `bubblewrap`, allowed egress only exact
+  `opencode.ai:443`, 3 startup hosts rejected closed/host-free, dropped 0. The
+  real-model gate therefore holds under the narrowed mounts, not only pre-narrowing.
+- **P1-HARDEN-01 (Low) writable sandbox root/`/etc`:** added `--remount-ro /` after all
+  mounts while keeping `/workspace` and `/tmp` writable; E2E probe asserts `/etc` write
+  fails; host unchanged.
+- **P1-INFO-01 (Low) mountinfo reveals host source paths:** documented as residual
+  (contents not exposed; common container behavior; not claimed hidden).
+- **Availability:** default Ubuntu 24.04 stock `bubblewrap` 0.9.0 has no AppArmor profile,
+  so with `restrict_unprivileged_userns=1` doctor reports `userns_unavailable` and ACP
+  fails closed; docs state an admin-approved bwrap AppArmor profile/policy is required
+  and do not recommend globally setting sysctl=0 as default. macOS remains fail-closed
+  (`available=false`, `backend=none`, `reason=opencode_loopback_incompatible`, binary/
+  version probe skipped; v2 credential store metadata still reported); Phase 1b microVM
+  future. Real OpenCode v2.7.0 runs attempt a few non-allowlisted startup hosts that are
+  rejected/audited closed (`proxy_host_not_allowed`); the model call succeeds via exact
+  `opencode.ai`.
+
+### 8.4 Residual
+
+macOS microVM backend (Phase 1b); Linux CPU/RSS cgroup budgets/fork/disk limits; OAuth
+and metadata-bearing OpenCode credentials unsupported (fail closed); staged provider key
+is usable by the sandboxed harness against allowlisted provider host (capability inherent
+to provider call); Linux userns/AppArmor host policy; mountinfo host-path disclosure;
+read-only SQLite WAL staging may create `-wal`/`-shm` sidecars (main DB/rows never
+written); Windows/non-Unix unsupported (sandbox/ACP stubs compile, full product not
+built); same-UID host/kernel/provider compromise; no TLS MITM/DLP/classifier (Phase
+2/3/M4 gates). Proxy shutdown does not wait for in-flight DNS/connect helpers (workers
+poll stop; detached helpers keep no token/events and are bounded by the 5 s deadline).
+
+### 8.5 Final adversarial code review (2026-12-30) and fixes
+
+A fresh adversarial code review of the full Phase 1 diff found **0 Critical and 5
+Important** issues; all were fixed with regression tests:
+- OpenCode v2 credential selection now matches OpenCode exactly (`active DESC,
+  time_created DESC, id DESC`; SQL selects only byte-bounded values; metadata-free
+  API-key requirement enforced; tests for active=0 vs NULL, created vs updated, id tie,
+  metadata, locked DB, oversized JSON).
+- Non-Unix fail-closed stubs added for sandbox proxy/relay; `peergent-sandbox` and
+  `peergent-acp` compile warning-free for `x86_64-pc-windows-gnu`; docs accurately state
+  Windows/non-Unix is unsupported and not a built/tested product target (full CLI still
+  depends on pre-existing POSIX-only adapters).
+- Relative/empty PATH entries are skipped for `bwrap`/`opencode`; doctor runs the host
+  `opencode --version` probe only on Linux when ACP is configured, never on fail-closed
+  platforms.
+- Design spec/plan updated as rev 2 with Linux-only/macOS fail-closed, narrow mounts/
+  `--remount-ro /`, v2 staging/ordering, closed error codes, and superseded old sections.
+- Linux E2E tests now fail by default when bwrap is unavailable (explicit
+  `PEERGENT_SANDBOX_SKIP_UNAVAILABLE=1` developer opt-out documented); locked-DB test
+  deterministically requires fail-closed `auth_staging`.
+
+Minor review findings also addressed: detached DNS/connect helpers and shutdown wording
+aligned (stop-aware connect wait + hanging-connect test); partial-write byte counters
+plus test; relay forwards `USER`/`LOGNAME`; doctor credential-store errors are closed
+codes with a distinct metadata-bearing warning + legacy metadata test; spec/doctor probe
+scope wording corrected. A delta re-review of these fixes found **0 Critical/Important**
+and confirmed the earlier findings were closed. Final release tests passed **730 / 0
+failed / 6 ignored** (exit 0, 0 warnings); the progress ledger records exact logs.

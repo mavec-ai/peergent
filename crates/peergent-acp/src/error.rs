@@ -65,6 +65,21 @@ pub enum AcpError {
     /// A protocol/JSON-RPC error from a live agent or connection.
     #[error("ACP protocol error: {0}")]
     Protocol(String),
+    /// The requested harness is not supported by the strict sandboxed runtime.
+    #[error("unsupported ACP harness: {0}")]
+    UnsupportedHarness(String),
+    /// No usable strict OS sandbox backend is available on this host.
+    #[error("ACP OS sandbox unavailable: {0}")]
+    SandboxUnavailable(String),
+    /// Minimal OpenCode credential/config staging failed closed.
+    #[error("OpenCode auth staging failed: {0}")]
+    AuthStaging(String),
+    /// Per-run egress proxy startup/configuration failed.
+    #[error("egress proxy failed: {0}")]
+    EgressProxy(String),
+    /// Sandbox launch preparation or spawn failed.
+    #[error("sandboxed ACP launch failed: {0}")]
+    SandboxLaunch(String),
 }
 
 impl AcpError {
@@ -83,6 +98,11 @@ impl AcpError {
             AcpError::StreamTooLarge { .. } => "stream_too_large",
             AcpError::ProcessExited { .. } => "process_exited",
             AcpError::Protocol(_) => "protocol",
+            AcpError::UnsupportedHarness(_) => "unsupported_harness",
+            AcpError::SandboxUnavailable(_) => "sandbox_unavailable",
+            AcpError::AuthStaging(_) => "auth_staging",
+            AcpError::EgressProxy(_) => "egress_proxy",
+            AcpError::SandboxLaunch(_) => "sandbox_launch",
         }
     }
 }

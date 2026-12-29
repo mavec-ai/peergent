@@ -928,22 +928,46 @@ redacted baseline: [`security/2026-12-29-redteam-alpha3.md`](security/2026-12-29
   `precheck failed` + `violation_count`, no citations in `approval_approved`); red-team
   baseline archived redacted. Protocol v3 wire unchanged; no `unsafe`; workspace version
   unchanged during Phase 0 tasks.
-- **Deferred (not shipped in Phase 0):** **Phase 1** `peergent-sandbox` launcher/proxy/
-  relay, ACP OS kernel sandbox/egress mediation, staging minimal auth, doctor, fail-closed
-  harness support; **Phase 2** typed quick replies/templates UX, schema v10,
-  `peergent_list_templates` (MCP back to six tools), broker/MCP invocation, TTL/caps/
-  atomic reserve; **Phase 3** calendar connector credential vault/privilege separation/
-  typed action. Also deferred: **multilingual/code-switch inbound-flag research** —
+- **Phase 1 delivered on `m4-security-hardening` (Linux strict):** new
+  `peergent-sandbox` crate: bubblewrap explicit namespaces + disable/assert userns +
+  narrow runtime/CA mounts + `--remount-ro /` + synthetic etc + seccomp BPF (arch/x32,
+  io_uring/ptrace/keyctl/mount/namespace/clone-new*/socket allowlist, clone3 ENOSYS),
+  per-run authenticated HTTP CONNECT egress proxy (strict parser, exact host:443
+  allowlist, 256-bit token, SSRF public-IP-only + isolated DNS/stop-aware connect,
+  bounded events/bytes), Linux relay (`peergent sandbox-relay`, token via 0600 file, no
+  stdout, connection cap), OpenCode-only sandboxed ACP runtime with v2 SQLite read-only
+  credential staging (OpenCode active/created/id selection, metadata-free API keys only,
+  legacy auth.json fallback only, OAuth/metadata fail closed), minimal generated
+  HOME/config, canonical ELF/no setuid/script validation, production env never inherited,
+  hardened workspace cleanup + stale sweep, daemon
+  `acp_egress`/`acp_egress_rejected`/`acp_egress_dropped` audits, `doctor` `acp_sandbox`
+  (real bwrap probe, userns/AppArmor reason + remediation, allowed hosts/providers,
+  credential store, Linux OpenCode binary/version when ACP configured), CLI rejects
+  `PEERGENT_ACP_COMMAND`/non-opencode presets. **macOS fails closed**
+  (`opencode_loopback_incompatible`) because OpenCode v2 ACP unconditionally spawns
+  `opencode serve --stdio --port 0` on an ephemeral loopback port that strict Seatbelt
+  cannot allow without exposing host loopback services/LAN listeners; Apple
+  Containerization microVM is future Phase 1b. Linux E2E escape probe + production
+  sandboxed fake-opencode tests pass (Colima Ubuntu 24.04 with userns permitted);
+  default AppArmor userns restriction reports `userns_unavailable` and fails closed.
+- **Deferred (not shipped in Phase 0/1):** **Phase 1b** macOS microVM ACP backend
+  (Apple Containerization), CPU/RSS cgroup budgets/fork limits; **Phase 2** typed quick
+  replies/templates UX, schema v10, `peergent_list_templates` (MCP back to six tools),
+  broker/MCP invocation, TTL/caps/atomic reserve; **Phase 3** calendar connector
+  credential vault/privilege separation/typed action. Also deferred:
+  **multilingual/code-switch inbound-flag research** —
   Phase 0 flags are measured EN/ID-only; non-EN/ID hostile turns can miss
   tool-suppression/hostile labeling, so research must evaluate per-language FN/FP,
   code-switching, and structural vs detector approaches before any classifier/connector
   relies on flags (no regex language whack-a-mole); local multilingual classifier,
   taint-aware policy/Rule of Two, full CaMeL-style interpreter/classifier corpus/DLP,
   enterprise SSO/SIEM, TLS MITM/SOCKS proxy, containers/gVisor, same-UID host isolation.
-- **Explicit residuals today:** precheck is not DLP; same-UID host/terminal and PTY gates
-  are not an OS sandbox; ACP remains same-UID/unsandboxed with inherited provider env;
-  Postbox sealing stays classical; default iroh uses n0 relay; 1:1 only; text-only 8,000
-  char cap; no SSO/DLP/SIEM/MDM; `peergent_list_templates` is Phase 2, not shipped.
+- **Explicit residuals today (Phase 1 update):** precheck is not DLP; same-UID
+  host/terminal and PTY gates are not an OS sandbox; Linux ACP is sandboxed with strict
+  bwrap/seccomp/proxy/relay (CPU/RSS cgroups and OAuth staging not shipped); macOS ACP
+  fails closed (`opencode_loopback_incompatible`, microVM Phase 1b); Postbox sealing
+  stays classical; default iroh uses n0 relay; 1:1 only; text-only 8,000 char cap; no
+  SSO/DLP/SIEM/MDM; `peergent_list_templates` is Phase 2, not shipped.
 
 Theme: move from deterministic baselines to measured, adversarial, independently
 reviewed defenses before any public launch. Ordered tasks (remaining work):

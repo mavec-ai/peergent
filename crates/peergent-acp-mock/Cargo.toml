@@ -11,13 +11,16 @@ publish = false
 
 [dependencies]
 agent-client-protocol.workspace = true
+base64.workspace = true
 serde_json.workspace = true
 peergent-acp.workspace = true
+peergent-sandbox.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+peergent-acp = { workspace = true, features = ["test-support"] }
 peergent = { workspace = true }
 peergent-core = { workspace = true }
 peergent-llm = { workspace = true }
@@ -25,6 +28,9 @@ peergent-transport = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["net", "process"] }
 
 [lints]
 workspace = true

@@ -22,21 +22,24 @@ schema v5 (`postbox_outbox`), CLI env/command/status fields, and `Queued` outcom
 does not change the existing Noise/iroh wire protocol, pairing, envelope v1, or the
 six-tool MCP set.
 
-# Peergent Protocol v3 (hybrid post-quantum; M1 + M2 + M3 Tasks 1–5 + M4 Phase 0)
+# Peergent Protocol v3 (hybrid post-quantum; M1 + M2 + M3 Tasks 1–5 + M4 Phase 0/1)
 
 Status: **implemented by Peergent `v0.1.0-alpha.3`** (M1 + M2 + M3 Tasks 1–5: protocol
 v3 hybrid PQ cryptography, identity/trust lifecycle, rule & approval UX, local web human
 control plane, and local harness adapters/hook contract; schema v8; M3 exit gate met and
-tagged) **plus M4 Phase 0 on branch `m4-security-hardening` (unreleased): structural
-human-approval-only send authorization, tightening-only reviewer triage, exactly five MCP
-tools, schema v9, enrollment `--expect-agent`, provider config hygiene, F-06 precision,
-N-01 non-blocking display output, audit/error hygiene**. Protocol v3 wire format is
-unchanged by Phase 0 (schema v9 is a downgrade guard; local policy/API/CLI/web/MCP
-changes are specified in §17, which is binding where earlier sections describe
-Direct/Mediated outbound modes, reviewer allow/citations, six MCP tools, or schema v8).
-Phase 1 (ACP kernel sandbox/egress mediation), Phase 2 (typed quick replies/templates,
-schema v10, `peergent_list_templates` returning MCP to six tools), and Phase 3
-(connector vault/privsep) are deferred and not shipped. This document describes the
+tagged) **plus M4 Phase 0/1 on branch `m4-security-hardening` (unreleased): Phase 0
+structural human-approval-only send authorization, tightening-only reviewer triage,
+exactly five MCP tools, schema v9, enrollment `--expect-agent`, provider config hygiene,
+F-06 precision, N-01 non-blocking display output, audit/error hygiene; Phase 1 strict
+Linux bubblewrap/seccomp ACP sandbox + per-run CONNECT egress proxy/relay + OpenCode v2
+SQLite read-only credential staging + doctor `acp_sandbox`, macOS fail-closed
+(`opencode_loopback_incompatible`)**. Protocol v3 wire format is unchanged by Phase
+0/1 (schema v9 is a downgrade guard; local policy/API/CLI/web/MCP changes are specified
+in §17, which is binding where earlier sections describe Direct/Mediated outbound modes,
+reviewer allow/citations, six MCP tools, or schema v8; ACP behavior is specified in the
+Phase 1 ACP section). **Deferred:** macOS microVM backend (Phase 1b), Phase 2 typed
+quick replies/templates + schema v10 + `peergent_list_templates` (MCP back to six
+tools), Phase 3 connector vault/privsep. This document describes the
 wire, storage-migration, and CLI/MCP behavior implemented in the workspace. The binding
 design rationale for Phase 0 is
 [docs/superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md](superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md)
@@ -774,36 +777,75 @@ is not live behavior.
   slot contents never enter the audit log. A revocation or trust-preset downgrade during
   a run therefore blocks subsequent tool queries, and the pipeline re-checks the active
   relationship id before sending/holding after the broker step.
-- **External ACP runtime (M2 Task 3, opt-in)**: `peergent ask --runtime acp` (CLI) /
-  `Daemon::ask_acp` (library) spawns a configured Agent Client Protocol v1 harness
-  (presets `opencode` → `opencode acp`, `claude` → `claude-agent-acp`, `codex` →
-  `codex-acp`, `gemini` → `gemini --acp`; or `PEERGENT_ACP_COMMAND` parsed with
-  shell-words and executed directly) in an ephemeral 0700 temp workspace with all
-  `PEERGENT_*` env variables and bare `PEERGENT` removed (case-insensitive match), and
-  `PWD`/`TMPDIR` pointed inside the workspace.
+- **External ACP runtime (Phase 1: strict Linux sandbox, opt-in)**: `peergent ask
+  --runtime acp` / `Daemon::ask_acp` supports **only** the `opencode` preset
+  (`opencode acp`) inside a strict Linux bubblewrap sandbox. `PEERGENT_ACP_COMMAND`,
+  other presets (`claude`/`codex`/`gemini`), and non-Linux platforms fail closed
+  (`unsupported_harness`/`sandbox_unavailable`; non-Unix APIs are fail-closed stubs and
+  Windows is not a supported build/test target); macOS reports
+  `opencode_loopback_incompatible` because OpenCode v2 ACP unconditionally spawns
+  `opencode serve --stdio --port 0` on an ephemeral loopback port that Seatbelt cannot
+  confine to proxy-only egress/inbound without exposing host loopback services/LAN
+  listeners (a microVM backend is future work).
+  Each run gets an ephemeral 0700 workspace mounted at `/workspace` (writable only
+  there) and a separate 0700 control dir; the canonical ELF `opencode` binary and the
+  Peergent relay binary are bound read-only at `/run/peergent/harness|relay`; synthetic
+  `/etc/passwd|group|hosts|resolv.conf|nsswitch.conf` replace host files. bubblewrap
+  uses explicit `--unshare-user --unshare-pid --unshare-net --unshare-ipc --unshare-uts
+  --unshare-cgroup-try --disable-userns --assert-userns-disabled --die-with-parent
+  --new-session --cap-drop ALL --clearenv`, a fresh tmpfs root remounted read-only after
+  mounts, narrow runtime subtrees (`/usr/bin`, `/usr/sbin`, `/usr/lib`, `/usr/lib64`, `/usr/libexec`,
+  `/usr/share`; never whole `/usr` or `/usr/local`) and CA/trust paths only
+  (`/etc/ssl/certs`, public CA bundles, `/etc/ssl/openssl.cnf`, `/etc/ca-certificates`,
+  safe `/etc/pki` CA paths; never `/etc/ssl` root, `/etc/pki` root, or private-key dirs),
+  `/proc`, minimal `/dev`, synthetic etc files, and a seccomp BPF filter compiled per run
+  (arch + x32 check; EPERM blocklist incl. io_uring, ptrace, keyctl, bpf, mount API,
+  unshare/setns, pidfd_getfd/open, kexec/module/swap/reboot; `clone3` ENOSYS; clone
+  `CLONE_NEW*` denied; socket families allowlisted UNIX/INET/INET6/NETLINK). Host env is
+  never inherited; fixed guest env only (`HOME`/`XDG_*` under `/workspace/home`,
+  `TMPDIR=/workspace/tmp`, fixed `PATH`/locale, `USER=LOGNAME=peergent`); no provider API
+  keys in env.
+  OpenCode auth staging reads `~/.local/share/opencode/opencode.db` (`credential`
+  table, metadata-free API-key `type:"key"` rows, OpenCode `active DESC,
+  time_created DESC, id DESC` selection) **read-only** with a bounded busy timeout and
+  JSON byte-size bound; only selected providers (default `opencode-go`) are written to an ephemeral
+  `auth.json` (`type:"api"`); legacy `auth.json` is only used when no v2 DB exists;
+  OAuth fails closed with `credential_oauth_unsupported` and metadata-bearing entries
+  fail closed with `credential_metadata_unsupported`. A minimal `opencode.json`
+  contains `$schema` and optional validated `model` (explicit env or bounded strict-JSON
+  host config detection). The user never mounts/copies the multi-GB DB or whole user
+  config.
+  Network egress is only a per-run authenticated HTTP CONNECT proxy: exact allowlisted
+  DNS `host:443` (default exact `opencode.ai` only for the default `opencode-go`
+  provider; explicit env override; empty = deny all), 256-bit constant-time token read by
+  the in-sandbox relay from a 0600 file (not argv/env), strict CONNECT parser, auth
+  before target evaluation, public-IP-only resolution with isolated/abandonable DNS and
+  total connect deadline, opaque TLS (no MITM/SOCKS), loopback relay bound to
+  `127.0.0.1:0` inside the netns forwarding to the host Unix socket. The in-sandbox
+  relay caps at 32 connections and never writes stdout. Audit events: `acp_egress`
+  (allowed host/port/bytes only), `acp_egress_rejected` (closed reason only, no host),
+  `acp_egress_dropped` (bounded event overflow count), plus `sandbox` backend in
+  `acp_drafted`/`acp_no_reply`/`acp_failed`.
   The harness is offered no client fs/terminal/auth/elicitation/plan/subagent/notice
   capabilities, gets `mcpServers: []`, and every `session/request_permission` is denied
   (`reject_always` preferred, then `reject_once`, else `cancelled`); unhandled
   agent→client requests receive JSON-RPC method-not-found. Streamed
   `agent_message_chunk` text (capped at 16,000 chars) becomes the draft; `refusal`,
   empty output, or the exact `NO_REPLY` sentinel map to no-reply, other stop reasons
-  fail closed, stdout messages are capped at 1 MiB each and 8 MiB per run (a pump task
-  enforces both before the SDK line reader and closes the stream on overflow), and the
-  overall timeout (`PEERGENT_ACP_TIMEOUT_SECS`, 1..=3600, default 120 s) kills the child's
-  process group (Unix; PID-reuse-safe TERM → KILL only while unreaped). The draft then
-  goes through `submit_untrusted_draft` with `ProposalSource::Acp`/origin `acp_ask`, the
-  latest inbound message and flags, and the pinned relationship id; **no rules JSON is
-  passed in Phase 0**. ACP free text is always held for human approval or denied
-  (precheck → optional tightening triage; flagged latest inbound turns hold with
-  `flagged_inbound`); it is **never sent automatically**. The ACP prompt includes the
-  deterministic `inbound_flags` line/hostile note. `acp_permission_denied` (fixed
-  `kind: "permission_request"`, no harness title/kind), `acp_drafted` (includes
-  `inbound_flags`; closed outcomes), `acp_no_reply`, `acp_failed` (`error_code` closed
-  `AcpError::code()`, never stderr) are audited. ACP is never used by auto-draft; the
-  untrusted budget is checked before spawning the harness. CLI
-  `status`/`doctor` and MCP `peergent_status` report `acp_mode` (`off` or the agent label);
-  the MCP tool set is unchanged. Kernel-level sandboxing (bwrap/Landlock/seccomp/cgroup)
-  remains M4; see `docs/THREAT_MODEL.md` for the explicit same-UID residual.
+  fail closed; stdout capped 1 MiB/message and 8 MiB/run; timeout
+  (`PEERGENT_ACP_TIMEOUT_SECS`, 1..=3600, default 120 s) kills the bwrap process group
+  and `--die-with-parent`/pid namespace clean up the sandbox. The draft goes through
+  `submit_untrusted_draft` with `ProposalSource::Acp`/origin `acp_ask`, latest inbound
+  message/flags, and pinned relationship id; **no rules JSON is passed**. ACP free text
+  is always held for human approval or denied (precheck → optional tightening triage;
+  flagged latest inbound turns hold with `flagged_inbound`); it is **never sent
+  automatically** and never used by auto-draft. `acp_permission_denied` (fixed
+  `kind: "permission_request"`), `acp_drafted`, `acp_no_reply`, `acp_failed` (`error_code`
+  closed `AcpError::code()`) are audited. CLI `status`/`doctor` and MCP
+  `peergent_status` report `acp_mode` (`off` or `opencode`); `doctor` adds `acp_sandbox`
+  (backend availability/probe/userns/AppArmor/remediation, allowed hosts/providers,
+  credential store kind/providers/oauth/missing, Linux OpenCode binary/version when ACP
+  configured) with no secrets; MCP tool set unchanged. See `docs/THREAT_MODEL.md` for residuals.
 - **Trust presets** (`Daemon::set_preset`, CLI `peergent peers set-preset --peer <peer>
   --preset restricted|collaborator|trusted`, human TTY-gated): presets are additive
   capability ladders. `restricted` (the pairing default) grants `chat.send` +
@@ -987,9 +1029,12 @@ reasons are `inbound_flags`, `pending_approval`, `auto_reply_chain`, `rate_limit
   v9** downgrade guard + v8→v9 migration, required `devices join --expect-agent` with
   typed enrollment errors, provider `max_tokens`/validated extra headers, F-06 Indonesian
   token precision, N-01 bounded display emitters, audit/error hygiene. Protocol v3 wire
-  format is unchanged; §17 is the binding contract. Phase 1 ACP kernel sandbox/egress,
-  Phase 2 typed quick replies/templates + schema v10 + `peergent_list_templates`, and
-  Phase 3 calendar connector vault/privsep are deferred (not shipped).
+  format is unchanged; §17 is the binding Phase 0 contract. **M4 Phase 1 (branch
+  `m4-security-hardening`, unreleased):** strict Linux bubblewrap/seccomp ACP sandbox,
+  per-run authenticated CONNECT egress proxy + relay, OpenCode v2 SQLite credential
+  staging, doctor `acp_sandbox`; macOS fails closed (microVM Phase 1b); Phase 2 typed
+  quick replies/templates + schema v10 + `peergent_list_templates` and Phase 3 calendar
+  connector vault/privsep remain deferred.
 
 ## 10. Postbox (M2 Task 6)
 
@@ -2622,8 +2667,9 @@ This section is the binding local-policy/storage/CLI/web/MCP contract for M4 Pha
 (design `docs/superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md`
 REV 3). **Protocol v3 wire format is unchanged** (no new wire messages except reusing
 the existing `WireMessage::Error` during device enrollment; envelopes/pairing/transports
-unchanged). Workspace version stays `0.1.0-alpha.3` during Phase 0 tasks. Phase 1 (ACP
-kernel sandbox/egress mediation), Phase 2 (typed quick replies/templates, schema v10,
+unchanged). Workspace version stays `0.1.0-alpha.3` during Phase 0/1 tasks. Phase 1
+(Linux bubblewrap/seccomp sandbox + egress proxy/relay delivered; macOS fail-closed/
+microVM future), Phase 2 (typed quick replies/templates, schema v10,
 `peergent_list_templates`, MCP back to six tools), and Phase 3 (calendar connector
 credential vault/privilege separation) are **deferred and not shipped**. Where earlier
 sections conflict with this section (Direct/Mediated off, reviewer allow/citations, six
@@ -2877,11 +2923,11 @@ MCP tools, schema v8, cited approvals, old web approve/mode routes, old hook sch
   both hold all untrusted free text); `broker_mode`, `acp_mode`, `postbox_mode`;
   peers omit `mode`/`lower_security_tier`; no `direct_peers`/`direct_mode_warning` in
   status/doctor/setup/rule cards; jobs/setup/rule suggestions no mode gating.
-- **Residuals (not fixed by Phase 0):** precheck is a tripwire, not DLP; same-UID
-  host/terminal and PTY gates are not an OS sandbox (private token + TTY gate are
-  code-architecture/automation guards; in-process embedders/PTY automation out of
-  boundary); ACP remains same-UID/unsandboxed with inherited non-Peergent env (Phase 1
-  kernel sandbox/egress deferred); quick replies/templates/schema v10/
+- **Residuals (Phase 0 historical; ACP superseded by Phase 1 below):** precheck is a
+  tripwire, not DLP; same-UID host/terminal and PTY gates are not an OS sandbox (private
+  token + TTY gate are code-architecture/automation guards; in-process embedders/PTY
+  automation out of boundary); ACP is sandboxed on Linux in M4 Phase 1 and fail-closed
+  on macOS (see Phase 1 ACP section); quick replies/templates/schema v10/
   `peergent_list_templates` (six tools) are Phase 2 deferred; calendar connector vault/
   privsep is Phase 3 deferred; no SSO/SCIM/DLP/SIEM/MDM; 1:1 only; text-only 8,000-char
   cap; Postbox sealing classical; default iroh uses n0 relays; enroll mismatch oracle.

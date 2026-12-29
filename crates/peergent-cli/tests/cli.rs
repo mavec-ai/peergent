@@ -34,6 +34,9 @@ fn configured_command(dir: &Path, pass: &str, args: &[&str]) -> Command {
         "PEERGENT_ACP_AGENT",
         "PEERGENT_ACP_COMMAND",
         "PEERGENT_ACP_TIMEOUT_SECS",
+        "PEERGENT_ACP_ALLOWED_HOSTS",
+        "PEERGENT_ACP_AUTH_PROVIDERS",
+        "PEERGENT_ACP_MODEL",
         "PEERGENT_POSTBOX_URL",
         "PEERGENT_POSTBOX_POLL_SECS",
     ] {
@@ -559,22 +562,37 @@ fn acp_env_configuration_and_ask_runtime_errors() {
     );
     assert_eq!(stdout_json(&preset)["acp_mode"], "opencode");
 
-    // Custom command is labelled custom; timeout is accepted.
-    let custom = run_env(
+    // Timeout and the safe default allowlist are accepted for the opencode preset.
+    let timed = run_env(
         path,
         PASS,
         &["status"],
         &[
-            ("PEERGENT_ACP_COMMAND", "my-agent --flag \"two words\""),
+            ("PEERGENT_ACP_AGENT", "opencode"),
             ("PEERGENT_ACP_TIMEOUT_SECS", " 45 "),
         ],
     );
     assert!(
-        custom.status.success(),
+        timed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&timed.stderr)
+    );
+    assert_eq!(stdout_json(&timed)["acp_mode"], "opencode");
+
+    // Custom commands fail closed in Phase 1.
+    let custom = run_env(
+        path,
+        PASS,
+        &["status"],
+        &[("PEERGENT_ACP_COMMAND", "my-agent --flag \"two words\"")],
+    );
+    assert!(!custom.status.success());
+    assert!(
+        String::from_utf8_lossy(&custom.stderr)
+            .contains("PEERGENT_ACP_COMMAND is not supported in Phase 1"),
         "stderr: {}",
         String::from_utf8_lossy(&custom.stderr)
     );
-    assert_eq!(stdout_json(&custom)["acp_mode"], "custom");
 
     // Configured ACP + unknown peer: env parses, then peer lookup fails.
     let unknown_peer = run_env(
@@ -620,22 +638,38 @@ fn acp_env_configuration_and_ask_runtime_errors() {
     for (envs, expected) in [
         (
             vec![("PEERGENT_ACP_AGENT", "bogus")],
-            "invalid PEERGENT_ACP_AGENT",
+            "not supported in Phase 1",
+        ),
+        (
+            vec![("PEERGENT_ACP_AGENT", "claude")],
+            "not supported in Phase 1",
         ),
         (
             vec![
                 ("PEERGENT_ACP_AGENT", "opencode"),
                 ("PEERGENT_ACP_COMMAND", "opencode acp"),
             ],
-            "set either PEERGENT_ACP_AGENT or PEERGENT_ACP_COMMAND, not both",
+            "PEERGENT_ACP_COMMAND is not supported in Phase 1",
         ),
         (
             vec![("PEERGENT_ACP_COMMAND", "agent 'unterminated")],
-            "invalid PEERGENT_ACP_COMMAND",
+            "PEERGENT_ACP_COMMAND is not supported in Phase 1",
         ),
         (
             vec![("PEERGENT_ACP_TIMEOUT_SECS", "10")],
-            "no ACP agent is configured",
+            "is set but no ACP agent is configured",
+        ),
+        (
+            vec![("PEERGENT_ACP_ALLOWED_HOSTS", "opencode.ai")],
+            "is set but no ACP agent is configured",
+        ),
+        (
+            vec![("PEERGENT_ACP_AUTH_PROVIDERS", "opencode-go")],
+            "is set but no ACP agent is configured",
+        ),
+        (
+            vec![("PEERGENT_ACP_MODEL", "opencode-go/deepseek-v4.1-flash")],
+            "is set but no ACP agent is configured",
         ),
         (
             vec![
@@ -657,6 +691,34 @@ fn acp_env_configuration_and_ask_runtime_errors() {
                 ("PEERGENT_ACP_TIMEOUT_SECS", "abc"),
             ],
             "not an integer",
+        ),
+        (
+            vec![
+                ("PEERGENT_ACP_AGENT", "opencode"),
+                ("PEERGENT_ACP_ALLOWED_HOSTS", "*.example.com"),
+            ],
+            "invalid ACP egress allowlist",
+        ),
+        (
+            vec![
+                ("PEERGENT_ACP_AGENT", "opencode"),
+                ("PEERGENT_ACP_AUTH_PROVIDERS", "opencode-go,"),
+            ],
+            "invalid PEERGENT_ACP_AUTH_PROVIDERS",
+        ),
+        (
+            vec![
+                ("PEERGENT_ACP_AGENT", "opencode"),
+                ("PEERGENT_ACP_AUTH_PROVIDERS", "openrouter"),
+            ],
+            "PEERGENT_ACP_ALLOWED_HOSTS must be set explicitly",
+        ),
+        (
+            vec![
+                ("PEERGENT_ACP_AGENT", "opencode"),
+                ("PEERGENT_ACP_MODEL", "openrouter/x"),
+            ],
+            "invalid PEERGENT_ACP_MODEL",
         ),
     ] {
         let output = run_env(path, PASS, &["status"], &envs);
@@ -693,6 +755,71 @@ fn acp_env_configuration_and_ask_runtime_errors() {
     );
     assert!(!broker_unconfigured.status.success());
     assert!(String::from_utf8_lossy(&broker_unconfigured.stderr).contains("broker error"));
+}
+
+#[test]
+fn doctor_reports_acp_sandbox_and_credential_store_without_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let init = run(path, PASS, &["init", "--name", "Alice"]);
+    assert!(init.status.success());
+
+    let doctor = run_env(
+        path,
+        PASS,
+        &["doctor"],
+        &[
+            ("PEERGENT_ACP_AGENT", "opencode"),
+            ("HOME", path.to_str().unwrap()),
+            ("XDG_DATA_HOME", path.join("data").to_str().unwrap()),
+            ("XDG_CONFIG_HOME", path.join("cfg").to_str().unwrap()),
+        ],
+    );
+    assert!(
+        doctor.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+    let json = stdout_json(&doctor);
+    let sandbox = &json["acp_sandbox"];
+    assert!(sandbox["available"].is_boolean(), "{sandbox}");
+    assert!(sandbox["backend"].is_string(), "{sandbox}");
+    assert!(sandbox["reason"].is_string(), "{sandbox}");
+    assert!(sandbox.get("remediation").is_some(), "{sandbox}");
+    assert_eq!(
+        sandbox["configured_providers"],
+        serde_json::json!(["opencode-go"])
+    );
+    assert_eq!(sandbox["allowed_hosts"], serde_json::json!(["opencode.ai"]));
+    assert_eq!(sandbox["credential_store"]["kind"], "missing");
+    assert!(sandbox["opencode_binary"].is_null() || sandbox["opencode_binary"].is_string());
+    assert!(sandbox["opencode_version"].is_null() || sandbox["opencode_version"].is_string());
+    assert_eq!(
+        sandbox["credential_store"]["missing_providers"],
+        serde_json::json!(["opencode-go"])
+    );
+    let warnings = json["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|warning| warning
+            .as_str()
+            .unwrap_or("")
+            .contains("credential store was not found")),
+        "{warnings:?}"
+    );
+    if cfg!(target_os = "macos") {
+        assert_eq!(sandbox["available"], false);
+        assert_eq!(sandbox["reason"], "opencode_loopback_incompatible");
+        // Fail-closed platforms never run the host OpenCode version probe.
+        assert!(sandbox["opencode_binary"].is_null());
+        assert!(sandbox["opencode_version"].is_null());
+        assert!(
+            warnings.iter().any(|warning| warning
+                .as_str()
+                .unwrap_or("")
+                .contains("ACP sandbox is unavailable")),
+            "{warnings:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -973,4 +1100,54 @@ fn provider_max_tokens_and_extra_headers_env_are_validated() {
         "valid provider envs should be accepted: {}",
         String::from_utf8_lossy(&ok.stderr)
     );
+}
+
+#[test]
+fn sandbox_relay_hidden_cli_subcommand_runs_child_without_stdout_noise() {
+    let dir = tempfile::tempdir().unwrap();
+    let token_path = dir.path().join("token");
+    std::fs::write(&token_path, "a".repeat(64)).unwrap();
+    let socket = dir.path().join("proxy.sock");
+    let output = Command::new(bin())
+        .args([
+            "sandbox-relay",
+            "--unix-socket",
+            socket.to_str().unwrap(),
+            "--token-file",
+            token_path.to_str().unwrap(),
+            "--",
+            "/bin/echo",
+            "relay-ok",
+        ])
+        .env_clear()
+        .output()
+        .expect("spawn relay");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "relay-ok\n");
+    assert!(
+        output.stderr.is_empty(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Invalid relative paths fail closed without running the child.
+    let bad = Command::new(bin())
+        .args([
+            "sandbox-relay",
+            "--unix-socket",
+            "relative.sock",
+            "--token-file",
+            "token",
+            "--",
+            "/bin/echo",
+            "should-not-run",
+        ])
+        .env_clear()
+        .output()
+        .expect("spawn relay");
+    assert!(!bad.status.success());
+    assert!(!String::from_utf8_lossy(&bad.stdout).contains("should-not-run"));
 }
