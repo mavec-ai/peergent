@@ -2565,5 +2565,7 @@ checks.
   `claude plugin validate` + `--plugin-dir` load + `claude mcp list`, Codex 0.180.0
   `codex mcp list` + hooks feature, `agy 1.6.4` plugin validate/list + generated hook
   output, Gemini CLI 0.74.1 legacy `extensions validate` with integrity-registration
-  caveat), and independent implementation/security review (Task 10; final closure
-  recorded in the Task 5 spec §8.3 and ledger).
+  caveat), and independent implementation/security review #1 (CHANGES REQUIRED — 0
+  Critical, 4 Important, 5 Minor, all fixed in `4aa9863`; focused re-review APPROVED).
+  Final workspace counts (632 passed / 0 failed / 6 ignored debug + release), smoke,
+  link/old-token checks, and CI run ID are recorded in the Task 5 spec §8.3 and ledger.

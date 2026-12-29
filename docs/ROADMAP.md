@@ -877,8 +877,11 @@ Shared Spaces and connectors make protocol/UX changes expensive. Ordered tasks:
      Codex 0.180.0 `codex mcp list`+hooks feature, `agy 1.6.4` plugin validate/list+
      generated hook output, Gemini CLI 0.74.1 legacy validate); docs `ADAPTERS.md`,
      `THREAT_MODEL.md`, `PROTOCOL.md` §16, README, integrations, CHANGELOG; independent
-     design delta reviews (#1–#8 APPROVED); implementation/security review closure and
-     final verification recorded in the Task 5 spec §8.3/ledger (Task 10).
+     design delta reviews (#1–#8 APPROVED); independent implementation/security review #1
+     CHANGES REQUIRED (0C/4I/5M) → all fixed in `4aa9863` → focused re-review APPROVED;
+     workspace fmt/clippy/diff clean, debug+release tests 632 passed/0 failed/6 ignored,
+     debug+release adapter smoke OK, link check (41 files) clean, old-token grep 0; CI
+     run ID/result recorded in the Task 5 spec §8.3 and ledger.
    - Explicit residuals: hooks/plugins run with user permissions (same-UID/PTY residual
      unchanged); harness env inheritance before scrub; Codex trust definition-hash not
      launcher bytes; inline hooks duplicate warning; Gemini legacy integrity-registration

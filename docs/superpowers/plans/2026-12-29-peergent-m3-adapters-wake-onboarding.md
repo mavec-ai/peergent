@@ -360,9 +360,9 @@
 
 **Files:** any touched by review fixes; `docs/superpowers/specs/2026-12-29-peergent-m3-adapters-wake-onboarding-design.md` (as-built/review record), ledger, plan checkboxes.
 
-- [ ] **Step 1: Dispatch independent implementation/security review subagent** (fresh `general` subagent, same rigor as Task 4): review full `git diff e9560bd..HEAD` + generated artifacts + smoke + docs against approved spec, focusing on Review Focus classes + authority/secret/content invariants + fake tests + evidence honesty. Do not modify files in reviewer.
-- [ ] **Step 2: Triage findings; fix every Critical/Important (and worthwhile Minor) with tests; commit** `fix(adapters): ... (M3 Task 5)`; rerun targeted tests; send focused re-review to same reviewer until **APPROVED** (record verdicts/commit in spec §7 + ledger).
-- [ ] **Step 3: Full verification** (capture exact outputs for evidence):
+- [x] **Step 1: Dispatch independent implementation/security review subagent** (fresh `general` subagent, same rigor as Task 4): review full `git diff e9560bd..HEAD` + generated artifacts + smoke + docs against approved spec, focusing on Review Focus classes + authority/secret/content invariants + fake tests + evidence honesty. Do not modify files in reviewer.
+- [x] **Step 2: Triage findings; fix every Critical/Important (and worthwhile Minor) with tests; commit** `fix(adapters): ... (M3 Task 5)`; rerun targeted tests; send focused re-review to same reviewer until **APPROVED** (record verdicts/commit in spec §7 + ledger).
+- [x] **Step 3: Full verification** (capture exact outputs for evidence):
   - `cargo fmt --all -- --check`
   - `cargo clippy --workspace --all-targets -- -D warnings`
   - `cargo test --workspace` (record passed/failed/ignored counts; build web dist present if needed; CI builds web)

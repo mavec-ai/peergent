@@ -734,8 +734,8 @@ Fuzz targets live in `fuzz/` (excluded from the Cargo workspace; run with cargo-
 nightly), and release-only performance tests are ignored by default
 (`--ignored --nocapture`); see `docs/PROTOCOL.md` §11–§12.
 
-The workspace suite covers **566 passing tests plus 6 ignored release-only performance
-measurements** (572 total; 92 additional Vitest tests across 19 files + 1 Playwright
+The workspace suite covers **632 passing tests plus 6 ignored release-only performance
+measurements** (638 total; 92 additional Vitest tests across 19 files + 1 Playwright
 Chromium e2e flow cover the local web UI): core validation (including endpoint
 descriptor/address validation, relationship modes, deterministic inbound flag attack +
 benign corpora, and `validate_verdict` blocking empty/vacuous says-nothing contexts),

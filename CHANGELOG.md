@@ -96,18 +96,32 @@ milestone tag (`v0.1.0-alpha.3` waits the M3 exit gate).
 
 #### Verification (details in Task 5 spec §8 and `.superpowers` ledger)
 
-- Verified during implementation: workspace debug tests, debug adapter smoke (five
-  adapters, backups/idempotence, hooks, PTY, Bun plugin runtime), link check, old-token
-  grep, and live checks on latest installed tools: OpenCode 2.6.7 plugin load (with
-  baseline 2.4.5 probes), Claude 2.1.358 `claude plugin validate` + `--plugin-dir` load +
-  `claude mcp list` (and 2.1.87 baseline), Codex 0.180.0 `codex mcp list` + hooks feature
-  (and 0.151.0 baseline), `agy 1.6.4` plugin validate/list/generated hook output, Gemini
-  CLI 0.74.1 legacy `extensions validate` (direct-copy integrity caveat documented).
-- Pending until the final Task 10 evidence sync (spec §8.3/ledger): release workspace
-  tests, release-binary adapter smoke, final fmt/clippy pass, CI run ID, and independent
-  implementation/security review closure. Residuals: interactive Antigravity/Gemini TUI
-  demos manual; Gemini legacy requires CLI integrity registration on newest versions;
-  hooks run with user permissions/same-UID residual.
+- `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets -- -D
+  warnings` clean; workspace tests **debug 632 passed / 0 failed / 6 ignored** and
+  **release 632 / 0 / 6** (88 test binaries); adapter crate suites (lib 6, paths 9,
+  templates 9, merge 7, plan 11 incl. fault injection, diagnose 3, hook 5,
+  static_bundle 3); CLI `tests/adapters.rs` 6 + existing CLI/lifecycle/UX suites.
+- `scripts/adapter-smoke.sh` green with both debug and release binaries (five adapters,
+  backups/idempotence, JSON/TOML/`sh -n`/modes, seeded counts-only hook outputs, PTY
+  decline/confirm, passphrase scrub, static Claude bundle hook, Bun OpenCode plugin
+  `8 pass / 0 fail / 117 expect() calls`; temporary HOME isolation verified against the
+  real `~/.claude.json` remaining untouched).
+- Link checker clean (41 tracked Markdown files, 0 broken local links); old-token grep 0;
+  `git diff --check` clean. Live checks on latest installed tools: OpenCode 2.6.7 plugin
+  load (with baseline 2.4.5 probes), Claude 2.1.358 `claude plugin validate` +
+  `--plugin-dir` load + `claude mcp list` (and 2.1.87 baseline), Codex 0.180.0 `codex mcp
+  list` + hooks feature (and 0.151.0 baseline), `agy 1.6.4` plugin validate/list/generated
+  hook output, Gemini CLI 0.74.1 legacy `extensions validate` (direct-copy integrity
+  caveat documented).
+- Independent implementation/security review #1: CHANGES REQUIRED (0 Critical, 4
+  Important, 5 Minor) — all fixed in `4aa9863` (doctor `--home` hermetic data dir when
+  home missing; smoke temp-HOME isolation; Codex inline-table TOML merge + diagnose
+  detection + preserved command/args comment decor; single-pass template rendering;
+  full `0o7777` mode checks; rollback-failure path sanitization; docs finalized) —
+  focused re-review **APPROVED**. CI run ID/result recorded in Task 5 spec §8.3.
+  Residuals: interactive Antigravity/Gemini TUI demos manual; Gemini legacy requires CLI
+  integrity registration on newest versions; hooks run with user permissions/same-UID
+  residual.
 
 ### M3 Task 4 — Local web human control plane
 

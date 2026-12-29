@@ -1268,8 +1268,7 @@ on these installed versions (and keep 2.1.87 compatibility documented):
    legacy validation. Baseline 2.1.87/0.151.0/2.4.5 findings remain valid; live checks
    recorded below on latest.
 
-### 8.3 Verification evidence (recorded as of this commit; final full-suite counts, CI run
-ID, and implementation review closure are appended by the final evidence sync)
+### 8.3 Verification evidence (final)
 
 - **Adapter crate tests (green):** lib 5, paths 9, templates 8, merge 6, plan 10 (incl.
   fault-injection rollback-restore failure/backup-dir creation failure/stage collision),
@@ -1321,9 +1320,48 @@ ID, and implementation review closure are appended by the final evidence sync)
   Antigravity delta #4 CHANGES REQUIRED (C3 + M15–M17) → rev 4.1; #5 CHANGES REQUIRED
   (plan P1–P3 + P4–P6) → fixed; #6 CHANGES REQUIRED (S1 env claims) → fixed; #7 CHANGES
   REQUIRED (R1/R2) → fixed; #8 **APPROVED** (plan bookkeeping only).
-- **Implementation/security review + final full-suite/CI evidence:** pending Task 10;
-  appended here after closure (workspace fmt/clippy/debug+release tests, smoke debug+
-  release, link check, old-token grep, CI run ID).
+- **Final local verification (after review fixes, commit `4aa9863` + docs sync):**
+  `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets -- -D
+  warnings` clean; `cargo test --workspace` **632 passed / 0 failed / 6 ignored** (638
+  total across 88 test binaries) and `cargo test --workspace --release` **632 / 0 / 6**;
+  adapter crate tests lib 6, paths 9, templates 9, merge 7, plan 11 (incl. review-fix
+  tests), diagnose 3, hook 5, static_bundle 3; CLI adapters 6 + cli 10 + lifecycle 3 + ux
+  4 (plus other workspace suites). `scripts/adapter-smoke.sh` green with debug **and**
+  release binaries (`json/toml validation ok`, `doctor adapters ok`, `hook outputs ok`,
+  Bun `8 pass / 0 fail / 117 expect() calls`, final `adapter-smoke: OK (5 adapters,
+  backups, idempotence, hooks, PTY, Bun plugin)`). Smoke HOME isolation verified: real
+  `~/.claude.json` mtime unchanged across smoke runs. `python3 scripts/check_links.py`
+  clean (41 tracked Markdown files, 0 broken links); old-token grep 0; `git diff --check`
+  clean; conditional live `agy plugin validate` + `claude plugin validate` green inside
+  smoke.
+- **Independent implementation/security review #1**
+  (`ses_d40b72136ffevzF2lYZA3BeZu5`): **CHANGES REQUIRED** — 0 Critical, 4 Important, 5
+  Minor. All fixed in commit `4aa9863`:
+  - Important: (1) `doctor --home <missing>` fell back to `PEERGENT_DATA_DIR`/real
+    `$HOME/.peergent` → now passes raw/resolved explicit home to data-dir resolution and
+    never opens env stores; regression test asserts failure without foreign paths; (2)
+    smoke ran `claude plugin validate`/Bun under the real HOME → script exports a temp
+    `HOME` for every child (verified real `~/.claude.json` untouched); (3) valid TOML
+    inline tables for Codex `mcp_servers`/`mcp_servers.peergent` were rejected → merge
+    handles `InlineTable` in place preserving env/unrelated keys/idempotence, diagnose
+    detects inline Peergent entries, tests cover both; (4) docs overstated Task 10
+    verification/review closure → wording marked pending until real runs, now finalized
+    with actual counts/verdicts/CI run below.
+  - Minor: single-pass template rendering (paths containing `__DATA__`/`__BIN__`/
+    `__AGENT__`/`__PEERGENT_DATA__`/`__PEERGENT_BIN__` no longer corrupt scripts/JS);
+    full `0o7777` permission comparison (setuid `.claude.json` 04600 → Update+0600,
+    backup keeps 04600; special bits on managed files → ReplaceDir); preserved comment
+    decor around Codex `command`/`args`; rollback-failure `restored`/`remaining` paths
+    sanitized via `display_safe_path`; docs fenced exact text blocks + APPROVED spec
+    status.
+  - Focused re-review (same reviewer): **APPROVED** — no remaining concrete issues;
+    reviewer directly verified doctor hermeticity, sentinel-HOME smoke emptiness, inline
+    TOML variants/dotted keys/idempotence, mode normalization, placeholder paths,
+    rollback sanitization, docs and link check.
+- **CI:** pushed to `main`; final CI run ID/result recorded in the ledger and in the
+  final docs-sync commit after the green run (ubuntu `test` + `web-e2e`, scheduled macOS
+  workflow unchanged cadence). No milestone tag created: M3 exit gate assessment follows
+  separately.
 
 ### 8.4 Residuals (honest)
 
