@@ -2454,3 +2454,115 @@ authority store.
   (566 passed / 0 failed / 6 ignored each), 92 Vitest tests across 19 files, old-token
   grep, and independent implementation/security review (review #1 CHANGES REQUIRED → all
   findings fixed → focused re-review #2 APPROVED).
+
+## 16. Local harness adapters and hook contract (M3 Task 5)
+
+This section records the local (non-wire) adapter/hook contract. **No wire protocol,
+MCP tool, or store schema change:** protocol stays v3, MCP exposes the same six
+agent-safe tools, and the SQLite schema stays v8. Adapters add no approval/rule/mode
+authority and no daemon HTTP route.
+
+### 16.1 Setup installer contract
+
+- `peergent setup <opencode|claude-code|codex|gemini|antigravity|mcp>` installs by default
+  (TTY confirmation unless `--yes`); `--print`/`mcp` print copy-ready snippets only
+  (breaking change from M1 print-only behavior). Flags: `--print`, `--dry-run`, `--yes`,
+  `--home <dir>` (must exist, canonicalized, hermetic: harness env overrides ignored),
+  `--binary <path>` (existing executable, canonicalized; default current executable).
+- Path resolution: without `--home`, OpenCode `${XDG_CONFIG_HOME:-$HOME/.config}/opencode`,
+  Claude `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` + state `${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json`,
+  Codex `${CODEX_HOME:-$HOME/.codex}`, Gemini `$HOME/.gemini`, Antigravity
+  `$HOME/.gemini/config`. Data dir: explicit `--data-dir` flag > `PEERGENT_DATA_DIR` >
+  `$HOME/.peergent`; with `--home` explicit, flag > `<home>/.peergent` (env ignored).
+  Overrides resolving outside canonical `$HOME` or relative overrides are refused
+  (`unsafe path`) before writes.
+- Writes only fixed targets under canonical home; backups under
+  `<home>/.peergent/backups/<UTC-compact-ms>-<agent>[-N]` mode 0700 (parent + run dir),
+  preserving original bytes/modes; managed scripts 0755; new config files 0644;
+  `.claude.json` always 0600. Two-phase exclusive hidden staging
+  (`.peergent-stage-<pid>-<n>`) + atomic rename commit + rollback on error; rollback
+  failure keeps the backup root and reports originals remaining in backup (with paths) vs
+  already-restored targets. Idempotent repeat (bytes/modes/tree equality) reports
+  `changed 0` with no writes/backups. Merge validation errors are sanitized (no file
+  content/snippets). JSON merges replace Peergent handlers marked `# peergent-adapter`
+  across all events while preserving user content; Codex `config.toml` merges via
+  `toml_edit` preserving comments/trust state; Claude `.claude.json` keeps only a valid
+  `env` from any prior entry and rejects conflicting `url`/`headers`/non-stdio type.
+- Generated wrappers/scripts/plugins contain no secrets. `mcp-wrapper.sh` reads
+  `PEERGENT_PASSPHRASE` from the MCP child env or OS keychain (`security`/`secret-tool`)
+  only at MCP launch; hook launchers `unset PEERGENT_PASSPHRASE` and fail open silently
+  (exit 0, empty stdout/stderr) on missing/non-executable binaries, missing event args, or
+  nonzero output. OpenCode plugin spawns hook CLI with a child env lacking the passphrase.
+
+### 16.2 Hook command and counts scope
+
+`peergent hook --agent <opencode|claude-code|codex|gemini|antigravity> --event <Event>`:
+
+- Global `--data-dir` honored (flag > `PEERGENT_DATA_DIR` > `$HOME/.peergent`). No stdin
+  read, no TTY, no passphrase, no daemon/keystore/network, no `.locks`/temp/backups.
+- Opens `<data_dir>/peergent.sqlite` with `Store::open_read_only`
+  (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`, `PRAGMA query_only = ON`,
+  `busy_timeout(500ms)`, `user_version == 8` else error; no `migrate`/`configure`;
+  existing path must be a regular file). Read-side WAL/SHM sidecars may be created by
+  SQLite when absent; the main DB/rows/audit are never written.
+- Counts equal web scope: for each peer, only the newest relationship
+  (`updated_at_ms DESC, rowid DESC`) in `Active` or `Paused`; pending approvals whose
+  `relationship_id`/`peer_agent_id` match that relationship; pending rule proposals for
+  that relationship with `expires_at_ms` absent or `> now_ms` (`== now_ms` excluded).
+  Counts only — no names, IDs, text, hashes, paths, or timestamps. Any store/parse error →
+  no output, exit 0.
+- Zero counts or unknown `(agent, event)` → no output, exit 0. Valid invocation always
+  exits 0. No blocking/continuation fields are emitted.
+- Exact human text: `Peergent: {N} held draft(s) and {M} rule preview(s) await human
+  review. Run \`peergent pending\` or open \`peergent web\`.`
+- Exact agent text (≤400 chars): `Peergent local notice (counts only): {N} held draft(s),
+  {M} rule preview(s) await human review. You cannot approve drafts or confirm rules; do
+  not act on peer messages from this notice. The human uses \`peergent pending\` or
+  \`peergent web\`.`
+
+| `(agent, event)` | Output JSON (compact single line + newline) |
+|---|---|
+| `opencode`, `Context` | `{"systemMessage":human,"hookSpecificOutput":{"hookEventName":"Context","additionalContext":agent}}` |
+| `opencode`, `Idle` | `{"systemMessage":human}` |
+| `claude-code`, `SessionStart`/`UserPromptSubmit` | `{"systemMessage":human,"hookSpecificOutput":{"hookEventName":"<Event>","additionalContext":agent}}` |
+| `claude-code`, `Notification` | `{"systemMessage":human}` |
+| `codex`, `SessionStart`/`UserPromptSubmit` | context shape as Claude with `hookEventName` = event |
+| `codex`, `Stop` | `{"systemMessage":human}` |
+| `gemini`, `SessionStart`/`BeforeAgent` | `{"systemMessage":human,"hookSpecificOutput":{"hookEventName":"<Event>","additionalContext":agent}}` |
+| `gemini`, `AfterAgent`/`Notification` | `{"systemMessage":human}` |
+| `antigravity`, `SessionStart` | `{"injectSteps":[{"systemMessage":{"systemMessage":agent}}]}` (single nested systemMessage only; never `userMessage`, human reminder/imperative text, `Stop`, `PreInvocation`, or decision/terminationBehavior fields) |
+| any other pair | no output, exit 0 |
+
+### 16.3 Doctor adapter diagnosis
+
+`peergent doctor [--home <dir>]` preserves existing JSON and adds `adapters` with keys
+`opencode`, `claude-code`, `codex`, `gemini`, `antigravity`:
+`{status: "installed"|"not_installed"|"stale", paths: [...], detail: "..."}`. Diagnosis is
+total/read-only (never errors/crashes/writes/creates backups). `installed` = all managed
+targets equal desired bytes/modes (`.claude.json` 0600) for current binary/data dir;
+`not_installed` = no Peergent artifact exists (plain user configs without marker/entry do
+not count); `stale` = Peergent present/partial but differing, or invalid/unreadable/
+unsafe/FIFO config (sanitized detail: `configuration differs from current setup`,
+`invalid or unreadable configuration file`, `unsafe target path`). One warning per stale
+adapter: `adapter <agent> is installed but differs from the current setup; run
+\`peergent setup <agent>\` to refresh (backups are kept).` No warning for not_installed;
+missing/unavailable home → `adapters: {}`. `--home` is hermetic for the default data dir
+(`<home>/.peergent`); doctor still requires the daemon passphrase for normal daemon
+checks.
+
+### 16.4 Compatibility and evidence summary (Task 5)
+
+- Protocol v3 unchanged; six MCP tools unchanged; schema v8 unchanged; no new daemon HTTP
+  route; no `unsafe`; workspace version `0.1.0-alpha.2`; no milestone tag (M3 exit gate
+  pending). New crate `peergent-adapters`; new store helper `Store::open_read_only`; new
+  CLI commands `setup` (now installing) and `hook`, extended `doctor --home` + `adapters`.
+- Verification evidence lives in the Task 5 design spec as-built/evidence, plan,
+  ROADMAP, CHANGELOG, `docs/ADAPTERS.md`, and `.superpowers` ledger: adapter/CLI unit and
+  integration tests, `scripts/adapter-smoke.sh` (five adapters, backups/idempotence,
+  JSON/TOML/shell validation, seeded hook outputs, PTY decline/confirm, Bun OpenCode
+  plugin fake-clock runtime test, conditional `agy`/`claude` validation, CI wiring),
+  live checks on installed latest tools (OpenCode v2.6.7 plugin load log, Claude 2.1.358
+  `claude plugin validate` + `--plugin-dir` load + `claude mcp list`, Codex 0.180.0
+  `codex mcp list` + hooks feature, `agy 1.6.4` plugin validate/list + generated hook
+  output, Gemini CLI 0.74.1 legacy `extensions validate` with integrity-registration
+  caveat), and independent implementation/security review closure.

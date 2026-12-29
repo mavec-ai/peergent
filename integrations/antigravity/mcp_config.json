@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "peergent": {
+      "command": "peergent",
+      "args": ["mcp"]
+    }
+  }
+}

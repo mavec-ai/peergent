@@ -1166,3 +1166,119 @@ authority store and no new MCP/agent tools.
 - **Prompt handoff is copy-only data, not an enforcement boundary.** The copied prompt
   marks peer content as untrusted and prefixes every line, but a host agent can still
   ignore those instructions; clipboard content can be read by other local apps.
+
+## Harness adapters, hooks, and onboarding (M3 Task 5)
+
+### What is defended
+
+- **Adapter install integrity and containment.** `peergent setup <agent>` writes only fixed
+  target paths under one canonical home root (or embeds an explicit `--data-dir` without
+  writing it). Env overrides (`XDG_CONFIG_HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`) are
+  honored only when their resolved existing ancestors canonicalize inside canonical
+  `$HOME`; outside/relative overrides and harness directories symlinked outside home are
+  refused before any write. Symlinks resolving inside home are canonicalized; a symlink at
+  a target leaf is opaque (moved to backup, never followed); FIFO/socket/device targets
+  are rejected. Every replaced target is first moved into a 0700 backup run dir
+  (`~/.peergent/backups/<UTC-compact-ms>-<agent>[-N]`), written via exclusive hidden
+  staging paths (`.peergent-stage-<pid>-<n>`) and atomic rename; errors roll back already
+  committed targets. If rollback itself fails, the backup root is kept intact and the error
+  names the backup root and distinguishes originals remaining in backup (with paths) from
+  already-restored targets. The harness must be closed during setup/restore; `.claude.json`
+  is a live Claude state file and Codex `/hooks` trust writes `config.toml`, so concurrent
+  edits are not merged/locked (re-run setup or restore while closed).
+- **Merged-config preservation and parsing.** Claude `settings.json`/`.claude.json` and
+  Codex `hooks.json` are shape-validated JSON; Codex `config.toml` uses `toml_edit` to
+  preserve comments, unrelated keys, `hooks.state.*` trust state, and user env. Peergent
+  handlers are identified by the exact `# peergent-adapter` marker across all events and
+  replaced idempotently; user handlers/groups/settings are preserved. Malformed/wrong-shape
+  configs fail with sanitized `invalid JSON/TOML in <path>` errors (line/column where
+  available, **never** source lines/snippets; raw `toml_edit` Display leaks source and is
+  not used). Claude `.claude.json` final mode is always 0600 (existing broader/tighter
+  modes normalized; never broadened) because it holds account/session metadata and user
+  MCP env values; conflicting `url`/`headers`/non-stdio entries are rejected untouched.
+- **No secrets in adapters; passphrase isolation.** Generated wrappers/scripts/plugins
+  contain no passphrase or private keys. Only the generated MCP wrapper reads
+  `PEERGENT_PASSPHRASE` from the MCP child environment if present, otherwise OS keychain
+  (`security`/`secret-tool`), and only at MCP launch. Hook launchers `unset
+  PEERGENT_PASSPHRASE`, suppress stderr, buffer stdout and exit 0 with empty output on
+  any failure; the OpenCode plugin spawns hooks with a copied env lacking
+  `PEERGENT_PASSPHRASE`. `peergent hook` itself ignores stdin, never reads the passphrase,
+  never opens the daemon/keystore/network, and accepts only CLI args + data dir.
+- **Counts-only, read-only hook output (no peer content into agent context).**
+  `peergent hook` opens `<data_dir>/peergent.sqlite` with `Store::open_read_only`
+  (`SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`, `user_version == 8` check; no
+  migration/pragma writes/lock dirs/backups). It counts pending approvals/proposals only
+  for the newest relationship per peer in `Active`/`Paused` state (same scope as web),
+  excludes expired proposals (`expires_at == now` expired), and returns counts + static
+  guidance only — no names, IDs, draft/rule text, hashes, paths, timestamps. Zero counts,
+  unknown events, missing/corrupt/wrong-schema stores, corrupt rows, or read errors →
+  no output, exit 0. Hooks never emit `decision`, `continue`, `retry`,
+  `permissionDecision`, `permission`, `stopReason`, or `terminationBehavior`; no automatic
+  turn, wake loop, or self-approval. Antigravity `SessionStart` emits only
+  `injectSteps: [{"systemMessage":{"systemMessage": agentText}}]` — never `userMessage`
+  (a persisted model-visible user turn) or the imperative human reminder text — so the
+  agent never receives a fake user instruction to run human CLI commands. Antigravity
+  installs no `Stop` (requires a `decision` field) or `PreInvocation` (would repeat
+  injections every model call); the injected counts snapshot can go stale until the next
+  session.
+- **Harness boundaries preserved.** Adapters/hooks add no MCP tool, daemon route, protocol
+  or schema change (protocol v3, six MCP tools, schema v8 unchanged). Approvals, rule
+  confirmations, raw transcripts, revocation, setup, and doctor remain human CLI/web
+  actions. OpenCode idle push is the only host-mediated network path and carries only the
+  counts-only human body through OpenCode's own configured push setup; Peergent adapter
+  code makes no network requests. No runtime npm dependency for the OpenCode plugin
+  (Node/Bun built-ins only); `toml_edit` was already in the workspace lockfile.
+- **Doctor is total and read-only.** `peergent doctor [--home]` adds `adapters` statuses
+  (`installed`/`not_installed`/`stale`, paths, sanitized detail) + stale warnings, never
+  writes/creates backups/panics, ignores plain user configs without a Peergent
+  marker/entry, reports invalid/unreadable/unsafe/FIFO configs as sanitized `stale`, and
+  is hermetic under `--home` (env overrides ignored; missing home → `{}` adapters).
+
+### Residuals and explicit limits
+
+- **Hooks/plugins run with the harness's user permissions.** They are local user code, not
+  a sandbox. A compromised or malicious harness/plugin or same-UID process can read
+  `~/.peergent`, harness configs, backup dirs, and (where the OS permits) the MCP child's
+  environment or keychain entries. Backups may contain user-added secrets or account
+  metadata (0700-protected, never printed/uploaded); protect your home directory. OS-level
+  isolation and a separate account remain the strong boundary.
+- **Harness env inheritance.** If the user exports `PEERGENT_PASSPHRASE` in the shell that
+  launches a harness, hook processes inherit it before launchers/plugin env scrub act.
+  Peergent hook code never reads/uses it; the MCP wrapper is the sole reader. Users should
+  keep the passphrase scoped to the MCP child/keychain.
+- **Live harness policy and trust are external.** Codex requires `/hooks` review/trust
+  (hash bound to hook definition, not launcher script bytes; re-trust after command path
+  changes; script tampering only caught by doctor/setup drift); inline `[hooks]` in
+  `config.toml` are loaded alongside `hooks.json` (warning; user inline hooks untouched);
+  hooks can be disabled via `[features] hooks = false`/managed policy. Claude/Gemini
+  managed/enterprise settings may block hooks/extensions/MCP or require folder trust;
+  doctor checks only Peergent files, not harness policy. Setup does not bypass admin
+  controls.
+- **Gemini legacy extension caveat.** `gemini extensions validate` passes on the generated
+  extension, but newer Gemini CLI (observed 0.74.1) skips a directly copied directory
+  ("no verified installation integrity record") until registered through Gemini CLI's own
+  install/link flow; live hook/MCP turn was not exercised. Gemini CLI is deprecated for
+  consumer Google tiers (replaced by Antigravity on 2026-06-18) and remains for
+  enterprise/API-key users; Linux `secret-tool` may need an unlocked D-Bus session/keyring,
+  and Gemini extension env sanitization may hide shell env from MCP (wrapper relies on OS
+  keychain/env).
+- **Antigravity coverage.** `agy 1.6.4` live validation passes (logo note only),
+  `agy plugin list --json` shows the plugin with 1 MCP server + 1 hook, and the generated
+  `SessionStart` launcher output is verified; interactive authenticated TUI `/mcp`/
+  session-start rendering was not automated (manual demo). The local plugin dir under
+  `~/.gemini/config/plugins/peergent/` is user-writable and may interact with App/CLI
+  plugin management or future `agy` updates; `agy plugin import gemini` or Antigravity
+  onboarding can convert the legacy Gemini extension into a duplicate plugin — skip
+  importing Peergent or do not install both adapters on one machine. No marketplace
+  packaging/logo in this task.
+- **OpenCode experimental APIs.** `ctx.experimental.push`, context/event hooks and plugin
+  loading are feature-detected/guarded; older/incompatible OpenCode versions may skip
+  reminders or MCP registration. Phone push depends on the user's OpenCode push setup and
+  may traverse OpenCode's configured relay with the counts-only body.
+- **WAL read-side sidecars.** Read-only hook opens on a WAL database without sidecars may
+  create SQLite `-wal`/`-shm` sidecars; the main DB/rows/audit are never written. Corrupt
+  or non-v8 stores silently disable reminders.
+- **Windows unsupported; POSIX wrappers only.** Existing manual M1 MCP configs are left
+  untouched; duplicate server names follow harness precedence. Crash-leftover
+  `.peergent-stage-*` hidden files in target parents are harmless and user-cleanable when
+  no setup is running.

@@ -1,29 +1,40 @@
-# Claude Code + Peergent (M1: MCP)
+# Claude Code + Peergent (M3 Task 5 adapter)
 
-Option A — project scope: copy [`.mcp.json`](.mcp.json) to your project root.
-
-Option B — user scope:
-
-```bash
-claude mcp add peergent -- peergent mcp
-```
-
-Make sure Claude Code's environment has `PEERGENT_PASSPHRASE` and (optionally)
-`PEERGENT_DATA_DIR`. If needed, wrap the command:
+Recommended (works on 2.1.87 and latest tested 2.1.358): close Claude Code, then install
+the merged user adapter (managed `~/.claude/peergent/{hook.sh,mcp-wrapper.sh}`, merged
+`~/.claude/settings.json` hooks, merged `~/.claude.json` user MCP entry — `.claude.json`
+is kept at mode 0600, backups go to `~/.peergent/backups/<stamp>-claude-code/`):
 
 ```bash
-#!/bin/sh
-export PEERGENT_PASSPHRASE='...'
-export PEERGENT_DATA_DIR="$HOME/.peergent"
-exec peergent mcp
+peergent setup claude-code
+peergent setup claude-code --dry-run
+peergent doctor
 ```
 
-Then in Claude Code run `/mcp` to confirm the `peergent` server is connected. The agent
-gets agent-safe tools only; human approval stays in the `peergent` CLI:
+Restart Claude Code and run `/mcp` to confirm `peergent`. Hooks surface counts-only review
+notices at SessionStart/UserPromptSubmit and `Notification(idle_prompt)`; they never carry
+peer content or approve/confirm. If Claude was open and overwrote `.claude.json`, re-run
+setup with it closed. See [`../../docs/ADAPTERS.md`](../../docs/ADAPTERS.md) for backups/
+restore and the `.claude.json` restore caveat.
+
+**Static plugin bundle (alternative):** [`peergent-plugin/`](peergent-plugin/) is a
+self-contained plugin (`.claude-plugin/plugin.json`, `.mcp.json`, `hooks/hooks.json`,
+`hook.sh`, `mcp-wrapper.sh`) that resolves `peergent` from `PATH` and reads
+`PEERGENT_DATA_DIR`/`$HOME/.peergent`:
 
 ```bash
-peergent pending
-peergent approve <approval_id>
+claude plugin validate integrations/claude-code/peergent-plugin
+claude --plugin-dir integrations/claude-code/peergent-plugin
 ```
 
-Native Claude Code plugin/hooks for push delivery are planned for M3.
+Do **not** use `--plugin-dir` together with `peergent setup claude-code` on the same
+machine — hooks and MCP would be registered twice.
+
+**Manual MCP-only alternative (legacy):** copy [`.mcp.json`](.mcp.json) to a project root
+or run `claude mcp add peergent -- peergent mcp`; ensure the MCP process obtains the
+passphrase via a wrapper or its `env` block. `peergent setup claude-code --print` prints
+the current snippet.
+
+Available tools: the six agent-safe tools (`peergent_status`, `peergent_list_peers`,
+`peergent_list_rules`, `peergent_send_draft`, `peergent_pending`,
+`peergent_audit_verify`). Human approval stays in `peergent pending` / `peergent web`.

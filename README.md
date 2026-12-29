@@ -7,9 +7,11 @@ personal AI agent collaborate with the agents of people you trust — for work a
 Every relationship is 1:1, end-to-end encrypted, governed by explicit sharing rules, and
 mediated so that a compromised or confused agent cannot leak data on its own.
 
-> **Status: `v0.1.0-alpha.2` release + M3 Tasks 1–4 (protocol v3 hybrid post-quantum +
+> **Status: `v0.1.0-alpha.2` release + M3 Tasks 1–5 (protocol v3 hybrid post-quantum +
 > identity/trust lifecycle; rule & approval UX with deterministic core; loopback-only
-> local web human control plane) on `main`; M1 + M2 exit gates met.**
+> local web human control plane; first-class harness adapters/hooks/onboarding for
+> OpenCode, Claude Code, Codex CLI, Gemini CLI legacy, and Antigravity CLI) on `main`;
+> M1 + M2 exit gates met.**
 > Core pairing, encrypted messaging, mediated outbound review/approval, inbound
 > verification, MCP server, CLI, the iroh QUIC transport backend (NAT traversal, relay
 > fallback, multi-endpoint invites), broker wiring (`peergent ask`, optional auto-draft,
@@ -45,13 +47,19 @@ mediated so that a compromised or confused agent cannot leak data on its own.
 > approval, deny/drop), per-connection Settings (detach/re-attach, revoke, mode/preset,
 > rule preview/confirm/edit/reject/setup/suggestions/history/delete, bounded Reply-watch
 > jobs), pairing host/join with multi-frame QR + both-sides SAS confirmation, Activity
-> audit/verify, and System doctor — are implemented and tested; the web UI adds no
-> MCP/protocol/schema authority and TCP remains available via `--no-iroh`. The M3
-> milestone tag `v0.1.0-alpha.3` waits for the rest of M3 (adapters + exit gate). The
+> audit/verify, and System doctor — and **M3 Task 5 harness adapters, best-effort wake,
+> and onboarding** — backed-up/idempotent `peergent setup <agent>` (plain ESM OpenCode
+> plugin v2 with context hook + idle push, Claude Code merged hooks/MCP + static plugin
+> bundle, Codex merged hooks/config with `/hooks` trust, Gemini CLI legacy extension,
+> native Antigravity plugin with `SessionStart`-only `injectSteps` system notice),
+> read-only counts-only `peergent hook`, and total read-only adapter diagnostics in
+> `peergent doctor` — are implemented and tested; adapters add no MCP/protocol/schema
+> authority and TCP remains available via `--no-iroh`. The M3 milestone tag
+> `v0.1.0-alpha.3` waits for the M3 exit gate. The
 > reference Postbox relay is an in-memory plain-TCP service for local/private testing; the
 > deployable durable/TLS/QUIC/admission-controlled **Concierge** service is M6 (same
 > protocol). Not yet included: kernel-sandboxed harness execution, real calendar
-> connectors, native harness plugins/hooks, shared Spaces, ML classifier model,
+> connectors, shared Spaces, ML classifier model,
 > hybrid PQ Postbox record sealing, multi-device message/roster sync or cloud escrow/
 > remote wipe, web identity/key/device management, or audited crypto dependencies. See
 > [docs/ROADMAP.md](docs/ROADMAP.md).
@@ -62,8 +70,8 @@ Muse Network are comparative only; no Meta code, names, or assets are used.
 
 ## Why
 
-Your coding and personal agents (OpenCode, Claude Code, Codex CLI, Gemini CLI, any MCP
-client) live in silos. When you plan something with another person, you become the message
+Your coding and personal agents (OpenCode, Claude Code, Codex CLI, Gemini CLI, Antigravity
+CLI, any MCP client) live in silos. When you plan something with another person, you become the message
 bus: copying availability, preferences, and context between assistants — often sharing
 more than needed.
 
@@ -171,6 +179,30 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
   cancels jobs (`relationship_paused`), defers Postbox fetch races (`deferred`), and
   suspends outbox rows until resume. No new MCP tools, protocol or schema changes (v3,
   six tools, schema v8).
+- **Harness adapters, hooks, and onboarding (M3 Task 5)**: `peergent setup <agent>` writes
+  reviewable local adapters with pre-write 0700 backups, two-phase staging/rollback, and
+  byte-for-byte idempotence (`--dry-run`, `--yes`, `--home`, `--binary`; `--print`/`mcp`
+  keep print-only snippets). Supported: **OpenCode** plugin v2 (plain ESM, zero npm deps;
+  `ctx.mcp.transform` MCP, counts-only context notice with cache/dedupe/bounds, best-effort
+  `session.idle` push via OpenCode's own push API), **Claude Code** (merged
+  `settings.json` hooks + `.claude.json` 0600 user MCP + managed wrappers; static
+  `integrations/claude-code/peergent-plugin/` bundle for `--plugin-dir`), **Codex CLI**
+  (merged `hooks.json` + `toml_edit` `config.toml` preserving comments/trust state;
+  `/hooks` review/trust required), **Gemini CLI legacy** extension, and **Antigravity
+  CLI/App/IDE** native local plugin (`~/.gemini/config/plugins/peergent/`; Google
+  replaced Gemini CLI for consumers with Antigravity on 2026-06-18; SessionStart-only
+  agent-facing counts notice, no human/imperative `userMessage`). Wrappers embed the
+  binary/data dir and contain no secrets; only the MCP wrapper reads the passphrase (MCP
+  env or OS keychain), hook launchers unset it and fail open silently, and the OpenCode
+  plugin strips it from hook child env. `peergent hook --agent ... --event ...` is
+  read-only (`Store::open_read_only`, schema v8 check), needs no passphrase/daemon/stdin,
+  and emits only counts + static guidance for current active/paused relationships (no
+  peer content/IDs/blocking fields). `peergent doctor [--home]` adds a total read-only
+  `adapters` map (`installed`/`not_installed`/`stale`, paths, sanitized detail) + stale
+  warnings. No protocol/schema/MCP authority changes; see [`docs/ADAPTERS.md`](docs/ADAPTERS.md)
+  for layouts, backups/restore, hook output shapes, manual demos, and version matrix
+  (OpenCode 2.6.7, Claude 2.1.358, Codex 0.180.0, Antigravity `agy` 1.6.4 live-validated;
+  Gemini CLI legacy docs/live-validate caveat; interactive TUI demos manual).
 - **Direct mode (explicit human opt-in, lower security tier)**: per relationship,
   `mediated` (default) or `direct`. A human enables Direct with `peergent peers set-mode
   --peer <peer> --mode direct` (interactive-terminal confirmation with a warning;
@@ -511,16 +543,29 @@ kernel-sandbox roadmap item.
 
 ### Connect your agent
 
-`peergent setup <agent>` prints the MCP server configuration; ready-to-copy files live in
-[`integrations/`](integrations/).
+`peergent setup <agent>` **installs** a local adapter (plugin/extension/hooks + secret-free
+MCP wrapper) with backups and idempotence; use `--print` for the old copy-ready snippet
+only, `--dry-run` to preview, `--yes` for non-interactive scripts, `--home`/`--binary` for
+staging. Ready-to-copy manual snippets still live in [`integrations/`](integrations/); full
+layouts, hook events, restore steps, manual demos, and the version matrix are in
+[`docs/ADAPTERS.md`](docs/ADAPTERS.md).
 
 ```bash
-peergent setup opencode
+peergent setup opencode --print       # snippet only (legacy behavior)
+peergent setup opencode               # install (TTY confirm), or add --yes / --dry-run
 peergent setup claude-code
 peergent setup codex
-peergent setup gemini
-peergent setup mcp
+peergent setup gemini                 # legacy Gemini CLI extension
+peergent setup antigravity            # current Google harness (native plugin)
+peergent setup mcp                    # generic MCP snippet only
 ```
+
+After installing: restart the harness (close Claude/Codex before setup/restore; Codex
+requires `/hooks` review/trust; Antigravity reloads plugins), run `peergent doctor` to see
+adapter status (`installed`/`not_installed`/`stale`), and keep using `peergent pending` /
+`peergent web` for human approvals, rules, and transcripts. With pending held drafts/rule
+previews, harness hooks show counts-only reminders (OpenCode may also send a counts-only
+push via its own phone-push setup); hooks never carry peer content and never approve/act.
 
 Recommended for any host agent: point the MCP config at
 [`integrations/peergent-mcp-wrapper.sh`](integrations/peergent-mcp-wrapper.sh) (or another
@@ -601,8 +646,9 @@ outbound delivery.
 | `peergent audit verify` | human | Verify local audit hash chain |
 | `peergent audit list [--peer <peer>] [--event <name>] [--job <job-id>] [--limit 1..=500] [--json]` | human | Sanitized bounded human audit history (default last 50, ascending); `--peer` matches peer_agent_id or any relationship ID (all states, incl. revoked/re-paired), `--job` shows job lifecycle/trigger/suppression/cancel history; `--json` structured entries |
 | `peergent mcp` | host agent | Run the MCP stdio server |
-| `peergent setup <agent>` | human | Print MCP config for OpenCode, Claude Code, Codex, Gemini, or generic MCP |
-| `peergent doctor` | human | Check identity, audit chain, keystore presence, and print `warnings` explaining legacy v1 operational/root provenance (inherits status including generation/device/keystore fields, `direct_peers`, peer modes, and Postbox fields) |
+| `peergent setup <agent> [--print] [--dry-run] [--yes] [--home <dir>] [--binary <path>]` | human | Install adapter for `opencode\|claude-code\|codex\|gemini\|antigravity` with backups + idempotence (TTY confirm unless `--yes`); `--print` or `mcp` prints the copy-ready MCP snippet only; `--dry-run` previews plan; `--home` hermetic home (env overrides ignored); `--binary` embedded executable |
+| `peergent hook --agent <opencode\|claude-code\|codex\|gemini\|antigravity> --event <Event>` | local harness hook | Read-only, passphrase-free, no stdin; counts-only JSON for current active/paused relationships (OpenCode Context/Idle; Claude SessionStart/UserPromptSubmit/Notification; Codex SessionStart/UserPromptSubmit/Stop; Gemini SessionStart/BeforeAgent/AfterAgent/Notification; Antigravity SessionStart single nested `systemMessage`); silent exit 0 on zero/unknown/error |
+| `peergent doctor [--home <dir>]` | human | Check identity, audit chain, keystore presence, legacy v1 provenance warnings, and `adapters` (`installed`/`not_installed`/`stale`, paths, sanitized detail) + stale-adapter warnings; still requires the daemon passphrase; total/read-only adapter diagnosis; missing/unavailable home → `adapters: {}` |
 
 Environment variables: `PEERGENT_PASSPHRASE` (required for any keystore access),
 `PEERGENT_BACKUP_SECRET` (backup passphrase or 24-word recovery code for backup
@@ -635,13 +681,14 @@ crates/
   peergent-acp/       ACP v1 runtime adapter (isolated harness execution, deny-all permissions)
   peergent/           daemon library (pairing, pipeline, approvals, inbound verification, broker + ACP wiring)
   peergent-mcp/       MCP stdio server (agent-safe tools)
-  peergent-cli/       `peergent` binary (human-only actions + setup + doctor + `web`)
+  peergent-adapters/  local harness adapters (Agents, path containment, templates, JSON/TOML merges, atomic setup/backup/rollback, hook counts/output, read-only doctor diagnosis, `seed_pending` example)
+  peergent-cli/       `peergent` binary (human-only actions + setup + hook + doctor + `web`)
   peergent-web/       loopback web server (axum, auth/CSRF/CSP, web API, SSE, pairing workers, embedded `web/dist`)
   peergent-acp-mock/  test-only mock ACP agent + runtime/daemon integration tests (not published)
 web/                 React 19 + Vite + TypeScript + Tailwind v4 web UI sources, Bun lockfile, Vitest + Playwright e2e
-scripts/             verification helpers (`check_links.py`, `web-smoke.sh`, `verify-v3-interop.sh`)
+scripts/             verification helpers (`check_links.py`, `web-smoke.sh`, `verify-v3-interop.sh`, `adapter-smoke.sh`, `adapter-opencode-smoke.test.mjs`)
 docs/                protocol, threat model, roadmap, adapters, design specs/plans, UI screenshots (`docs/assets/`)
-integrations/        MCP configs for OpenCode, Claude Code, Codex, Gemini, generic MCP
+integrations/        MCP configs/snippets for OpenCode, Claude Code (+ static plugin bundle), Codex, Gemini, Antigravity, generic MCP
 spec/                reserved for published protocol schemas/vectors (next milestones)
 ```
 
@@ -671,6 +718,15 @@ cd web && PEERGENT_BIN=target/debug/peergent bun run e2e && cd ..
 # Release web smoke + Markdown link checker
 bash scripts/web-smoke.sh target/release/peergent
 python3 scripts/check_links.py
+
+# Adapter smoke (all five adapters, Bun OpenCode plugin runtime test, PTY, backups;
+# needs Python 3.11+, Bun 1.3.14; live `agy plugin validate`/`claude plugin validate`
+# run when those CLIs are installed)
+cargo build -p peergent-cli
+cargo build -p peergent-adapters --example seed_pending
+bash scripts/adapter-smoke.sh
+PEERGENT_BIN=target/release/peergent PEERGENT_SEED_BIN=target/release/examples/seed_pending \
+  bash scripts/adapter-smoke.sh
 ```
 
 Protocol v3 interop cross-check: `bash scripts/verify-v3-interop.sh` (OpenSSL 4.1.0).
@@ -850,10 +906,11 @@ deterministic inbound prompt-injection defenses, and **Postbox** offline
 store-and-forward with a blind reference relay, schema v5 durable outbox, and the M2 exit
 gate met. On `main` after `v0.1.0-alpha.2`, **M3 Task 1 — protocol v3 hybrid post-quantum
 cryptography**, **M3 Task 2 — identity & trust lifecycle**, **M3 Task 3 — rule & approval
-UX with deterministic core**, and **M3 Task 4 — local web human control plane** are
-implemented and tested (see `docs/PROTOCOL.md` §11–§15 and the M3 specs); the M3 milestone
-tag `v0.1.0-alpha.3` remains reserved until the rest of M3 (adapters + exit gate) is
-complete. The roadmap then continues in gated order: **M3** (remaining tasks) → **M4**
+UX with deterministic core**, **M3 Task 4 — local web human control plane**, and **M3 Task
+5 — harness adapters, best-effort wake, onboarding (`peergent setup`/`hook`, expanded
+`doctor`, OpenCode/Claude/Codex/Gemini/Antigravity adapters)** are implemented and tested
+(see `docs/PROTOCOL.md` §11–§16, `docs/ADAPTERS.md`, and the M3 specs); the M3 milestone
+tag `v0.1.0-alpha.3` remains reserved for the M3 exit gate. The roadmap then continues in gated order: **M3** (remaining tasks) → **M4**
 (adaptive reviewer red-team, optional local multilingual classifier via `InboundDetector`,
 taint-aware policy/Rule of Two + read/send separation, ACP sandbox + egress mediation
 hard gate, connector vault, audit) → **M5** (Shared Spaces, real connectors, safe

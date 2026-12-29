@@ -6,6 +6,106 @@ versioning once 1.0 is reached.
 
 ## [Unreleased]
 
+### M3 Task 5 — Harness adapters, best-effort wake, and onboarding
+
+First-class local adapters for OpenCode, Claude Code, Codex CLI, Gemini CLI legacy, and
+Antigravity CLI/App/IDE, plus read-only counts-only hooks and adapter-aware doctor.
+Protocol v3, the six MCP tools, and schema v8 are unchanged; version `0.1.0-alpha.2`; no
+milestone tag (`v0.1.0-alpha.3` waits the M3 exit gate).
+
+#### Added
+
+- **New crate `peergent-adapters`** (`#![forbid(unsafe_code)]`, no async/network/daemon):
+  `Agent` (opencode, claude-code, codex, gemini, antigravity, mcp); canonical-home path
+  resolution + containment (refuses env overrides/symlinks resolving outside canonical
+  home; internal symlinks canonicalized; leaf symlink opaque; FIFO/device rejected);
+  templates (POSIX-quoted secret-free `mcp-wrapper.sh` and fail-open `hook.sh`/`hook`,
+  plain-ESM zero-npm OpenCode plugin v2, Gemini legacy manifest/hooks, Antigravity native
+  `plugin.json`/`mcp_config.json`/`hooks.json`, `--print` snippets); shape-validated JSON
+  merges (Claude `settings.json` + `.claude.json`, Codex `hooks.json`, `toml_edit`
+  `config.toml` preserving comments/trust state) with sanitized parse errors (never echo
+  source); two-phase plan/apply with exclusive hidden staging, atomic rename, 0700 backups
+  preserving bytes/modes, rollback (rollback failure keeps backup root and reports
+  originals remaining in backup with paths vs already restored), idempotence, `.claude.json`
+  always 0600; hook summary/output; total read-only diagnosis; `examples/seed_pending`.
+- **`Store::open_read_only`** in `peergent-store`: existing regular file required,
+  `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` + `PRAGMA query_only = ON`, 500 ms busy
+  timeout, `user_version == 8` check, no migration/pragma writes/lock dirs; tests cover
+  missing path, non-file/symlink rejection, writer-held WAL stat/main-DB/audit unchanged,
+  hot-WAL sidecar-only fallback, schema mismatch/corrupt/unreadable, and write blocking.
+- **CLI `peergent setup <agent>` now installs adapters by default** (breaking; use
+  `--print` or `mcp` for the old copy-ready snippet): flags `--print`, `--dry-run`,
+  `--yes`, `--home <dir>` (must exist; hermetic: harness env overrides ignored), `--binary
+  <path>` (canonical executable); TTY confirmation unless `--yes`; flushed plan with
+  actions/planned backup paths/warnings; summary (changed/unchanged, backup root, restore
+  hint) and next steps (close harness/restart, Codex `/hooks` trust, Antigravity reload/
+  `/mcp`, passphrase wrapper note, doctor, Claude live-file warning); `--binary` validation;
+  legacy data-dir env resolution moved to manual provenance (`--data-dir` > env >
+  `$HOME/.peergent`; explicit `--home` ignores `PEERGENT_DATA_DIR` and defaults to
+  `<home>/.peergent`).
+- **CLI `peergent hook --agent <opencode|claude-code|codex|gemini|antigravity> --event
+  <Event>`**: read-only counts-only output (no passphrase/daemon/stdin/network; silent exit
+  0 on zero/unknown/error); current-active/paused relationship scope matching web (newest
+  per peer, `expires_at == now` expired); exact human/agent text; harness-shaped JSON
+  (OpenCode Context/Idle; Claude SessionStart/UserPromptSubmit/Notification; Codex
+  SessionStart/UserPromptSubmit/Stop; Gemini SessionStart/BeforeAgent/AfterAgent/
+  Notification; Antigravity SessionStart-only `injectSteps` with a single nested
+  `systemMessage` — never `userMessage`/human imperative text/Stop/PreInvocation/decision
+  fields); no peer content/IDs.
+- **Expanded `peergent doctor [--home <dir>]`**: existing JSON preserved + `adapters` map
+  for all five adapters (`installed`/`not_installed`/`stale`, relative paths, sanitized
+  detail) and one warning per stale adapter; total/read-only (never writes/creates
+  backups/panics; invalid/unreadable/unsafe/FIFO configs stale sanitized; plain user config
+  files without a Peergent marker/entry are not_installed); hermetic `--home` rebases
+  default data dir; missing home → `{}`; still requires the daemon passphrase.
+- **Adapters:** OpenCode plugin v2 (context notice cache/dedupe/TTL/64-entry bounds,
+  best-effort idle push/clear via OpenCode host push, passphrase-stripped child env);
+  Claude Code merged hooks + `.claude.json` 0600 MCP + managed wrappers + static validated
+  plugin bundle `integrations/claude-code/peergent-plugin/` for `--plugin-dir`; Codex merged
+  hooks/config (`/hooks` trust, inline `[hooks]` warning); Gemini CLI legacy extension;
+  **Antigravity native local plugin** at `~/.gemini/config/plugins/peergent/` (added after
+  verifying Google's Gemini CLI → Antigravity CLI consumer transition on 2026-06-18;
+  `agy 1.6.4` non-strict `agy plugin validate` passed with logo note only, `agy plugin
+  list --json` shows 1 MCP + 1 hook, generated `SessionStart` launcher exact output;
+  interactive authenticated TUI demo manual residual). `integrations/` updated with
+  Antigravity snippet/README and manual-vs-setup guidance.
+- **Smoke + CI:** `scripts/adapter-smoke.sh` and `scripts/adapter-opencode-smoke.test.mjs`
+  (Bun `bun:test` + `setSystemTime` fake clock): five-adapter setup, JSON/TOML/`sh -n`/
+  mode validation (`.claude.json` 0600, backups 0700), idempotence, tamper→backup, doctor
+  installed, seeded hook outputs + static bundle hook, PTY decline/confirm, passphrase
+  scrub, Bun plugin runtime tests (MCP transform, context cache/dedupe/TTL/bounds, idle
+  push/clear, rejecting/throwing push caught, missing APIs/cleanup, slow timeout),
+  conditional non-strict `agy plugin validate` and `claude plugin validate`. CI
+  (`ci.yml`) and scheduled `macos.yml` add `actions/setup-python@v5` 3.11, build debug CLI
+  + `seed_pending`, and run the smoke.
+
+#### Changed / Security
+
+- `peergent setup <agent>` behavior change noted above; `mcp` agent/`--print` stay
+  print-only and TTY-free.
+- Adapters add no protocol/schema/MCP authority: protocol v3, six MCP tools, schema v8,
+  no new daemon routes, no `unsafe`, no legacy pre-rename tokens, no new bundled/runtime
+  dependencies (`toml_edit` already in workspace lockfile; OpenCode plugin has no npm
+  deps). Hook launchers unset `PEERGENT_PASSPHRASE`; only MCP wrappers read it (MCP child
+  env or OS keychain) at MCP launch.
+- Docs: `docs/ADAPTERS.md` rewritten (matrix, layouts, flags/paths/containment, backups/
+  restore/rollback, per-harness demos, hook contract/outputs, doctor, security rules,
+  version matrix), `docs/THREAT_MODEL.md` adapter section, `docs/PROTOCOL.md` §16 local
+  adapter/hook contract, README quickstart/CLI/workspace/tests, ROADMAP delivered,
+  integrations READMEs, Task 5 design spec as-built/evidence + review record.
+
+#### Verification (details in Task 5 spec §8 and `.superpowers` ledger)
+
+- Workspace fmt/clippy/tests debug + release, adapter smoke (debug + release binary),
+  link check, old-token grep; live checks on latest installed tools: OpenCode 2.6.7
+  plugin load (with baseline 2.4.5 probes), Claude 2.1.358 `claude plugin validate` +
+  `--plugin-dir` load + `claude mcp list` (and 2.1.87 baseline), Codex 0.180.0
+  `codex mcp list` + hooks feature (and 0.151.0 baseline), `agy 1.6.4` plugin validate/
+  list/generated hook output, Gemini CLI 0.74.1 legacy `extensions validate` (direct-copy
+  integrity caveat documented). Residuals: interactive Antigravity/Gemini TUI demos
+  manual; Gemini legacy requires CLI integrity registration on newest versions; hooks run
+  with user permissions/same-UID residual.
+
 ### M3 Task 4 — Local web human control plane
 
 Loopback-only authenticated local web UI (`peergent web`) over the existing daemon.
