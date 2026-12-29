@@ -662,10 +662,13 @@ async fn approve_survives_dropped_client_socket_without_wedging_sending() {
     );
     let mut stream = TcpStream::connect(alice.addr).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
-    // Drop the client socket immediately; the server-owned task must continue.
-    drop(stream);
 
-    // Wait until delivery reached the blocking Postbox deposit, then release it.
+    // Wait until delivery reached the blocking Postbox deposit, then drop the
+    // client socket while delivery is still in flight and release it. Dropping
+    // only after the deposit is entered avoids a client-side close racing the
+    // server's request read (which could skip the handler entirely on a loaded
+    // runner) while still exercising the detached task surviving a dropped
+    // client connection.
     // Generous CI budget: debug-mode hybrid signing/store work plus the direct
     // dial fallback can take several seconds on a loaded runner before deposit.
     let entered = tokio::task::spawn_blocking(move || {
@@ -674,6 +677,7 @@ async fn approve_survives_dropped_client_socket_without_wedging_sending() {
     .await
     .unwrap();
     assert!(entered, "approval delivery did not reach postbox deposit");
+    drop(stream);
     release_tx.send(()).unwrap();
 
     // The approval completes as approved (queued outcome) instead of sticking in
