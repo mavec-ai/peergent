@@ -35,7 +35,6 @@ peergent-llm = { path = "crates/peergent-llm" }
 peergent-acp = { path = "crates/peergent-acp" }
 peergent = { path = "crates/peergent" }
 peergent-mcp = { path = "crates/peergent-mcp" }
-peergent-cli = { path = "crates/peergent-cli" }
 peergent-web = { path = "crates/peergent-web" }
 peergent-adapters = { path = "crates/peergent-adapters" }
 

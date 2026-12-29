@@ -2946,9 +2946,15 @@ mod tests {
                 .identity
                 .sign(SignatureDomain::ChannelAuth, &transcript);
             sig.ml_dsa = b64url_encode([0u8; 3309]);
-            send_wire(&mut conn, &WireMessage::ChannelAuth { signature: sig })
+            if send_wire(&mut conn, &WireMessage::ChannelAuth { signature: sig })
                 .await
-                .unwrap();
+                .is_err()
+            {
+                // The dialer rejected the forged auth and closed the socket
+                // before we finished writing (BrokenPipe); that is a
+                // successful impostor failure.
+                return false;
+            }
             matches!(
                 recv_wire_timeout(&mut conn, Duration::from_millis(600)).await,
                 Ok(WireMessage::Envelope { .. })
