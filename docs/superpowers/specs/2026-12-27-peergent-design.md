@@ -1,6 +1,6 @@
 # Peergent — Design Document
 
-- **Status:** Peergent `v0.1.0-alpha.2` release (M1 + M2 Tasks 1–6 delivered; M2 exit gate met and tagged) plus **M3 Tasks 1–5 on `main`**: Task 1 protocol v3 hybrid post-quantum cryptography (`2026-12-28-peergent-m3-crypto-v3-design.md`), Task 2 identity/trust lifecycle (root-anchored generations with dual rotation certificates, pinned peer root keys, keystore v3/v1-v2 read, encrypted backups/recovery codes, authenticated device enrollment, local device revocation, schema v7; `2026-12-28-peergent-m3-identity-lifecycle-design.md`), Task 3 rule & approval UX with deterministic core (bounded EN/ID NL rule previews + exact hash-pinned confirmation cards, tailored 2–3 option setup with at most one confirmed, closed-context cited approvals with full escaped cards + `Draft hash` + deny/drop, bounded standing-rule promotion, explicit Reply-watch jobs, human-visible `audit list`, schema v8; `2026-12-28-peergent-m3-rule-approval-ux-design.md`), Task 4 local web human control plane (loopback axum server + embedded React UI, pairing workers/QR/SAS, approvals/rules/rules setup/jobs/audit/doctor, pause/resume, SSE; `2026-12-28-peergent-m3-local-web-ui-design.md`), and Task 5 harness adapters/wake/onboarding (`peergent-adapters` crate, idempotent backed-up `peergent setup <agent>` for OpenCode/Claude Code/Codex/Gemini legacy/Antigravity native plugin, read-only counts-only `peergent hook`, expanded total read-only adapter diagnostics in `peergent doctor`, adapter smoke + CI; `2026-12-29-peergent-m3-adapters-wake-onboarding-design.md` rev 4.1). M3 exit gate (and milestone tag `v0.1.0-alpha.3`) is pending; M3–M7 remaining work is in progress/planned.
+- **Status:** Peergent `v0.1.0-alpha.3` (M1 + M2 Tasks 1–6 + M3 Tasks 1–5 delivered; M3 exit gate met and tagged `v0.1.0-alpha.3`): protocol v3 hybrid post-quantum cryptography, identity/trust lifecycle (root-anchored generations/dual rotation certificates, pinned peer roots, keystore v3/v1-v2 read, encrypted backups/recovery codes, authenticated device enrollment, local device revocation, schema v7; `2026-12-28-peergent-m3-identity-lifecycle-design.md`), rule & approval UX with deterministic core (bounded EN/ID NL rule previews + exact hash-pinned confirmation cards, tailored 2–3 option setup with at most one confirmed, closed-context cited approvals with full escaped cards + `Draft hash` + deny/drop, bounded standing-rule promotion, explicit Reply-watch jobs, human-visible `audit list`, schema v8; `2026-12-28-peergent-m3-rule-approval-ux-design.md`), local web human control plane (loopback axum server + embedded React UI, pairing workers/QR/SAS, approvals/rules/setup/jobs/audit/doctor, pause/resume, SSE; `2026-12-28-peergent-m3-local-web-ui-design.md`), and harness adapters/wake/onboarding (`peergent-adapters` crate, idempotent backed-up `peergent setup <agent>` for OpenCode/Claude Code/Codex/Gemini legacy/Antigravity native plugin, read-only counts-only `peergent hook`, expanded total read-only adapter diagnostics in `peergent doctor`, adapter smoke + CI; `2026-12-29-peergent-m3-adapters-wake-onboarding-design.md` rev 4.1). M4–M7 are planned/in progress.
 - **Project:** Peergent (Peer + Agent; independent open-source project, Apache-2.0)
 - **Org:** `mavec-ai`
 - **Tagline:** *Connect your AI. Get things done together.*
@@ -580,8 +580,8 @@ competitive bar, and versioning policy; competitive research lives in
   background poll/status + MCP status/queued fields keeping the six-tool cap; reference
   relay in-memory plain TCP, deployable durable/TLS/QUIC/admission-controlled Concierge
   M6 on the same protocol; M2 exit gate met, no per-task tag).
-- **M3 — Crypto v3, identity & trust lifecycle, adapters & UX:** **Tasks 1–4 delivered
-  on `main` after `v0.1.0-alpha.2`** (Task 1 protocol v3 hybrid PQ: see
+- **M3 — Crypto v3, identity & trust lifecycle, adapters & UX:** **Tasks 1–5 delivered
+  in `v0.1.0-alpha.3`** (M3 exit gate met and tagged). Task 1 protocol v3 hybrid PQ: see
   `2026-12-28-peergent-m3-crypto-v3-design.md`; Task 2 identity/trust lifecycle: root
   generations/dual certs, pinned peer roots, keystore v3 + persistent v1 provenance,
   passphrase/recovery-code backups, authenticated `dev1` multi-device enrollment, local
@@ -592,10 +592,12 @@ competitive bar, and versioning policy; competitive research lives in
   human control plane (`peergent-web` + embedded React UI, `peergent web`, pairing/QR,
   transcript/Ask-agent, Approval center, rules/jobs/settings, Activity, System, detach/
   re-attach pause with Postbox deferral): see
-  `2026-12-28-peergent-m3-local-web-ui-design.md`; no milestone tag until M3 exit gate).
-  Task 4 keeps protocol v3, six MCP tools, and schema v8 unchanged. Remaining M3 task:
-  OpenCode/Claude Code/Codex/Gemini plugins/hooks/wake, setup backups, doctor/demo, then
-  the M3 exit gate.
+  `2026-12-28-peergent-m3-local-web-ui-design.md`; Task 5 harness adapters, best-effort
+  wake, onboarding (`peergent-adapters`, idempotent backed-up setup for OpenCode/Claude
+  Code/Codex/Gemini legacy/Antigravity native plugin, read-only counts-only `peergent
+  hook`, total read-only adapter doctor, smoke/CI): see
+  `2026-12-29-peergent-m3-adapters-wake-onboarding-design.md`. Protocol v3, six MCP
+  tools, and schema v8 unchanged across M3.
 - **M4 — Reviewer/classifier/sandbox/audit/hardening:** reviewer eval harness +
   published red-team/calibration results; inbound injection classifier model on top of
   deterministic heuristics; kernel sandbox + network egress mediation for ACP harnesses;
@@ -616,9 +618,10 @@ competitive bar, and versioning policy; competitive research lives in
   policy; only then tag v1.0.0. Breaking changes remain acceptable during 0.x
   pre-release when documented and tested.
 
-Current repository state: **Peergent `v0.1.0-alpha.2`** (bundles Milestone 1 with M2
-Tasks 1–3 from `v0.1.0-alpha.1` plus M2 Tasks 4–6: Direct mode, deterministic inbound
-prompt-injection defenses, and Postbox; M2 exit gate met and tagged), plus **M3 Tasks
-1–2 delivered on `main`** after that tag: protocol v3 hybrid post-quantum cryptography
-and identity/trust lifecycle (no new milestone tag yet; `v0.1.0-alpha.3` waits for the
-rest of M3). Not the full v0.1 release.
+Current repository state: **Peergent `v0.1.0-alpha.3`** — bundles Milestone 1, Milestone
+2 (Tasks 1–6: iroh transport, broker wiring, ACP runtime, Direct mode, deterministic
+inbound prompt-injection defenses, Postbox; `v0.1.0-alpha.2`), and Milestone 3 (Tasks
+1–5: protocol v3 hybrid post-quantum cryptography, identity/trust lifecycle, rule &
+approval UX with deterministic core, local web human control plane, and harness
+adapters/wake/onboarding). M1–M3 exit gates met and tagged; M4–M7 planned. Not the full
+v0.1 release.

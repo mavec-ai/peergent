@@ -76,7 +76,7 @@ Peergent's principles:
 |---|---|---|---|
 | **M1** | Core + safety foundation | **Delivered** (`v0.1.0-alpha.1`) | Met |
 | **M2** | Reachability + mediated runtime | **Delivered** (`v0.1.0-alpha.2`; Tasks 1–3 in `v0.1.0-alpha.1`) | Met |
-| **M3** | Crypto v3 (hybrid PQ), identity & trust lifecycle, adapters & UX | **In progress** — Tasks 1–4 (protocol v3 hybrid PQ, identity/trust lifecycle, rule & approval UX with deterministic core, local web human control plane) delivered on `main` after `v0.1.0-alpha.2`; Task 5 pending; gate tag `v0.1.0-alpha.3` | Tasks 1–4 evidence met; adapters + M3 exit evidence pending |
+| **M3** | Crypto v3 (hybrid PQ), identity & trust lifecycle, adapters & UX | **Delivered** (`v0.1.0-alpha.3`; Tasks 1–5) | Met |
 | **M4** | Reviewer/classifier, sandbox, connector security, audit & hardening | Planned | Eval + sandbox/egress tests + audit findings closed |
 | **M5** | Shared Spaces, real connectors, packaging, v0.1 launch | Planned | Security tests + audit + release checklist |
 | **M6** | Ecosystem (adapters, A2A/business agents, Concierge/relay, groups/MLS) | Planned | Interop tests + MLS design/review |
@@ -94,8 +94,8 @@ Peergent's principles:
 - **Experimental alpha tags:** tag only commits with green CI, clean
   fmt/clippy/tests (debug + release), updated docs, and closed review findings. Version
   bumps happen at milestone gates, not per task; milestone tags stay on the
-  `0.1.0-alpha.N` → `0.1.0-beta.N` train until M5 ships `v0.1.0` (`v0.1.0-alpha.2` is the
-  M2 gate; the M3 gate will be `v0.1.0-alpha.3`).
+  `0.1.0-alpha.N` → `0.1.0-beta.N` train until M5 ships `v0.1.0` (`v0.1.0-alpha.2` was
+  the M2 gate; `v0.1.0-alpha.3` is the M3 gate; the M4 gate will be `v0.1.0-alpha.4`).
 - **v0.1.0 public release (M5):** first public early release (beta-quality 0.x, still
   not 1.0); from here on avoid silent breaking changes; schema/protocol changes require
   migrations/rollback notes.
@@ -668,12 +668,12 @@ CLI/MCP/status); fmt/clippy/tests debug + release clean; docs and threat model s
 independent review findings closed. Milestone tag `v0.1.0-alpha.2` placed after green CI
 (`v0.1.0-alpha.1` remains on `8372284`).
 
-## M3 — Crypto v3, identity & trust lifecycle, adapters & UX (in progress; Tasks 1–2 delivered on `main`)
+## M3 — Crypto v3, identity & trust lifecycle, adapters & UX (delivered: v0.1.0-alpha.3)
 
 Theme: reach parity in cryptography, identity usability, and product surface before
 Shared Spaces and connectors make protocol/UX changes expensive. Ordered tasks:
 
-1. **Crypto v3 — hybrid post-quantum handshake and signatures — DELIVERED on `main`**
+1. **Crypto v3 — hybrid post-quantum handshake and signatures — DELIVERED (in `v0.1.0-alpha.3`)**
    (design `2026-12-28-peergent-m3-crypto-v3-design.md`; plan
    `2026-12-28-peergent-m3-crypto-v3.md`).
    - Delivered: hybrid key exchange **ML-KEM-768 + X25519** (clatter PQNoise
@@ -698,10 +698,9 @@ Shared Spaces and connectors make protocol/UX changes expensive. Ordered tasks:
      rotation makes operational keys fresh while root provenance stays legacy); Postbox record sealing remains classical
      X25519/XChaCha20Poly1305 over v3 hybrid-signed envelopes; v3 invites (~12.1 KiB)
      exceed single-QR capacity (Task 4 UI must use multi-frame transfer).
-   - No milestone tag: `v0.1.0-alpha.3` is placed only after the remaining M3 tasks and
-     exit gate + green CI.
+   - Shipped in `v0.1.0-alpha.3` (M3 exit gate met and tagged after green CI).
 
-2. **Identity & trust lifecycle — DELIVERED on `main`** (design
+2. **Identity & trust lifecycle — DELIVERED (in `v0.1.0-alpha.3`)** (design
    `2026-12-28-peergent-m3-identity-lifecycle-design.md`; plan
    `2026-12-28-peergent-m3-identity-lifecycle.md`).
    - Delivered: root-anchored identity generations (`agent_id` stable from root
@@ -739,10 +738,9 @@ Shared Spaces and connectors make protocol/UX changes expensive. Ordered tasks:
      (`--expect-agent` + fingerprint comparison); v1 root ML-DSA seed stays legacy-derived
      after rotation (`root_pq_origin=legacy_v1_derived`) until a fresh identity; ack-loss/
      partial enrollment persistence is not rolled back automatically.
-   - No milestone tag: `v0.1.0-alpha.3` is placed only after remaining M3 tasks, exit
-     gate, and green CI.
+   - Shipped in `v0.1.0-alpha.3` (M3 exit gate met and tagged after green CI).
 
-3. **Rule & approval UX with deterministic core — DELIVERED on `main`** (design
+3. **Rule & approval UX with deterministic core — DELIVERED (in `v0.1.0-alpha.3`)** (design
    `2026-12-28-peergent-m3-rule-approval-ux-design.md`; plan
    `2026-12-28-peergent-m3-rule-approval-ux.md`).
    - Delivered: bounded EN/ID deterministic NL rule parser → pending exact
@@ -784,10 +782,9 @@ Shared Spaces and connectors make protocol/UX changes expensive. Ordered tasks:
      unchanged; no web UI (Task 4), no capabilities beyond `chat.send` + derived
      `message/link/file`, no cron/arbitrary-prompt/external-action jobs, no multi-device
      sync of UX state, pre-v8 >500-char rules stay readable with defensive truncation.
-   - No milestone tag: `v0.1.0-alpha.3` is placed only after remaining M3 tasks, exit
-     gate, and green CI.
+   - Shipped in `v0.1.0-alpha.3` (M3 exit gate met and tagged after green CI).
 
-4. **Local web UI (human control plane) — DELIVERED on `main`** (design
+4. **Local web UI (human control plane) — DELIVERED (in `v0.1.0-alpha.3`)** (design
    `2026-12-28-peergent-m3-local-web-ui-design.md`; plan
    `2026-12-28-peergent-m3-local-web-ui.md`).
    - Delivered: loopback-only `peergent web` CLI (TTY gate, `--bind 127.0.0.1|::1`,
@@ -829,9 +826,9 @@ Shared Spaces and connectors make protocol/UX changes expensive. Ordered tasks:
      for the web process lifetime; no web Postbox polling, identity/key/device management,
      outbound compose, or agent ask; full transcript unpaginated; audit capped 500 rows;
      SSE no replay buffer (~750 ms external-change latency); pause fencing residual
-     unchanged. No milestone tag at Task 4; `v0.1.0-alpha.3` waits M3 exit gate.
+     unchanged. Shipped in `v0.1.0-alpha.3` (M3 exit gate met and tagged).
 
-5. **Adapters, wake, and onboarding — DELIVERED on `main`** (design
+5. **Adapters, wake, and onboarding — DELIVERED (in `v0.1.0-alpha.3`)** (design
    `2026-12-29-peergent-m3-adapters-wake-onboarding-design.md` rev 4.1; plan
    `2026-12-29-peergent-m3-adapters-wake-onboarding.md`).
    - Delivered: new `peergent-adapters` crate + `Store::open_read_only`; `peergent setup
@@ -891,12 +888,12 @@ Shared Spaces and connectors make protocol/UX changes expensive. Ordered tasks:
      `/mcp`/session-start demo manual (live `agy plugin validate`/list/hook verified),
      SessionStart-only stale snapshot, local plugin dir writable, M15 duplicate caveat;
      OpenCode experimental APIs feature-detected; WAL read-side sidecars may be created;
-     no autonomous wake/self-approval; Windows unsupported. No milestone tag: M3 exit
-     gate still pending.
+     no autonomous wake/self-approval; Windows unsupported. Shipped in `v0.1.0-alpha.3`
+     (M3 exit gate met and tagged after green CI).
 
-M3 exit gate: crypto v3 review + vectors + migration tests; identity lifecycle e2e;
-rule/approval citation tests; web UI security/e2e smoke; adapter smoke; fmt/clippy/tests
-debug + release; docs synced; independent reviews closed.
+M3 exit gate **(met; tagged `v0.1.0-alpha.3`)**: crypto v3 review + vectors + migration
+tests; identity lifecycle e2e; rule/approval citation tests; web UI security/e2e smoke;
+adapter smoke; fmt/clippy/tests debug + release; docs synced; independent reviews closed.
 
 ## M4 — Reviewer, classifier, policy/taint, sandbox, audit & hardening (planned)
 
@@ -1030,10 +1027,9 @@ compatibility promise published.
 
 ## Current state
 
-- Version: **`v0.1.0-alpha.2`** (bundles M1 + M2 Tasks 1–6). M2 exit gate met;
-  `v0.1.0-alpha.1` remains at `8372284`. `main` after `v0.1.0-alpha.2` delivers M3
-  Tasks 1–2 (protocol v3 hybrid PQ + identity/trust lifecycle) without a new tag; next
-  milestone gate: M3 (`v0.1.0-alpha.3`) after Tasks 3–5.
+- Version: **`v0.1.0-alpha.3`** (bundles M1 + M2 Tasks 1–6 + M3 Tasks 1–5). M3 exit
+  gate met and tagged; `v0.1.0-alpha.2` was the M2 gate, `v0.1.0-alpha.1` remains at
+  `8372284`. Next milestone gate: M4 (`v0.1.0-alpha.4`) after M4 Tasks 1–5.
 - M1 complete; M2 Tasks 1–3 delivered: iroh transport backend (protocol v2, schema v3),
   broker wiring (`peergent ask`, optional auto-draft, consent-aware free/busy stub,
   trust-preset consent), optional ACP runtime adapter (`peergent ask --runtime acp`,
@@ -1061,7 +1057,7 @@ compatibility promise published.
   317 workspace tests debug + release; independent implementation/security review round 1
   (no Critical/Important; 8 Minor fixed) + clean focused re-review (see Postbox spec
   §8). M2 exit gate met and tagged `v0.1.0-alpha.2`.
-- **M3 Task 1 Crypto v3 delivered on `main` after `v0.1.0-alpha.2`**: protocol v3
+- **M3 Task 1 Crypto v3 delivered in `v0.1.0-alpha.3`**: protocol v3
   hybrid PQNoise TCP + iroh `X25519MLKEM768` enforcement, mandatory hybrid channel
   authentication, hybrid Ed25519+ML-DSA-65 signatures, `prg3` invites, v3 envelopes/
   transcripts/SAS, keystore v2 + v1 migration, schema v6 PQ pins + legacy history,
@@ -1073,14 +1069,29 @@ compatibility promise published.
   recorded in the M3 spec §15/PROTOCOL §11–§12. Next: M3 Task 2 Identity & trust
   lifecycle (must re-randomize PQ seeds when rotating/re-encrypting v1-migrated
   identities), then UX/UI/adapters and the `v0.1.0-alpha.3` gate.
-- **M3 Task 2 Identity & trust lifecycle delivered on `main` after `v0.1.0-alpha.2`**:
+- **M3 Task 2 Identity & trust lifecycle delivered in `v0.1.0-alpha.3`**:
   root-anchored rotations with dual root/previous-gen certificates; schema v7 peer root
   pins + generations + devices; keystore v3 + persistent legacy provenance; passphrase/
   recovery-code backups and atomic restore; `identity.lock`/`.next` crash-safe commits;
   `identity rotate`, `identity backup create|restore`, `devices list|join|enroll|revoke`
   CLI; TCP-only authenticated device enrollment; CLI/MCP generation fields (six MCP tools
   unchanged); docs/threat model/PROTOCOL §13 synced; full tests debug+release, fuzz +
-  perf evidence. No tag until M3 exit gate. Next: M3 Task 3 rule & approval UX.
+  perf evidence. Shipped in `v0.1.0-alpha.3`.
+- **M3 Task 3 Rule & approval UX delivered in `v0.1.0-alpha.3`**: bounded EN/ID
+  deterministic parser + exact hash-pinned cards, tailored setup, closed-context cited
+  approvals/draft hash, deny/drop, bounded promotion, Reply-watch jobs, audit list,
+  schema v8; independent reviews closed.
+- **M3 Task 4 Local web UI delivered in `v0.1.0-alpha.3`**: loopback `peergent web` +
+  embedded React UI, auth/CSRF/CSP, pairing/QR/SAS, transcript/Ask-agent, approvals/
+  rules/jobs/settings, Activity/System/doctor, detach/re-attach + Postbox deferral, SSE;
+  Playwright e2e + release web smoke; reviews closed.
+- **M3 Task 5 Adapters, wake, onboarding delivered in `v0.1.0-alpha.3`**: new
+  `peergent-adapters` crate + `Store::open_read_only`; five-adapter idempotent backed-up
+  `setup` (OpenCode, Claude, Codex, Gemini legacy, Antigravity native plugin),
+  read-only counts-only `peergent hook`, expanded total read-only `doctor --home`
+  adapters, smoke/CI (debug+release), live latest-CLI checks; independent design delta
+  reviews #1–#8 and implementation/security review #1 → re-review APPROVED; final CI
+  runs 52428148071 / 52429864055 green.
 - M3–M7 as above; competitive research baseline:
   [`research/2026-12-27-muse-network-deep-dive.md`](research/2026-12-27-muse-network-deep-dive.md).
 - CI: `ubuntu-latest` on push/PR (fmt + clippy `-D warnings` + workspace tests);

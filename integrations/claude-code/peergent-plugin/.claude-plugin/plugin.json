@@ -1,6 +1,6 @@
 {
   "name": "peergent",
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.3",
   "description": "Peergent local trust adapter: registers the agent-safe Peergent MCP server and best-effort counts-only review reminders.",
   "author": {
     "name": "Peergent"

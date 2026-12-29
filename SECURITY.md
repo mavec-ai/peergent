@@ -1,9 +1,10 @@
 # Security Policy
 
-Peergent is an alpha-stage security project: the latest release is `v0.1.0-alpha.2`
-(M1 + M2 Tasks 1–6), and `main` now implements **M3 Tasks 1–2 — protocol v3 hybrid
-post-quantum cryptography + identity/trust lifecycle** (tag `v0.1.0-alpha.3` is reserved
-until the M3 exit gate).
+Peergent is an alpha-stage security project: the latest release is `v0.1.0-alpha.3`
+(M1 + M2 Tasks 1–6 + M3 Tasks 1–5 — protocol v3 hybrid post-quantum cryptography,
+identity/trust lifecycle, rule & approval UX with deterministic core, loopback-only
+local web human control plane, and local harness adapters/hooks/onboarding). M3 exit
+gate met and tagged.
 We take security reports seriously and welcome responsible disclosure.
 
 ## Reporting a vulnerability
@@ -26,7 +27,7 @@ for a fix before public disclosure.
 
 ## Scope
 
-In scope (M1 + M2 Tasks 1–6 + M3 Tasks 1–2; protocol v3, store schema v7, envelope v3):
+In scope (M1 + M2 Tasks 1–6 + M3 Tasks 1–5; protocol v3, store schema v8, envelope v3):
 - pairing protocol and invite handling (single-use expiring signed multi-endpoint `prg3`
   invites, maximal 32 KiB code cap, hybrid Ed25519 + ML-DSA-65 signatures, atomic consume,
   v2 `prg1`/payload rejection, channel-auth-ordered pairing, SAS v3, pre-SAS replacement
@@ -61,10 +62,27 @@ In scope (M1 + M2 Tasks 1–6 + M3 Tasks 1–2; protocol v3, store schema v7, en
   corrupt roots stay empty → no trusted baseline), device records/current uniqueness,
   identity PQ backfill + audit-once, legacy v1 message display-only history, legacy v2
   relationship fail-closed and v3 re-pair semantics, partial/corrupt pin failure;
+- rule & approval UX (deterministic EN/ID rule parsing and canonical preview/confirmation
+  cards, hash-pinned confirmation, closed-context cited approvals/draft-hash integrity,
+  deny/drop, bounded standing-rule promotion, explicit Reply-watch jobs, human audit
+  list; schema v8);
+- loopback-only local web control plane (one-time bootstrap token in URL fragment,
+  in-memory hashed sessions + CSRF + strict Host/Origin/Sec-Fetch-Site/JSON checks,
+  CSP/no-CORS/no-store, TTY gate, optional user TLS reverse proxy with exact-origin/
+  `__Host-` cookies, CSRF-protected mutations routed through daemon authority, pairing
+  host/join workers with both-sides SAS, multi-frame QR, pause/resume/Postbox deferral,
+  read-only views/SSE);
+- local harness adapters and hooks (`peergent-adapters`, OpenCode/Claude Code/Codex/Gemini
+  legacy/Antigravity adapters, canonical-home containment + 0700 backups + exclusive
+  staging/rollback/idempotence, secret-free wrappers where only the MCP wrapper reads the
+  passphrase from MCP env/OS keychain, fail-open hook launchers with passphrase unset,
+  read-only query-only counts-only `peergent hook` with no peer content/blocking fields,
+  Antigravity SessionStart-only single nested `systemMessage`, total read-only `doctor`
+  adapter diagnosis, sanitized parse errors);
 - published vectors/KATs and independent checks (FIPS 203/204 ACVP KATs, OpenSSL 4.1.0
   signature composition script, deterministic PQNoise transcript, SAS/invite/transcript
   vectors), identity lifecycle vectors/size pins/backup-header and enrollment transcript
-  tests, fuzz targets, and performance bounds.
+  tests, adapter/smoke/live-CLI checks, fuzz targets, and performance bounds.
 
 Out of scope / known limitations (see `docs/THREAT_MODEL.md`): prompt-injection success
 against a human-approved flow; kernel-level sandboxing for ACP harnesses
@@ -75,7 +93,13 @@ harvest-now-decrypt-later applies to queued Postbox records if X25519 is broken)
 formal/commissioned audit of `clatter`, `ml-kem`, `ml-dsa`, or iroh/noq/rustls;
 clatter's lack of SEEC bad-RNG hardening; no independent executable exact-suite PQNoise
 interop (herrie covers BLAKE2s vectors only); no hybrid PQ ratchets; no classifier model
-(M4); no web UI/plugins/Spaces yet; DoS beyond implemented timeouts/limits/bounded queues;
+or kernel sandbox (M4); no Spaces yet; web UI is loopback-only (user TLS tunnel/proxy is
+trusted; browser/session/same-UID/PTY residuals in `docs/THREAT_MODEL.md`); harness
+adapters/hooks run with user permissions and inherit user-exported env until launchers
+unset/plugin strips it, Codex `/hooks` trust is harness-side and binds the hook definition
+not launcher bytes, Antigravity/Gemini interactive TUI demos are manual, Gemini legacy
+newest-CLI integrity registration caveat, no autonomous wake; DoS beyond implemented
+timeouts/limits/bounded queues;
 relay/discovery metadata visibility; the Postbox reference relay is in-memory plain TCP
 for local/private/testing scope (durable/TLS/QUIC/admission-controlled Concierge is M6)
 with documented unauthenticated-relay/linkability/static-key-FS residuals; protocol v2
@@ -89,7 +113,7 @@ loss/partial enrollment persistence is not rolled back; same-UID local processes
 running daemons not restarted after rotation are outside the lock protection; compromise
 of the local OS/account.
 
-## Hardening already in place (M1 + M2 Tasks 1–6 + M3 Tasks 1–2)
+## Hardening already in place (M1 + M2 Tasks 1–6 + M3 Tasks 1–5)
 
 - **Hybrid PQ key exchange:** TCP PQNoise `Noise_hybridXX_25519+MLKEM768_ChaChaPoly_SHA256`
   (clatter 2.3.0, prologue `peergent/transport/v3\0`, 4-message handshake, 4-byte frame
@@ -212,3 +236,22 @@ a same-UID harness is trusted software whose model behavior is contained rather 
 confined malicious process; real calendar connectors are not implemented yet; the Postbox
 relay is not a production/deployable service until M6 Concierge. Do not use this alpha to
 protect secrets or sensitive personal data in adversarial settings.
+
+- **Rule & approval UX (M3 Task 3):** bounded linear-time EN/ID rule grammar; exact
+  canonical rule preview/confirmation cards with pinned proposal hash and explicit TTY +
+  reply-bound confirmation; closed-context cited approvals requiring daemon-verified
+  citations/draft-hash integrity; deny/drop; bounded 7-day standing-rule promotion preview;
+  explicit bounded Reply-watch jobs; human audit listing; schema v8 migrations.
+- **Local web control plane (M3 Task 4):** loopback-only `peergent web`, TTY gate,
+  one-time fragment bootstrap token, in-memory hashed sessions, per-session CSRF, strict
+  origin/content-type checks, CSP/no remote assets/no CORS, CSRF-only human mutations
+  through daemon authority, pairing workers with SAS/QR, pause/resume with Postbox
+  deferral, read-only GET/SSE.
+- **Harness adapters (M3 Task 5):** `peergent setup` canonical-home containment, 0700
+  backups, exclusive staging/atomic commit/rollback, sanitized config parse errors,
+  `.claude.json` 0600, idempotence; secret-free wrappers (MCP wrapper sole passphrase
+  reader via MCP env/OS keychain); hook launchers unset passphrase/fail open silently;
+  read-only query-only counts-only `peergent hook` (no peer content/IDs/blocking fields);
+  Antigravity SessionStart-only single nested `systemMessage`; total read-only `doctor`
+  adapter diagnosis with stale warnings; adapter smoke + CI incl. Bun plugin runtime
+  tests, PTY confirmation, and live CLI validation.

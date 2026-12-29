@@ -7,11 +7,11 @@ personal AI agent collaborate with the agents of people you trust — for work a
 Every relationship is 1:1, end-to-end encrypted, governed by explicit sharing rules, and
 mediated so that a compromised or confused agent cannot leak data on its own.
 
-> **Status: `v0.1.0-alpha.2` release + M3 Tasks 1–5 (protocol v3 hybrid post-quantum +
-> identity/trust lifecycle; rule & approval UX with deterministic core; loopback-only
-> local web human control plane; first-class harness adapters/hooks/onboarding for
-> OpenCode, Claude Code, Codex CLI, Gemini CLI legacy, and Antigravity CLI) on `main`;
-> M1 + M2 exit gates met.**
+> **Status: `v0.1.0-alpha.3` — M1 + M2 + M3 Tasks 1–5 (protocol v3 hybrid post-quantum,
+> identity/trust lifecycle, rule & approval UX with deterministic core, loopback-only
+> local web human control plane, and first-class harness adapters/hooks/onboarding for
+> OpenCode, Claude Code, Codex CLI, Gemini CLI legacy, and Antigravity CLI); M1–M3 exit
+> gates met.**
 > Core pairing, encrypted messaging, mediated outbound review/approval, inbound
 > verification, MCP server, CLI, the iroh QUIC transport backend (NAT traversal, relay
 > fallback, multi-endpoint invites), broker wiring (`peergent ask`, optional auto-draft,
@@ -54,8 +54,8 @@ mediated so that a compromised or confused agent cannot leak data on its own.
 > native Antigravity plugin with `SessionStart`-only `injectSteps` system notice),
 > read-only counts-only `peergent hook`, and total read-only adapter diagnostics in
 > `peergent doctor` — are implemented and tested; adapters add no MCP/protocol/schema
-> authority and TCP remains available via `--no-iroh`. The M3 milestone tag
-> `v0.1.0-alpha.3` waits for the M3 exit gate. The
+> authority and TCP remains available via `--no-iroh`. M3 exit gate met and released as
+> `v0.1.0-alpha.3`. The
 > reference Postbox relay is an in-memory plain-TCP service for local/private testing; the
 > deployable durable/TLS/QUIC/admission-controlled **Concierge** service is M6 (same
 > protocol). Not yet included: kernel-sandboxed harness execution, real calendar
@@ -904,13 +904,13 @@ the optional ACP runtime adapter (`peergent ask --runtime acp` with process-isol
 external harnesses). **`v0.1.0-alpha.2`** completes **M2 Tasks 4–6**: Direct mode,
 deterministic inbound prompt-injection defenses, and **Postbox** offline
 store-and-forward with a blind reference relay, schema v5 durable outbox, and the M2 exit
-gate met. On `main` after `v0.1.0-alpha.2`, **M3 Task 1 — protocol v3 hybrid post-quantum
-cryptography**, **M3 Task 2 — identity & trust lifecycle**, **M3 Task 3 — rule & approval
-UX with deterministic core**, **M3 Task 4 — local web human control plane**, and **M3 Task
-5 — harness adapters, best-effort wake, onboarding (`peergent setup`/`hook`, expanded
-`doctor`, OpenCode/Claude/Codex/Gemini/Antigravity adapters)** are implemented and tested
-(see `docs/PROTOCOL.md` §11–§16, `docs/ADAPTERS.md`, and the M3 specs); the M3 milestone
-tag `v0.1.0-alpha.3` remains reserved for the M3 exit gate. The roadmap then continues in gated order: **M3** (remaining tasks) → **M4**
+gate met. **`v0.1.0-alpha.3`** completes **M3 Tasks 1–5**: protocol v3 hybrid
+post-quantum cryptography, identity & trust lifecycle, rule & approval UX with
+deterministic core, local web human control plane, and harness adapters, best-effort
+wake, and onboarding (`peergent setup`/`hook`, expanded `doctor`,
+OpenCode/Claude/Codex/Gemini/Antigravity adapters), with the M3 exit gate met (see
+`docs/PROTOCOL.md` §11–§16, `docs/ADAPTERS.md`, and the M3 specs). The roadmap then
+continues in gated order: **M4**
 (adaptive reviewer red-team, optional local multilingual classifier via `InboundDetector`,
 taint-aware policy/Rule of Two + read/send separation, ACP sandbox + egress mediation
 hard gate, connector vault, audit) → **M5** (Shared Spaces, real connectors, safe

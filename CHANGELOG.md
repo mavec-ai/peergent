@@ -4,14 +4,33 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project follows semantic
 versioning once 1.0 is reached.
 
-## [Unreleased]
+## [0.1.0-alpha.3] — 2026-12-29
+
+Milestone 3 release of **Peergent** (Peer + Agent): M1 + M2 (`v0.1.0-alpha.2`) plus M3
+Tasks 1–5 — protocol v3 hybrid post-quantum cryptography, identity/trust lifecycle
+(keystore v3, backups/recovery codes, authenticated device enrollment, local device
+revocation), rule & approval UX with a deterministic core (schema v8), loopback-only
+local web human control plane, and first-class local harness adapters, best-effort wake,
+and onboarding (OpenCode, Claude Code, Codex CLI, Gemini CLI legacy, Antigravity CLI) —
+with the M3 exit gate met and tagged.
+
+Pre-1.0 breaking changes documented in this release (non-exhaustive; see each task's
+Changed section): protocol v2 invites/peers/envelopes are rejected with no cryptographic
+downgrade (protocol v3 required; keystore v3 writes with v1/v2 read-only; SQLite schema
+v8 with in-place migrations from v1–v7; legacy v1 messages display-only; legacy v2
+relationships fail closed until re-pair); `peergent setup <agent>` now installs adapters
+by default (`--print`/`mcp` keep print-only snippets); `peergent hook` added; `peergent
+doctor` adds adapter diagnostics; local web UI is loopback-only. Protocol v3, the six
+MCP tools, and schema v8 are unchanged through M3. Alpha software: do not use it to
+protect sensitive data in adversarial settings; see `docs/THREAT_MODEL.md` and each
+task's residuals.
 
 ### M3 Task 5 — Harness adapters, best-effort wake, and onboarding
 
 First-class local adapters for OpenCode, Claude Code, Codex CLI, Gemini CLI legacy, and
 Antigravity CLI/App/IDE, plus read-only counts-only hooks and adapter-aware doctor.
-Protocol v3, the six MCP tools, and schema v8 are unchanged; version `0.1.0-alpha.2`; no
-milestone tag (`v0.1.0-alpha.3` waits the M3 exit gate).
+Protocol v3, the six MCP tools, and schema v8 are unchanged; shipped in
+`v0.1.0-alpha.3` (M3 exit gate met).
 
 #### Added
 
@@ -129,8 +148,8 @@ milestone tag (`v0.1.0-alpha.3` waits the M3 exit gate).
 ### M3 Task 4 — Local web human control plane
 
 Loopback-only authenticated local web UI (`peergent web`) over the existing daemon.
-Protocol v3, the six MCP tools, and schema v8 are unchanged; version `0.1.0-alpha.2`;
-no milestone tag (`v0.1.0-alpha.3` waits M3 Task 5 + exit gate).
+Protocol v3, the six MCP tools, and schema v8 are unchanged; shipped in
+`v0.1.0-alpha.3` (M3 exit gate met).
 
 #### Added
 
@@ -214,8 +233,7 @@ no milestone tag (`v0.1.0-alpha.3` waits M3 Task 5 + exit gate).
 Deterministic rule authoring, exact confirmation cards, tailored per-connection setup,
 chat-native cited approvals, bounded standing-rule promotion, and explicit Reply-watch
 jobs. Protocol v3 and six MCP tools remain unchanged; schema v8 adds local tables.
-Implemented on `main` after `v0.1.0-alpha.2`; the M3 tag `v0.1.0-alpha.3` stays
-reserved until Tasks 4–5 and exit gate.
+Shipped in `v0.1.0-alpha.3` (M3 exit gate met).
 
 #### Added
 
@@ -270,9 +288,8 @@ reserved until Tasks 4–5 and exit gate.
 Self-sovereign identity lifecycle on top of protocol v3 (protocol version remains `3`;
 generation-0 encodings/vectors unchanged): root-anchored generations with dual
 certificates, peer root pinning, encrypted backup/recovery, authenticated multi-device
-enrollment, and local device revocation. Implemented on `main` after `v0.1.0-alpha.2`;
-the M3 milestone tag `v0.1.0-alpha.3` remains reserved until the remaining M3 tasks/exit
-gate.
+enrollment, and local device revocation. Shipped in `v0.1.0-alpha.3` (M3 exit gate
+met).
 
 #### Added
 
@@ -427,8 +444,7 @@ active path), with mandatory responder hybrid channel authentication on both tra
 This is a breaking pre-1.0 protocol/data-format change: there is **no protocol v2
 compatibility or cryptographic downgrade** — v2 invites/peers/envelopes are rejected with
 clear errors — while local data is preserved via explicit migrations and display-only
-legacy history. Implemented on `main` after `v0.1.0-alpha.2`; the M3 milestone tag
-`v0.1.0-alpha.3` remains reserved until the remaining M3 tasks/exit gate complete.
+legacy history. Shipped in `v0.1.0-alpha.3` (M3 exit gate met).
 
 #### Added
 

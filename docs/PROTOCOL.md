@@ -22,11 +22,12 @@ schema v5 (`postbox_outbox`), CLI env/command/status fields, and `Queued` outcom
 does not change the existing Noise/iroh wire protocol, pairing, envelope v1, or the
 six-tool MCP set.
 
-# Peergent Protocol v3 (hybrid post-quantum; M1 + M2 + M3 Tasks 1–2)
+# Peergent Protocol v3 (hybrid post-quantum; M1 + M2 + M3 Tasks 1–5)
 
-Status: **M3 Tasks 1–2 are implemented on `main` after `v0.1.0-alpha.2`** (protocol v3
-hybrid PQ cryptography + identity/trust lifecycle); the M3 milestone tag
-`v0.1.0-alpha.3` waits until the remaining M3 tasks and exit gate are complete. This document describes the wire, storage-migration, and CLI/MCP behavior
+Status: **implemented by Peergent `v0.1.0-alpha.3`** (M1 + M2 + M3 Tasks 1–5: protocol
+v3 hybrid PQ cryptography, identity/trust lifecycle, rule & approval UX, local web human
+control plane, and local harness adapters/hook contract; schema v8; M3 exit gate met and
+tagged). This document describes the wire, storage-migration, and CLI/MCP behavior
 implemented in the workspace. The binding design rationale lives in
 [docs/superpowers/specs/2026-12-27-peergent-design.md](superpowers/specs/2026-12-27-peergent-design.md),
 [docs/superpowers/specs/2026-12-28-peergent-m3-crypto-v3-design.md](superpowers/specs/2026-12-28-peergent-m3-crypto-v3-design.md),
@@ -1674,7 +1675,7 @@ by stable CI) contains four targets:
 
 ## 13. Identity & trust lifecycle (M3 Task 2)
 
-Status: implemented on `main` after `v0.1.0-alpha.2`; protocol version remains `3`.
+Status: implemented and shipped in `v0.1.0-alpha.3`; protocol version remains `3`.
 Generation-0 encodings and existing Task 1 vectors are unchanged. Binding design:
 [2026-12-28-peergent-m3-identity-lifecycle-design.md](superpowers/specs/2026-12-28-peergent-m3-identity-lifecycle-design.md).
 
@@ -2191,8 +2192,8 @@ codes, never raw user message/draft/rule text. M3 Task 4 adds `relationship_paus
 
 ### 14.8 Compatibility and evidence summary (Task 3)
 
-- Protocol v3 unchanged; six MCP tools unchanged; no new dependencies; schema v8;
-  workspace version `0.1.0-alpha.2`; no milestone tag. API breaks: `resolve_approval`
+- Protocol v3 unchanged; six MCP tools unchanged; no new dependencies; schema v8.
+  Shipped in `v0.1.0-alpha.3` (workspace version bumped at the M3 milestone gate). API breaks: `resolve_approval`
   decision+citations signature, `set_rule` explicit `RuleExpiry`, store
   upsert/revoke/rotation outcome job lists, CLI `pending` cards default/`--json`, CLI
   `rules set` explicit expiry + structured card, `approve` citation flow. Existing
@@ -2437,8 +2438,8 @@ authority store.
 
 ### 15.8 Compatibility and evidence summary (Task 4)
 
-- Protocol v3 unchanged; six MCP tools unchanged; schema stays v8; no `unsafe`; version
-  `0.1.0-alpha.2`; no milestone tag (`v0.1.0-alpha.3` waits M3 Task 5 + exit gate).
+- Protocol v3 unchanged; six MCP tools unchanged; schema stays v8; no `unsafe`.
+  Shipped in `v0.1.0-alpha.3` (M3 exit gate met and tagged).
   New crate `peergent-web` (axum 0.8 + tokio, embed static `web/dist` via `build.rs`);
   new `web/` frontend (React 19, Vite, TypeScript strict, Tailwind v4, Radix wrappers,
   TanStack Query, React Router, Lucide, qrcode, self-hosted fonts; Bun 1.3.14 with
@@ -2553,8 +2554,8 @@ checks.
 ### 16.4 Compatibility and evidence summary (Task 5)
 
 - Protocol v3 unchanged; six MCP tools unchanged; schema v8 unchanged; no new daemon HTTP
-  route; no `unsafe`; workspace version `0.1.0-alpha.2`; no milestone tag (M3 exit gate
-  pending). New crate `peergent-adapters`; new store helper `Store::open_read_only`; new
+  route; no `unsafe`; shipped in `v0.1.0-alpha.3` (M3 exit gate met and tagged).
+  New crate `peergent-adapters`; new store helper `Store::open_read_only`; new
   CLI commands `setup` (now installing) and `hook`, extended `doctor --home` + `adapters`.
 - Verification evidence lives in the Task 5 design spec as-built/evidence, plan,
   ROADMAP, CHANGELOG, `docs/ADAPTERS.md`, and `.superpowers` ledger: adapter/CLI unit and

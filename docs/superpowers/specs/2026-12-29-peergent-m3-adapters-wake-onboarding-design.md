@@ -1368,10 +1368,10 @@ on these installed versions (and keep 2.1.87 compatibility documented):
   ChannelAuth write (BrokenPipe) and drops an unused workspace dependency warning;
   `5e6152a` drops the approval client socket only after the blocking deposit is entered
   so the request-read race cannot skip the handler. The final docs-sync commit is
-  verified by CI as well (run ID/result in the ledger). Scheduled `macos.yml` keeps its
-  existing periodic/on-demand cadence and includes the same Python 3.11 + build +
-  adapter-smoke steps. No milestone tag created: M3 exit gate assessment follows
-  separately (all gate criteria verified; tag awaits explicit release step).
+  verified by CI as well (run 52429864055 on `f003b5a` success). Scheduled `macos.yml`
+  keeps its existing periodic/on-demand cadence and includes the same Python 3.11 +
+  build + adapter-smoke steps. **Released in `v0.1.0-alpha.3`** (M3 exit gate met and
+  tagged after green CI; workspace version bumped at the release commit).
 
 ### 8.4 Residuals (honest)
 

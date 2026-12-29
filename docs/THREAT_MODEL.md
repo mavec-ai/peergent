@@ -1,12 +1,13 @@
-# Peergent Threat Model (M1 + M2 + M3 Tasks 1–3)
+# Peergent Threat Model (M1 + M2 + M3 Tasks 1–5)
 
-This document describes what Peergent (`v0.1.0-alpha.2` release plus **M3 Tasks 1–3** on
-`main`: protocol v3 hybrid post-quantum cryptography, the identity/trust lifecycle, and
-rule/approval UX with a deterministic core; M1 with M2 Tasks 1–6 — iroh transport, broker wiring, ACP runtime, Direct mode,
-deterministic inbound prompt-injection defenses, Postbox) defends against, how, and what
-it does **not** defend against. It is meant to be read alongside
-[docs/PROTOCOL.md](PROTOCOL.md) and [SECURITY.md](../SECURITY.md). The M3 milestone tag
-`v0.1.0-alpha.3` is reserved until the remaining M3 tasks and exit gate complete.
+This document describes what Peergent (`v0.1.0-alpha.3` release: M1, M2 Tasks 1–6 — iroh
+transport, broker wiring, ACP runtime, Direct mode, deterministic inbound prompt-injection
+defenses, Postbox — and M3 Tasks 1–5 — protocol v3 hybrid post-quantum cryptography,
+identity/trust lifecycle, rule/approval UX with a deterministic core, loopback-only local
+web human control plane, and harness adapters/hooks/onboarding) defends against, how, and
+what it does **not** defend against. It is meant to be read alongside
+[docs/PROTOCOL.md](PROTOCOL.md) and [SECURITY.md](../SECURITY.md). M3 exit gate met and
+tagged `v0.1.0-alpha.3`.
 
 ## Assets
 

@@ -9,7 +9,7 @@ best-effort reminders, and adapter-aware `peergent doctor`.
 
 Protocol v3, store schema v8, and the six MCP tools are unchanged. Adapters add **no**
 agent authority: approvals, rule confirmation, raw transcripts, revocation, and setup
-remain human-only. The M3 milestone tag `v0.1.0-alpha.3` is pending the exit gate.
+remain human-only. Shipped in `v0.1.0-alpha.3` with the M3 exit gate met.
 
 ## Quick decision guide
 
