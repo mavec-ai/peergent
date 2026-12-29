@@ -14,8 +14,10 @@ hex.workspace = true
 rand.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-uuid.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs", "process"] }

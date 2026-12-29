@@ -393,9 +393,10 @@ mod tests {
     }
 
     fn decode(bytes: &[u8]) -> Vec<Decoded> {
-        assert_eq!(bytes.len() % 8, 0);
-        bytes
-            .chunks_exact(8)
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        assert!(remainder.is_empty());
+        chunks
+            .iter()
             .map(|chunk| Decoded {
                 code: u16::from_le_bytes([chunk[0], chunk[1]]),
                 jt: chunk[2],
