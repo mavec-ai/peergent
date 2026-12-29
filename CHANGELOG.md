@@ -96,15 +96,18 @@ milestone tag (`v0.1.0-alpha.3` waits the M3 exit gate).
 
 #### Verification (details in Task 5 spec §8 and `.superpowers` ledger)
 
-- Workspace fmt/clippy/tests debug + release, adapter smoke (debug + release binary),
-  link check, old-token grep; live checks on latest installed tools: OpenCode 2.6.7
-  plugin load (with baseline 2.4.5 probes), Claude 2.1.358 `claude plugin validate` +
-  `--plugin-dir` load + `claude mcp list` (and 2.1.87 baseline), Codex 0.180.0
-  `codex mcp list` + hooks feature (and 0.151.0 baseline), `agy 1.6.4` plugin validate/
-  list/generated hook output, Gemini CLI 0.74.1 legacy `extensions validate` (direct-copy
-  integrity caveat documented). Residuals: interactive Antigravity/Gemini TUI demos
-  manual; Gemini legacy requires CLI integrity registration on newest versions; hooks run
-  with user permissions/same-UID residual.
+- Verified during implementation: workspace debug tests, debug adapter smoke (five
+  adapters, backups/idempotence, hooks, PTY, Bun plugin runtime), link check, old-token
+  grep, and live checks on latest installed tools: OpenCode 2.6.7 plugin load (with
+  baseline 2.4.5 probes), Claude 2.1.358 `claude plugin validate` + `--plugin-dir` load +
+  `claude mcp list` (and 2.1.87 baseline), Codex 0.180.0 `codex mcp list` + hooks feature
+  (and 0.151.0 baseline), `agy 1.6.4` plugin validate/list/generated hook output, Gemini
+  CLI 0.74.1 legacy `extensions validate` (direct-copy integrity caveat documented).
+- Pending until the final Task 10 evidence sync (spec §8.3/ledger): release workspace
+  tests, release-binary adapter smoke, final fmt/clippy pass, CI run ID, and independent
+  implementation/security review closure. Residuals: interactive Antigravity/Gemini TUI
+  demos manual; Gemini legacy requires CLI integrity registration on newest versions;
+  hooks run with user permissions/same-UID residual.
 
 ### M3 Task 4 — Local web human control plane
 

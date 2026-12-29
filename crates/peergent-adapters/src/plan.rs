@@ -239,7 +239,7 @@ fn tree_matches(root: &Path, specs: &[(PathBuf, FileSpec)]) -> Result<bool, Adap
                 let Some(spec) = expected_files.get(relative.as_path()) else {
                     return Ok(false);
                 };
-                if meta.permissions().mode() & 0o777 != spec.mode {
+                if meta.permissions().mode() & 0o7777 != spec.mode {
                     return Ok(false);
                 }
                 let bytes = fs::read(&path).map_err(|err| {
@@ -333,7 +333,7 @@ fn plan_merged_target(
             if file_type.is_file() {
                 let bytes = fs::read(&target)
                     .map_err(|_| AdapterError::invalid_config(error_kind, &target, None, None))?;
-                (Some(bytes), Some(meta.permissions().mode() & 0o777), true)
+                (Some(bytes), Some(meta.permissions().mode() & 0o7777), true)
             } else if file_type.is_symlink() {
                 // Leaf symlink is opaque: never read through it.
                 (None, None, false)
@@ -1035,7 +1035,7 @@ fn apply_install_with(
                 rollback_failure = Some((step_index, detail));
                 break;
             }
-            restored.push(step.relative.to_string_lossy().into_owned());
+            restored.push(display_safe_path(&step.relative));
         }
         if let Some((failed_index, detail)) = rollback_failure {
             // Stop mutating; keep backup root intact for manual restore.
@@ -1044,12 +1044,12 @@ fn apply_install_with(
                 match &step.backup {
                     Some(backup) => remaining.push(format!(
                         "{} (backup: {})",
-                        step.relative.display(),
+                        display_safe_path(&step.relative),
                         display_safe_path(backup)
                     )),
                     None => remaining.push(format!(
                         "{} (no original existed; new target may remain)",
-                        step.relative.display()
+                        display_safe_path(&step.relative)
                     )),
                 }
             }
@@ -1165,7 +1165,7 @@ mod tests {
         } else {
             fs::read(path).unwrap()
         };
-        (meta.permissions().mode() & 0o777, bytes)
+        (meta.permissions().mode() & 0o7777, bytes)
     }
 
     fn find_stage_leftovers(root: &Path) -> Vec<PathBuf> {
@@ -1363,6 +1363,55 @@ mod tests {
         assert_eq!(fs::read_dir(&backups).unwrap().count(), 0);
         assert!(!fx2.paths(Agent::Opencode).managed_dir.exists());
         assert!(find_stage_leftovers(&fx2.home).is_empty());
+    }
+
+    #[test]
+    fn rollback_failure_error_sanitizes_relative_paths() {
+        let fx = UnitFixture::new();
+        let weird = fx.home.join("dir\nX");
+        let overrides = PathOverrides {
+            codex_home: Some(weird.to_string_lossy().into_owned()),
+            ..PathOverrides::default()
+        };
+        let ctx = InstallContext::new(
+            fx.home.clone(),
+            fx.home.join(".peergent"),
+            fx.ctx.binary.clone(),
+            false,
+            overrides,
+        )
+        .unwrap();
+        let paths = ctx.harness_paths(Agent::Codex).unwrap();
+        fs::create_dir_all(&paths.managed_dir).unwrap();
+        fs::write(paths.managed_dir.join("old.txt"), "old").unwrap();
+        fs::write(paths.hooks_file.clone().unwrap(), "{\"hooks\":{}}\n").unwrap();
+        fs::write(paths.config_toml.clone().unwrap(), "model = \"gpt-5\"\n").unwrap();
+        let plan = plan_install(Agent::Codex, &ctx, NOW).unwrap();
+        assert_eq!(plan.changed_count(), 3);
+        let mut fault = |event: &str| match event {
+            "after_commit_step:2" => Err(AdapterError::CommitFailed(
+                "injected late failure".to_string(),
+            )),
+            "during_rollback_restore:1" => Err(AdapterError::CommitFailed(
+                "injected restore failure".to_string(),
+            )),
+            _ => Ok(()),
+        };
+        let err = apply_install_with(&plan, NOW, &mut fault).unwrap_err();
+        let AdapterError::RollbackFailed {
+            remaining_in_backup,
+            restored,
+            ..
+        } = &err
+        else {
+            panic!("expected RollbackFailed, got {err:?}");
+        };
+        let text = err.to_string();
+        assert!(text.contains("dir?X"), "{text}");
+        assert!(!text.contains("dir\nX"), "{text}");
+        assert!(!remaining_in_backup.contains('\n'), "{remaining_in_backup}");
+        assert!(!restored.contains('\n'), "{restored}");
+        assert!(restored.contains("dir?X"), "{restored}");
     }
 
     #[test]

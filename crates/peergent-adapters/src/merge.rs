@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use serde_json::{Map, Value};
-use toml_edit::{Array, DocumentMut, Item, Table, value};
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value as TomlValue};
 
 use crate::error::MergeError;
 use crate::templates::shell_quote;
@@ -254,6 +254,81 @@ pub fn merge_codex_hooks(existing: Option<&[u8]>, launcher: &Path) -> Result<Vec
     serialize_json(&root)
 }
 
+fn set_table_value_preserving_decor(table: &mut Table, key: &str, replacement: TomlValue) {
+    if let Some(existing) = table.get_mut(key).and_then(Item::as_value_mut) {
+        let decor = existing.decor().clone();
+        let mut replacement = replacement;
+        *replacement.decor_mut() = decor;
+        *existing = replacement;
+    } else {
+        table.insert(key, Item::Value(replacement));
+    }
+}
+
+fn set_inline_value_preserving_decor(inline: &mut InlineTable, key: &str, replacement: TomlValue) {
+    if let Some(existing) = inline.get_mut(key) {
+        let decor = existing.decor().clone();
+        let mut replacement = replacement;
+        *replacement.decor_mut() = decor;
+        *existing = replacement;
+    } else {
+        inline.insert(key, replacement);
+    }
+}
+
+fn set_codex_fields_in_table(peergent: &mut Table, wrapper_path: &Path) {
+    set_table_value_preserving_decor(
+        peergent,
+        "command",
+        TomlValue::from(wrapper_path.to_string_lossy().into_owned()),
+    );
+    set_table_value_preserving_decor(peergent, "args", TomlValue::Array(Array::new()));
+}
+
+fn set_codex_fields_in_inline(inline: &mut InlineTable, wrapper_path: &Path) {
+    set_inline_value_preserving_decor(
+        inline,
+        "command",
+        TomlValue::from(wrapper_path.to_string_lossy().into_owned()),
+    );
+    set_inline_value_preserving_decor(inline, "args", TomlValue::Array(Array::new()));
+}
+
+fn merge_codex_server_item(item: &mut Item, wrapper_path: &Path) -> Result<(), MergeError> {
+    match item {
+        Item::Table(table) => {
+            set_codex_fields_in_table(table, wrapper_path);
+            Ok(())
+        }
+        Item::Value(TomlValue::InlineTable(inline)) => {
+            set_codex_fields_in_inline(inline, wrapper_path);
+            Ok(())
+        }
+        _ => Err(toml_shape_error()),
+    }
+}
+
+fn merge_codex_inline_servers(
+    servers: &mut InlineTable,
+    wrapper_path: &Path,
+) -> Result<(), MergeError> {
+    match servers.get_mut("peergent") {
+        Some(TomlValue::InlineTable(inline)) => set_codex_fields_in_inline(inline, wrapper_path),
+        Some(_) => return Err(toml_shape_error()),
+        None => {
+            servers.insert("peergent", TomlValue::InlineTable(InlineTable::new()));
+            let Some(inline) = servers
+                .get_mut("peergent")
+                .and_then(TomlValue::as_inline_table_mut)
+            else {
+                return Err(toml_shape_error());
+            };
+            set_codex_fields_in_inline(inline, wrapper_path);
+        }
+    }
+    Ok(())
+}
+
 /// Result of merging `[mcp_servers.peergent]` into Codex `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodexConfigMerge {
@@ -262,7 +337,9 @@ pub struct CodexConfigMerge {
 }
 
 /// Merge `[mcp_servers.peergent]` into Codex `config.toml` via `toml_edit`,
-/// preserving comments, unrelated keys, and `hooks.state` trust data.
+/// preserving comments, unrelated keys, and `hooks.state` trust data. Accepts
+/// both standard tables and valid TOML inline tables for `mcp_servers` and
+/// `mcp_servers.peergent`.
 pub fn merge_codex_config(
     existing: Option<&[u8]>,
     wrapper_path: &Path,
@@ -284,44 +361,41 @@ pub fn merge_codex_config(
     };
     // `[hooks.state.*]` holds Codex hook trust state, not inline hook definitions.
     let inline_hooks_present = match doc.as_table().get("hooks") {
-        Some(item) => match item.as_table() {
-            Some(table) => table.iter().any(|(key, _)| key != "state"),
-            None => true,
-        },
+        Some(Item::Table(table)) => table.iter().any(|(key, _)| key != "state"),
+        Some(Item::Value(TomlValue::InlineTable(table))) => {
+            table.iter().any(|(key, _)| key != "state")
+        }
+        Some(_) => true,
         None => false,
     };
     let root = doc.as_table_mut();
-    if let Some(item) = root.get("mcp_servers")
-        && !item.is_table()
-    {
-        return Err(toml_shape_error());
-    }
     if root.get("mcp_servers").is_none() {
         let mut table = Table::new();
         table.set_implicit(true);
         root.insert("mcp_servers", Item::Table(table));
     }
-    let Some(servers) = root.get_mut("mcp_servers").and_then(Item::as_table_mut) else {
+    let Some(servers_item) = root.get_mut("mcp_servers") else {
         return Err(toml_shape_error());
     };
-    if let Some(item) = servers.get("peergent")
-        && !item.is_table()
-    {
-        return Err(toml_shape_error());
+    match servers_item {
+        Item::Table(servers) => match servers.get_mut("peergent") {
+            Some(peergent) => merge_codex_server_item(peergent, wrapper_path)?,
+            None => {
+                let mut table = Table::new();
+                table.set_implicit(false);
+                servers.insert("peergent", Item::Table(table));
+                let Some(peergent) = servers.get_mut("peergent").and_then(Item::as_table_mut)
+                else {
+                    return Err(toml_shape_error());
+                };
+                set_codex_fields_in_table(peergent, wrapper_path);
+            }
+        },
+        Item::Value(TomlValue::InlineTable(servers)) => {
+            merge_codex_inline_servers(servers, wrapper_path)?;
+        }
+        _ => return Err(toml_shape_error()),
     }
-    if servers.get("peergent").is_none() {
-        let mut table = Table::new();
-        table.set_implicit(false);
-        servers.insert("peergent", Item::Table(table));
-    }
-    let Some(peergent) = servers.get_mut("peergent").and_then(Item::as_table_mut) else {
-        return Err(toml_shape_error());
-    };
-    peergent.insert(
-        "command",
-        value(wrapper_path.to_string_lossy().into_owned()),
-    );
-    peergent.insert("args", value(Array::new()));
     Ok(CodexConfigMerge {
         bytes: doc.to_string().into_bytes(),
         inline_hooks_present,

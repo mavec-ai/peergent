@@ -3131,11 +3131,11 @@ async fn run(cli: Cli) -> CliResult<()> {
                 PathOverrides::from_env()
             };
             let resolved_home = resolve_home(home.as_deref(), &overrides).ok();
-            let explicit_home = if home.is_some() {
-                resolved_home.as_deref()
-            } else {
-                None
-            };
+            // With explicit --home, data-dir resolution stays hermetic even when
+            // the home path is missing/invalid: never fall back to env/HOME.
+            let explicit_home = home
+                .as_deref()
+                .map(|raw| resolved_home.as_deref().unwrap_or(raw));
             let doctor_dir = resolve_adapters_data_dir(
                 explicit_home,
                 cli.data_dir.as_deref(),

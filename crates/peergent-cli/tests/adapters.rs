@@ -1222,8 +1222,27 @@ fn doctor_reports_adapters_and_transitions() {
         &"adapter antigravity is installed but differs from the current setup; run `peergent setup antigravity` to refresh (backups are kept)."
     ));
 
-    // Missing explicit --home: adapters map is empty, no adapter warnings.
+    // Missing explicit --home: adapters map is empty, no adapter warnings, and
+    // doctor stays hermetic: it must never fall back to PEERGENT_DATA_DIR or
+    // $HOME/.peergent.
     let missing_home = dir.path().join("missing-home");
+    let env_home = dir.path().join("env-home");
+    let env_data = dir.path().join("env-data");
+    fs::create_dir(&env_home).unwrap();
+    run_ok(
+        &[
+            "--data-dir",
+            s(&env_home.join(".peergent")),
+            "init",
+            "--name",
+            "EnvHome",
+        ],
+        &[("PEERGENT_PASSPHRASE", PASS)],
+    );
+    run_ok(
+        &["--data-dir", s(&env_data), "init", "--name", "EnvData"],
+        &[("PEERGENT_PASSPHRASE", PASS)],
+    );
     let out = run_ok(
         &[
             "doctor",
@@ -1232,10 +1251,37 @@ fn doctor_reports_adapters_and_transitions() {
             "--data-dir",
             s(&data_dir),
         ],
-        &[("PEERGENT_PASSPHRASE", PASS)],
+        &[
+            ("PEERGENT_PASSPHRASE", PASS),
+            ("HOME", s(&env_home)),
+            ("PEERGENT_DATA_DIR", s(&env_data)),
+        ],
     );
     let status = stdout_json(&out);
+    assert_eq!(status["data_dir"], data_dir.to_string_lossy().as_ref());
     assert_eq!(status["adapters"], serde_json::json!({}));
+
+    // Without --data-dir a missing --home must fail instead of opening
+    // PEERGENT_DATA_DIR or the real $HOME/.peergent store.
+    let out = run_with_env(
+        &["doctor", "--home", s(&missing_home)],
+        &[
+            ("PEERGENT_PASSPHRASE", PASS),
+            ("HOME", s(&env_home)),
+            ("PEERGENT_DATA_DIR", s(&env_data)),
+        ],
+    );
+    assert!(!out.status.success());
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!combined.contains("EnvHome"), "{combined}");
+    assert!(!combined.contains("EnvData"), "{combined}");
+    assert!(!combined.contains(s(&env_home)), "{combined}");
+    assert!(!combined.contains(s(&env_data)), "{combined}");
+    assert!(out.stdout.is_empty(), "unexpected JSON output: {combined}");
 
     // Env override outside canonical HOME without --home: codex stale unsafe.
     let outside = tempfile::tempdir().unwrap();

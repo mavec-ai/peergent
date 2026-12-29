@@ -1,10 +1,11 @@
 # Peergent M3 Task 5 — Harness adapters, best-effort wake, and onboarding
 
-**Status:** Draft rev 4.1 for focused design re-review (2026-12-29; review #1–#3
-CHANGES REQUIRED/APPROVED folded in; rev 4 adds the **Antigravity CLI companion
-adapter** after verifying Google's documented Gemini CLI → Antigravity CLI transition,
-plus keeps the legacy Gemini CLI extension adapter; rev 4.1 fixes C3 — Antigravity
-SessionStart injects only a nested `systemMessage`, never `userMessage`/human text)
+**Status:** APPROVED rev 4.1 (2026-12-29; design reviews #1–#8 closed, #8 APPROVED;
+rev 4 adds the **Antigravity CLI companion adapter** after verifying Google's documented
+Gemini CLI → Antigravity CLI transition plus keeps the legacy Gemini CLI extension
+adapter; rev 4.1 fixes C3 — Antigravity SessionStart injects only a nested
+`systemMessage`, never `userMessage`/human text). Implementation as-built/evidence in §8;
+implementation review and final verification recorded in §8.3 after Task 10.
 **Baseline:** `main` @ `e9560bd` (M3 Tasks 1–4 delivered; protocol v3, six MCP tools,
 schema v8).
 **Scope owner:** M3 Task 5 (last M3 implementation task; followed by the M3 exit gate).

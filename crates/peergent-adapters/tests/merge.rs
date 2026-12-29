@@ -362,3 +362,93 @@ fn codex_config_rejects_malformed_and_wrong_shapes_without_secret_leak() {
         merge_codex_config(None, wrapper).unwrap().bytes
     );
 }
+
+#[test]
+fn codex_config_accepts_inline_mcp_tables_and_preserves_comments() {
+    let wrapper = Path::new("/home/u/.codex/peergent/mcp-wrapper.sh");
+
+    // Inline root `mcp_servers = { ... }` table.
+    let inline_root = r#"# user comment
+model = "gpt-5"
+mcp_servers = { other = { command = "echo", args = ["x"] } }
+"#;
+    let merged = merge_codex_config(Some(inline_root.as_bytes()), wrapper).unwrap();
+    let text = String::from_utf8(merged.bytes.clone()).unwrap();
+    assert!(text.contains("# user comment"));
+    let doc: toml_edit::DocumentMut = text.parse().unwrap();
+    assert_eq!(
+        doc["mcp_servers"]["peergent"]["command"].as_str(),
+        Some("/home/u/.codex/peergent/mcp-wrapper.sh")
+    );
+    assert_eq!(
+        doc["mcp_servers"]["peergent"]["args"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        doc["mcp_servers"]["other"]["command"].as_str(),
+        Some("echo")
+    );
+    let again = merge_codex_config(Some(&merged.bytes), wrapper).unwrap();
+    assert_eq!(again.bytes, merged.bytes);
+
+    // Inline `peergent = { ... }` inside a standard `[mcp_servers]` table.
+    let inline_peergent = r#"[mcp_servers]
+peergent = { command = "old", args = ["mcp"], env = { KEEP = "yes" }, timeoutSeconds = 9 }
+
+[mcp_servers.other]
+command = "echo"
+"#;
+    let merged = merge_codex_config(Some(inline_peergent.as_bytes()), wrapper).unwrap();
+    let text = String::from_utf8(merged.bytes.clone()).unwrap();
+    let doc: toml_edit::DocumentMut = text.parse().unwrap();
+    assert_eq!(
+        doc["mcp_servers"]["peergent"]["command"].as_str(),
+        Some("/home/u/.codex/peergent/mcp-wrapper.sh")
+    );
+    assert_eq!(
+        doc["mcp_servers"]["peergent"]["env"]["KEEP"].as_str(),
+        Some("yes")
+    );
+    assert_eq!(
+        doc["mcp_servers"]["peergent"]["timeoutSeconds"].as_integer(),
+        Some(9)
+    );
+    assert_eq!(
+        doc["mcp_servers"]["other"]["command"].as_str(),
+        Some("echo")
+    );
+    assert_eq!(
+        merge_codex_config(Some(&merged.bytes), wrapper)
+            .unwrap()
+            .bytes,
+        merged.bytes
+    );
+
+    // Comments attached to managed command/args values survive replacement.
+    let commented = r#"[mcp_servers.peergent]
+# before command
+command = "old" # command note
+# before args
+args = ["mcp"] # args note
+env = { KEEP = "yes" }
+"#;
+    let merged = merge_codex_config(Some(commented.as_bytes()), wrapper).unwrap();
+    let text = String::from_utf8(merged.bytes).unwrap();
+    assert!(text.contains("# before command"), "{text}");
+    assert!(text.contains("# command note"), "{text}");
+    assert!(text.contains("# before args"), "{text}");
+    assert!(text.contains("# args note"), "{text}");
+    assert!(text.contains("KEEP"), "{text}");
+
+    // Inline tables inside inline mcp_servers with wrong-typed peergent still fail.
+    let bad = "mcp_servers = { peergent = \"x\" }\n";
+    assert_eq!(
+        merge_codex_config(Some(bad.as_bytes()), wrapper)
+            .unwrap_err()
+            .kind,
+        "TOML"
+    );
+}

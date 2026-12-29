@@ -57,7 +57,7 @@ impl Fixture {
 }
 
 fn mode(path: &Path) -> u32 {
-    fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
 }
 
 fn snapshot_tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>, u32)> {
@@ -581,4 +581,36 @@ fn preflight_failures_leave_zero_changes() {
         "leftovers in read-only parent: {entries:?}"
     );
     assert!(!fx.home.join(".peergent").exists());
+}
+
+#[test]
+fn special_permission_bits_are_normalized_or_detected() {
+    let fx = Fixture::new();
+    let ctx = fx.ctx_default();
+    let plan = plan_install(Agent::ClaudeCode, &ctx, NOW).unwrap();
+    apply_install(&plan, NOW).unwrap();
+    let paths = ctx.harness_paths(Agent::ClaudeCode).unwrap();
+    let state = paths.state_file.clone().unwrap();
+    // Set a setuid bit on .claude.json; it must not be treated as 0600.
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o4600)).unwrap();
+    let update = plan_install(Agent::ClaudeCode, &ctx, NOW + 10).unwrap();
+    let state_entry = update.entries.iter().find(|e| e.target == state).unwrap();
+    assert_eq!(state_entry.action, PlanAction::Update);
+    let report = apply_install(&update, NOW + 10).unwrap();
+    assert_eq!(mode(&state), 0o600);
+    let backup = report.backup_root.unwrap();
+    assert_eq!(mode(&backup.join(".claude.json")), 0o4600);
+
+    // Managed-tree files compare full permission bits too.
+    let fx2 = Fixture::new();
+    let ctx2 = fx2.ctx_default();
+    let plan2 = plan_install(Agent::Opencode, &ctx2, NOW).unwrap();
+    apply_install(&plan2, NOW).unwrap();
+    let dir = ctx2.harness_paths(Agent::Opencode).unwrap().managed_dir;
+    let index = dir.join("index.js");
+    fs::set_permissions(&index, fs::Permissions::from_mode(0o4644)).unwrap();
+    let update2 = plan_install(Agent::Opencode, &ctx2, NOW + 20).unwrap();
+    assert_eq!(update2.entries[0].action, PlanAction::ReplaceDir);
+    apply_install(&update2, NOW + 20).unwrap();
+    assert_eq!(mode(&index), 0o644);
 }

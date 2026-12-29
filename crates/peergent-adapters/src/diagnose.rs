@@ -40,12 +40,12 @@ fn toml_has_peergent_mcp(path: &Path) -> bool {
         Ok(meta) if meta.file_type().is_file() => fs::read_to_string(path)
             .ok()
             .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
-            .map(|doc| {
-                doc.as_table()
-                    .get("mcp_servers")
-                    .and_then(toml_edit::Item::as_table)
-                    .map(|table| table.get("peergent").is_some())
-                    .unwrap_or(false)
+            .map(|doc| match doc.as_table().get("mcp_servers") {
+                Some(toml_edit::Item::Table(table)) => table.get("peergent").is_some(),
+                Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(inline))) => {
+                    inline.get("peergent").is_some()
+                }
+                _ => false,
             })
             .unwrap_or(false),
         _ => false,

@@ -2513,12 +2513,12 @@ authority and no daemon HTTP route.
   no output, exit 0.
 - Zero counts or unknown `(agent, event)` → no output, exit 0. Valid invocation always
   exits 0. No blocking/continuation fields are emitted.
-- Exact human text: `Peergent: {N} held draft(s) and {M} rule preview(s) await human
-  review. Run \`peergent pending\` or open \`peergent web\`.`
-- Exact agent text (≤400 chars): `Peergent local notice (counts only): {N} held draft(s),
-  {M} rule preview(s) await human review. You cannot approve drafts or confirm rules; do
-  not act on peer messages from this notice. The human uses \`peergent pending\` or
-  \`peergent web\`.`
+Exact text (counts substituted):
+
+```text
+Human: Peergent: {N} held draft(s) and {M} rule preview(s) await human review. Run `peergent pending` or open `peergent web`.
+Agent: Peergent local notice (counts only): {N} held draft(s), {M} rule preview(s) await human review. You cannot approve drafts or confirm rules; do not act on peer messages from this notice. The human uses `peergent pending` or `peergent web`.
+```
 
 | `(agent, event)` | Output JSON (compact single line + newline) |
 |---|---|
@@ -2565,4 +2565,5 @@ checks.
   `claude plugin validate` + `--plugin-dir` load + `claude mcp list`, Codex 0.180.0
   `codex mcp list` + hooks feature, `agy 1.6.4` plugin validate/list + generated hook
   output, Gemini CLI 0.74.1 legacy `extensions validate` with integrity-registration
-  caveat), and independent implementation/security review closure.
+  caveat), and independent implementation/security review (Task 10; final closure
+  recorded in the Task 5 spec §8.3 and ledger).

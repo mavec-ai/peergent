@@ -182,6 +182,23 @@ fn status_transitions_not_installed_installed_stale() {
 }
 
 #[test]
+fn inline_codex_mcp_config_with_peergent_is_detected_as_installed_artifact() {
+    let fx = Fixture::new();
+    let ctx = fx.ctx();
+    fs::create_dir_all(fx.home.join(".codex")).unwrap();
+    fs::write(
+        fx.home.join(".codex/config.toml"),
+        "mcp_servers = { peergent = { command = \"old\", args = [] } }\n",
+    )
+    .unwrap();
+    // No managed directory yet, but a Peergent inline entry exists: stale, not
+    // not_installed (and merge must be able to update inline entries).
+    let diag = diagnose(Agent::Codex, &ctx, NOW);
+    assert_eq!(diag.status, AdapterStatusKind::Stale, "{diag:?}");
+    assert_eq!(diag.detail, "configuration differs from current setup");
+}
+
+#[test]
 fn invalid_unreadable_and_unsafe_configs_become_sanitized_stale() {
     let fx = Fixture::new();
     let ctx = fx.ctx();

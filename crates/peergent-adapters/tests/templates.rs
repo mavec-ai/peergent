@@ -295,3 +295,55 @@ fn antigravity_hook_launcher_uses_antigravity_agent_and_fail_open_conventions() 
     assert!(!launcher.contains("userMessage"));
     assert_sh_syntax("scripts-hook.sh", &launcher);
 }
+
+#[test]
+fn template_placeholders_do_not_collide_with_path_contents() {
+    let binary =
+        Path::new("/tmp/peergent__DATA__/__BIN__/__AGENT__/__PEERGENT_DATA__/__PEERGENT_BIN__/bin");
+    let data = Path::new("/home/u/__BIN__/__PEERGENT_BIN__/data");
+    let binary_str = binary.to_string_lossy().into_owned();
+    let data_str = data.to_string_lossy().into_owned();
+
+    for agent in Agent::ALL_INSTALLABLE {
+        let wrapper = templates::mcp_wrapper_script(agent, binary, data);
+        assert!(
+            wrapper.contains(&format!(
+                "exec {} --data-dir {} mcp",
+                templates::shell_quote(&binary_str),
+                templates::shell_quote(&data_str)
+            )),
+            "wrapper corrupted for {agent:?}: {wrapper}"
+        );
+        assert_sh_syntax("mcp-wrapper.sh", &wrapper);
+        let hook = templates::hook_launcher_script(agent, binary, data);
+        assert!(
+            hook.contains(&format!("BIN={}", templates::shell_quote(&binary_str))),
+            "hook BIN corrupted for {agent:?}: {hook}"
+        );
+        assert!(
+            hook.contains(&format!("DATA={}", templates::shell_quote(&data_str))),
+            "hook DATA corrupted for {agent:?}: {hook}"
+        );
+        assert_sh_syntax("hook.sh", &hook);
+    }
+
+    let js = templates::opencode_plugin_js(binary, data);
+    assert!(js.contains(&format!(
+        "const BIN = {};",
+        templates::js_string_literal(&binary_str)
+    )));
+    assert!(js.contains(&format!(
+        "const DATA = {};",
+        templates::js_string_literal(&data_str)
+    )));
+
+    let manifest = templates::antigravity_manifest("1.0.0");
+    assert!(manifest.contains("\"name\": \"peergent\""));
+    let wrapper_path = Path::new("/tmp/plugin__PEERGENT_DATA__/mcp-wrapper.sh");
+    let mcp = templates::antigravity_mcp_config(wrapper_path);
+    let parsed: serde_json::Value = serde_json::from_str(&mcp).unwrap();
+    assert_eq!(
+        parsed["mcpServers"]["peergent"]["command"],
+        wrapper_path.to_string_lossy().as_ref()
+    );
+}

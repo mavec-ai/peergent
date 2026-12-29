@@ -48,6 +48,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Isolate every child (including `claude plugin validate` and `bun test`) from
+# the real user's HOME/config/cache so smoke never rewrites live configs.
+SMOKE_HOME="$TMP_ROOT/smoke-home"
+mkdir -p "$SMOKE_HOME"
+export HOME="$SMOKE_HOME"
+
 AGENTS="opencode claude-code codex gemini antigravity"
 
 file_mode() {
