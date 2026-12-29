@@ -1358,10 +1358,20 @@ on these installed versions (and keep 2.1.87 compatibility documented):
     reviewer directly verified doctor hermeticity, sentinel-HOME smoke emptiness, inline
     TOML variants/dotted keys/idempotence, mode normalization, placeholder paths,
     rollback sanitization, docs and link check.
-- **CI:** pushed to `main`; final CI run ID/result recorded in the ledger and in the
-  final docs-sync commit after the green run (ubuntu `test` + `web-e2e`, scheduled macOS
-  workflow unchanged cadence). No milestone tag created: M3 exit gate assessment follows
-  separately.
+- **CI:** pushed to `main`; GitHub Actions run **52428148071** on commit `5e6152a`
+  (code content identical to final sync except docs/plan) passed: `test (ubuntu-latest)`
+  success in 11m50s (Web typecheck/unit tests/build, link checker, fallback + real asset
+  tests, Format, Clippy, Test, Build debug CLI + `seed_pending`, **Adapter smoke**
+  including conditional `agy`/`claude` validation) and `web-e2e (ubuntu-latest)` success.
+  Two pre-existing CI timing flakes surfaced while getting Task 5 green and were fixed
+  deterministically: `3fc0650` tolerates the impostor endpoint closing before
+  ChannelAuth write (BrokenPipe) and drops an unused workspace dependency warning;
+  `5e6152a` drops the approval client socket only after the blocking deposit is entered
+  so the request-read race cannot skip the handler. The final docs-sync commit is
+  verified by CI as well (run ID/result in the ledger). Scheduled `macos.yml` keeps its
+  existing periodic/on-demand cadence and includes the same Python 3.11 + build +
+  adapter-smoke steps. No milestone tag created: M3 exit gate assessment follows
+  separately (all gate criteria verified; tag awaits explicit release step).
 
 ### 8.4 Residuals (honest)
 

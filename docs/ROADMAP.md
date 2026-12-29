@@ -881,7 +881,9 @@ Shared Spaces and connectors make protocol/UX changes expensive. Ordered tasks:
      CHANGES REQUIRED (0C/4I/5M) → all fixed in `4aa9863` → focused re-review APPROVED;
      workspace fmt/clippy/diff clean, debug+release tests 632 passed/0 failed/6 ignored,
      debug+release adapter smoke OK, link check (41 files) clean, old-token grep 0; CI
-     run ID/result recorded in the Task 5 spec §8.3 and ledger.
+     run 52428148071 on `5e6152a`: `test (ubuntu-latest)` + `web-e2e (ubuntu-latest)`
+     green (incl. Adapter smoke); pre-existing timing flakes hardened in `3fc0650`/
+     `5e6152a`; final docs-sync CI run recorded in the Task 5 spec §8.3/ledger.
    - Explicit residuals: hooks/plugins run with user permissions (same-UID/PTY residual
      unchanged); harness env inheritance before scrub; Codex trust definition-hash not
      launcher bytes; inline hooks duplicate warning; Gemini legacy integrity-registration

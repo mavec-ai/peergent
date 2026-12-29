@@ -118,8 +118,11 @@ milestone tag (`v0.1.0-alpha.3` waits the M3 exit gate).
   home missing; smoke temp-HOME isolation; Codex inline-table TOML merge + diagnose
   detection + preserved command/args comment decor; single-pass template rendering;
   full `0o7777` mode checks; rollback-failure path sanitization; docs finalized) —
-  focused re-review **APPROVED**. CI run ID/result recorded in Task 5 spec §8.3.
-  Residuals: interactive Antigravity/Gemini TUI demos manual; Gemini legacy requires CLI
+  focused re-review **APPROVED**. CI run **52428148071** on `5e6152a`: `test
+  (ubuntu-latest)` + `web-e2e (ubuntu-latest)` success (including Adapter smoke with
+  conditional `agy`/`claude` validation); pre-existing timing flakes fixed in `3fc0650`
+  (impostor BrokenPipe tolerance) and `5e6152a` (drop approval client socket after
+  deposit entered). Residuals: interactive Antigravity/Gemini TUI demos manual; Gemini legacy requires CLI
   integrity registration on newest versions; hooks run with user permissions/same-UID
   residual.
 

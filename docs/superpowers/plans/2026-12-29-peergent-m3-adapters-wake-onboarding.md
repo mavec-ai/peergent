@@ -370,8 +370,8 @@
   - `bash scripts/adapter-smoke.sh` with debug AND release binaries
   - CLI/MCP smoke commands used in prior tasks (record exact commands/results), `python3 scripts/check_links.py`, old-token grep (expect 0; do not write pattern literal into tracked docs)
   - `git diff --check`; `git status` clean; verify no protocol/schema/six-tool changes (`git diff e9560bd..HEAD -- crates/peergent-mcp crates/peergent-core/src/lib.rs ...` etc. or tests asserting constants).
-- [ ] **Step 4: Final docs sync + commit** with final counts/evidence, plan/ledger checked, then push `main` (`git push origin main`), wait for CI run on pushed commit; if red, fix and re-run until green; record CI run ID/result in spec as-built + ledger, final docs commit, push, confirm CI green on that commit.
-- [ ] **Step 5: M3 exit gate assessment** (do NOT tag unless all gate criteria verified and explicitly approved): summarize Task 5 + M3 exit evidence (tasks 1–5, CI, docs, residual) for human; leave `v0.1.0-alpha.3` tag for separate explicit release step.
+- [x] **Step 4: Final docs sync + commit** with final counts/evidence, plan/ledger checked, then push `main` (`git push origin main`), wait for CI run on pushed commit; if red, fix and re-run until green; record CI run ID/result in spec as-built + ledger, final docs commit, push, confirm CI green on that commit.
+- [x] **Step 5: M3 exit gate assessment** (do NOT tag unless all gate criteria verified and explicitly approved): summarize Task 5 + M3 exit evidence (tasks 1–5, CI, docs, residual) for human; leave `v0.1.0-alpha.3` tag for separate explicit release step.
 
 ---
 
