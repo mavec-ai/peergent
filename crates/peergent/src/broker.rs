@@ -512,13 +512,10 @@ impl Daemon {
     /// Ask the broker for a draft to `peer_agent_id`.
     ///
     /// The relationship's latest stored inbound message is used as untrusted
-    /// peer context. In Mediated relationships the proposal goes through the
-    /// normal pipeline (precheck → reviewer → hold/send/deny); in Direct
-    /// relationships an explicit human-initiated `ask` is prechecked and sent
-    /// directly with origin `broker_ask` audited, except flagged-inbound turns which
-    /// hold as `flagged_inbound` (automatic `broker_auto` drafts are never sent in
-    /// Direct mode). Deterministic flags are passed to the broker/reviewer and disable
-    /// broker tools for the turn.
+    /// peer context. The draft always goes through precheck → tightening
+    /// reviewer triage → human-approval hold/deny; broker free text never
+    /// auto-sends. Deterministic flags are passed to the broker/reviewer and
+    /// disable broker tools for flagged turns.
     pub async fn ask(&self, peer_agent_id: &str, task: &str) -> Result<BrokerDraft, DaemonError> {
         if !self.broker_configured() {
             return Err(DaemonError::Broker(
@@ -649,9 +646,8 @@ impl Daemon {
         // steps cannot hide attempts.
         let now = now_ms();
         let assessment = self.assess_inbound(&envelope.parts);
-        // Re-check the policy signals after acquiring the in-flight guard: a human may
-        // have switched to Direct after accept_inbound spawned this task, and this is
-        // defense in depth for flagged inbound content.
+        // Re-check the policy signals after acquiring the in-flight guard: inbound
+        // flags are defense in depth for flagged inbound content.
         if let Ok(current) = self.peer(&peer_id)
             && current.relationship.id == rel_id
             && let Some(reason) = auto_draft_suppression_for_turn(&assessment)

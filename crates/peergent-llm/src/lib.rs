@@ -14,7 +14,10 @@ pub use broker::{
     BROKER_PROMPT_ID, BROKER_SYSTEM_PROMPT, BrokerAgent, BrokerInput, BrokerOutput,
     DEFAULT_BROKER_MAX_TOKENS, FreeBusyProvider, FreeBusySlot,
 };
-pub use client::{CHAT_TEMPERATURE, ChatModel, ChatRequest, ChatTimeouts, OpenAiCompatClient};
+pub use client::{
+    CHAT_TEMPERATURE, ChatModel, ChatRequest, ChatTimeouts, OpenAiCompatClient,
+    validate_extra_headers,
+};
 pub use error::LlmError;
 pub use reviewer::{
     DEFAULT_REVIEWER_MAX_TOKENS, REVIEWER_PROMPT_ID, REVIEWER_REQUEST_VERSION,

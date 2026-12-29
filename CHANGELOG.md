@@ -95,7 +95,7 @@ env; Postbox sealing stays classical; default iroh uses n0 relays; 1:1 only; tex
   OpenAI-compatible reviewer/broker clients (ASCII token names, values reject
   controls, reserved `Authorization`/`Host`/`Content-Length`/`Content-Type`/
   `Connection` rejected, max 16 headers / 8192 bytes total; values never logged/
-  audited/returned; redacted `Debug`); model name passed unchanged. OpenCode Go current
+  audited/returned); model name passed unchanged. OpenCode Go current
   endpoint needs unprefixed model names (e.g. `deepseek-v4.1-flash`) plus
   `x-opencode-session` via extra headers.
 - **F-06 inbound Indonesian precision.** Bare `token` removed from

@@ -809,16 +809,12 @@ impl Daemon {
         }
     }
 
-    /// Change the outbound mode for a peer relationship (human consent).
+    /// Deprecated storage-only mode update (never affects outbound policy).
     ///
-    /// `Mediated` (default) sends drafts through precheck → reviewer → hold/approval.
-    /// `Direct` is an explicit lower-security opt-in that bypasses reviewer and human
-    /// hold/approval for benign turns while keeping precheck, signing, audit,
-    /// revocation/pinning and one-live-link invariants. Flagged inbound turns and
-    /// automatic `broker_auto` drafts still hold/deny for human safety. Only non-revoked,
-    /// non-expired relationships can change
-    /// mode; a change bumps the relationship revision and is audited as
-    /// `relationship_mode_changed`. Re-applying the current mode is a no-op.
+    /// Phase 0 ignores relationship mode for sending: every untrusted free-text
+    /// draft is held/denied, and only local exact sends or human approvals send.
+    /// The method remains only for opening/updating legacy databases and tests;
+    /// it is no longer exposed through CLI/MCP/web surfaces.
     pub fn set_mode(
         &self,
         peer_agent_id: &str,
@@ -1209,7 +1205,7 @@ impl Daemon {
         let envelope = self.build_authorized_envelope(&auth, &current, now)?;
         let trigger = auth.basis().as_str();
         match self
-            .deliver_with_postbox(&current, &envelope, now, None)
+            .deliver_with_postbox(&current, &envelope, now, None, None)
             .await
         {
             Ok(DeliveryOutcome::Direct { duplicate }) => {
@@ -2034,7 +2030,13 @@ impl Daemon {
                 return Err(DaemonError::ApprovalClaimLost(approval_id.to_string()));
             }
             match self
-                .deliver_with_postbox(&peer, &envelope, now, Some((approval_ref, claim_ref)))
+                .deliver_with_postbox(
+                    &peer,
+                    &envelope,
+                    now,
+                    Some((approval_ref, claim_ref)),
+                    reason,
+                )
                 .await?
             {
                 DeliveryOutcome::Direct { duplicate } => Ok(ApprovalDelivery::Direct {

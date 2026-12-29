@@ -147,7 +147,7 @@ enum Commands {
         text: String,
     },
     /// Ask a local draft runtime (broker model or external ACP harness) to draft a
-    /// mediated reply to a peer
+    /// reply to a peer (always held for human approval or denied; never auto-sent)
     Ask {
         #[arg(long)]
         peer: String,
@@ -624,6 +624,7 @@ fn parse_extra_headers_env() -> CliResult<Vec<(String, String)>> {
         })?;
         headers.push((name.clone(), value.to_string()));
     }
+    peergent_llm::validate_extra_headers(&headers).map_err(|err| CliError(err.to_string()))?;
     Ok(headers)
 }
 
@@ -1844,9 +1845,12 @@ impl BoundedEmitter {
         Self { tx, dropped }
     }
 
-    fn line(&self, line: impl Into<String>) {
-        if self.tx.try_send(line.into()).is_err() {
+    fn line(&self, line: impl Into<String>) -> bool {
+        if self.tx.try_send(line.into()).is_ok() {
+            true
+        } else {
             self.dropped.fetch_add(1, Ordering::Relaxed);
+            false
         }
     }
 
@@ -1865,15 +1869,6 @@ impl BoundedEmitter {
     #[cfg(test)]
     fn dropped_for_test(&self) -> usize {
         self.dropped.load(Ordering::Relaxed)
-    }
-
-    fn note_drops(&self) {
-        let dropped = self.dropped.swap(0, Ordering::Relaxed);
-        if dropped > 0 {
-            let _ = self.tx.try_send(format!(
-                "[peergent] dropped {dropped} display line(s) while stdout was not being read; local database/audit remain authoritative"
-            ));
-        }
     }
 }
 
@@ -1906,7 +1901,9 @@ fn spawn_postbox_poll_task(
                         out.line(line);
                     }
                 }
-                Err(err_value) => err.line(format!("postbox poll error: {err_value}")),
+                Err(err_value) => {
+                    err.line(format!("postbox poll error: {err_value}"));
+                }
             }
             tokio::time::sleep(interval).await;
         }
@@ -1914,8 +1911,23 @@ fn spawn_postbox_poll_task(
 }
 
 async fn serve_inbound_loop(daemon: &Daemon, listener: &peergent::TransportListener) {
-    let out = BoundedEmitter::new(OutputTarget::Stdout);
-    let err = BoundedEmitter::new(OutputTarget::Stderr);
+    serve_inbound_loop_with(
+        daemon,
+        listener,
+        BoundedEmitter::new(OutputTarget::Stdout),
+        BoundedEmitter::new(OutputTarget::Stderr),
+        None,
+    )
+    .await;
+}
+
+async fn serve_inbound_loop_with(
+    daemon: &Daemon,
+    listener: &peergent::TransportListener,
+    out: BoundedEmitter,
+    err: BoundedEmitter,
+    max_messages: Option<usize>,
+) {
     let endpoints = listener.descriptors();
     let summary = endpoints
         .iter()
@@ -1939,19 +1951,32 @@ async fn serve_inbound_loop(daemon: &Daemon, listener: &peergent::TransportListe
     } else {
         None
     };
+    let mut handled = 0usize;
+    let mut dropped_stdout = 0usize;
     loop {
+        if max_messages.is_some_and(|limit| handled >= limit) {
+            if let Some(task) = &poll_task {
+                task.abort();
+            }
+            break;
+        }
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = tokio::signal::ctrl_c(), if max_messages.is_none() => {
                 if let Some(task) = &poll_task {
                     task.abort();
                 }
-                out.note_drops();
+                if dropped_stdout > 0 {
+                    err.line(format!(
+                        "[peergent] dropped {dropped_stdout} display line(s) while stdout was not being read; local database/audit remain authoritative"
+                    ));
+                }
                 out.line("Shutting down.");
                 break;
             }
             result = daemon.accept_inbound(listener, Duration::from_secs(3600)) => {
                 match result {
                     Ok(message) => {
+                        handled += 1;
                         let value = serde_json::json!({
                             "type": "inbound",
                             "relationship_id": message.relationship_id,
@@ -1961,9 +1986,20 @@ async fn serve_inbound_loop(daemon: &Daemon, listener: &peergent::TransportListe
                             "parts": message.envelope.parts,
                             "inbound_flags": daemon.assess_inbound(&message.envelope.parts).codes(),
                         });
-                        out.line(value.to_string());
+                        if !out.line(value.to_string()) {
+                            dropped_stdout += 1;
+                            if dropped_stdout == 1 || dropped_stdout.is_multiple_of(100) {
+                                // Best-effort stderr note; also bounded so a stalled
+                                // stderr consumer cannot block the protocol loop.
+                                err.line(format!(
+                                    "[peergent] dropped {dropped_stdout} display line(s) while stdout was not being read; local database/audit remain authoritative"
+                                ));
+                            }
+                        }
                     }
-                    Err(err_value) => err.line(format!("inbound error: {err_value}")),
+                    Err(err_value) => {
+                        err.line(format!("inbound error: {err_value}"));
+                    }
                 }
             }
         }
@@ -4621,5 +4657,70 @@ mod tests {
             emitter.dropped_for_test() > 0,
             "stalled consumer must trigger bounded drops"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_loop_keeps_accepting_when_display_emitters_stall() {
+        use peergent::{Daemon, PairingHost, SubmitOutcome};
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let a = Daemon::init(dir_a.path(), "Alice", "serve-loop-pass").unwrap();
+        let b = Daemon::init(dir_b.path(), "Bob", "serve-loop-pass").unwrap();
+        let host = PairingHost::start(
+            &a,
+            "127.0.0.1:0",
+            "Alice",
+            60_000,
+            peergent::util::now_ms(),
+            false,
+        )
+        .await
+        .unwrap();
+        let code = host.invite_code().to_string();
+        let b_listener = b.secure_listener("127.0.0.1:0").await.unwrap();
+        let b_addr = b_listener.tcp_local_addr().unwrap().to_string();
+        let (h, j) = tokio::join!(
+            host.wait_for_peer(|_| true),
+            b.join_invite(&code, &b_addr, |_| true)
+        );
+        h.unwrap();
+        j.unwrap();
+
+        let out = BoundedEmitter::new_stalled_for_test();
+        let err = BoundedEmitter::new_stalled_for_test();
+        let total = 300usize;
+        let server = serve_inbound_loop_with(&b, &b_listener, out.clone(), err, Some(total));
+        let sender = async {
+            for index in 0..total {
+                let outcome = a
+                    .submit_local_draft(
+                        b.agent_id(),
+                        vec![Part::Text {
+                            text: format!("backpressure probe {index} {}", "x".repeat(80)),
+                        }],
+                        peergent::util::now_ms(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(outcome, SubmitOutcome::Sent { .. }), "{outcome:?}");
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(server, sender);
+        })
+        .await
+        .expect("serve protocol loop must keep accepting while stdout/stderr emitters stall");
+        assert!(
+            out.dropped_for_test() > 0,
+            "stalled stdout emitter must record drops instead of blocking"
+        );
+        let received = b
+            .audit_events()
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.event == "message_received")
+            .count();
+        assert_eq!(received, total);
     }
 }

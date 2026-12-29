@@ -36,5 +36,5 @@ passphrase via a wrapper or its `env` block. `peergent setup claude-code --print
 the current snippet.
 
 Available tools: the six agent-safe tools (`peergent_status`, `peergent_list_peers`,
-`peergent_list_rules`, `peergent_send_draft`, `peergent_pending`,
+`peergent_send_draft`, `peergent_pending`,
 `peergent_audit_verify`). Human approval stays in `peergent pending` / `peergent web`.

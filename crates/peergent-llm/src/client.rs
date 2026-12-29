@@ -215,7 +215,7 @@ fn validate_base_url(base_url: &str) -> Result<(), LlmError> {
     Ok(())
 }
 
-fn validate_extra_headers(headers: &[(String, String)]) -> Result<(), LlmError> {
+pub fn validate_extra_headers(headers: &[(String, String)]) -> Result<(), LlmError> {
     if headers.len() > 16 {
         return Err(LlmError::InvalidEndpoint(
             "too many extra headers (max 16)".to_string(),

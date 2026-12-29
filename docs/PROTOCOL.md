@@ -2743,9 +2743,9 @@ MCP tools, schema v8, cited approvals, old web approve/mode routes, old hook sch
   other epoch → `Corrupt`); old binaries reject v9 (`unsupported schema version 9`);
   v8 read-only is rejected. New store APIs: `count_pending_approvals`,
   `find_pending_approval_by_hash`, `record_submission_attempt`,
-  `submission_attempts_in_window`, `get_idempotency`, `put_idempotency`,
-  `prune_idempotency`, `policy_epoch`, `hold_approval_atomic`, `claim_idempotency`,
-  `complete_idempotency`, `abort_idempotency`.
+  `submission_attempts_in_window`, `get_idempotency`, `prune_idempotency`,
+  `policy_epoch`, `hold_approval_atomic`, `claim_idempotency`,
+  `complete_idempotency`, `abort_idempotency`, `commit_queued_postbox_approval_with_reason`.
 
 ### 17.3 MCP contract (Phase 0 exactly five tools)
 

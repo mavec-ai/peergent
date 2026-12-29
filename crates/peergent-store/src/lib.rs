@@ -3276,6 +3276,7 @@ struct ApprovalCommitCtx {
     approval_id: String,
     claim_id: String,
     approval: Approval,
+    resolution_reason: Option<String>,
 }
 
 impl Store {
@@ -3352,6 +3353,7 @@ impl Store {
         let mut approval = ctx.approval.clone();
         approval.status = ApprovalStatus::Approved;
         approval.resolved_at_ms = Some(now_ms);
+        approval.reason = ctx.resolution_reason.clone();
         let payload_json = serde_json::to_string(&approval)?;
         let changed = conn.execute(
             "UPDATE approvals SET status = 'approved', resolved_at_ms = ?1,
@@ -3376,6 +3378,7 @@ impl Store {
         tx: &Connection,
         item: &NewPostboxOutbox,
         approval: Option<(&str, &str)>,
+        approval_reason: Option<&str>,
         now_ms: u64,
     ) -> Result<PostboxCommitOutcome, StoreError> {
         use PostboxCommitOutcome::{Committed, Rejected};
@@ -3466,6 +3469,7 @@ impl Store {
                 approval_id: approval_id.to_string(),
                 claim_id: claim_id.to_string(),
                 approval: approval_value,
+                resolution_reason: approval_reason.map(str::to_string),
             });
         }
 
@@ -3600,7 +3604,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let outcome = Self::commit_postbox_tx(&tx, item, None, now_ms)?;
+        let outcome = Self::commit_postbox_tx(&tx, item, None, None, now_ms)?;
         tx.commit()?;
         Ok(outcome)
     }
@@ -3616,10 +3620,25 @@ impl Store {
         claim_id: &str,
         now_ms: u64,
     ) -> Result<PostboxCommitOutcome, StoreError> {
+        self.commit_queued_postbox_approval_with_reason(item, approval_id, claim_id, None, now_ms)
+    }
+
+    /// Same atomic queued-approval commit, recording the optional human
+    /// resolution note as the finished approval's reason (clearing the hold
+    /// reason when `reason` is `None`).
+    pub fn commit_queued_postbox_approval_with_reason(
+        &mut self,
+        item: &NewPostboxOutbox,
+        approval_id: &str,
+        claim_id: &str,
+        reason: Option<&str>,
+        now_ms: u64,
+    ) -> Result<PostboxCommitOutcome, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let outcome = Self::commit_postbox_tx(&tx, item, Some((approval_id, claim_id)), now_ms)?;
+        let outcome =
+            Self::commit_postbox_tx(&tx, item, Some((approval_id, claim_id)), reason, now_ms)?;
         tx.commit()?;
         Ok(outcome)
     }
@@ -3695,14 +3714,72 @@ impl Store {
             tx.commit()?;
             return Ok(false);
         }
-        approval.status = ApprovalStatus::Pending;
-        approval.resolved_at_ms = None;
+        // A competing hold for the same (relationship, draft_hash) may have
+        // appeared while this approval was temporarily `approved` during the
+        // queued commit. Resolve it deterministically instead of violating the
+        // pending/sending unique index:
+        //  - competing `pending` duplicate: close the duplicate, return this
+        //    human-approved row to pending (the exact same draft is preserved);
+        //  - competing `sending` duplicate: another resolver is delivering the
+        //    identical draft; close this row as dropped so no second delivery
+        //    can be attempted from this outbox row.
+        let competing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT id, status FROM approvals
+                 WHERE relationship_id = ?1 AND draft_hash = ?2
+                   AND status IN ('pending', 'sending') AND id != ?3
+                 ORDER BY created_at_ms ASC, id ASC LIMIT 1",
+                params![approval.relationship_id, approval.draft_hash, approval_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let mut new_status = "pending".to_string();
+        if let Some((other_id, other_status)) = competing {
+            if other_status == "sending" {
+                approval.status = ApprovalStatus::Dropped;
+                if approval.resolved_at_ms.is_none() {
+                    approval.resolved_at_ms = Some(approval.created_at_ms);
+                }
+                new_status = "dropped".to_string();
+            } else {
+                let other_payload: String = tx.query_row(
+                    "SELECT payload_json FROM approvals WHERE id = ?1 AND status = 'pending'",
+                    params![other_id],
+                    |row| row.get(0),
+                )?;
+                let mut other = Self::parse_approval_json(&other_payload)?;
+                other.status = ApprovalStatus::Dropped;
+                if other.resolved_at_ms.is_none() {
+                    other.resolved_at_ms = Some(other.created_at_ms);
+                }
+                let other_payload = serde_json::to_string(&other)?;
+                tx.execute(
+                    "UPDATE approvals SET status = 'dropped', resolved_at_ms = ?1,
+                        claimed_at_ms = NULL, claim_id = NULL, payload_json = ?2
+                     WHERE id = ?3 AND status = 'pending'",
+                    params![
+                        other.resolved_at_ms.map(u64_to_i64).transpose()?,
+                        other_payload,
+                        other_id
+                    ],
+                )?;
+            }
+        }
+        if new_status == "pending" {
+            approval.status = ApprovalStatus::Pending;
+            approval.resolved_at_ms = None;
+        }
         let new_payload = serde_json::to_string(&approval)?;
+        let resolved_at = if new_status == "pending" {
+            None
+        } else {
+            approval.resolved_at_ms.map(u64_to_i64).transpose()?
+        };
         let approval_changed = tx.execute(
-            "UPDATE approvals SET status = 'pending', resolved_at_ms = NULL,
-                claimed_at_ms = NULL, claim_id = NULL, payload_json = ?1
-             WHERE id = ?2 AND status = 'approved'",
-            params![new_payload, approval_id],
+            "UPDATE approvals SET status = ?1, resolved_at_ms = ?2,
+                claimed_at_ms = NULL, claim_id = NULL, payload_json = ?3
+             WHERE id = ?4 AND status = 'approved'",
+            params![new_status, resolved_at, new_payload, approval_id],
         )?;
         if approval_changed != 1 {
             tx.commit()?;

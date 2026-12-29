@@ -2478,3 +2478,138 @@ fn postbox_reconcile_handles_legacy_pending_and_deposited_rows_and_corrupt_local
             .is_some()
     );
 }
+
+#[test]
+fn queued_approval_commit_records_human_reason_and_clears_hold_reason() {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .upsert_relationship(&active_relationship("rel-1", "prg_bob"))
+        .unwrap();
+    let mut approval = sample_approval("appr-1", "rel-1", "prg_bob");
+    approval.reason = Some("hold reason".to_string());
+    store.create_approval(&approval).unwrap();
+    let claim = store.claim_approval("appr-1", 1_000).unwrap().unwrap();
+    let item = outbox_item("appr-msg-1", "rel-1", 1, "prg_bob");
+    committed(
+        store
+            .commit_queued_postbox_approval_with_reason(
+                &item,
+                "appr-1",
+                claim.claim_id(),
+                Some("human note"),
+                2_000,
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        store
+            .get_approval("appr-1")
+            .unwrap()
+            .unwrap()
+            .reason
+            .as_deref(),
+        Some("human note")
+    );
+
+    // The compat method clears the hold reason when no human note is supplied.
+    store
+        .upsert_relationship(&active_relationship("rel-2", "prg_bob2"))
+        .unwrap();
+    let mut approval2 = sample_approval("appr-2", "rel-2", "prg_bob2");
+    approval2.reason = Some("hold reason".to_string());
+    store.create_approval(&approval2).unwrap();
+    let claim2 = store.claim_approval("appr-2", 3_000).unwrap().unwrap();
+    let item2 = outbox_item("appr-msg-2", "rel-2", 1, "prg_bob2");
+    committed(
+        store
+            .commit_queued_postbox_approval(&item2, "appr-2", claim2.claim_id(), 4_000)
+            .unwrap(),
+    );
+    assert_eq!(store.get_approval("appr-2").unwrap().unwrap().reason, None);
+}
+
+#[test]
+fn queued_approval_rollback_handles_competing_pending_and_sending_duplicates() {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .upsert_relationship(&active_relationship("rel-1", "prg_bob"))
+        .unwrap();
+    let approval = sample_approval("appr-1", "rel-1", "prg_bob");
+    store.create_approval(&approval).unwrap();
+    let claim = store.claim_approval("appr-1", 1_000).unwrap().unwrap();
+    let item = outbox_item("appr-msg-1", "rel-1", 1, "prg_bob");
+    committed(
+        store
+            .commit_queued_postbox_approval_with_reason(
+                &item,
+                "appr-1",
+                claim.claim_id(),
+                Some("ok"),
+                2_000,
+            )
+            .unwrap(),
+    );
+    // Competing pending duplicate appears while A is temporarily approved.
+    store
+        .create_approval(&sample_approval("appr-dup", "rel-1", "prg_bob"))
+        .unwrap();
+    assert!(
+        store
+            .rollback_queued_postbox_approval("appr-1", "appr-msg-1", true)
+            .unwrap()
+    );
+    assert_eq!(
+        store.get_approval("appr-1").unwrap().unwrap().status,
+        ApprovalStatus::Pending
+    );
+    assert_eq!(
+        store.get_approval("appr-dup").unwrap().unwrap().status,
+        ApprovalStatus::Dropped
+    );
+    assert!(store.get_postbox_outbox("appr-msg-1").unwrap().is_none());
+    assert!(store.get_message("appr-msg-1").unwrap().is_none());
+    // The restored pending row can be claimed again without a unique conflict.
+    assert!(store.claim_approval("appr-1", 2_100).unwrap().is_some());
+}
+
+#[test]
+fn queued_approval_rollback_marks_dropped_when_competing_duplicate_is_sending() {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .upsert_relationship(&active_relationship("rel-1", "prg_bob"))
+        .unwrap();
+    let approval = sample_approval("appr-1", "rel-1", "prg_bob");
+    store.create_approval(&approval).unwrap();
+    let claim = store.claim_approval("appr-1", 1_000).unwrap().unwrap();
+    let item = outbox_item("appr-msg-1", "rel-1", 1, "prg_bob");
+    committed(
+        store
+            .commit_queued_postbox_approval_with_reason(
+                &item,
+                "appr-1",
+                claim.claim_id(),
+                Some("ok"),
+                2_000,
+            )
+            .unwrap(),
+    );
+    store
+        .create_approval(&sample_approval("appr-dup", "rel-1", "prg_bob"))
+        .unwrap();
+    let _dup_claim = store.claim_approval("appr-dup", 2_100).unwrap().unwrap();
+    assert!(
+        store
+            .rollback_queued_postbox_approval("appr-1", "appr-msg-1", true)
+            .unwrap()
+    );
+    assert_eq!(
+        store.get_approval("appr-1").unwrap().unwrap().status,
+        ApprovalStatus::Dropped
+    );
+    assert_eq!(
+        store.get_approval("appr-dup").unwrap().unwrap().status,
+        ApprovalStatus::Sending
+    );
+    assert!(store.get_postbox_outbox("appr-msg-1").unwrap().is_none());
+    assert!(store.get_message("appr-msg-1").unwrap().is_none());
+}

@@ -452,7 +452,7 @@ pub fn print_snippet(agent: Agent) -> String {
 }
 
 # Then restart OpenCode. The agent can call peergent_status, peergent_list_peers,
-# peergent_list_rules, peergent_send_draft, peergent_pending, peergent_audit_verify.
+# peergent_send_draft, peergent_pending, peergent_audit_verify.
 # Approvals, rule changes and raw inbox stay with the human via `peergent` CLI.
 "#
         .to_string(),
@@ -519,8 +519,8 @@ peergent setup antigravity
   }
 }
 
-# Tools: peergent_status, peergent_list_peers, peergent_list_rules,
-#        peergent_send_draft, peergent_pending, peergent_audit_verify
+# Tools: peergent_status, peergent_list_peers, peergent_send_draft,
+#        peergent_pending, peergent_audit_verify
 "#
         .to_string(),
     }

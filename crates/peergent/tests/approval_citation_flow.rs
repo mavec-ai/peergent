@@ -559,7 +559,9 @@ async fn queued_postbox_approval_audits_human_approval_without_citations() {
         ResolveOutcome::Queued { message_id, .. } => message_id,
         other => panic!("expected Queued, got {other:?}"),
     };
-    assert!(a.approval(&approval).unwrap().unwrap().status == ApprovalStatus::Approved);
+    let finished = a.approval(&approval).unwrap().unwrap();
+    assert_eq!(finished.status, ApprovalStatus::Approved);
+    assert_eq!(finished.reason.as_deref(), Some("ok"));
     assert!(a.pending_approvals().unwrap().is_empty());
     let approved = audit_details(&a, "approval_approved");
     assert_eq!(approved.len(), 1);

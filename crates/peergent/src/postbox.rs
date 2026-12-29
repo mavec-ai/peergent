@@ -236,6 +236,7 @@ impl Daemon {
         envelope: &peergent_core::MessageEnvelope,
         now: u64,
         approval: Option<(&str, &str)>,
+        approval_reason: Option<&str>,
     ) -> Result<DeliveryOutcome, DaemonError> {
         // Legacy/corrupt pins fail closed before direct delivery or queueing.
         let _ = peer_keys_for_v3(peer)?;
@@ -352,9 +353,13 @@ impl Daemon {
         let outcome = {
             let mut store = self.lock_store()?;
             match approval {
-                Some((approval_id, claim_id)) => {
-                    store.commit_queued_postbox_approval(&item, approval_id, claim_id, now)?
-                }
+                Some((approval_id, claim_id)) => store.commit_queued_postbox_approval_with_reason(
+                    &item,
+                    approval_id,
+                    claim_id,
+                    approval_reason,
+                    now,
+                )?,
                 None => store.commit_queued_postbox(&item, now)?,
             }
         };
@@ -1228,7 +1233,7 @@ mod tests {
         );
 
         let err = daemon
-            .deliver_with_postbox(&stored, &envelope, 1_000, None)
+            .deliver_with_postbox(&stored, &envelope, 1_000, None, None)
             .await
             .unwrap_err();
         assert!(
