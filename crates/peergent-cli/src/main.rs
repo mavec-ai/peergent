@@ -25,14 +25,16 @@ use std::{
 use clap::{Parser, Subcommand, ValueEnum};
 use peergent::{
     AcpAgentSpec, AcpAsk, AcpRuntime, AgentHandle, AuditEntry, BrokerDraft, BrokerDraftOutcome,
-    BrokerOptions, DEFAULT_AUTH_PROVIDER, Daemon, DaemonError, DaemonOptions, DeviceEnrollPrompt,
-    DeviceJoinHost, DeviceJoinOptions, DeviceJoinPrompt, EndpointDescriptor,
-    IdentityRotationOutcome, IrohConfig, MAX_ACP_TIMEOUT_SECS, MessageDirection, PairingHost,
-    PostboxApi, PostboxClientConfig, PostboxEndpoint, ResolveOutcome, RuleExpiry, SetupOptionsView,
-    StoredMessage, SubmitOutcome, TcpPostboxClient, TransportOptions,
+    BrokerOptions, DEFAULT_AUTH_PROVIDER, DEFAULT_CPU_PERCENT, DEFAULT_FILE_MIB,
+    DEFAULT_MEMORY_MIB, DEFAULT_TASKS_MAX, DEFAULT_WORKSPACE_MIB, Daemon, DaemonError,
+    DaemonOptions, DeviceEnrollPrompt, DeviceJoinHost, DeviceJoinOptions, DeviceJoinPrompt,
+    EndpointDescriptor, IdentityRotationOutcome, IrohConfig, MAX_ACP_TIMEOUT_SECS, MAX_CPU_PERCENT,
+    MAX_TASKS_MAX, MIN_CPU_PERCENT, MIN_TASKS_MAX, MessageDirection, PairingHost, PostboxApi,
+    PostboxClientConfig, PostboxEndpoint, ResolveOutcome, ResourceLimits, RuleExpiry,
+    SetupOptionsView, StoredMessage, SubmitOutcome, TcpPostboxClient, TransportOptions,
     chat::{ChatCommand, ChatSession, parse_chat_command},
-    diagnose_sandbox, inspect_credential_store, parse_auth_providers_env, probe_opencode_binary,
-    resolve_allowed_hosts_env, run_sandbox_relay,
+    diagnose_sandbox_with_limits, inspect_credential_store, parse_auth_providers_env,
+    probe_opencode_binary, resolve_allowed_hosts_env, run_sandbox_relay,
     util::now_ms,
     validate_model_for_providers, write_backup_file_new,
 };
@@ -264,6 +266,8 @@ enum Commands {
         unix_socket: PathBuf,
         #[arg(long)]
         token_file: PathBuf,
+        #[arg(long)]
+        file_limit_bytes: u64,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -705,6 +709,17 @@ struct AcpEnvConfig {
     allowed_hosts: Vec<String>,
     providers: Vec<String>,
     model: Option<String>,
+    limits: ResourceLimits,
+}
+
+fn parse_acp_u64_env(name: &str, raw: Option<&str>) -> CliResult<Option<u64>> {
+    let Some(text) = raw.map(str::trim).filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    text.parse::<u64>().map(Some).map_err(|_| {
+        Box::new(CliError(format!("{name}='{text}' is not an integer")))
+            as Box<dyn std::error::Error>
+    })
 }
 
 fn parse_acp_env_config() -> CliResult<Option<AcpEnvConfig>> {
@@ -717,6 +732,11 @@ fn parse_acp_env_config() -> CliResult<Option<AcpEnvConfig>> {
     let hosts_raw = read_env_utf8("PEERGENT_ACP_ALLOWED_HOSTS")?;
     let providers_raw = read_env_utf8("PEERGENT_ACP_AUTH_PROVIDERS")?;
     let model_raw = read_env_utf8("PEERGENT_ACP_MODEL")?;
+    let cpu_raw = read_env_utf8("PEERGENT_ACP_CPU_PERCENT")?;
+    let memory_raw = read_env_utf8("PEERGENT_ACP_MEMORY_MIB")?;
+    let tasks_raw = read_env_utf8("PEERGENT_ACP_TASKS_MAX")?;
+    let workspace_raw = read_env_utf8("PEERGENT_ACP_WORKSPACE_MIB")?;
+    let file_raw = read_env_utf8("PEERGENT_ACP_FILE_MIB")?;
 
     if !command.is_empty() {
         return Err(Box::new(CliError(
@@ -753,6 +773,26 @@ fn parse_acp_env_config() -> CliResult<Option<AcpEnvConfig>> {
             (
                 "PEERGENT_ACP_MODEL",
                 model_raw.as_deref().unwrap_or("").trim(),
+            ),
+            (
+                "PEERGENT_ACP_CPU_PERCENT",
+                cpu_raw.as_deref().unwrap_or("").trim(),
+            ),
+            (
+                "PEERGENT_ACP_MEMORY_MIB",
+                memory_raw.as_deref().unwrap_or("").trim(),
+            ),
+            (
+                "PEERGENT_ACP_TASKS_MAX",
+                tasks_raw.as_deref().unwrap_or("").trim(),
+            ),
+            (
+                "PEERGENT_ACP_WORKSPACE_MIB",
+                workspace_raw.as_deref().unwrap_or("").trim(),
+            ),
+            (
+                "PEERGENT_ACP_FILE_MIB",
+                file_raw.as_deref().unwrap_or("").trim(),
             ),
         ]
         .into_iter()
@@ -791,12 +831,44 @@ fn parse_acp_env_config() -> CliResult<Option<AcpEnvConfig>> {
             })?,
         ),
     };
+    let cpu_raw_value = parse_acp_u64_env("PEERGENT_ACP_CPU_PERCENT", cpu_raw.as_deref())?
+        .unwrap_or(u64::from(DEFAULT_CPU_PERCENT));
+    let memory_mib = parse_acp_u64_env("PEERGENT_ACP_MEMORY_MIB", memory_raw.as_deref())?
+        .unwrap_or(DEFAULT_MEMORY_MIB);
+    let tasks_raw_value = parse_acp_u64_env("PEERGENT_ACP_TASKS_MAX", tasks_raw.as_deref())?
+        .unwrap_or(u64::from(DEFAULT_TASKS_MAX));
+    let workspace_mib = parse_acp_u64_env("PEERGENT_ACP_WORKSPACE_MIB", workspace_raw.as_deref())?
+        .unwrap_or(DEFAULT_WORKSPACE_MIB);
+    let default_file_mib = DEFAULT_FILE_MIB.min(workspace_mib);
+    let file_mib = parse_acp_u64_env("PEERGENT_ACP_FILE_MIB", file_raw.as_deref())?
+        .unwrap_or(default_file_mib);
+    let limits = ResourceLimits {
+        cpu_percent: u32::try_from(cpu_raw_value).map_err(|_| {
+            CliError(format!(
+                "PEERGENT_ACP_CPU_PERCENT must be between {MIN_CPU_PERCENT} and {MAX_CPU_PERCENT}"
+            ))
+        })?,
+        memory_mib,
+        tasks_max: u32::try_from(tasks_raw_value).map_err(|_| {
+            CliError(format!(
+                "PEERGENT_ACP_TASKS_MAX must be between {MIN_TASKS_MAX} and {MAX_TASKS_MAX}"
+            ))
+        })?,
+        workspace_mib,
+        tmp_mib: peergent::DEFAULT_TMP_MIB,
+        file_mib,
+    };
+    limits.validate().map_err(|err| {
+        Box::new(CliError(format!("invalid ACP resource limits: {err}")))
+            as Box<dyn std::error::Error>
+    })?;
     let timeout = timeout.unwrap_or(peergent::DEFAULT_ACP_TIMEOUT);
     Ok(Some(AcpEnvConfig {
         timeout,
         allowed_hosts,
         providers,
         model,
+        limits,
     }))
 }
 
@@ -820,7 +892,8 @@ fn build_acp() -> CliResult<Option<AcpRuntime>> {
         .with_allowed_hosts(config.allowed_hosts)
         .with_auth_providers(config.providers)
         .with_model(config.model)
-        .with_relay_binary(relay_binary);
+        .with_relay_binary(relay_binary)
+        .with_resource_limits(config.limits);
     Ok(Some(runtime))
 }
 
@@ -3396,11 +3469,22 @@ async fn run(cli: Cli) -> CliResult<()> {
             let daemon = open_daemon(&doctor_dir, no_iroh)?;
             let mut status = status_json(&daemon)?;
             status["adapters"] = adapters_status_json(home.as_deref(), &overrides, &doctor_dir);
-            let sandbox = diagnose_sandbox();
-            let (providers, allowed_hosts) = match parse_acp_env_config() {
-                Ok(Some(config)) => (config.providers, Some(config.allowed_hosts)),
-                _ => (doctor_acp_providers(), None),
+            let acp_config = parse_acp_env_config()?;
+            let (providers, allowed_hosts, limits, timeout) = match acp_config {
+                Some(config) => (
+                    config.providers,
+                    Some(config.allowed_hosts),
+                    config.limits,
+                    config.timeout,
+                ),
+                None => (
+                    doctor_acp_providers(),
+                    None,
+                    ResourceLimits::default(),
+                    peergent::DEFAULT_ACP_TIMEOUT,
+                ),
             };
+            let sandbox = diagnose_sandbox_with_limits(&limits);
             let credential_store = inspect_credential_store(&providers, None);
             let (opencode_binary, opencode_version) = if status["acp_mode"]
                 .as_str()
@@ -3420,6 +3504,15 @@ async fn run(cli: Cli) -> CliResult<()> {
             sandbox_value["credential_store"] = serde_json::to_value(&credential_store)?;
             sandbox_value["opencode_binary"] = serde_json::json!(opencode_binary);
             sandbox_value["opencode_version"] = serde_json::json!(opencode_version);
+            if let Some(containment) = sandbox_value
+                .get_mut("containment")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                containment.insert(
+                    "runtime_max_secs".to_string(),
+                    serde_json::json!(limits.runtime_max_secs(timeout).unwrap_or(0)),
+                );
+            }
             status["acp_sandbox"] = sandbox_value;
             let warnings = doctor_warnings(&status);
             status["warnings"] = serde_json::json!(warnings);
@@ -3430,8 +3523,9 @@ async fn run(cli: Cli) -> CliResult<()> {
         Commands::SandboxRelay {
             unix_socket,
             token_file,
+            file_limit_bytes,
             command,
-        } => match run_sandbox_relay(&unix_socket, &token_file, &command) {
+        } => match run_sandbox_relay(&unix_socket, &token_file, file_limit_bytes, &command) {
             Ok(code) => std::process::exit(code),
             Err(err) => {
                 eprintln!("sandbox-relay error ({}): {err}", err.code());

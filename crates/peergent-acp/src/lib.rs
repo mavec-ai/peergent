@@ -27,8 +27,13 @@ pub use config::{
 };
 pub use error::{AcpConfigError, AcpError};
 pub use peergent_sandbox::{
-    EgressEvent, EgressOutcome, EgressReport, SandboxDiagnostics, SandboxError,
-    diagnose as diagnose_sandbox, run_relay as run_sandbox_relay,
+    ContainmentDiagnostics, DEFAULT_CPU_PERCENT, DEFAULT_FILE_MIB, DEFAULT_MEMORY_MIB,
+    DEFAULT_TASKS_MAX, DEFAULT_TMP_MIB, DEFAULT_WORKSPACE_MIB, EgressEvent, EgressOutcome,
+    EgressReport, MAX_CPU_PERCENT, MAX_MEMORY_MIB, MAX_TASKS_MAX, MAX_WORKSPACE_MIB,
+    MIN_CPU_PERCENT, MIN_MEMORY_MIB, MIN_TASKS_MAX, MIN_WORKSPACE_MIB, RUNTIME_MAX_MARGIN_SECS,
+    ResourceLimits, SandboxDiagnostics, SandboxError, SandboxSeedFile, ScopeHandle,
+    diagnose as diagnose_sandbox, diagnose_with_limits as diagnose_sandbox_with_limits,
+    run_relay_with_file_limit as run_sandbox_relay,
 };
 pub use prompt::{
     AcpDraftRequest, MAX_ACP_CONTEXT_CHARS, MAX_ACP_PEER_MESSAGE_CHARS, MAX_ACP_PROMPT_CHARS,

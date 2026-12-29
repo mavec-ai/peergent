@@ -1,0 +1,11 @@
+# Minimal bwrap profile for Ubuntu 24.04 AppArmor unprivileged-userns restriction.
+# Installed explicitly by an administrator via scripts/install-bwrap-apparmor.sh;
+# Peergent never installs or reloads host policy automatically.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+
+  include if exists <local/bwrap>
+}

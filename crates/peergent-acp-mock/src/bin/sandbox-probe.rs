@@ -14,15 +14,6 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde_json::json;
 
-fn arg_value(args: &mut impl Iterator<Item = String>, flag: &str) -> String {
-    while let Some(arg) = args.next() {
-        if arg == flag {
-            return args.next().unwrap_or_default();
-        }
-    }
-    String::new()
-}
-
 fn read_probe(path: &str) -> serde_json::Value {
     if path.is_empty() {
         return json!({"attempted": false});
@@ -139,13 +130,74 @@ fn proxy_probe() -> serde_json::Value {
 }
 
 fn main() {
-    let mut args = env::args().skip(1);
-    let secret_file = arg_value(&mut args, "--secret-file");
-    let outside_path = arg_value(&mut args, "--outside-path");
-    let host_tcp = arg_value(&mut args, "--host-tcp");
-    let host_unix = arg_value(&mut args, "--host-unix");
-    let report_path = arg_value(&mut args, "--report");
-    let sleep_ms: u64 = arg_value(&mut args, "--sleep-ms").parse().unwrap_or(0);
+    let args: Vec<String> = env::args().skip(1).collect();
+    let arg_value = |flag: &str| -> String {
+        args.iter()
+            .position(|arg| arg == flag)
+            .and_then(|index| args.get(index + 1))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let secret_file = arg_value("--secret-file");
+    let outside_path = arg_value("--outside-path");
+    let host_tcp = arg_value("--host-tcp");
+    let host_unix = arg_value("--host-unix");
+    let report_path = arg_value("--report");
+    let marker = arg_value("--marker");
+    let sleep_ms: u64 = arg_value("--sleep-ms").parse().unwrap_or(0);
+    let alloc_mib: u64 = arg_value("--alloc-mib").parse().unwrap_or(0);
+    let fork_sleepers: usize = arg_value("--fork-sleepers").parse().unwrap_or(0);
+    let spin_iters: u64 = arg_value("--spin-iters").parse().unwrap_or(0);
+
+    if alloc_mib > 0 {
+        let bytes = usize::try_from(alloc_mib.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);
+        let buffer = vec![1u8; bytes];
+        std::hint::black_box(&buffer);
+        println!("ALLOCATED {}", buffer.len());
+        return;
+    }
+    if fork_sleepers > 0 {
+        let exe = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(_) => std::process::exit(3),
+        };
+        let mut spawned = 0usize;
+        let mut failed = 0usize;
+        for _ in 0..fork_sleepers {
+            match std::process::Command::new(&exe)
+                .args([
+                    "--sleep-ms",
+                    "30000",
+                    "--marker",
+                    marker.as_str(),
+                    "--report",
+                    "",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(_) => spawned += 1,
+                Err(_) => {
+                    failed += 1;
+                    break;
+                }
+            }
+        }
+        println!("SPAWNED {spawned} FAILED {failed}");
+        return;
+    }
+    if spin_iters > 0 {
+        let start = std::time::Instant::now();
+        let mut value = 0u64;
+        for index in 0..spin_iters {
+            value = value.wrapping_add(index).rotate_left(7);
+            std::hint::black_box(value);
+        }
+        println!("SPUN_MS {}", start.elapsed().as_millis());
+        return;
+    }
     if sleep_ms > 0 {
         std::thread::sleep(Duration::from_millis(sleep_ms));
     }
@@ -236,7 +288,11 @@ fn main() {
     let Ok(encoded) = serde_json::to_vec_pretty(&report) else {
         std::process::exit(2);
     };
-    if report_path.is_empty() || std::fs::write(&report_path, encoded).is_err() {
+    if !report_path.is_empty() && std::fs::write(&report_path, &encoded).is_err() {
         std::process::exit(2);
     }
+    let Ok(text) = String::from_utf8(encoded) else {
+        std::process::exit(2);
+    };
+    println!("{text}");
 }

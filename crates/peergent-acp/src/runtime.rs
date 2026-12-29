@@ -26,7 +26,7 @@ use tokio::{
 };
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
-use peergent_sandbox::{EgressProxy, EgressReport, SandboxConfig};
+use peergent_sandbox::{EgressProxy, EgressReport, SandboxConfig, SandboxSeedFile, ScopeHandle};
 
 #[cfg(feature = "test-support")]
 use crate::workspace::filtered_child_env;
@@ -113,7 +113,7 @@ impl AcpRuntime {
         if let Err(err) = self.validate_sandbox_spec() {
             return empty_report_with(label, err, "none", EgressReport::default());
         }
-        let diagnostics = peergent_sandbox::diagnose();
+        let diagnostics = peergent_sandbox::diagnose_with_limits(&self.resource_limits());
         if !diagnostics.available {
             return empty_report_with(
                 label,
@@ -197,12 +197,26 @@ impl AcpRuntime {
                 );
             }
         };
+        let home = workspace.home_path();
+        let seed_files = vec![
+            SandboxSeedFile {
+                host_path: home.join(".local/share/opencode/auth.json"),
+                guest_path: PathBuf::from("/workspace/home/.local/share/opencode/auth.json"),
+            },
+            SandboxSeedFile {
+                host_path: home.join(".config/opencode/opencode.json"),
+                guest_path: PathBuf::from("/workspace/home/.config/opencode/opencode.json"),
+            },
+        ];
         let config = SandboxConfig {
             workspace_host: workspace.path().to_path_buf(),
             harness_host: harness,
             harness_args: vec!["acp".to_string()],
             relay_host: relay,
             control_dir_host: control.path().to_path_buf(),
+            seed_files,
+            resource_limits: self.resource_limits(),
+            timeout: self.timeout(),
         };
         let launch = match peergent_sandbox::prepare_launch(&config) {
             Ok(launch) => launch,
@@ -218,9 +232,13 @@ impl AcpRuntime {
         };
         let guest_cwd = launch.guest_cwd.clone();
         let backend = launch.backend.to_string();
+        let scope = launch.scope_handle();
         let mut command = Command::new(&launch.program);
         command.args(&launch.args);
         command.env_clear();
+        for (key, value) in &launch.env {
+            command.env(key, value);
+        }
         command.current_dir(&launch.host_cwd);
         command
             .stdin(Stdio::piped())
@@ -233,6 +251,9 @@ impl AcpRuntime {
         let child = match spawn_result {
             Ok(child) => child,
             Err(err) => {
+                if let Some(scope) = scope {
+                    let _ = scope.kill();
+                }
                 let egress = proxy.shutdown();
                 return empty_report_with(
                     label,
@@ -253,6 +274,7 @@ impl AcpRuntime {
             guest_cwd,
             backend,
             EgressReport::default(),
+            scope,
         )
         .await;
         report.egress = proxy.shutdown();
@@ -301,6 +323,7 @@ impl AcpRuntime {
             workspace.path().to_path_buf(),
             "none".to_string(),
             EgressReport::default(),
+            None,
         )
         .await;
         drop(workspace);
@@ -308,19 +331,27 @@ impl AcpRuntime {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn supervise_acp_run(
-    mut child: Child,
+    child: Child,
     label: String,
     prompt: String,
     timeout_duration: Duration,
     session_cwd: PathBuf,
     backend: String,
     egress: EgressReport,
+    scope: Option<ScopeHandle>,
 ) -> AcpRunReport {
-    let (Some(stdin), Some(stdout), Some(stderr)) =
-        (child.stdin.take(), child.stdout.take(), child.stderr.take())
-    else {
-        let _ = child.start_kill();
+    let mut guard = ChildGuard::new(child, scope);
+    let pipes = guard.child.as_mut().and_then(|child| {
+        Some((
+            child.stdin.take()?,
+            child.stdout.take()?,
+            child.stderr.take()?,
+        ))
+    });
+    let Some((stdin, stdout, stderr)) = pipes else {
+        guard.terminate_and_reap().await;
         return empty_report_with(
             label,
             AcpError::Spawn {
@@ -331,8 +362,6 @@ async fn supervise_acp_run(
             egress,
         );
     };
-
-    let mut guard = ChildGuard::new(child);
     let collector = Arc::new(Mutex::new(RunCollector::new()));
     let stderr_tail = Arc::new(Mutex::new(StderrTail::default()));
 
@@ -690,10 +719,11 @@ struct ChildGuard {
     #[cfg(unix)]
     pid: Option<u32>,
     state: ChildState,
+    scope: Option<ScopeHandle>,
 }
 
 impl ChildGuard {
-    fn new(child: Child) -> Self {
+    fn new(child: Child, scope: Option<ScopeHandle>) -> Self {
         #[cfg(unix)]
         let pid = child.id();
         Self {
@@ -701,6 +731,13 @@ impl ChildGuard {
             #[cfg(unix)]
             pid,
             state: ChildState::Unreaped,
+            scope,
+        }
+    }
+
+    fn cleanup_scope(&mut self) {
+        if let Some(scope) = self.scope.take() {
+            let _ = scope.kill();
         }
     }
 
@@ -747,54 +784,59 @@ impl ChildGuard {
     /// while the child is proven unreaped (`TimedOut` from a bounded wait).
     async fn terminate_and_reap(&mut self) {
         if self.state != ChildState::Unreaped {
+            self.cleanup_scope();
             return;
         }
         #[cfg(unix)]
         {
             Self::signal_group(self.pid, rustix::process::Signal::TERM);
-            if !matches!(self.wait_bounded(TERM_GRACE).await, WaitOutcome::TimedOut) {
+            if !matches!(self.wait_bounded(TERM_GRACE).await, WaitOutcome::TimedOut)
+                || self.state != ChildState::Unreaped
+            {
+                self.cleanup_scope();
                 return;
             }
-            if self.state != ChildState::Unreaped {
-                return;
-            }
+            self.cleanup_scope();
             Self::signal_group(self.pid, rustix::process::Signal::KILL);
         }
         #[cfg(not(unix))]
         {
+            self.cleanup_scope();
             if let Some(child) = self.child.as_mut() {
                 let _ = child.start_kill();
             }
         }
         let _ = self.wait_bounded(KILL_GRACE).await;
+        self.cleanup_scope();
     }
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        if self.state != ChildState::Unreaped {
-            return;
-        }
-        let Some(child) = self.child.as_mut() else {
-            return;
-        };
-        // If the child already exited, `try_wait` reaps it and we must not signal a
-        // potentially reused process group. If it is still unreaped, its PGID is
-        // reserved and a group SIGKILL is safe. A try_wait error makes the state
-        // unknown: send no signal at all.
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                self.state = ChildState::Reaped;
-            }
-            Ok(None) => {
-                #[cfg(unix)]
-                Self::signal_group(self.pid, rustix::process::Signal::KILL);
-                let _ = child.start_kill();
-            }
-            Err(_) => {
-                // Send no signal: the PID may already have been reaped elsewhere.
+        if self.state == ChildState::Unreaped
+            && let Some(child) = self.child.as_mut()
+        {
+            // If the child already exited, `try_wait` reaps it and we must not signal a
+            // potentially reused process group. If it is still unreaped, its PGID is
+            // reserved and a group SIGKILL is safe. A try_wait error makes the state
+            // unknown: send no signal at all.
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    self.state = ChildState::Reaped;
+                }
+                Ok(None) => {
+                    #[cfg(unix)]
+                    Self::signal_group(self.pid, rustix::process::Signal::KILL);
+                    let _ = child.start_kill();
+                }
+                Err(_) => {
+                    // Send no signal: the PID may already have been reaped elsewhere.
+                }
             }
         }
+        // Unconditional: a scope may retain descendants even after the main
+        // child is reaped (for example a detached setsid member or wrapper exit).
+        self.cleanup_scope();
     }
 }
 

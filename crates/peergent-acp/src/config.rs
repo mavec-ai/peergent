@@ -2,6 +2,8 @@
 
 use std::{path::PathBuf, time::Duration};
 
+use peergent_sandbox::ResourceLimits;
+
 use crate::error::AcpConfigError;
 
 /// Default overall timeout for one ACP drafting run.
@@ -101,6 +103,7 @@ pub struct AcpRuntime {
     model: Option<String>,
     auth_path: Option<PathBuf>,
     relay_binary: Option<PathBuf>,
+    resource_limits: ResourceLimits,
     #[cfg(feature = "test-support")]
     unsandboxed_for_tests: bool,
 }
@@ -120,6 +123,7 @@ impl AcpRuntime {
             model: None,
             auth_path: None,
             relay_binary: None,
+            resource_limits: ResourceLimits::default(),
             #[cfg(feature = "test-support")]
             unsandboxed_for_tests: false,
         }
@@ -169,6 +173,12 @@ impl AcpRuntime {
         self
     }
 
+    /// Per-run resource limits (validated when the sandbox launch is prepared).
+    pub fn with_resource_limits(mut self, limits: ResourceLimits) -> Self {
+        self.resource_limits = limits;
+        self
+    }
+
     /// Configured agent specification.
     pub fn agent(&self) -> &AcpAgentSpec {
         &self.agent
@@ -202,6 +212,10 @@ impl AcpRuntime {
 
     pub(crate) fn relay_binary(&self) -> Option<&std::path::Path> {
         self.relay_binary.as_deref()
+    }
+
+    pub(crate) fn resource_limits(&self) -> ResourceLimits {
+        self.resource_limits
     }
 
     #[cfg(feature = "test-support")]
@@ -282,6 +296,7 @@ mod tests {
     fn runtime_defaults_to_120_seconds_and_can_override() {
         let runtime = AcpRuntime::new(AcpAgentSpec::preset("opencode").unwrap());
         assert_eq!(runtime.timeout(), DEFAULT_ACP_TIMEOUT);
+        assert_eq!(runtime.resource_limits(), ResourceLimits::default());
         assert_eq!(runtime.timeout(), Duration::from_secs(120));
         assert_eq!(runtime.agent_label(), "opencode");
         let custom = runtime.with_timeout(Duration::from_millis(250));

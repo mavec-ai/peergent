@@ -4,7 +4,80 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project follows semantic
 versioning once 1.0 is reached.
 
-## [Unreleased] — M4 Phase 1: strict Linux ACP sandbox, egress mediation, and doctor (on branch `m4-security-hardening`; not tagged)
+## [Unreleased] — M4 Phase 1.5: Linux sandbox availability + resource containment, macOS Phase 1b parked (on branch `m4-security-hardening`; not tagged)
+
+Implements `docs/superpowers/specs/2026-12-30-peergent-m4-phase1.5-linux-operability-design.md`.
+Workspace version stays `0.1.0-alpha.3`; protocol v3/wire, store schema v9, MCP five tools,
+send policy, and Phase 1 isolation remain. **macOS ACP stays fail-closed**; Apple
+Containerization microVM is explicitly parked as Phase 1b for M4 with entry criteria
+(not a runtime dependency, never auto-installed/started by Peergent).
+
+### Added / Changed
+
+- **Ubuntu/Linux availability:** shipped narrow Apache-safe `contrib/apparmor/bwrap`
+  (`profile bwrap /usr/bin/bwrap flags=(unconfined) { userns, ... }`) and idempotent root
+  installer `scripts/install-bwrap-apparmor.sh` (validates `/usr/bin/bwrap` canonical/
+  root-owned/not group-or-world-writable, probes unprivileged as SUDO_USER/nobody, never
+  writes sysctl, never overwrites differing existing profiles, refuses disabled profiles,
+  pre-validates and atomically installs with rollback on first-install load/probe
+  failure, loads via `apparmor_parser -r`; unload-before-remove docs). CI main job pinned
+  `ubuntu-24.04`, runs `scripts/ci-linux-sandbox-setup.sh` (asserts sysctl=1 + baseline
+  bwrap failure, starts/waits for systemd user manager, full-property scope probe,
+  installer twice) and verifies doctor readiness; no skip env.
+- **Doctor/diagnostics:** `apparmor_bwrap_profile` closed file state
+  (`not_applicable|absent|disabled|present`), profile-aware remediation (never suggests
+  sysctl=0; notes `/usr/bin/bwrap` attachment), layered probes (direct bwrap, scope+true,
+  combined bwrap-under-scope) with closed precedence and both-fail detail/remediation,
+  bwrap probe exercises `--size`/`--file` (min bwrap >=0.9.0), probe timeout scope
+  cleanup; serialized `containment` block (`systemd_user_scope`, enforced, closed reason,
+  sanitized detail/remediation, resolved `/usr/bin/systemd-run`/`systemctl`, effective
+  limits, `runtime_max_secs`); invalid ACP env fails doctor closed instead of defaulting.
+- **Per-run resource containment:** `ResourceLimits` defaults `CPUQuota=100%`,
+  `MemoryMax=1024 MiB`, `MemorySwapMax=0`, `TasksMax=128`, tmpfs workspace 256 MiB,
+  `/tmp` 64 MiB, per-file `RLIMIT_FSIZE=64 MiB`; bounded env overrides
+  `PEERGENT_ACP_{CPU_PERCENT(25..400),MEMORY_MIB(768..8192, >=workspace+tmp+256),
+  TASKS_MAX(96..1024),WORKSPACE_MIB(16..2048),FILE_MIB(1..=workspace)}` with orphan env
+  errors and cross-field validation; `runtime_max_secs=ceil(timeout)+5`. Linux launches
+  wrapped in unique `systemd-run --user --scope --quiet --collect` (MemoryMax,
+  MemorySwapMax=0, CPUQuota, TasksMax, OOMPolicy=kill, KillMode=control-group,
+  RuntimeMaxSec, TimeoutStopSec=1), env cleared except `XDG_RUNTIME_DIR=/run/user/<uid>`;
+  fail closed `containment_unavailable` when systemd user manager/cgroup v2 controllers/
+  probes fail. `ScopeHandle` bounded (~500 ms deadline) `systemctl --user kill` cleanup
+  (`--kill-whom`/`--kill-who`) is unconditional on timeout/cancel/drop even after child
+  reap; hard daemon crash is bounded by `RuntimeMaxSec`.
+- **Tmpfs workspace + seeding:** no host writable workspace bind; guest `/workspace` and
+  `/tmp` are `--size` tmpfs (pages charged to scope MemoryMax). `SandboxSeedFile` list
+  pins staged `auth.json`/`opencode.json` under `/workspace/home/`; host seeds validated
+  (regular/no-follow/current-owner/0600/bounded), CLOEXEC-cleared FDs passed via
+  `bwrap --perms 0600 --file`; host staging dirs contain no harness writes. Relay lowers
+  **both** `RLIMIT_FSIZE` soft and hard (safe rustix; `rustix` moved to cfg(unix));
+  hidden CLI `sandbox-relay` requires `--file-limit-bytes` (production path cannot run
+  without cap); 3-arg library `run_relay` retained for compatibility/tests.
+- **Measured real OpenCode 2.7 evidence:** under default limits in Colima Ubuntu 24.04
+  with AppArmor profile loaded (`sysctl=1`) through production `AcpRuntime` + fresh relay,
+  real model run returned `P15_MODEL_OK`; active cgroup sampling `memory.peak` ~427 MiB,
+  `pids.peak` 44, `shmem.max` ~17.8 MiB (default headroom sufficient; minimum memory
+  bound set to 768 MiB); only `opencode.ai:443` allowed, 3 startup hosts rejected
+  host-free, dropped 0; credential fixture never printed and deleted. Linux containment
+  E2E proves memory OOM kills whole scope, TasksMax stops fork loop, 25% CPU quota throttles,
+  tmpfs/file caps block writes (raising `RLIMIT_FSIZE` still capped), host workspace
+  stays empty, scope/descendant cleanup leaves nothing (including production AcpRuntime
+  timeout + fake hanging systemctl bounded ~500 ms); doctor rule attribution verified
+  for bwrap-only/containment-only/both-fail; installer rejects setuid/setgid bwrap and
+  uid-0 probe users. Residuals: systemd user manager + cgroup v2
+  required; tmpfs RAM tradeoff/no artifact export; per-run limits not aggregate; hard
+  crash orphan bounded by `RuntimeMaxSec`; AppArmor profile path/system-wide; macOS
+  Phase 1b parked. Regex/classifier mitigation deferred by user decision, not core.
+- **Verification:** host debug **734 passed / 0 failed / 6 ignored**; host release
+  **734 passed / 0 failed / 6 ignored** (exit 0, 0 warnings); Linux `peergent-sandbox`
+  50 + `peergent-acp` 32 + `acp_daemon` 12 + `acp_runtime` 12 + `sandbox_escape` 7 +
+  CLI 51 = **164 passed / 0 failed** (final package run; sandbox lib 50 and
+  sandbox_escape 7 re-run after last test/lint fixes); host/Linux clippy `-D warnings`
+  + fmt clean; `scripts/check_links.py` 48 files OK; adapter smoke OK; normal dependency
+  tree free of `test-support`; `peergent-sandbox`/`peergent-acp` Windows-target check
+  clean.
+
+## [Unreleased] — M4 Phase 1: strict Linux ACP sandbox, egress mediation, and doctor (on branch `m4-security-hardening`; not tagged; Linux availability/containment residuals closed by Phase 1.5 above)
 
 Implements `docs/superpowers/specs/2026-12-29-peergent-m4-phase1-acp-sandbox-design.md`
 rev 2 (including adversarial review C1–C5/I1–I8). Workspace version stays

@@ -41,12 +41,16 @@ pub use identity::{IdentityRotationOutcome, write_backup_file_new};
 pub use identity_lock::IDENTITY_LOCK_WAIT;
 pub use pairing::{PairingHost, PairingPeerSummary, PairingPrompt, RelationshipReplacement};
 pub use peergent_acp::{
-    ACP_PRESETS, AcpAgentSpec, AcpConfigError, AcpError, AcpRuntime, CredentialStoreInfo,
-    DEFAULT_ACP_TIMEOUT, DEFAULT_AUTH_PROVIDER, DEFAULT_OPENCODE_HOST, EgressEvent, EgressOutcome,
-    EgressReport, MAX_ACP_TIMEOUT_SECS, SandboxDiagnostics, SandboxError, StagedAuthInfo,
-    diagnose_sandbox, inspect_credential_store, parse_auth_providers_env, probe_opencode_binary,
-    resolve_allowed_hosts_env, run_sandbox_relay, validate_model_for_providers,
-    validate_model_string,
+    ACP_PRESETS, AcpAgentSpec, AcpConfigError, AcpError, AcpRuntime, ContainmentDiagnostics,
+    CredentialStoreInfo, DEFAULT_ACP_TIMEOUT, DEFAULT_AUTH_PROVIDER, DEFAULT_CPU_PERCENT,
+    DEFAULT_FILE_MIB, DEFAULT_MEMORY_MIB, DEFAULT_OPENCODE_HOST, DEFAULT_TASKS_MAX,
+    DEFAULT_TMP_MIB, DEFAULT_WORKSPACE_MIB, EgressEvent, EgressOutcome, EgressReport,
+    MAX_ACP_TIMEOUT_SECS, MAX_CPU_PERCENT, MAX_MEMORY_MIB, MAX_TASKS_MAX, MAX_WORKSPACE_MIB,
+    MIN_CPU_PERCENT, MIN_MEMORY_MIB, MIN_TASKS_MAX, MIN_WORKSPACE_MIB, RUNTIME_MAX_MARGIN_SECS,
+    ResourceLimits, SandboxDiagnostics, SandboxError, SandboxSeedFile, ScopeHandle, StagedAuthInfo,
+    diagnose_sandbox, diagnose_sandbox_with_limits, inspect_credential_store,
+    parse_auth_providers_env, probe_opencode_binary, resolve_allowed_hosts_env, run_sandbox_relay,
+    validate_model_for_providers, validate_model_string,
 };
 pub use peergent_core::{
     ApprovalDecision, DeterministicInboundDetector, EndpointDescriptor, InboundAssessment,

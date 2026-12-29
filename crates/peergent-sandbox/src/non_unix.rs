@@ -57,3 +57,23 @@ pub fn validate_relay_args(
 ) -> Result<(), SandboxError> {
     Err(SandboxError::UnsupportedPlatform)
 }
+
+/// Fail-closed relay with file-limit placeholder.
+pub fn run_relay_with_file_limit(
+    _unix_socket: &Path,
+    _token_file: &Path,
+    _file_limit_bytes: u64,
+    _command: &[String],
+) -> Result<i32, SandboxError> {
+    Err(SandboxError::UnsupportedPlatform)
+}
+
+/// Fail-closed relay argument + file-limit validation placeholder.
+pub fn validate_relay_args_with_limit(
+    _unix_socket: &Path,
+    _token_file: &Path,
+    _file_limit_bytes: u64,
+    _command: &[String],
+) -> Result<(), SandboxError> {
+    Err(SandboxError::UnsupportedPlatform)
+}

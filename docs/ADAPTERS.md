@@ -320,10 +320,12 @@ and static guidance only.
 
 ## Doctor (`peergent doctor [--home <dir>]`)
 
-Existing doctor JSON gains an `"acp_sandbox"` object (Phase 1: backend availability/
-closed reason/detail/remediation, Linux bwrap probe + userns/AppArmor detection,
-configured providers/allowed hosts, OpenCode credential store kind/providers/oauth/
-missing, Linux resolved `opencode` binary/version when ACP configured; never secrets) and an `"adapters"` map
+Existing doctor JSON gains an `"acp_sandbox"` object (Phase 1.5: backend availability/
+closed reason/detail/remediation, Linux bwrap probe + userns/AppArmor detection +
+`apparmor_bwrap_profile` file state, serialized `containment` backend/enforced/closed
+reason/effective limits/`runtime_max_secs`, configured providers/allowed hosts, OpenCode
+credential store kind/providers/oauth/missing, Linux resolved `opencode` binary/version
+when ACP configured; never secrets) and an `"adapters"` map
 with keys `opencode`, `claude-code`, `codex`, `gemini`, `antigravity` (existing fields
 unchanged):
 
@@ -389,7 +391,7 @@ unchanged):
 | Gemini CLI (legacy) | **0.74.1** via `bunx --bun @google/gemini-cli` | `gemini extensions validate` passed on generated extension | Directly copied extension is skipped by 0.74.1 (`no verified installation integrity record`) until registered via Gemini CLI install/link; live hook/MCP turn not run; Linux keyring/D-Bus residual; deprecated for consumers |
 | Generic MCP | five Phase 0 agent-safe tools (six after deferred Phase 2 `peergent_list_templates`) | MCP contract tests updated for five-tool cap and content-free pending metadata | Passphrase wrapper/keychain residual; same-UID/PTY gates not an OS sandbox |
 
-CI (`ubuntu-latest` and scheduled macOS) builds the debug CLI + `seed_pending` example and
+CI (`ubuntu-24.04` and scheduled macOS) builds the debug CLI + `seed_pending` example and
 runs `scripts/adapter-smoke.sh` (all five adapters, backups/idempotence, JSON/TOML/shell
 validation, empty/pending hook outputs, PTY decline/confirm, Bun OpenCode plugin smoke,
 conditional `agy plugin validate`/`claude plugin validate`). Local release-binary smoke is

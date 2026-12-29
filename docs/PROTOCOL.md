@@ -22,24 +22,26 @@ schema v5 (`postbox_outbox`), CLI env/command/status fields, and `Queued` outcom
 does not change the existing Noise/iroh wire protocol, pairing, envelope v1, or the
 six-tool MCP set.
 
-# Peergent Protocol v3 (hybrid post-quantum; M1 + M2 + M3 Tasks 1–5 + M4 Phase 0/1)
+# Peergent Protocol v3 (hybrid post-quantum; M1 + M2 + M3 Tasks 1–5 + M4 Phase 0/1.5)
 
 Status: **implemented by Peergent `v0.1.0-alpha.3`** (M1 + M2 + M3 Tasks 1–5: protocol
 v3 hybrid PQ cryptography, identity/trust lifecycle, rule & approval UX, local web human
 control plane, and local harness adapters/hook contract; schema v8; M3 exit gate met and
-tagged) **plus M4 Phase 0/1 on branch `m4-security-hardening` (unreleased): Phase 0
+tagged) **plus M4 Phase 0/1.5 on branch `m4-security-hardening` (unreleased): Phase 0
 structural human-approval-only send authorization, tightening-only reviewer triage,
 exactly five MCP tools, schema v9, enrollment `--expect-agent`, provider config hygiene,
-F-06 precision, N-01 non-blocking display output, audit/error hygiene; Phase 1 strict
+F-06 precision, N-01 non-blocking display output, audit/error hygiene; Phase 1.5 strict
 Linux bubblewrap/seccomp ACP sandbox + per-run CONNECT egress proxy/relay + OpenCode v2
-SQLite read-only credential staging + doctor `acp_sandbox`, macOS fail-closed
-(`opencode_loopback_incompatible`)**. Protocol v3 wire format is unchanged by Phase
-0/1 (schema v9 is a downgrade guard; local policy/API/CLI/web/MCP changes are specified
-in §17, which is binding where earlier sections describe Direct/Mediated outbound modes,
-reviewer allow/citations, six MCP tools, or schema v8; ACP behavior is specified in the
-Phase 1 ACP section). **Deferred:** macOS microVM backend (Phase 1b), Phase 2 typed
-quick replies/templates + schema v10 + `peergent_list_templates` (MCP back to six
-tools), Phase 3 connector vault/privsep. This document describes the
+SQLite read-only credential staging + AppArmor profile/installer + per-run systemd
+user-scope CPU/memory/PID containment + size-capped tmpfs workspace/RLIMIT_FSIZE +
+doctor `acp_sandbox`/containment, macOS fail-closed (`opencode_loopback_incompatible`)**.
+Protocol v3 wire format is unchanged by Phase 0/1.5 (schema v9 is a downgrade guard;
+local policy/API/CLI/web/MCP changes are specified in §17, which is binding where earlier
+sections describe Direct/Mediated outbound modes, reviewer allow/citations, six MCP
+tools, or schema v8; ACP behavior is specified in the Phase 1.5 ACP section).
+**Deferred:** macOS microVM backend (Phase 1b parked with entry criteria in the Phase 1.5
+spec), Phase 2 typed quick replies/templates + schema v10 + `peergent_list_templates`
+(MCP back to six tools), Phase 3 connector vault/privsep. This document describes the
 wire, storage-migration, and CLI/MCP behavior implemented in the workspace. The binding
 design rationale for Phase 0 is
 [docs/superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md](superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md)
@@ -777,19 +779,24 @@ is not live behavior.
   slot contents never enter the audit log. A revocation or trust-preset downgrade during
   a run therefore blocks subsequent tool queries, and the pipeline re-checks the active
   relationship id before sending/holding after the broker step.
-- **External ACP runtime (Phase 1: strict Linux sandbox, opt-in)**: `peergent ask
-  --runtime acp` / `Daemon::ask_acp` supports **only** the `opencode` preset
-  (`opencode acp`) inside a strict Linux bubblewrap sandbox. `PEERGENT_ACP_COMMAND`,
-  other presets (`claude`/`codex`/`gemini`), and non-Linux platforms fail closed
+- **External ACP runtime (Phase 1.5: strict Linux sandbox + containment, opt-in)**:
+  `peergent ask --runtime acp` / `Daemon::ask_acp` supports **only** the `opencode`
+  preset (`opencode acp`) inside a strict Linux bubblewrap sandbox with systemd
+  user-scope resource limits. `PEERGENT_ACP_COMMAND`, other presets
+  (`claude`/`codex`/`gemini`), and non-Linux platforms fail closed
   (`unsupported_harness`/`sandbox_unavailable`; non-Unix APIs are fail-closed stubs and
   Windows is not a supported build/test target); macOS reports
   `opencode_loopback_incompatible` because OpenCode v2 ACP unconditionally spawns
   `opencode serve --stdio --port 0` on an ephemeral loopback port that Seatbelt cannot
   confine to proxy-only egress/inbound without exposing host loopback services/LAN
-  listeners (a microVM backend is future work).
-  Each run gets an ephemeral 0700 workspace mounted at `/workspace` (writable only
-  there) and a separate 0700 control dir; the canonical ELF `opencode` binary and the
-  Peergent relay binary are bound read-only at `/run/peergent/harness|relay`; synthetic
+  listeners (Apple Containerization microVM is parked as Phase 1b for M4, not a runtime
+  dependency).
+  Each run gets an ephemeral host 0700 staging/control directory (staging files are
+  **never** mounted writable) and a size-capped guest tmpfs workspace at `/workspace`
+  (default 256 MiB, writable only there) plus a 64 MiB `/tmp` tmpfs; staged `auth.json`
+  and `opencode.json` are copied read-write 0600 via `bwrap --file` from validated
+  host-only seeds. The canonical ELF `opencode` binary and Peergent relay binary are
+  bound read-only at `/run/peergent/harness|relay`; synthetic
   `/etc/passwd|group|hosts|resolv.conf|nsswitch.conf` replace host files. bubblewrap
   uses explicit `--unshare-user --unshare-pid --unshare-net --unshare-ipc --unshare-uts
   --unshare-cgroup-try --disable-userns --assert-userns-disabled --die-with-parent
@@ -805,6 +812,19 @@ is not live behavior.
   never inherited; fixed guest env only (`HOME`/`XDG_*` under `/workspace/home`,
   `TMPDIR=/workspace/tmp`, fixed `PATH`/locale, `USER=LOGNAME=peergent`); no provider API
   keys in env.
+  The bwrap command runs inside a unique `systemd-run --user --scope --quiet --collect
+  --unit=peergent-acp-*.scope` with `MemoryMax=1024M` (default),
+  `MemorySwapMax=0`, `CPUQuota=100%`, `TasksMax=128`, `OOMPolicy=kill`,
+  `KillMode=control-group`, `RuntimeMaxSec=ceil(timeout)+5s`, `TimeoutStopSec=1`;
+  wrapper env is cleared except `XDG_RUNTIME_DIR=/run/user/<uid>`. Optional bounded
+  overrides: `PEERGENT_ACP_CPU_PERCENT` 25..=400, `PEERGENT_ACP_MEMORY_MIB` 768..=8192
+  (must leave >=256 MiB headroom above workspace+64 MiB tmp), `PEERGENT_ACP_TASKS_MAX`
+  96..=1024, `PEERGENT_ACP_WORKSPACE_MIB` 16..=2048, `PEERGENT_ACP_FILE_MIB`
+  1..=workspace (default min(64, workspace)). Relay lowers `RLIMIT_FSIZE` **soft and
+  hard** to the file cap before spawning the harness. Timeout/cancel/drop kills the whole
+  scope via bounded `systemctl --user kill --kill-whom=all` (fallback `--kill-who=all`);
+  a hard daemon crash is bounded by `RuntimeMaxSec`. Tmpfs pages are charged to the
+  scope memory cap; tmpfs workspace uses RAM and disappears at exit (no artifact export).
   OpenCode auth staging reads `~/.local/share/opencode/opencode.db` (`credential`
   table, metadata-free API-key `type:"key"` rows, OpenCode `active DESC,
   time_created DESC, id DESC` selection) **read-only** with a bounded busy timeout and
@@ -833,7 +853,7 @@ is not live behavior.
   `agent_message_chunk` text (capped at 16,000 chars) becomes the draft; `refusal`,
   empty output, or the exact `NO_REPLY` sentinel map to no-reply, other stop reasons
   fail closed; stdout capped 1 MiB/message and 8 MiB/run; timeout
-  (`PEERGENT_ACP_TIMEOUT_SECS`, 1..=3600, default 120 s) kills the bwrap process group
+  (`PEERGENT_ACP_TIMEOUT_SECS`, 1..=3600, default 120 s) kills the scope/process group
   and `--die-with-parent`/pid namespace clean up the sandbox. The draft goes through
   `submit_untrusted_draft` with `ProposalSource::Acp`/origin `acp_ask`, latest inbound
   message/flags, and pinned relationship id; **no rules JSON is passed**. ACP free text
@@ -843,9 +863,16 @@ is not live behavior.
   `kind: "permission_request"`), `acp_drafted`, `acp_no_reply`, `acp_failed` (`error_code`
   closed `AcpError::code()`) are audited. CLI `status`/`doctor` and MCP
   `peergent_status` report `acp_mode` (`off` or `opencode`); `doctor` adds `acp_sandbox`
-  (backend availability/probe/userns/AppArmor/remediation, allowed hosts/providers,
-  credential store kind/providers/oauth/missing, Linux OpenCode binary/version when ACP
-  configured) with no secrets; MCP tool set unchanged. See `docs/THREAT_MODEL.md` for residuals.
+  (backend availability/probe/userns/AppArmor/remediation, `apparmor_bwrap_profile`
+  file-state, serialized `containment` with backend/enforced/closed reason/effective
+  limits/`runtime_max_secs`, allowed hosts/providers, credential store
+  kind/providers/oauth/missing, Linux OpenCode binary/version when ACP configured) with
+  no secrets; invalid ACP env fails doctor closed with a clear error rather than
+  defaulting. Linux availability requires the explicitly installed narrow `bwrap`
+  AppArmor profile (`contrib/apparmor/bwrap`, `scripts/install-bwrap-apparmor.sh`) and a
+  systemd user manager with cgroup v2 `memory`/`cpu`/`pids` delegation; otherwise
+  doctor reports `userns_unavailable`/`containment_unavailable` and ACP fails closed.
+  MCP tool set unchanged. See `docs/THREAT_MODEL.md` for residuals.
 - **Trust presets** (`Daemon::set_preset`, CLI `peergent peers set-preset --peer <peer>
   --preset restricted|collaborator|trusted`, human TTY-gated): presets are additive
   capability ladders. `restricted` (the pairing default) grants `chat.send` +
@@ -1029,12 +1056,15 @@ reasons are `inbound_flags`, `pending_approval`, `auto_reply_chain`, `rate_limit
   v9** downgrade guard + v8→v9 migration, required `devices join --expect-agent` with
   typed enrollment errors, provider `max_tokens`/validated extra headers, F-06 Indonesian
   token precision, N-01 bounded display emitters, audit/error hygiene. Protocol v3 wire
-  format is unchanged; §17 is the binding Phase 0 contract. **M4 Phase 1 (branch
+  format is unchanged; §17 is the binding Phase 0 contract. **M4 Phase 1.5 (branch
   `m4-security-hardening`, unreleased):** strict Linux bubblewrap/seccomp ACP sandbox,
   per-run authenticated CONNECT egress proxy + relay, OpenCode v2 SQLite credential
-  staging, doctor `acp_sandbox`; macOS fails closed (microVM Phase 1b); Phase 2 typed
-  quick replies/templates + schema v10 + `peergent_list_templates` and Phase 3 calendar
-  connector vault/privsep remain deferred.
+  staging, AppArmor profile/installer, per-run systemd user-scope CPU/memory/PID
+  containment + size-capped tmpfs workspace/RLIMIT_FSIZE, doctor
+  `acp_sandbox`/containment/AppArmor profile; macOS fails closed (microVM Phase 1b
+  parked); Phase 2 typed quick replies/templates + schema v10 + `peergent_list_templates`
+  and Phase 3 calendar connector vault/privsep remain deferred; regex/classifier
+  mitigation deferred per user decision.
 
 ## 10. Postbox (M2 Task 6)
 
@@ -2667,11 +2697,13 @@ This section is the binding local-policy/storage/CLI/web/MCP contract for M4 Pha
 (design `docs/superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md`
 REV 3). **Protocol v3 wire format is unchanged** (no new wire messages except reusing
 the existing `WireMessage::Error` during device enrollment; envelopes/pairing/transports
-unchanged). Workspace version stays `0.1.0-alpha.3` during Phase 0/1 tasks. Phase 1
-(Linux bubblewrap/seccomp sandbox + egress proxy/relay delivered; macOS fail-closed/
-microVM future), Phase 2 (typed quick replies/templates, schema v10,
-`peergent_list_templates`, MCP back to six tools), and Phase 3 (calendar connector
-credential vault/privilege separation) are **deferred and not shipped**. Where earlier
+unchanged). Workspace version stays `0.1.0-alpha.3` during Phase 0/1.5 tasks. Phase 1.5
+(Linux bubblewrap/seccomp sandbox + egress proxy/relay + AppArmor bwrap profile +
+per-run systemd user-scope containment + size-capped tmpfs workspace/RLIMIT_FSIZE
+delivered; macOS fail-closed, microVM Phase 1b parked), Phase 2 (typed quick
+replies/templates, schema v10, `peergent_list_templates`, MCP back to six tools), and
+Phase 3 (calendar connector credential vault/privilege separation) are **deferred and
+not shipped** (Phase 1.5 delivered; Phase 2/3 deferred). Where earlier
 sections conflict with this section (Direct/Mediated off, reviewer allow/citations, six
 MCP tools, schema v8, cited approvals, old web approve/mode routes, old hook schema),
 **this section wins**; earlier M2/M3 text is retained as history.
@@ -2923,11 +2955,11 @@ MCP tools, schema v8, cited approvals, old web approve/mode routes, old hook sch
   both hold all untrusted free text); `broker_mode`, `acp_mode`, `postbox_mode`;
   peers omit `mode`/`lower_security_tier`; no `direct_peers`/`direct_mode_warning` in
   status/doctor/setup/rule cards; jobs/setup/rule suggestions no mode gating.
-- **Residuals (Phase 0 historical; ACP superseded by Phase 1 below):** precheck is a
+- **Residuals (Phase 0 historical; ACP superseded by Phase 1.5 below):** precheck is a
   tripwire, not DLP; same-UID host/terminal and PTY gates are not an OS sandbox (private
   token + TTY gate are code-architecture/automation guards; in-process embedders/PTY
-  automation out of boundary); ACP is sandboxed on Linux in M4 Phase 1 and fail-closed
-  on macOS (see Phase 1 ACP section); quick replies/templates/schema v10/
+  automation out of boundary); ACP is sandboxed + resource-contained on Linux in M4 Phase 1.5 and fail-closed
+  on macOS (see Phase 1.5 ACP section); quick replies/templates/schema v10/
   `peergent_list_templates` (six tools) are Phase 2 deferred; calendar connector vault/
   privsep is Phase 3 deferred; no SSO/SCIM/DLP/SIEM/MDM; 1:1 only; text-only 8,000-char
   cap; Postbox sealing classical; default iroh uses n0 relays; enroll mismatch oracle.

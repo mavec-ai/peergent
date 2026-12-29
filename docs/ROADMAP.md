@@ -947,11 +947,32 @@ redacted baseline: [`security/2026-12-29-redteam-alpha3.md`](security/2026-12-29
   (`opencode_loopback_incompatible`) because OpenCode v2 ACP unconditionally spawns
   `opencode serve --stdio --port 0` on an ephemeral loopback port that strict Seatbelt
   cannot allow without exposing host loopback services/LAN listeners; Apple
-  Containerization microVM is future Phase 1b. Linux E2E escape probe + production
-  sandboxed fake-opencode tests pass (Colima Ubuntu 24.04 with userns permitted);
-  default AppArmor userns restriction reports `userns_unavailable` and fails closed.
-- **Deferred (not shipped in Phase 0/1):** **Phase 1b** macOS microVM ACP backend
-  (Apple Containerization), CPU/RSS cgroup budgets/fork limits; **Phase 2** typed quick
+  Containerization microVM is parked as Phase 1b for M4. Linux E2E escape probe +
+  production sandboxed fake-opencode tests pass; Phase 1.5 re-verified with the installed
+  AppArmor profile at sysctl=1 and systemd user-scope containment (Colima Ubuntu 24.04);
+  without the profile, `userns_unavailable` fails closed.
+- **Phase 1.5 delivered on `m4-security-hardening` (2026-12-30):** Linux availability +
+  containment closure: narrow Apache-safe `contrib/apparmor/bwrap` profile + idempotent
+  admin/CI installer (validates `/usr/bin/bwrap`, never overwrites existing profile or
+  disabled link, pre-validates, rolls back first-install failure, never writes sysctl;
+  unload-before-remove docs); doctor `apparmor_bwrap_profile` file state and
+  profile-aware remediation; `doctor.containment` with layered direct-bwrap/scope+true/
+  combined probes, fixed `/usr/bin/systemd-run`/`systemctl`, cgroup v2 controller and
+  user-runtime checks, closed reasons; per-run `systemd-run --user --scope` with
+  CPUQuota/MemoryMax/MemorySwapMax=0/TasksMax/OOMPolicy=kill/KillMode=control-group/
+  RuntimeMaxSec/TimeoutStopSec, bounded `ScopeHandle` cleanup on every teardown path;
+  no host-backed writable workspace — size-capped tmpfs `/workspace` (256 MiB default)
+  and `/tmp` (64 MiB), staged auth/config seeded via `bwrap --perms 0600 --file`,
+  validated seeds, safe `RLIMIT_FSIZE` soft+hard in relay, bounded env overrides
+  (`PEERGENT_ACP_{CPU_PERCENT,MEMORY_MIB,TASKS_MAX,WORKSPACE_MIB,FILE_MIB}`); fail
+  closed without systemd user scope/cgroup v2; CI pinned `ubuntu-24.04` with bwrap +
+  AppArmor + user-systemd bootstrap and doctor readiness assertion; macOS Phase 1b
+  explicitly parked with entry criteria. Real OpenCode 2.7 under defaults replied OK,
+  `memory.peak` ~427 MiB / `pids.peak` 44 / `shmem.max` ~17.8 MiB, only `opencode.ai`
+  allowed. Residuals: tmpfs RAM tradeoff/no artifact export, limits per run not global,
+  hard-crash orphan lifetime bounded by `RuntimeMaxSec`, systemd user/cgroup requirement.
+- **Deferred (not shipped in Phase 0/1/1.5):** **Phase 1b** macOS microVM ACP backend
+  (Apple Containerization; parked for M4 with entry criteria); **Phase 2** typed quick
   replies/templates UX, schema v10, `peergent_list_templates` (MCP back to six tools),
   broker/MCP invocation, TTL/caps/atomic reserve; **Phase 3** calendar connector
   credential vault/privilege separation/typed action. Also deferred:
@@ -959,14 +980,20 @@ redacted baseline: [`security/2026-12-29-redteam-alpha3.md`](security/2026-12-29
   Phase 0 flags are measured EN/ID-only; non-EN/ID hostile turns can miss
   tool-suppression/hostile labeling, so research must evaluate per-language FN/FP,
   code-switching, and structural vs detector approaches before any classifier/connector
-  relies on flags (no regex language whack-a-mole); local multilingual classifier,
-  taint-aware policy/Rule of Two, full CaMeL-style interpreter/classifier corpus/DLP,
-  enterprise SSO/SIEM, TLS MITM/SOCKS proxy, containers/gVisor, same-UID host isolation.
-- **Explicit residuals today (Phase 1 update):** precheck is not DLP; same-UID
+  relies on flags (no regex language whack-a-mole); per user decision (2026-12-30)
+  regex/classifier mitigation is deferred until evidence warrants a separate optional
+  spec/plugin; local multilingual classifier, taint-aware policy/Rule of Two, full
+  CaMeL-style interpreter/classifier corpus/DLP, enterprise SSO/SIEM, TLS MITM/SOCKS
+  proxy, containers/gVisor, same-UID host isolation.
+- **Explicit residuals today (Phase 1.5 update):** precheck is not DLP; same-UID
   host/terminal and PTY gates are not an OS sandbox; Linux ACP is sandboxed with strict
-  bwrap/seccomp/proxy/relay (CPU/RSS cgroups and OAuth staging not shipped); macOS ACP
-  fails closed (`opencode_loopback_incompatible`, microVM Phase 1b); Postbox sealing
-  stays classical; default iroh uses n0 relay; 1:1 only; text-only 8,000 char cap; no
+  bwrap/seccomp/proxy/relay + per-run systemd user-scope CPU/memory/PID limits and
+  size-capped tmpfs workspace/RLIMIT_FSIZE, requiring the installed `bwrap` AppArmor
+  profile and systemd user manager/cgroup v2 (fail closed); tmpfs uses RAM and has no
+  artifact export; limits are per run not aggregate; hard daemon crash leaves an orphan
+  bounded by `RuntimeMaxSec`; macOS ACP fails closed (`opencode_loopback_incompatible`,
+  Phase 1b parked); OAuth/metadata credentials unsupported; Postbox sealing stays
+  classical; default iroh uses n0 relay; 1:1 only; text-only 8,000 char cap; no
   SSO/DLP/SIEM/MDM; `peergent_list_templates` is Phase 2, not shipped.
 
 Theme: move from deterministic baselines to measured, adversarial, independently
@@ -1186,12 +1213,13 @@ compatibility promise published.
   --expect-agent` required + typed enrollment errors; provider `max_tokens`/extra-header
   config; F-06 Indonesian token precision; N-01 bounded serve/pair emitters; audit/error
   hygiene; redacted red-team baseline in `docs/security/2026-12-29-redteam-alpha3.md`.
-  Binding spec: `2026-12-29-peergent-m4-security-hardening-design.md` REV 3. Phase 1
-  ACP kernel sandbox/egress, Phase 2 quick replies/schema v10/`peergent_list_templates`,
-  and Phase 3 calendar connector vault/privsep remain deferred (not shipped).
+  Binding spec: `2026-12-29-peergent-m4-security-hardening-design.md` REV 3. Phase 1.5
+  ACP sandbox/egress + containment is delivered above; Phase 2 quick replies/schema v10/
+  `peergent_list_templates` and Phase 3 calendar connector vault/privsep remain deferred
+  (not shipped).
 - M3–M7 as above; competitive research baseline:
   [`research/2026-12-27-muse-network-deep-dive.md`](research/2026-12-27-muse-network-deep-dive.md).
-- CI: `ubuntu-latest` on push/PR (fmt + clippy `-D warnings` + workspace tests);
+- CI: `ubuntu-24.04` on push/PR (fmt + clippy `-D warnings` + sandbox setup + workspace tests);
   macOS is verified locally on every change and periodically/on demand via
   `.github/workflows/macos.yml` on `macos-15-intel` (arm64 hosted macOS runners are
   capacity-constrained).

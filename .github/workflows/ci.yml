@@ -10,8 +10,8 @@ permissions:
 
 jobs:
   test:
-    name: test (ubuntu-latest)
-    runs-on: ubuntu-latest
+    name: test (ubuntu-24.04)
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -57,6 +57,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Linux sandbox availability setup (bubblewrap + AppArmor + systemd user scope)
+        run: bash scripts/ci-linux-sandbox-setup.sh
       - name: Test
         run: cargo test --workspace
       - name: Real asset test
@@ -67,6 +69,34 @@ jobs:
         run: |
           cargo build -p peergent-cli
           cargo build -p peergent-adapters --example seed_pending
+      - name: Verify doctor reports sandbox and containment ready
+        run: |
+          tmp="$(mktemp -d)"
+          mkdir -p "$tmp/home"
+          export HOME="$tmp/home"
+          export XDG_DATA_HOME="$tmp/home/.local/share"
+          export XDG_CONFIG_HOME="$tmp/home/.config"
+          export PEERGENT_PASSPHRASE=ci-doctor-passphrase
+          export PEERGENT_ACP_AGENT=opencode
+          target/debug/peergent --data-dir "$tmp/data" init --name CI >/dev/null
+          target/debug/peergent --data-dir "$tmp/data" doctor > "$tmp/doctor.json"
+          python3 - "$tmp/doctor.json" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          sandbox = data["acp_sandbox"]
+          assert sandbox.get("available") is True, sandbox
+          assert sandbox.get("reason") == "ok", sandbox
+          assert sandbox.get("userns_available") is True, sandbox
+          assert sandbox.get("apparmor_bwrap_profile") == "present", sandbox
+          containment = sandbox.get("containment") or {}
+          assert containment.get("backend") == "systemd_user_scope", sandbox
+          assert containment.get("enforced") is True, sandbox
+          assert containment.get("reason") == "ok", sandbox
+          limits = containment.get("limits") or {}
+          assert limits.get("memory_mib") == 1024, sandbox
+          print("doctor sandbox readiness OK:", limits)
+          PY
+          rm -rf "$tmp"
       - name: Adapter smoke
         env:
           PEERGENT_BIN: target/debug/peergent

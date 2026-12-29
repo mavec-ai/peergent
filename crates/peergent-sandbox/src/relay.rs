@@ -19,7 +19,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rustix::process::{Resource, Rlimit, setrlimit};
+
 use crate::error::SandboxError;
+use crate::limits::MAX_WORKSPACE_MIB;
 use crate::policy::PROXY_TOKEN_HEX_LEN;
 
 const MAX_RELAY_CONNECTIONS: usize = 32;
@@ -27,6 +30,7 @@ const READ_POLL: Duration = Duration::from_millis(200);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_SLEEP: Duration = Duration::from_millis(5);
 const MAX_TOKEN_FILE_BYTES: u64 = 256;
+const MAX_FILE_LIMIT_BYTES: u64 = MAX_WORKSPACE_MIB * 1024 * 1024;
 
 /// Read and validate the per-run proxy token file (regular file, <=256 bytes,
 /// exactly 64 lowercase hex characters).
@@ -146,14 +150,66 @@ impl Drop for ActiveGuard {
     }
 }
 
-/// Run the relay: bind loopback, start the harness child, forward connections
-/// to the host proxy Unix socket until the harness exits, return its exit code.
+/// Validate relay arguments including a bounded per-file size cap.
+pub fn validate_relay_args_with_limit(
+    unix_socket: &Path,
+    token_file: &Path,
+    file_limit_bytes: u64,
+    command: &[String],
+) -> Result<(), SandboxError> {
+    validate_relay_args(unix_socket, token_file, command)?;
+    if file_limit_bytes == 0 || file_limit_bytes > MAX_FILE_LIMIT_BYTES {
+        return Err(SandboxError::Relay(
+            "relay file limit must be within 1 byte..=2048 MiB".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Lower both RLIMIT_FSIZE soft and hard limits so the harness cannot raise the
+/// per-file cap. Safe Rust via rustix.
+fn apply_file_limit(file_limit_bytes: u64) -> Result<(), SandboxError> {
+    setrlimit(
+        Resource::Fsize,
+        Rlimit {
+            current: Some(file_limit_bytes),
+            maximum: Some(file_limit_bytes),
+        },
+    )
+    .map_err(|_| SandboxError::Relay("failed to set relay file size limit".to_string()))
+}
+
+/// Legacy/library relay entry without a per-file FSIZE cap. Production uses
+/// [`run_relay_with_file_limit`] (the hidden CLI requires `--file-limit-bytes`).
 pub fn run_relay(
     unix_socket: &Path,
     token_file: &Path,
     command: &[String],
 ) -> Result<i32, SandboxError> {
     validate_relay_args(unix_socket, token_file, command)?;
+    run_relay_inner(unix_socket, token_file, command)
+}
+
+/// Run the relay with a validated per-file RLIMIT_FSIZE cap applied to the
+/// relay process and inherited by the harness: bind loopback, start the
+/// harness child, forward connections to the host proxy Unix socket until the
+/// harness exits, return its exit code.
+pub fn run_relay_with_file_limit(
+    unix_socket: &Path,
+    token_file: &Path,
+    file_limit_bytes: u64,
+    command: &[String],
+) -> Result<i32, SandboxError> {
+    validate_relay_args_with_limit(unix_socket, token_file, file_limit_bytes, command)?;
+    apply_file_limit(file_limit_bytes)?;
+    run_relay_inner(unix_socket, token_file, command)
+}
+
+fn run_relay_inner(
+    unix_socket: &Path,
+    token_file: &Path,
+    command: &[String],
+) -> Result<i32, SandboxError> {
     let token = read_proxy_token_file(token_file)?;
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .map_err(|_| SandboxError::Relay("failed to bind loopback relay".to_string()))?;
@@ -334,6 +390,12 @@ mod tests {
         );
         assert!(validate_relay_args(&sock, &token, &[]).is_err());
         assert!(validate_relay_args(&sock, &token, &["true".to_string()]).is_err());
+        let cmd = ["/bin/true".to_string()];
+        assert!(validate_relay_args_with_limit(&sock, &token, 1, &cmd).is_ok());
+        assert!(validate_relay_args_with_limit(&sock, &token, 0, &cmd).is_err());
+        assert!(
+            validate_relay_args_with_limit(&sock, &token, MAX_FILE_LIMIT_BYTES + 1, &cmd).is_err()
+        );
 
         assert!(read_proxy_token_file(&token).is_err());
         std::fs::write(&token, "a".repeat(PROXY_TOKEN_HEX_LEN)).unwrap();

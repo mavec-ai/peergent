@@ -11,6 +11,7 @@ async fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut auth_path: Option<PathBuf> = None;
     let mut relay_binary: Option<PathBuf> = None;
+    let mut timeout_secs: u64 = 20;
     let mut index = 0usize;
     while index < args.len() {
         match args[index].as_str() {
@@ -20,6 +21,14 @@ async fn main() -> std::process::ExitCode {
             }
             "--relay-binary" => {
                 relay_binary = args.get(index + 1).map(PathBuf::from);
+                index += 2;
+            }
+            "--timeout-secs" => {
+                timeout_secs = args
+                    .get(index + 1)
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .filter(|value| (1..=60).contains(value))
+                    .unwrap_or(20);
                 index += 2;
             }
             _ => index += 1,
@@ -33,7 +42,7 @@ async fn main() -> std::process::ExitCode {
     };
     let spec = AcpAgentSpec::preset("opencode").expect("preset");
     let runtime = AcpRuntime::new(spec)
-        .with_timeout(Duration::from_secs(20))
+        .with_timeout(Duration::from_secs(timeout_secs))
         .with_allowed_hosts(Vec::new())
         .with_auth_providers(vec!["opencode-go".to_string()])
         .with_auth_path(auth_path)

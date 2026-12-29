@@ -426,7 +426,7 @@ and the broker attempt/output guards, but is human-initiated. Audit-derived atte
 counting only covers audits present in the local store. Pre-generation budget peek is an
 availability bound, not an authorization boundary.
 
-### Untrusted model behavior in an external ACP harness (M4 Phase 1: strict Linux sandbox)
+### Untrusted model behavior in an external ACP harness (M4 Phase 1.5: strict Linux sandbox + containment)
 
 **Can attempt:** a peer crafts a prompt-injection message that steers the OpenCode ACP
 harness run via `peergent ask --runtime acp` into using tools, reading host files/daemon
@@ -434,13 +434,14 @@ store/keychain, leaking credentials, contacting arbitrary network destinations, 
 memory, binding LAN listeners, or outliving its run; a buggy or hostile harness binary
 tries to escape the sandbox or exploit a misconfigured backend.
 
-**Mitigations (Phase 1):**
+**Mitigations (Phase 1.5):**
 - **Supported harness/platform only, fail closed:** production runtime accepts only the
   canonical `opencode` preset (`opencode acp`); `PEERGENT_ACP_COMMAND`, other presets,
-  scripts/setuid binaries, missing sandbox backends, failed staging, proxy failure, or
+  scripts/setuid binaries, missing sandbox backend/AppArmor profile, unavailable
+  systemd user scope/cgroup v2, failed probes/staging/proxy, invalid limits, or
   relative/bad paths fail before any harness spawn with closed `AcpError::code()`. There
-  is no unsandboxed fallback. `test-support` is a non-default feature exposing only a
-  mock-test constructor (absent from release dependency graphs).
+  is no unsandboxed or no-limits fallback. `test-support` is a non-default feature
+  exposing only a mock-test constructor (absent from release dependency graphs).
 - **Linux kernel isolation:** bubblewrap explicit user/pid/net/ipc/uts/cgroup-try
   namespaces, `--disable-userns --assert-userns-disabled`, `--die-with-parent`,
   `--new-session`, `--cap-drop ALL`, `--clearenv`, fresh tmpfs root remounted read-only
@@ -450,11 +451,28 @@ tries to escape the sandbox or exploit a misconfigured backend.
   `/etc/ca-certificates`, safe `/etc/pki` CA paths; never `/etc/ssl` root, `/etc/pki`
   root, `/etc/ssl/private`, `/etc/pki/tls/private`, or `/usr/local/etc`), `/proc`, minimal
   `/dev`, synthetic `/etc/passwd|group|hosts|resolv.conf|nsswitch.conf`, fixed
-  `/run/peergent/harness|relay` read-only binds, writable ephemeral workspace bind at
-  `/workspace` only, host control dir read-only at `/run/peergent-proxy`. Host `$HOME`,
-  daemon data dir/SQLite store, SSH/keychain files, other temp dirs, and host paths are
-  not mounted/readable; writes outside `/workspace` are impossible; host listeners/Unix
-  sockets are unreachable from the isolated network namespace.
+  `/run/peergent/harness|relay` read-only binds, host control dir read-only at
+  `/run/peergent-proxy`. Host `$HOME`, daemon data dir/SQLite store, SSH/keychain files,
+  other temp dirs, and host home paths are not mounted/readable. Writable workspace is
+  **guest tmpfs only** at `/workspace` (`--size`, default 256 MiB) plus `/tmp`
+  (`--size`, 64 MiB), seeded with `auth.json`/`opencode.json` via `bwrap --file` from
+  host-only private staging files (no host workspace bind mount); no harness writes land
+  on host disk. Host listeners/Unix sockets are unreachable from the isolated network
+  namespace. Probe requires bubblewrap >= 0.9.0 (`--size`/`--file`) and exercises sized
+  tmpfs + file seeding.
+- **Resource containment (Linux systemd user scope):** each run is wrapped in a unique
+  `systemd-run --user --scope --quiet --collect` with `MemoryMax=1024M` (default),
+  `MemorySwapMax=0`, `CPUQuota=100%`, `TasksMax=128`, `OOMPolicy=kill`,
+  `KillMode=control-group`, `RuntimeMaxSec=ceil(timeout)+5s`, `TimeoutStopSec=1`, and
+  wrapper env cleared except `XDG_RUNTIME_DIR=/run/user/<uid>`; bounded env overrides
+  (validated before spawn) adjust CPU 25..400%, memory 768..8192 MiB (>= workspace+tmp+256
+  MiB headroom), tasks 96..1024, workspace 16..2048 MiB, file cap 1..workspace MiB.
+  Tmpfs pages are charged to the scope memory cap. Relay lowers `RLIMIT_FSIZE` soft+hard
+  (default 64 MiB) before spawning the harness, so it cannot be raised. Timeout/cancel/
+  drop unconditionally kills the whole scope via bounded `systemctl --user kill` (plus
+  process-group TERM/KILL and bwrap pid namespace/die-with-parent); `--collect` removes
+  units; layered doctor probes distinguish AppArmor/bwrap failures from containment
+  failures and never leave probe scopes.
 - **Seccomp BPF (x86_64/aarch64):** arch + x32 check; EPERM for io_uring_*, ptrace,
   process_vm_*, kcmp, process_mrelease, pidfd_getfd/open, keyctl/add_key/request_key,
   bpf, perf_event_open, userfaultfd, mount/umount2/pivot_root/chroot, open_tree/move_mount/
@@ -468,8 +486,9 @@ tries to escape the sandbox or exploit a misconfigured backend.
   metadata-free API-key entries for selected providers only; default `opencode-go`);
   whole DB/user config never copied/mounted; legacy `auth.json` only when no v2 DB exists;
   OAuth and metadata-bearing credentials fail closed; per-run `auth.json`/`opencode.json`
-  are 0600 in a 0700 HOME; stale >24h workspaces swept and cleanup force-recovers
-  chmodded dirs.
+  are 0600 owned by current user in 0700 host staging dirs and validated
+  (no-follow/regular/bounded) before `bwrap --file` seeds guest tmpfs; stale >24h host
+  staging/control dirs swept and cleanup force-recovers chmodded dirs.
 - **Egress mediation:** only host path is a per-run authenticated HTTP CONNECT proxy
   (256-bit token in 0600 file read by in-sandbox relay; never argv/env/audit; token is
   visible to the harness via proxy URL as its scoped capability). Strict CONNECT
@@ -492,35 +511,50 @@ tries to escape the sandbox or exploit a misconfigured backend.
   stdout 1 MiB/message, 8 MiB/run, stderr tail 2 KiB, audit closed codes only, no harness
   prose/tool titles, no reviewer/model prose stored.
 
-**Residual and gates (Phase 1):**
-- **macOS is fail-closed in Phase 1** (`opencode_loopback_incompatible`): OpenCode
-  v2.6.7 `opencode acp` unconditionally spawns `opencode serve --stdio --port 0` on an
-  ephemeral loopback port; no CLI/config/env override pins/disables it (`--server` is
-  rejected for `acp`). Seatbelt cannot allow only the egress proxy port; allowing
-  `localhost:*` exposes all host loopback services and local-address/LAN listeners, so
-  no Seatbelt OpenCode backend ships. Apple Containerization microVM is future Phase 1b.
-  Windows/other platforms are unsupported (non-Unix sandbox APIs expose fail-closed
-  stubs; Windows is not a built/tested product target), with no unsandboxed fallback.
-- **Linux host policy:** unprivileged userns may be blocked (e.g. stock Ubuntu 24.04
-  `bubblewrap` 0.9.0 ships no AppArmor profile and `restrict_unprivileged_userns=1`
-  blocks bwrap; `diagnose` reports `userns_unavailable` and ACP refuses). Admins need a
-  distro-supported AppArmor profile/policy for bwrap; globally setting the sysctl to 0 is
-  not a recommended default. No sysctl weakening or fallback is performed by Peergent.
+**Residual and gates (Phase 1.5):**
+- **macOS is fail-closed in M4** (`opencode_loopback_incompatible`): OpenCode v2 ACP
+  unconditionally spawns `opencode serve --stdio --port 0` on an ephemeral loopback port;
+  Seatbelt cannot allow only the egress proxy port without exposing host loopback/LAN
+  services. Apple Containerization microVM is **parked as Phase 1b** for M4 (entry
+  criteria in Phase 1.5 spec; CLI is not a dependency and never auto-started; requires
+  digest-pinned guest image/kernel/vminit, Linux arm64 OpenCode/relay, network-none +
+  host socket design, cleanup/credential/artifact threat model). Windows/other platforms
+  are unsupported (non-Unix sandbox APIs expose fail-closed stubs; Windows is not a
+  built/tested product target), with no unsandboxed fallback.
+- **Linux host policy + containment prerequisite:** unprivileged userns may be blocked
+  (stock Ubuntu 24.04 `bubblewrap` 0.9.0 has no AppArmor profile and
+  `restrict_unprivileged_userns=1` blocks bwrap). Peergent ships the narrow
+  `contrib/apparmor/bwrap` profile and idempotent `scripts/install-bwrap-apparmor.sh`
+  (explicit admin/CI action, never auto-run, never writes sysctl); profile applies
+  system-wide to `/usr/bin/bwrap` only and grants only `userns` (otherwise unconfined).
+  ACP also requires a systemd user manager with cgroup v2 memory/cpu/pids delegation;
+  otherwise `doctor` reports `userns_unavailable`/`containment_unavailable` and ACP fails
+  closed. Globally setting sysctl=0 is not recommended. Headless setups need linger/user
+  manager. `doctor` `apparmor_bwrap_profile` is file-state-only (`not_applicable|absent|
+  disabled|present`); the actual unprivileged probe is authoritative; profiles loaded
+  from outside `/etc/apparmor.d` can read `absent` while working.
 - **Mountinfo host-path disclosure (residual P1-INFO-01):** `/proc/self/mountinfo` inside
-  the sandbox shows host source paths for `/workspace`, control dir, harness, and relay
-  (e.g. host user's OpenCode binary path/temp layout), though not their contents. Accepted
-  as common container behavior; host path concealment is not claimed. `--remount-ro /`
-  makes sandbox `/` and `/etc` read-only; local mount namespace changes never affect host.
-- **No CPU/RSS/cgroup resource budgets or fork-bomb rate limits**; timeout, pid namespace,
-  die-with-parent, and process-group cleanup bound lifetime but a hostile harness can
-  consume CPU/memory until timeout (~120 s default). No pidfd adoption for detached host
-  descendants (bwrap pid namespace kills all in-sandbox processes on init exit).
+  the sandbox still shows host source paths for harness, relay, and control dir (e.g.
+  host user's OpenCode binary/temp layout), though not contents; workspace is tmpfs and
+  not a host bind. Host path concealment is not claimed. `--remount-ro /` makes sandbox
+  `/` and `/etc` read-only; local mount namespace changes never affect host.
+- **Per-run resource limits, not global:** each ACP run gets its own scope; concurrent
+  runs multiply limits (no aggregate cap). OOM/limit termination is reported as a generic
+  nonzero/bounded-run failure, not distinguished from a hostile self-SIGKILL. Tmpfs
+  workspace uses RAM: a large build may hit ENOSPC or MemoryMax earlier than on disk, and
+  workspace files vanish at exit (artifact export is future work). Defaults were measured
+  against real OpenCode 2.7 (~427 MiB memory peak, 44 tasks, ~18 MiB shmem); minimum
+  memory bound 768 MiB leaves headroom. If the daemon is SIGKILLed, the scope is bounded
+  by `RuntimeMaxSec=ceil(timeout)+5s` (not immediate cleanup); normal timeout/cancel/drop
+  kills scope/process group unconditionally. No pidfd adoption for detached host
+  descendants outside the scope.
 - **Staged provider credential capability:** a sandboxed harness can read its own staged
   provider API key and use it against allowlisted provider host(s) (inherent to letting it
-  call the provider); host files/other providers are not staged. OAuth refresh flows are
-  unsupported and fail closed. `TMPDIR` is honored for temp workspace placement; a crash/
-  SIGKILL can leave a 0700 workspace with staged credentials until stale sweep (>24h) or
-  manual cleanup (best-effort force cleanup on normal drop/error/timeout/cancel).
+  call the provider); host files/other providers are not staged. OAuth refresh flows and
+  metadata-bearing credentials are unsupported and fail closed. Host-only staging dirs
+  hold staged credentials 0600; a crash/SIGKILL can leave them under TMPDIR until the
+  stale sweep (>24h) or manual cleanup (best-effort force cleanup on normal
+  drop/error/timeout/cancel); guest tmpfs disappears with the scope.
 - **SQLite read-only staging sidecars:** opening a clean WAL-mode `opencode.db`
   read-only may create `-wal`/`-shm` sidecar files (main DB/rows never written); on a
   read-only data directory opening may fail closed. Proxy shutdown does not wait for DNS
@@ -615,13 +649,14 @@ re-checks active/id/generation/`chat.send`/hash; local sends audit trigger
   negative results are not immunity; structural policy no longer depends on model
   behavior. F-03 reviewer `allow` on flagged inbound was observed in alpha.3 and is
   structurally impossible in Phase 0 (no `allow`; deterministic `flagged_inbound` hold).
-- **Phase 1 shipped Linux ACP sandbox/egress mediation**; **deferred:** macOS microVM
-  ACP backend (macOS fails closed in Phase 1), Phase 2 typed quick replies/templates +
+- **Phase 1.5 shipped Linux ACP sandbox/egress mediation + per-run containment +
+  AppArmor availability**; **deferred/parked:** macOS microVM ACP backend (macOS fails
+  closed; Phase 1b parked with entry criteria), Phase 2 typed quick replies/templates +
   schema v10 + `peergent_list_templates` (MCP back to six; only model-selectable
   auto-send path, still human-authored exact reply), Phase 3 calendar connector
-  vault/privsep. M4 also still lacks SSO/SCIM/DLP/SIEM/MDM, hybrid PQ Postbox sealing,
-  default-iroh relay independence (default uses n0 relays), multi-device sync, and an
-  external audit.
+  vault/privsep, regex/ML classifier mitigation (user decision, deferred). M4 also still
+  lacks SSO/SCIM/DLP/SIEM/MDM, hybrid PQ Postbox sealing, default-iroh relay
+  independence (default uses n0 relays), multi-device sync, and an external audit.
 - **Historical M2 Direct mode** (previously a human TTY opt-in lower-security tier that
   bypassed reviewer/hold for benign turns) is **superseded and removed**: it accepted
   that prompt injection could steer outbound content/links/files without human approval.
@@ -1044,9 +1079,10 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   ACP runtime for explicit `ask --runtime acp`, deterministic inbound
   screening/force-hold/tool-denial, and Postbox queueing/drain/polling with an in-memory
   blind reference relay exist. The deployable durable/TLS/QUIC Postbox Concierge service
-  is M6; the ML prompt-injection classifier (M4, deferred), kernel-level sandbox
-  isolation for Linux ACP harnesses is shipped in M4 Phase 1 (macOS microVM deferred),
-  quick replies/templates (M4 Phase 2, schema v10, `peergent_list_templates`, deferred),
+  is M6; the ML prompt-injection classifier is deferred per user decision (2026-12-30),
+  kernel-level sandbox isolation + per-run resource containment for Linux ACP harnesses
+  is shipped in M4 Phase 1.5 (macOS fail-closed, microVM parked), quick
+  replies/templates (M4 Phase 2, schema v10, `peergent_list_templates`, deferred),
   calendar connector vault/privsep (M4 Phase 3, deferred), and stored-connection pooling
   are not implemented yet. Without
   a reachable iroh relay/direct path or a configured Postbox relay, a peer still needs a
@@ -1069,18 +1105,24 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   `peergent_list_templates` in Phase 2, not shipped). No SSO/SCIM, DLP, SIEM, or MDM
   integration; relationships are 1:1 only; draft text is capped at 8,000 chars and
   text-only.
-- **Strict Linux ACP sandbox shipped in Phase 1; macOS fail-closed.** The built-in broker
-  remains a bounded model agent with only `calendar_freebusy` stub/tool and per-query
-  consent wrapper; real calendar connectors (CalDAV/Google) are Phase 3 (credential vault/
-  privilege separation, typed actions, not shipped). The optional ACP runtime runs only
-  `opencode acp` inside Linux bubblewrap + seccomp + per-run CONNECT egress proxy/relay,
-  with OpenCode v2 SQLite credential staging and deny-all ACP permissions; other
+- **Strict Linux ACP sandbox + per-run containment shipped in Phase 1.5; macOS
+  fail-closed.** The built-in broker remains a bounded model agent with only
+  `calendar_freebusy` stub/tool and per-query consent wrapper; real calendar connectors
+  (CalDAV/Google) are Phase 3 (credential vault/privilege separation, typed actions, not
+  shipped). The optional ACP runtime runs only `opencode acp` inside Linux bubblewrap +
+  seccomp + per-run CONNECT egress proxy/relay, with OpenCode v2 SQLite credential
+  staging, deny-all ACP permissions, and a per-run systemd user scope enforcing
+  CPU/memory/PID limits plus size-capped tmpfs workspace and RLIMIT_FSIZE (AppArmor bwrap
+  profile + systemd user manager/cgroup v2 required; fail closed otherwise). Other
   harnesses/platforms fail closed. macOS fails closed because OpenCode v2 ACP's internal
-  ephemeral loopback server cannot be confined by strict Seatbelt (microVM Phase 1b).
-  CPU/RSS cgroups, OAuth staging, and macOS microVM are not shipped; Phase 1 ACP free
-  text is still always held/denied with no rules JSON and never auto-sent.
-- **No classifier model** for inbound prompt injection yet; deterministic heuristics are
-  M2 Task 5 and the classifier model is planned for M4 (not shipped).
+  ephemeral loopback server cannot be confined by strict Seatbelt (microVM Phase 1b
+  parked with entry criteria). OAuth/metadata credentials and macOS microVM are not
+  shipped; Phase 1.5 ACP free text is always held/denied with no rules JSON and never
+  auto-sent.
+- **No classifier model** for inbound prompt injection shipped; deterministic heuristics
+  are M2 Task 5. Regex expansion and ML classifier mitigation are deferred per user
+  decision (2026-12-30) pending evidence/optional spec; structural policy remains the
+  security boundary.
 - **No group messaging, Spaces, connectors to real calendars/email, payments, A2A, Poppy,
   hosted/remote web service beyond the loopback web UI (or an explicit user TLS tunnel),
   telemetry.** Network data leaves the machine
@@ -1096,13 +1138,15 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   deposit IDs, expiry, polling cadence and epoch linkability) is visible to observers,
   relay operators, and — for Postbox over plain TCP — the network path, and is not hidden.
 - **No secure enclave / confidential VM**; local OS compromise is outside the model.
-- **Phase 1 (delivered on `m4-security-hardening`):** strict Linux bubblewrap/seccomp
+- **Phase 1.5 (delivered on `m4-security-hardening`):** strict Linux bubblewrap/seccomp
   ACP sandbox + per-run CONNECT egress proxy/relay + OpenCode v2 SQLite credential
-  staging + doctor `acp_sandbox` diagnostics; macOS/unsupported harnesses fail closed
-  (macOS microVM Phase 1b). **Not shipped:** Phase 2 quick replies/templates schema v10
-  + `peergent_list_templates`, Phase 3 connector vault/privsep, CPU/RSS cgroups/containers/gVisor,
-  macOS microVM, full CaMeL interpreter, DLP, TLS MITM/SOCKS proxy, or external security
-  audit.
+  staging + AppArmor bwrap profile/installer + per-run systemd user-scope CPU/memory/PID
+  containment + size-capped tmpfs workspace/RLIMIT_FSIZE + doctor `acp_sandbox`
+  (containment/AppArmor profile state/limits); macOS/unsupported harnesses fail closed
+  (macOS microVM Phase 1b parked). **Not shipped:** Phase 2 quick replies/templates schema
+  v10 + `peergent_list_templates`, Phase 3 connector vault/privsep, containers/gVisor,
+  CPU/memory limits outside per-run scope (no global aggregate cap), macOS microVM, full
+  CaMeL interpreter, DLP, TLS MITM/SOCKS proxy, or external security audit.
 
 
 ## Rule, approval, citation, and bounded-job UX (M3 Task 3; approvals updated by M4 Phase 0)

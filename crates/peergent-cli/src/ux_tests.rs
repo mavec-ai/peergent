@@ -537,6 +537,8 @@ fn sandbox_relay_hidden_subcommand_parses_trailing_harness_command() {
         "/run/peergent-proxy/proxy.sock",
         "--token-file",
         "/run/peergent-proxy/token",
+        "--file-limit-bytes",
+        "67108864",
         "--",
         "/run/peergent/harness",
         "acp",
@@ -545,6 +547,7 @@ fn sandbox_relay_hidden_subcommand_parses_trailing_harness_command() {
     let Commands::SandboxRelay {
         unix_socket,
         token_file,
+        file_limit_bytes,
         command,
     } = cli.command
     else {
@@ -552,6 +555,7 @@ fn sandbox_relay_hidden_subcommand_parses_trailing_harness_command() {
     };
     assert_eq!(unix_socket, PathBuf::from("/run/peergent-proxy/proxy.sock"));
     assert_eq!(token_file, PathBuf::from("/run/peergent-proxy/token"));
+    assert_eq!(file_limit_bytes, 67_108_864);
     assert_eq!(
         command,
         vec!["/run/peergent/harness".to_string(), "acp".to_string()]
@@ -564,6 +568,8 @@ fn sandbox_relay_hidden_subcommand_parses_trailing_harness_command() {
             "/run/peergent-proxy/proxy.sock",
             "--token-file",
             "/run/peergent-proxy/token",
+            "--file-limit-bytes",
+            "67108864",
         ])
         .is_err(),
         "relay requires a harness command"

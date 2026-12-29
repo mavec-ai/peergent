@@ -385,9 +385,10 @@ gate (no keys stored in repo). Findings fixed:
   rejected/audited closed (`proxy_host_not_allowed`); the model call succeeds via exact
   `opencode.ai`.
 
-### 8.4 Residual
+### 8.4 Residual (Phase 1 baseline; Linux CPU/RSS/disk limits closed by §9)
 
-macOS microVM backend (Phase 1b); Linux CPU/RSS cgroup budgets/fork/disk limits; OAuth
+macOS microVM backend (Phase 1b); Linux CPU/RSS cgroup budgets/fork/disk limits (closed
+for Linux per-run by Phase 1.5 §9); OAuth
 and metadata-bearing OpenCode credentials unsupported (fail closed); staged provider key
 is usable by the sandboxed harness against allowlisted provider host (capability inherent
 to provider call); Linux userns/AppArmor host policy; mountinfo host-path disclosure;
@@ -425,3 +426,112 @@ codes with a distinct metadata-bearing warning + legacy metadata test; spec/doct
 scope wording corrected. A delta re-review of these fixes found **0 Critical/Important**
 and confirmed the earlier findings were closed. Final release tests passed **730 / 0
 failed / 6 ignored** (exit 0, 0 warnings); the progress ledger records exact logs.
+
+## 9. M4 Phase 1.5 — Linux availability, resource containment, and Phase 1b decision (2026-12-30)
+
+Design spec/plan: `docs/superpowers/specs/2026-12-30-peergent-m4-phase1.5-linux-operability-design.md`
+and matching plan. Three research subagents (AppArmor/CI, systemd/cgroup/tmpfs,
+macOS Phase 1b) produced measured findings; a fresh adversarial design review found
+**0 Critical / 8 Important** issues, all folded into the design before implementation:
+RLIMIT_FSIZE soft+hard (cannot be raised), rustix cfg(unix) for macOS compile,
+unconditional bounded scope cleanup even after child reap, layered probes preserving
+AppArmor attribution, probe exercising `--size`/`--file` + bwrap >= 0.9.0, doctor
+invalid-env fail-closed + prepare using config limits, installer safety/idempotence/
+rollback state machine, CI bootstrap asserting sysctl/profile/full-property scope/probe
+readiness.
+
+### 9.1 Implemented
+
+- **Availability:** `contrib/apparmor/bwrap` minimal profile (`flags=(unconfined)`,
+  `userns,` only for `/usr/bin/bwrap`) + `scripts/install-bwrap-apparmor.sh`
+  (root-only, canonical/root-owned/non-writable bwrap check, unprivileged probe as
+  `SUDO_USER`/`nobody`, never writes sysctl, refuses differing existing/disabled
+  profiles, pre-validates and atomically installs with rollback on first-install
+  failure, loads with `apparmor_parser -r`; removal unloads before deleting).
+  `scripts/ci-linux-sandbox-setup.sh` + CI pinned `ubuntu-24.04`: installs packages,
+  asserts sysctl=1 + baseline failure, enables linger/waits for
+  `/run/user/UID/systemd/private`, retries full-property scope probe, installs profile
+  twice, verifies doctor JSON available/ok/containment enforced.
+- **Diagnostics:** `apparmor_bwrap_profile` file state + profile-aware remediation (no
+  sysctl=0 suggestion; `/usr/bin/bwrap` path note); layered direct-bwrap / scope+true /
+  combined bwrap-under-scope probes with closed precedence and both-fail detail; doctor
+  serialized `containment` block and effective limits/`runtime_max_secs`; invalid ACP env
+  fails doctor closed; probe timeout cleans its scope.
+- **Containment:** per-run `systemd-run --user --scope --quiet --collect` with
+  `MemoryMax=1024M, MemorySwapMax=0, CPUQuota=100%, TasksMax=128, OOMPolicy=kill,
+  KillMode=control-group, RuntimeMaxSec=ceil(timeout)+5s, TimeoutStopSec=1`; unique
+  unit; env cleared except `XDG_RUNTIME_DIR=/run/user/<uid>`; unconditional bounded
+  `ScopeHandle` cleanup (~500 ms deadline, `systemctl --user kill --kill-whom=all`, fallback
+  `--kill-who=all`) on timeout/cancel/drop including after child reap; hard daemon crash
+  bounded by `RuntimeMaxSec`. Validated `ResourceLimits` defaults/bounds/env overrides.
+- **Tmpfs + seeds:** host workspace is staging-only; guest `/workspace` (256 MiB) and
+  `/tmp` (64 MiB) are size-capped tmpfs; staged auth/config validated
+  (regular/no-follow/current-owner/0600/bounded), seeded via `bwrap --perms 0600 --file`;
+  no host writable mount; relay lowers `RLIMIT_FSIZE` soft+hard; hidden CLI requires
+  `--file-limit-bytes`.
+- **macOS Phase 1b:** explicitly parked for M4 with entry criteria (Apple Container CLI
+  1.5.0 installed on host but not a dependency/auto-started; needs digest-pinned guest
+  image/kernel/vminit, Linux arm64 OpenCode/relay, `--network none` + host Unix-socket
+  proxy, cleanup/credential/artifact threat model).
+
+### 9.2 Verification evidence
+
+- AppArmor/Ubuntu 24.04 VM: with sysctl `1` and profile loaded, all Phase 1 sandbox E2E
+  and new containment E2E pass; copied bwrap `/tmp` + `unshare -Ur` remain denied;
+  installer idempotent + refusal branches verified; `ci-linux-sandbox-setup.sh` verified
+  from baseline failure to ready; doctor rule attribution verified for normal,
+  bwrap-only failure (profile unloaded), containment-only failure (nobody/no runtime dir),
+  both-fail (both detail + remediation), and invalid limits.
+- Containment E2E (VM under systemd user scope): 900 MiB allocation under 768 MiB scope
+  OOM-kills whole scope and leaves no scope/process; 150 self-spawned sleepers under
+  TasksMax=96 stop early and leave nothing; CPUQuota=25% throttles 80M-iteration spin
+  ~4x vs 100%; tmpfs 32 MiB + RLIMIT_FSIZE 8 MiB caps single file <=8 MiB even after
+  `ulimit -f unlimited` attempt and aggregate writes <=32 MiB; host staging workspace
+  remains empty; `ScopeHandle` kills a detached `setsid` scope member and a fake hanging
+  `systemctl` is bounded (~500 ms deadline); production `AcpRuntime` timeout E2E kills
+  the hang harness/scope and leaves no leftover unit; probe-scope cleanup checked after
+  doctor probes. Serialized Linux test lock avoids cross-test scope races; installer
+  rejects setuid/setgid bwrap and uid-0 probe users with fixed `/usr/bin/env` probe.
+- Real OpenCode 2.7.0 through production `AcpRuntime` + current relay under defaults
+  with AppArmor profile (`sysctl=1`) and active `opencode-go` fixture (never printed,
+  deleted): reply `P15_MODEL_OK`; active cgroup sample `memory.peak` = 448,024,576 B
+  (~427 MiB), `pids.peak` = 44, `shmem.max` ≈ 17.8 MiB; allowed only
+  `opencode.ai:443`, 3 startup hosts rejected host-free, dropped 0. Minimum memory bound
+  set to 768 MiB from measured headroom; defaults (1024 MiB / 128 tasks) confirmed.
+- Final gates: host debug **734 passed / 0 failed / 6 ignored** (macOS); Linux
+  `peergent-sandbox` 50 + `peergent-acp` 32 + `acp_daemon` 12 + `acp_runtime` 12 +
+  `sandbox_escape` 7 + CLI 51 = **164 passed / 0 failed** (Colima Ubuntu 24.04, sysctl=1
+  with profile, umask 022); host and Linux clippy `-D warnings` + fmt clean;
+  `scripts/check_links.py` 48 files OK; adapter smoke OK; normal dependency tree free of
+  `test-support`; `peergent-sandbox`/`peergent-acp` Windows-target check clean; host
+  release **734 passed / 0 failed / 6 ignored** (exit 0, 0 warnings). Final code review
+  (0 Critical/3 Important fixed) and delta review (remaining `invalid_limits`
+  early-order + minor cleanups fixed) are summarized below; exact logs in the progress
+  ledger.
+
+- Adversarial Phase 1.5 code review (`ses_d3c7b3c48ffex35pv5UfiysdrL`): **0 Critical,
+  3 Important** fixed with regression tests — parallel test scope-scan race (serialized
+  `LINUX_TEST_LOCK`, exact-unit `wait_unit_gone`, kill_on_drop/scope kill on timeout);
+  doctor test hardcoded `apparmor_bwrap_profile=present` (now closed-value assertion;
+  CI workflow still asserts `present` after explicit setup); setuid/setgid bwrap + uid-0
+  probe-user bypass (installer rejects setuid/setgid and uid-0 `SUDO_USER`/probe user,
+  fixed `/usr/bin/env`, profile owner/mode checks; product `trusted_bwrap_candidate`
+  requires native ELF, no setuid/setgid, not group/world-writable, root-owned for
+  `/usr/bin/bwrap`). Minors fixed: single ~500 ms `ScopeHandle` deadline, containment
+  block on bwrap-missing/arch errors, top-level `invalid_limits` precedence before
+  bwrap/arch, probe-scope cleanup automation, sandboxed production timeout E2E,
+  `bwrap_base_args` accepts limits, non-vacuous systemctl status checks, summary docs
+  refreshed. Delta review confirmed fixes; remaining `invalid_limits` early-order
+  portability + docs/counts/systemctl-status/env-path items were then fixed.
+
+### 9.3 Residuals added by Phase 1.5
+
+Linux ACP now requires systemd user manager + cgroup v2 `memory/cpu/pids` delegation
+(fail closed otherwise); headless usage needs linger/user manager; AppArmor profile
+applies system-wide to `/usr/bin/bwrap`; tmpfs workspace uses RAM and vanishes at exit
+(no artifact export, ENOSPC/MemoryMax earlier than disk); limits are per run (concurrent
+runs multiply limits); OOM/limit failure is generic nonzero; hard daemon SIGKILL leaves
+scope bounded by `RuntimeMaxSec`; `TMPDIR` host staging holds 0600 credentials until
+normal cleanup or stale sweep; `mountinfo` still exposes harness/relay/control host paths
+(workspace is tmpfs). Regex/classifier mitigation remains deferred per user decision;
+structural policy remains the boundary.

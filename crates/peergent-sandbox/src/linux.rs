@@ -1,11 +1,13 @@
-//! Linux bubblewrap backend, probe diagnostics, and seccomp filter loading.
+//! Linux bubblewrap backend, probe diagnostics, systemd scope containment,
+//! tmpfs workspace seeding, and seccomp filter loading.
 
 use std::{
+    collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt},
+        unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
@@ -13,18 +15,23 @@ use std::{
 };
 
 use rustix::{
+    fs::OFlags as RustixOFlags,
     io::{FdFlags, fcntl_setfd},
     process::{getgid, getuid},
 };
 
 use crate::{
-    SandboxConfig, SandboxDiagnostics, SandboxError, SandboxLaunch, SeccompArch,
-    seccomp::seccomp_filter_bytes_for,
+    ContainmentDiagnostics, ResourceLimits, SandboxConfig, SandboxDiagnostics, SandboxError,
+    SandboxLaunch, ScopeHandle, SeccompArch, seccomp::seccomp_filter_bytes_for,
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DIAGNOSTIC_OUTPUT_BYTES: usize = 4096;
+const PROBE_RUNTIME_MAX_SECS: u64 = 4;
+const PROBE_TMPFS_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_SEED_FILES: usize = 8;
+const MAX_SEED_FILE_BYTES: u64 = 256 * 1024;
 const WORKSPACE_GUEST: &str = "/workspace";
 const CONTROL_GUEST: &str = "/run/peergent-proxy";
 const HARNESS_GUEST: &str = "/run/peergent/harness";
@@ -66,16 +73,52 @@ fn is_executable_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn trusted_bwrap_candidate(candidate: &Path, require_root: bool) -> Option<PathBuf> {
+    let meta = fs::metadata(candidate).ok()?;
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return None;
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o6000 != 0 || mode & 0o022 != 0 {
+        return None;
+    }
+    let uid = meta.uid();
+    if require_root && uid != 0 {
+        return None;
+    }
+    if !require_root && uid != 0 && uid != getuid().as_raw() {
+        return None;
+    }
+    let canonical = fs::canonicalize(candidate).ok()?;
+    let canonical_meta = fs::symlink_metadata(&canonical).ok()?;
+    if !canonical_meta.file_type().is_file() {
+        return None;
+    }
+    let canonical_mode = canonical_meta.permissions().mode();
+    if canonical_mode & 0o111 == 0 || canonical_mode & 0o6000 != 0 || canonical_mode & 0o022 != 0 {
+        return None;
+    }
+    if require_root && canonical_meta.uid() != 0 {
+        return None;
+    }
+    if !require_root && canonical_meta.uid() != 0 && canonical_meta.uid() != getuid().as_raw() {
+        return None;
+    }
+    let mut file = File::open(&canonical).ok()?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).ok()?;
+    if &magic != b"\x7fELF" {
+        return None;
+    }
+    Some(canonical)
+}
+
 fn resolve_bwrap_from_path(path_var: &std::ffi::OsStr) -> Option<PathBuf> {
     for dir in std::env::split_paths(path_var) {
         if !dir.is_absolute() {
             continue;
         }
-        let candidate = dir.join("bwrap");
-        if is_executable_file(&candidate)
-            && let Ok(canonical) = fs::canonicalize(&candidate)
-            && is_executable_file(&canonical)
-        {
+        if let Some(canonical) = trusted_bwrap_candidate(&dir.join("bwrap"), false) {
             return Some(canonical);
         }
     }
@@ -84,6 +127,16 @@ fn resolve_bwrap_from_path(path_var: &std::ffi::OsStr) -> Option<PathBuf> {
 
 fn resolve_bwrap() -> Option<PathBuf> {
     for fixed in ["/usr/bin/bwrap", "/bin/bwrap"] {
+        if let Some(canonical) = trusted_bwrap_candidate(Path::new(fixed), true) {
+            return Some(canonical);
+        }
+    }
+    let path_var = std::env::var_os("PATH")?;
+    resolve_bwrap_from_path(&path_var)
+}
+
+fn resolve_fixed_tool(candidates: &[&str]) -> Option<PathBuf> {
+    for fixed in candidates {
         let path = Path::new(fixed);
         if is_executable_file(path)
             && let Ok(canonical) = fs::canonicalize(path)
@@ -92,8 +145,15 @@ fn resolve_bwrap() -> Option<PathBuf> {
             return Some(canonical);
         }
     }
-    let path_var = std::env::var_os("PATH")?;
-    resolve_bwrap_from_path(&path_var)
+    None
+}
+
+fn resolve_systemd_run() -> Option<PathBuf> {
+    resolve_fixed_tool(&["/usr/bin/systemd-run", "/bin/systemd-run"])
+}
+
+fn resolve_systemctl() -> Option<PathBuf> {
+    resolve_fixed_tool(&["/usr/bin/systemctl", "/bin/systemctl"])
 }
 
 pub(crate) fn validate_elf_executable(path: &Path) -> Result<PathBuf, SandboxError> {
@@ -139,6 +199,64 @@ fn read_apparmor_restriction() -> Option<bool> {
     }
 }
 
+fn detect_apparmor_profile_state_in(etc_dir: &Path, restricted: Option<bool>) -> &'static str {
+    if restricted != Some(true) {
+        return "not_applicable";
+    }
+    let disable = etc_dir.join("disable");
+    for name in ["bwrap-userns-restrict", "bwrap"] {
+        if fs::symlink_metadata(disable.join(name)).is_ok() {
+            return "disabled";
+        }
+    }
+    for name in ["bwrap-userns-restrict", "bwrap"] {
+        if fs::symlink_metadata(etc_dir.join(name))
+            .map(|meta| meta.file_type().is_file())
+            .unwrap_or(false)
+        {
+            return "present";
+        }
+    }
+    "absent"
+}
+
+fn detect_apparmor_profile_state(restricted: Option<bool>) -> &'static str {
+    detect_apparmor_profile_state_in(Path::new("/etc/apparmor.d"), restricted)
+}
+
+fn apparmor_remediation(profile_state: &str, bwrap_path: &str) -> (String, String) {
+    let path_note = if bwrap_path != "/usr/bin/bwrap" {
+        format!(
+            " Note: the shipped profile attaches only to /usr/bin/bwrap (current bwrap: {bwrap_path})."
+        )
+    } else {
+        String::new()
+    };
+    match profile_state {
+        "absent" => (
+            "unprivileged user namespaces are restricted by AppArmor (kernel.apparmor_restrict_unprivileged_userns=1); bubblewrap cannot create the sandbox and no bwrap AppArmor profile is installed"
+                .to_string(),
+            format!(
+                "Install the bwrap AppArmor profile shipped with Peergent (contrib/apparmor/bwrap) or run `sudo scripts/install-bwrap-apparmor.sh`, then re-run `peergent doctor`; do not set kernel.apparmor_restrict_unprivileged_userns=0 on shared hosts.{path_note}"
+            ),
+        ),
+        "disabled" => (
+            "unprivileged user namespaces are restricted by AppArmor; a bwrap AppArmor profile is disabled under /etc/apparmor.d/disable"
+                .to_string(),
+            format!(
+                "Remove the /etc/apparmor.d/disable entry for the bwrap profile, load it with `sudo apparmor_parser -r /etc/apparmor.d/<profile>`, and re-run `peergent doctor`; do not disable the userns sysctl.{path_note}"
+            ),
+        ),
+        _ => (
+            "unprivileged user namespaces are restricted by AppArmor; a bwrap AppArmor profile is installed but is not effective (not loaded, disabled, or not granting userns to /usr/bin/bwrap)"
+                .to_string(),
+            format!(
+                "Load the installed profile with `sudo apparmor_parser -r /etc/apparmor.d/<profile>`, verify /usr/bin/bwrap is the bwrap in use, and re-run `peergent doctor`; do not disable the userns sysctl.{path_note}"
+            ),
+        ),
+    }
+}
+
 enum BoundedRun {
     Exited {
         status: ExitStatus,
@@ -152,6 +270,7 @@ enum BoundedRun {
 fn run_bounded(
     program: &Path,
     args: &[String],
+    envs: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<BoundedRun, SandboxError> {
     let guard = create_temp_dir("peergent-probe-")?;
@@ -175,14 +294,17 @@ fn run_bounded(
     let stderr_child = stderr_file
         .try_clone()
         .map_err(|_| SandboxError::ProbeFailed("failed to prepare probe output".to_string()))?;
-    let mut child = match Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_child))
-        .stderr(Stdio::from(stderr_child))
-        .spawn()
-    {
+        .stderr(Stdio::from(stderr_child));
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(_) => return Ok(BoundedRun::SpawnFailed),
     };
@@ -228,7 +350,8 @@ fn run_bounded(
 
 fn bwrap_version(bwrap: &Path) -> Option<String> {
     let args = vec!["--version".to_string()];
-    let Ok(BoundedRun::Exited { status, stdout, .. }) = run_bounded(bwrap, &args, VERSION_TIMEOUT)
+    let Ok(BoundedRun::Exited { status, stdout, .. }) =
+        run_bounded(bwrap, &args, &[], VERSION_TIMEOUT)
     else {
         return None;
     };
@@ -249,8 +372,45 @@ fn bwrap_version(bwrap: &Path) -> Option<String> {
     }
 }
 
-fn bwrap_base_args(seccomp_fd: Option<i32>) -> Result<Vec<String>, SandboxError> {
+fn systemd_scope_args(
+    unit: &str,
+    limits: &ResourceLimits,
+    runtime_max_secs: u64,
+    command: &[String],
+) -> Vec<String> {
     let mut args: Vec<String> = vec![
+        "--user".to_string(),
+        "--scope".to_string(),
+        "--quiet".to_string(),
+        "--collect".to_string(),
+        format!("--unit={unit}"),
+        "-p".to_string(),
+        format!("MemoryMax={}", limits.memory_bytes()),
+        "-p".to_string(),
+        "MemorySwapMax=0".to_string(),
+        "-p".to_string(),
+        format!("CPUQuota={}%", limits.cpu_percent),
+        "-p".to_string(),
+        format!("TasksMax={}", limits.tasks_max),
+        "-p".to_string(),
+        "OOMPolicy=kill".to_string(),
+        "-p".to_string(),
+        "KillMode=control-group".to_string(),
+        "-p".to_string(),
+        format!("RuntimeMaxSec={runtime_max_secs}"),
+        "-p".to_string(),
+        "TimeoutStopSec=1".to_string(),
+        "--".to_string(),
+    ];
+    args.extend(command.iter().cloned());
+    args
+}
+
+fn bwrap_base_args(
+    seccomp_fd: Option<i32>,
+    limits: &ResourceLimits,
+) -> Result<Vec<String>, SandboxError> {
+    let mut args: Vec<String> = [
         "--unshare-user",
         "--unshare-pid",
         "--unshare-net",
@@ -268,34 +428,36 @@ fn bwrap_base_args(seccomp_fd: Option<i32>) -> Result<Vec<String>, SandboxError>
         "/proc",
         "--dev",
         "/dev",
-        "--tmpfs",
-        "/tmp",
-        "--dir",
-        "/etc",
-        "--dir",
-        "/etc/ssl",
-        "--dir",
-        "/etc/pki",
-        "--dir",
-        "/etc/pki/tls",
-        "--dir",
-        "/usr",
-        "--dir",
-        "/run",
-        "--dir",
-        "/run/peergent",
     ]
     .into_iter()
     .map(str::to_string)
     .collect();
+    args.extend([
+        "--size".to_string(),
+        limits.tmp_bytes().to_string(),
+        "--tmpfs".to_string(),
+        "/tmp".to_string(),
+        "--dir".to_string(),
+        "/etc".to_string(),
+        "--dir".to_string(),
+        "/etc/ssl".to_string(),
+        "--dir".to_string(),
+        "/etc/pki".to_string(),
+        "--dir".to_string(),
+        "/etc/pki/tls".to_string(),
+        "--dir".to_string(),
+        "/usr".to_string(),
+        "--dir".to_string(),
+        "/run".to_string(),
+        "--dir".to_string(),
+        "/run/peergent".to_string(),
+    ]);
 
     if !Path::new("/usr").is_dir() {
         return Err(SandboxError::BackendUnavailable(
             "system /usr directory is missing".to_string(),
         ));
     }
-    // Bind only runtime subtrees needed by the ELF harness/runtime; never the
-    // whole /usr tree (which includes /usr/local/etc and other host config).
     for runtime_dir in [
         "/usr/bin",
         "/usr/sbin",
@@ -324,8 +486,6 @@ fn bwrap_base_args(seccomp_fd: Option<i32>) -> Result<Vec<String>, SandboxError>
         args.extend(["--ro-bind", dir, dir].map(str::to_string));
     }
 
-    // Bind only CA trust/config material and safe loader/locale files; never
-    // the whole /etc/ssl or /etc/pki trees (which contain private key dirs).
     for host_path in [
         "/etc/ssl/certs",
         "/etc/ssl/cert.pem",
@@ -354,6 +514,12 @@ fn bwrap_base_args(seccomp_fd: Option<i32>) -> Result<Vec<String>, SandboxError>
     Ok(args)
 }
 
+fn clear_cloexec(file: &File, label: &str) -> Result<i32, SandboxError> {
+    fcntl_setfd(file, FdFlags::empty())
+        .map_err(|_| SandboxError::Seccomp(format!("failed to clear {label} fd close-on-exec")))?;
+    Ok(file.as_raw_fd())
+}
+
 fn prepare_seccomp_fd(dir: &Path) -> Result<(File, i32), SandboxError> {
     let arch = SeccompArch::current()?;
     let filter = seccomp_filter_bytes_for(arch)?;
@@ -369,11 +535,63 @@ fn prepare_seccomp_fd(dir: &Path) -> Result<(File, i32), SandboxError> {
     drop(file);
     let opened = File::open(&path)
         .map_err(|_| SandboxError::Seccomp("failed to open seccomp filter file".to_string()))?;
-    fcntl_setfd(&opened, FdFlags::empty()).map_err(|_| {
-        SandboxError::Seccomp("failed to clear seccomp fd close-on-exec".to_string())
-    })?;
-    let fd = opened.as_raw_fd();
+    let fd = clear_cloexec(&opened, "seccomp")?;
     Ok((opened, fd))
+}
+
+struct ProbeAssets {
+    _dir: TempDirGuard,
+    _seccomp: File,
+    _seed: File,
+    bwrap_args: Vec<String>,
+}
+
+fn prepare_probe_assets(limits: &ResourceLimits) -> Result<ProbeAssets, SandboxError> {
+    let arch = SeccompArch::current()?;
+    let _ = seccomp_filter_bytes_for(arch)?;
+    let guard = create_temp_dir("peergent-probe-")?;
+    let (seccomp_file, seccomp_fd) = prepare_seccomp_fd(&guard.path)?;
+    let seed_path = guard.path.join("seed");
+    let mut seed_write = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&seed_path)
+        .map_err(|_| SandboxError::ProbeFailed("failed to prepare probe seed".to_string()))?;
+    seed_write
+        .write_all(b"peergent-probe-seed")
+        .map_err(|_| SandboxError::ProbeFailed("failed to prepare probe seed".to_string()))?;
+    drop(seed_write);
+    let seed_file = File::open(&seed_path)
+        .map_err(|_| SandboxError::ProbeFailed("failed to open probe seed".to_string()))?;
+    let seed_fd = clear_cloexec(&seed_file, "probe seed")?;
+
+    let mut bwrap_args = bwrap_base_args(Some(seccomp_fd), limits)?;
+    bwrap_args.extend([
+        "--size".to_string(),
+        PROBE_TMPFS_BYTES.to_string(),
+        "--tmpfs".to_string(),
+        "/probe".to_string(),
+        "--perms".to_string(),
+        "0700".to_string(),
+        "--dir".to_string(),
+        "/probe/scratch".to_string(),
+        "--perms".to_string(),
+        "0600".to_string(),
+        "--file".to_string(),
+        seed_fd.to_string(),
+        "/probe/seed".to_string(),
+        "--remount-ro".to_string(),
+        "/".to_string(),
+        "--".to_string(),
+        "/usr/bin/true".to_string(),
+    ]);
+    Ok(ProbeAssets {
+        _dir: guard,
+        _seccomp: seccomp_file,
+        _seed: seed_file,
+        bwrap_args,
+    })
 }
 
 enum ProbeOutcome {
@@ -383,36 +601,214 @@ enum ProbeOutcome {
     SpawnFailed,
 }
 
-fn probe_bwrap(bwrap: &Path) -> Result<ProbeOutcome, SandboxError> {
-    let arch = SeccompArch::current()?;
-    let _ = seccomp_filter_bytes_for(arch)?;
-    let guard = create_temp_dir("peergent-probe-")?;
-    let (seccomp_file, seccomp_fd) = prepare_seccomp_fd(&guard.path)?;
-    let mut args = bwrap_base_args(Some(seccomp_fd))?;
-    args.extend(["--remount-ro", "/", "--", "/usr/bin/true"].map(str::to_string));
-    let result = run_bounded(bwrap, &args, PROBE_TIMEOUT)?;
-    drop(seccomp_file);
-    match result {
-        BoundedRun::Exited { status, stderr, .. } if status.success() => {
-            let _ = stderr;
-            Ok(ProbeOutcome::Passed)
-        }
-        BoundedRun::Exited { stderr, .. } => Ok(ProbeOutcome::Failed {
+fn probe_bwrap_direct(bwrap: &Path, limits: &ResourceLimits) -> Result<ProbeOutcome, SandboxError> {
+    let assets = prepare_probe_assets(limits)?;
+    let result = run_bounded(bwrap, &assets.bwrap_args, &[], PROBE_TIMEOUT)?;
+    Ok(match result {
+        BoundedRun::Exited { status, .. } if status.success() => ProbeOutcome::Passed,
+        BoundedRun::Exited { stderr, .. } => ProbeOutcome::Failed {
             stderr: String::from_utf8_lossy(&stderr).to_ascii_lowercase(),
-        }),
-        BoundedRun::TimedOut => Ok(ProbeOutcome::TimedOut),
-        BoundedRun::SpawnFailed => Ok(ProbeOutcome::SpawnFailed),
-    }
+        },
+        BoundedRun::TimedOut => ProbeOutcome::TimedOut,
+        BoundedRun::SpawnFailed => ProbeOutcome::SpawnFailed,
+    })
 }
 
-fn unavailable_diagnostics(
-    reason: &str,
-    detail: String,
-    remediation: String,
+fn cleanup_probe_scope(systemctl: &Path, unit: &str, runtime_dir: &str) {
+    let handle = ScopeHandle::new(
+        systemctl.to_path_buf(),
+        unit.to_string(),
+        runtime_dir.to_string(),
+    );
+    let _ = handle.kill();
+}
+
+fn probe_containment(
+    limits: &ResourceLimits,
+    systemd_run: Option<PathBuf>,
+    systemctl: Option<PathBuf>,
+    runtime_dir: String,
+) -> (ContainmentDiagnostics, Option<PathBuf>, Option<PathBuf>) {
+    let fail = |reason: &str,
+                detail: &str,
+                remediation: &str,
+                systemd_run_path: Option<PathBuf>,
+                systemctl_path: Option<PathBuf>| {
+        (
+            ContainmentDiagnostics {
+                backend: "none".to_string(),
+                enforced: false,
+                reason: reason.to_string(),
+                detail: detail.to_string(),
+                remediation: remediation.to_string(),
+                systemd_run_path: systemd_run_path
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned()),
+                systemctl_path: systemctl_path
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned()),
+                limits: *limits,
+            },
+            systemd_run_path,
+            systemctl_path,
+        )
+    };
+    if limits.validate().is_err() {
+        return fail(
+            "invalid_limits",
+            "resource limits configuration is invalid",
+            "Fix the ACP resource limit settings and re-run `peergent doctor`; ACP stays disabled until limits are valid",
+            systemd_run,
+            systemctl,
+        );
+    }
+    let Some(systemd_run_path) = systemd_run.clone() else {
+        return fail(
+            "systemd_run_missing",
+            "systemd-run is not installed at /usr/bin/systemd-run",
+            "Install systemd (user manager with cgroup v2 delegation) and re-run `peergent doctor`; ACP stays disabled without enforced CPU/memory/PID limits",
+            None,
+            systemctl,
+        );
+    };
+    let Some(systemctl_path) = systemctl.clone() else {
+        return fail(
+            "systemctl_missing",
+            "systemctl is not installed at /usr/bin/systemctl",
+            "Install systemd and re-run `peergent doctor`; ACP stays disabled without enforced CPU/memory/PID limits",
+            Some(systemd_run_path),
+            None,
+        );
+    };
+    let controllers = fs::read_to_string("/sys/fs/cgroup/cgroup.controllers").unwrap_or_default();
+    let has_controllers = ["memory", "cpu", "pids"]
+        .iter()
+        .all(|needed| controllers.split_whitespace().any(|item| item == *needed));
+    if !has_controllers {
+        return fail(
+            "cgroup_v2_unavailable",
+            "cgroup v2 with memory, cpu, and pids controllers is required for resource containment",
+            "Run on a cgroup v2 systemd host with delegated user controllers; ACP stays disabled without enforced limits",
+            Some(systemd_run_path),
+            Some(systemctl_path),
+        );
+    }
+    if !Path::new(&runtime_dir).is_dir() {
+        return fail(
+            "systemd_user_unavailable",
+            "systemd user runtime directory /run/user/<uid> is unavailable",
+            "Log in as the user or enable linger (`loginctl enable-linger <user>`) so a systemd user manager is running, then re-run `peergent doctor`; ACP stays disabled without enforced limits",
+            Some(systemd_run_path),
+            Some(systemctl_path),
+        );
+    }
+    let unit = format!("peergent-probe-{}.scope", uuid::Uuid::new_v4().simple());
+    let args = systemd_scope_args(
+        &unit,
+        limits,
+        PROBE_RUNTIME_MAX_SECS,
+        &["/usr/bin/true".to_string()],
+    );
+    let outcome = run_bounded(
+        &systemd_run_path,
+        &args,
+        &[("XDG_RUNTIME_DIR", runtime_dir.as_str())],
+        PROBE_TIMEOUT,
+    );
+    let reason = match outcome {
+        Ok(BoundedRun::Exited { status, .. }) if status.success() => {
+            return (
+                ContainmentDiagnostics {
+                    backend: "systemd_user_scope".to_string(),
+                    enforced: true,
+                    reason: "ok".to_string(),
+                    detail: "systemd user scope containment probe passed (CPUQuota, MemoryMax, MemorySwapMax=0, TasksMax, OOM kill, RuntimeMaxSec)".to_string(),
+                    remediation: "Ready".to_string(),
+                    systemd_run_path: Some(systemd_run_path.to_string_lossy().into_owned()),
+                    systemctl_path: Some(systemctl_path.to_string_lossy().into_owned()),
+                    limits: *limits,
+                },
+                Some(systemd_run_path),
+                Some(systemctl_path),
+            );
+        }
+        Ok(BoundedRun::Exited { stderr, .. }) => {
+            cleanup_probe_scope(&systemctl_path, &unit, &runtime_dir);
+            let lower = String::from_utf8_lossy(&stderr).to_ascii_lowercase();
+            if lower.contains("failed to connect")
+                || lower.contains("runtime directory")
+                || lower.contains("xdg_runtime_dir")
+                || lower.contains("dbus")
+            {
+                "systemd_user_unavailable"
+            } else {
+                "containment_probe_failed"
+            }
+        }
+        Ok(BoundedRun::TimedOut) => {
+            cleanup_probe_scope(&systemctl_path, &unit, &runtime_dir);
+            "containment_probe_failed"
+        }
+        Ok(BoundedRun::SpawnFailed) | Err(_) => "containment_probe_failed",
+    };
+    let (detail, remediation) = match reason {
+        "systemd_user_unavailable" => (
+            "cannot connect to the systemd user manager; a live user manager/socket is required for resource containment",
+            "Run inside a systemd user session (normal desktop login; for headless use `loginctl enable-linger <user>` and start a user manager), then re-run `peergent doctor`; ACP stays disabled without enforced limits",
+        ),
+        _ => (
+            "systemd user scope containment probe failed (properties rejected, cgroup controllers unavailable, or user manager error)",
+            "Check that the systemd user manager accepts MemoryMax, MemorySwapMax, CPUQuota, TasksMax, OOMPolicy, KillMode, RuntimeMaxSec, and TimeoutStopSec with cgroup v2 memory/cpu/pids delegation, then re-run `peergent doctor`; ACP stays disabled without enforced limits",
+        ),
+    };
+    fail(
+        reason,
+        detail,
+        remediation,
+        Some(systemd_run_path),
+        Some(systemctl_path),
+    )
+}
+
+fn probe_bwrap_under_scope(
+    bwrap: &Path,
+    limits: &ResourceLimits,
+    systemd_run: &Path,
+    systemctl: &Path,
+    runtime_dir: &str,
+) -> Result<ProbeOutcome, SandboxError> {
+    let assets = prepare_probe_assets(limits)?;
+    let unit = format!("peergent-probe-{}.scope", uuid::Uuid::new_v4().simple());
+    let mut command = vec![path_str(bwrap)?];
+    command.extend(assets.bwrap_args.iter().cloned());
+    let args = systemd_scope_args(&unit, limits, PROBE_RUNTIME_MAX_SECS, &command);
+    let result = run_bounded(
+        systemd_run,
+        &args,
+        &[("XDG_RUNTIME_DIR", runtime_dir)],
+        PROBE_TIMEOUT,
+    )?;
+    let outcome = match result {
+        BoundedRun::Exited { status, .. } if status.success() => ProbeOutcome::Passed,
+        BoundedRun::Exited { stderr, .. } => ProbeOutcome::Failed {
+            stderr: String::from_utf8_lossy(&stderr).to_ascii_lowercase(),
+        },
+        BoundedRun::TimedOut => ProbeOutcome::TimedOut,
+        BoundedRun::SpawnFailed => ProbeOutcome::SpawnFailed,
+    };
+    if !matches!(outcome, ProbeOutcome::Passed) {
+        cleanup_probe_scope(systemctl, &unit, runtime_dir);
+    }
+    Ok(outcome)
+}
+
+fn base_diagnostics(
     bwrap_path: Option<String>,
     bwrap_version: Option<String>,
     apparmor: Option<bool>,
+    profile_state: Option<String>,
     seccomp_arch: Option<String>,
+    containment: Option<ContainmentDiagnostics>,
 ) -> SandboxDiagnostics {
     SandboxDiagnostics {
         available: false,
@@ -421,184 +817,328 @@ fn unavailable_diagnostics(
         } else {
             "none".to_string()
         },
-        reason: reason.to_string(),
-        detail,
-        remediation,
+        reason: String::new(),
+        detail: String::new(),
+        remediation: String::new(),
         bwrap_path,
         bwrap_version,
         userns_available: None,
         apparmor_restricted_userns: apparmor,
+        apparmor_bwrap_profile: profile_state,
         seccomp_arch,
+        containment,
         supported_harnesses: Vec::new(),
     }
 }
 
-pub(crate) fn diagnose() -> SandboxDiagnostics {
+fn unavailable(
+    mut diag: SandboxDiagnostics,
+    reason: &str,
+    detail: String,
+    remediation: String,
+    userns_available: Option<bool>,
+) -> SandboxDiagnostics {
+    diag.available = false;
+    diag.reason = reason.to_string();
+    diag.detail = detail;
+    diag.remediation = remediation;
+    diag.userns_available = userns_available;
+    diag.supported_harnesses = Vec::new();
+    diag
+}
+
+fn classify_bwrap_failure(
+    stderr: &str,
+    apparmor: Option<bool>,
+    profile_state: &str,
+    bwrap_path: &str,
+) -> (String, String, String, Option<bool>) {
+    let permission_denied = stderr.contains("operation not permitted")
+        || stderr.contains("permission denied")
+        || stderr.contains("uid map")
+        || stderr.contains("namespace");
+    if apparmor == Some(true) && permission_denied {
+        let (detail, remediation) = apparmor_remediation(profile_state, bwrap_path);
+        return (
+            "userns_unavailable".to_string(),
+            format!(
+                "unprivileged user namespaces are restricted by AppArmor (kernel.apparmor_restrict_unprivileged_userns=1); bubblewrap cannot create the sandbox. {detail}"
+            ),
+            remediation,
+            Some(false),
+        );
+    }
+    if stderr.contains("loopback") {
+        return (
+            "loopback_unavailable".to_string(),
+            "bubblewrap could not configure the isolated loopback interface".to_string(),
+            "Check kernel/network-namespace policy; ACP stays disabled until the probe passes"
+                .to_string(),
+            None,
+        );
+    }
+    if stderr.contains("seccomp") || stderr.contains("pr_set_seccomp") {
+        return (
+            "seccomp_unavailable".to_string(),
+            "bubblewrap could not install the seccomp filter".to_string(),
+            "Enable CONFIG_SECCOMP_FILTER in the kernel; ACP stays disabled".to_string(),
+            None,
+        );
+    }
+    if stderr.contains("unknown option")
+        || stderr.contains("unrecognized option")
+        || stderr.contains("disable-userns")
+        || stderr.contains("assert-userns-disabled")
+    {
+        return (
+            "bwrap_flags_unsupported".to_string(),
+            "installed bubblewrap is too old or lacks required security options (--disable-userns, --assert-userns-disabled, --size)".to_string(),
+            "Upgrade bubblewrap to >= 0.9.0 (for --disable-userns/--assert-userns-disabled/--size) and re-run `peergent doctor`".to_string(),
+            None,
+        );
+    }
+    if stderr.contains("uid map")
+        || stderr.contains("new namespace")
+        || stderr.contains("namespace")
+        || stderr.contains("operation not permitted")
+        || stderr.contains("permission denied")
+    {
+        let detail = if apparmor == Some(true) {
+            let (detail, _) = apparmor_remediation(profile_state, bwrap_path);
+            format!("bubblewrap cannot create the sandbox. {detail}")
+        } else {
+            "unprivileged user namespaces are unavailable to bubblewrap".to_string()
+        };
+        let remediation = if apparmor == Some(true) {
+            let (_, remediation) = apparmor_remediation(profile_state, bwrap_path);
+            remediation
+        } else {
+            "Enable unprivileged user namespaces or install an approved bubblewrap AppArmor profile; ACP stays disabled without a working sandbox".to_string()
+        };
+        return (
+            "userns_unavailable".to_string(),
+            detail,
+            remediation,
+            Some(false),
+        );
+    }
+    (
+        "probe_failed".to_string(),
+        "bubblewrap capability probe failed".to_string(),
+        "Check distro bubblewrap/AppArmor/userns policy and re-run `peergent doctor`".to_string(),
+        None,
+    )
+}
+
+pub(crate) fn diagnose(limits: &ResourceLimits) -> SandboxDiagnostics {
     let arch = SeccompArch::current();
     let seccomp_arch = arch.as_ref().ok().map(|arch| match arch {
         SeccompArch::Aarch64 => "aarch64".to_string(),
         SeccompArch::X86_64 => "x86_64".to_string(),
     });
     let apparmor = read_apparmor_restriction();
-    let Some(bwrap) = resolve_bwrap() else {
-        return unavailable_diagnostics(
-            "bwrap_missing",
-            "bubblewrap (`bwrap`) is not installed or not executable".to_string(),
-            "Install the small `bubblewrap` package (for example `sudo apt install bubblewrap`) and re-run `peergent doctor`".to_string(),
+    let profile_state = detect_apparmor_profile_state(apparmor).to_string();
+    let runtime_dir = format!("/run/user/{}", getuid().as_raw());
+    let (containment, systemd_run, systemctl) = probe_containment(
+        limits,
+        resolve_systemd_run(),
+        resolve_systemctl(),
+        runtime_dir.clone(),
+    );
+    if containment.reason == "invalid_limits" {
+        let base = base_diagnostics(
             None,
             None,
             apparmor,
+            Some(profile_state),
             seccomp_arch,
+            Some(containment.clone()),
         );
+        return unavailable(
+            base,
+            "invalid_limits",
+            containment.detail.clone(),
+            containment.remediation.clone(),
+            None,
+        );
+    }
+    let append_containment = |mut detail: String, mut remediation: String| {
+        if !containment.enforced {
+            detail = format!(
+                "{detail} Containment also unavailable ({}): {}",
+                containment.reason, containment.detail
+            );
+            remediation = format!(
+                "{remediation} Also fix containment: {}",
+                containment.remediation
+            );
+        }
+        (detail, remediation)
     };
-    let bwrap_path = Some(bwrap.to_string_lossy().into_owned());
+
+    let Some(bwrap) = resolve_bwrap() else {
+        let base = base_diagnostics(
+            None,
+            None,
+            apparmor,
+            Some(profile_state),
+            seccomp_arch,
+            Some(containment.clone()),
+        );
+        let (detail, remediation) = append_containment(
+            "bubblewrap (`bwrap`) is not installed, not executable, or untrusted (must be a native ELF without setuid/setgid and not group/world-writable; /usr/bin/bwrap must be root-owned)".to_string(),
+            "Install the small trusted `bubblewrap` package (>= 0.9.0, root-owned, for example `sudo apt install bubblewrap`) and re-run `peergent doctor`".to_string(),
+        );
+        return unavailable(base, "bwrap_missing", detail, remediation, None);
+    };
+    let bwrap_path_text = bwrap.to_string_lossy().into_owned();
+    let bwrap_path = Some(bwrap_path_text.clone());
     let version = bwrap_version(&bwrap);
     if let Err(err) = arch {
-        return unavailable_diagnostics(
-            "seccomp_arch_unsupported",
-            err.to_string(),
-            "Use a Linux aarch64 or x86_64 host".to_string(),
+        let base = base_diagnostics(
             bwrap_path,
             version,
             apparmor,
+            Some(profile_state),
             seccomp_arch,
+            Some(containment.clone()),
         );
+        let (detail, remediation) = append_containment(
+            err.to_string(),
+            "Use a Linux aarch64 or x86_64 host".to_string(),
+        );
+        return unavailable(base, "seccomp_arch_unsupported", detail, remediation, None);
     }
-    let outcome = match probe_bwrap(&bwrap) {
+
+    let base = base_diagnostics(
+        bwrap_path.clone(),
+        version.clone(),
+        apparmor,
+        Some(profile_state.clone()),
+        seccomp_arch.clone(),
+        Some(containment.clone()),
+    );
+    // Layer 1: direct bwrap probe preserves userns/AppArmor/seccomp attribution.
+    let direct = match probe_bwrap_direct(&bwrap, limits) {
         Ok(outcome) => outcome,
         Err(err) => {
-            return unavailable_diagnostics(
+            return unavailable(
+                base,
                 "probe_failed",
                 format!("bubblewrap probe could not run: {}", err.code()),
                 "Check local temp directory permissions and re-run `peergent doctor`".to_string(),
-                bwrap_path,
-                version,
-                apparmor,
-                seccomp_arch,
+                None,
             );
         }
     };
-    match outcome {
-        ProbeOutcome::Passed => SandboxDiagnostics {
+    let direct_failure = match direct {
+        ProbeOutcome::Passed => None,
+        ProbeOutcome::TimedOut => Some((
+            "probe_timeout".to_string(),
+            "bubblewrap capability probe timed out".to_string(),
+            "Check for a stuck security policy or restrictive sandbox and re-run `peergent doctor`"
+                .to_string(),
+            None,
+        )),
+        ProbeOutcome::SpawnFailed => Some((
+            "probe_failed".to_string(),
+            "failed to spawn bubblewrap probe".to_string(),
+            "Reinstall bubblewrap and re-run `peergent doctor`".to_string(),
+            None,
+        )),
+        ProbeOutcome::Failed { stderr } => Some(classify_bwrap_failure(
+            &stderr,
+            apparmor,
+            &profile_state,
+            &bwrap_path_text,
+        )),
+    };
+    if let Some((reason, mut detail, mut remediation, userns_available)) = direct_failure {
+        if !containment.enforced {
+            detail = format!(
+                "{detail} Containment also unavailable ({}): {}",
+                containment.reason, containment.detail
+            );
+            remediation = format!(
+                "{remediation} Also fix containment: {}",
+                containment.remediation
+            );
+        }
+        return unavailable(base, &reason, detail, remediation, userns_available);
+    }
+
+    // Layer 2: scope probe with a benign binary (containment-only).
+    if !containment.enforced {
+        return unavailable(
+            base,
+            "containment_unavailable",
+            containment.detail.clone(),
+            containment.remediation.clone(),
+            Some(true),
+        );
+    }
+    let (Some(systemd_run), Some(systemctl)) = (systemd_run, systemctl) else {
+        return unavailable(
+            base,
+            "containment_unavailable",
+            "systemd containment tools are unavailable".to_string(),
+            "Install systemd (user manager with cgroup v2 delegation) and re-run `peergent doctor`"
+                .to_string(),
+            Some(true),
+        );
+    };
+
+    // Layer 3: combined bwrap-under-scope probe.
+    match probe_bwrap_under_scope(&bwrap, limits, &systemd_run, &systemctl, &runtime_dir) {
+        Ok(ProbeOutcome::Passed) => SandboxDiagnostics {
             available: true,
             backend: "bubblewrap".to_string(),
             reason: "ok".to_string(),
-            detail: "bubblewrap probe passed (user/pid/net/ipc/uts namespaces, minimal mounts, loopback, seccomp)".to_string(),
+            detail: "bubblewrap probe passed (user/pid/net/ipc/uts namespaces, narrow mounts, sized tmpfs seed, loopback, seccomp) under systemd user-scope containment".to_string(),
             remediation: "Ready".to_string(),
             bwrap_path,
             bwrap_version: version,
             userns_available: Some(true),
             apparmor_restricted_userns: apparmor,
+            apparmor_bwrap_profile: Some(profile_state),
             seccomp_arch,
+            containment: Some(containment),
             supported_harnesses: vec!["opencode".to_string()],
         },
-        ProbeOutcome::TimedOut => unavailable_diagnostics(
-            "probe_timeout",
-            "bubblewrap capability probe timed out".to_string(),
-            "Check for a stuck security policy or restrictive sandbox and re-run `peergent doctor`".to_string(),
-            bwrap_path,
-            version,
-            apparmor,
-            seccomp_arch,
-        ),
-        ProbeOutcome::SpawnFailed => unavailable_diagnostics(
-            "probe_failed",
-            "failed to spawn bubblewrap probe".to_string(),
-            "Reinstall bubblewrap and re-run `peergent doctor`".to_string(),
-            bwrap_path,
-            version,
-            apparmor,
-            seccomp_arch,
-        ),
-        ProbeOutcome::Failed { stderr } => {
-            let permission_denied = stderr.contains("operation not permitted")
-                || stderr.contains("permission denied")
-                || stderr.contains("uid map")
-                || stderr.contains("namespace");
-            if apparmor == Some(true) && permission_denied {
-                let mut diag = unavailable_diagnostics(
-                    "userns_unavailable",
-                    "unprivileged user namespaces are restricted (Ubuntu AppArmor userns restriction); bubblewrap cannot create the sandbox".to_string(),
-                    "Allow unprivileged user namespaces for bwrap through a distro-supported AppArmor profile (or admin userns policy) for this host; run `peergent doctor` afterward. ACP stays disabled without a working sandbox".to_string(),
-                    bwrap_path,
-                    version,
-                    apparmor,
-                    seccomp_arch,
-                );
-                diag.userns_available = Some(false);
-                diag
-            } else if stderr.contains("loopback") {
-                unavailable_diagnostics(
-                    "loopback_unavailable",
-                    "bubblewrap could not configure the isolated loopback interface".to_string(),
-                    "Check kernel/network-namespace policy; ACP stays disabled until the probe passes".to_string(),
-                    bwrap_path,
-                    version,
-                    apparmor,
-                    seccomp_arch,
-                )
-            } else if stderr.contains("seccomp") || stderr.contains("pr_set_seccomp") {
-                unavailable_diagnostics(
-                    "seccomp_unavailable",
-                    "bubblewrap could not install the seccomp filter".to_string(),
-                    "Enable CONFIG_SECCOMP_FILTER in the kernel; ACP stays disabled".to_string(),
-                    bwrap_path,
-                    version,
-                    apparmor,
-                    seccomp_arch,
-                )
-            } else if stderr.contains("unknown option")
-                || stderr.contains("unrecognized option")
-                || stderr.contains("disable-userns")
-                || stderr.contains("assert-userns-disabled")
-            {
-                unavailable_diagnostics(
-                    "bwrap_flags_unsupported",
-                    "installed bubblewrap is too old or lacks required security flags".to_string(),
-                    "Upgrade bubblewrap (>= 0.8 with --disable-userns/--assert-userns-disabled) and re-run `peergent doctor`".to_string(),
-                    bwrap_path,
-                    version,
-                    apparmor,
-                    seccomp_arch,
-                )
-            } else if stderr.contains("uid map")
-                || stderr.contains("new namespace")
-                || stderr.contains("namespace")
-                || stderr.contains("operation not permitted")
-                || stderr.contains("permission denied")
-            {
-                let detail = if apparmor == Some(true) {
-                    "unprivileged user namespaces are restricted (Ubuntu AppArmor userns restriction); bubblewrap cannot create the sandbox".to_string()
-                } else {
-                    "unprivileged user namespaces are unavailable to bubblewrap".to_string()
-                };
-                let remediation = if apparmor == Some(true) {
-                    "Allow unprivileged user namespaces for bwrap through a distro-supported AppArmor profile (or admin userns policy) for this host; run `peergent doctor` afterward. ACP stays disabled without a working sandbox".to_string()
-                } else {
-                    "Enable unprivileged user namespaces or install an approved bubblewrap AppArmor profile; ACP stays disabled without a working sandbox".to_string()
-                };
-                let mut diag = unavailable_diagnostics(
-                    "userns_unavailable",
-                    detail,
-                    remediation,
-                    bwrap_path,
-                    version,
-                    apparmor,
-                    seccomp_arch,
-                );
-                diag.userns_available = Some(false);
-                diag
-            } else {
-                unavailable_diagnostics(
-                    "probe_failed",
-                    "bubblewrap capability probe failed".to_string(),
-                    "Check distro bubblewrap/AppArmor/userns policy and re-run `peergent doctor`".to_string(),
-                    bwrap_path,
-                    version,
-                    apparmor,
-                    seccomp_arch,
-                )
-            }
+        Ok(ProbeOutcome::Failed { stderr }) => {
+            let _ = stderr;
+            let mut failed_containment = containment;
+            failed_containment.enforced = false;
+            failed_containment.backend = "none".to_string();
+            failed_containment.reason = "containment_probe_failed".to_string();
+            failed_containment.detail = "systemd user scope probe passed but the combined bubblewrap-under-scope probe failed".to_string();
+            failed_containment.remediation = "Check the systemd user manager/cgroup v2 scope and bubblewrap compatibility, then re-run `peergent doctor`; ACP stays disabled".to_string();
+            let mut base = base;
+            base.containment = Some(failed_containment);
+            unavailable(
+                base,
+                "probe_failed",
+                "bubblewrap capability probe failed under systemd user scope containment".to_string(),
+                "Check systemd user manager/cgroup v2 scope and bubblewrap compatibility (including --size/--file support), then re-run `peergent doctor`; ACP stays disabled".to_string(),
+                Some(true),
+            )
+        }
+        Ok(ProbeOutcome::TimedOut) | Ok(ProbeOutcome::SpawnFailed) | Err(_) => {
+            let mut failed_containment = containment;
+            failed_containment.enforced = false;
+            failed_containment.backend = "none".to_string();
+            failed_containment.reason = "containment_probe_failed".to_string();
+            failed_containment.detail = "systemd user scope probe passed but the combined bubblewrap-under-scope probe did not complete".to_string();
+            failed_containment.remediation = "Check the systemd user manager/cgroup v2 scope and bubblewrap compatibility, then re-run `peergent doctor`; ACP stays disabled".to_string();
+            let mut base = base;
+            base.containment = Some(failed_containment);
+            unavailable(
+                base,
+                "probe_failed",
+                "bubblewrap capability probe did not complete under systemd user scope containment".to_string(),
+                "Check systemd user manager/cgroup v2 scope and retry `peergent doctor`; ACP stays disabled".to_string(),
+                Some(true),
+            )
         }
     }
 }
@@ -694,8 +1234,100 @@ fn fixed_child_env() -> Vec<(&'static str, String)> {
     env
 }
 
+fn validate_seed_guest_path(path: &Path) -> Result<String, SandboxError> {
+    let text = path_str(path)?;
+    let Some(rest) = text.strip_prefix("/workspace/home/") else {
+        return Err(SandboxError::InvalidConfig(
+            "seed guest path must be under /workspace/home/".to_string(),
+        ));
+    };
+    if rest.is_empty() || rest.ends_with('/') || rest.contains('\\') {
+        return Err(SandboxError::InvalidConfig(
+            "seed guest path is invalid".to_string(),
+        ));
+    }
+    for part in rest.split('/') {
+        if part.is_empty() || part == "." || part == ".." || part.contains('\0') {
+            return Err(SandboxError::InvalidConfig(
+                "seed guest path contains an invalid component".to_string(),
+            ));
+        }
+    }
+    Ok(text)
+}
+
+fn seed_parent_dirs(guest_path: &str) -> Vec<String> {
+    let mut dirs = Vec::new();
+    let mut current = String::new();
+    let parts: Vec<&str> = guest_path.trim_start_matches('/').split('/').collect();
+    if parts.len() <= 1 {
+        return dirs;
+    }
+    for part in &parts[..parts.len() - 1] {
+        current.push('/');
+        current.push_str(part);
+        if current != "/workspace" && current != "/workspace/home" {
+            dirs.push(current.clone());
+        }
+    }
+    dirs
+}
+
+fn open_seed_file(path: &Path) -> Result<(File, i32), SandboxError> {
+    let meta = fs::symlink_metadata(path).map_err(|_| {
+        SandboxError::InvalidConfig("staged seed file is missing or unreadable".to_string())
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(SandboxError::InvalidConfig(
+            "staged seed file must be a regular file (symlinks are rejected)".to_string(),
+        ));
+    }
+    if meta.permissions().mode() & 0o777 != 0o600 {
+        return Err(SandboxError::InvalidConfig(
+            "staged seed file must have mode 0600".to_string(),
+        ));
+    }
+    if meta.uid() != getuid().as_raw() {
+        return Err(SandboxError::InvalidConfig(
+            "staged seed file must be owned by the current user".to_string(),
+        ));
+    }
+    if meta.len() == 0 || meta.len() > MAX_SEED_FILE_BYTES {
+        return Err(SandboxError::InvalidConfig(
+            "staged seed file has an invalid size".to_string(),
+        ));
+    }
+    let nofollow = i32::try_from(RustixOFlags::NOFOLLOW.bits()).map_err(|_| {
+        SandboxError::InvalidConfig("failed to prepare seed no-follow flag".to_string())
+    })?;
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(nofollow);
+    let file = options
+        .open(path)
+        .map_err(|_| SandboxError::InvalidConfig("staged seed file is unreadable".to_string()))?;
+    let opened = file
+        .metadata()
+        .map_err(|_| SandboxError::InvalidConfig("staged seed file is unreadable".to_string()))?;
+    if !opened.file_type().is_file()
+        || opened.permissions().mode() & 0o777 != 0o600
+        || opened.uid() != getuid().as_raw()
+        || opened.len() == 0
+        || opened.len() > MAX_SEED_FILE_BYTES
+    {
+        return Err(SandboxError::InvalidConfig(
+            "staged seed file failed validation".to_string(),
+        ));
+    }
+    let fd = clear_cloexec(&file, "seed").map_err(|_| {
+        SandboxError::InvalidConfig("failed to clear seed fd close-on-exec".to_string())
+    })?;
+    Ok((file, fd))
+}
+
 pub(crate) fn prepare(config: &SandboxConfig) -> Result<SandboxLaunch, SandboxError> {
-    let diag = diagnose();
+    config.resource_limits.validate()?;
+    let runtime_max_secs = config.resource_limits.runtime_max_secs(config.timeout)?;
+    let diag = diagnose(&config.resource_limits);
     if !diag.available {
         return Err(SandboxError::BackendUnavailable(format!(
             "{}: {}",
@@ -707,6 +1339,20 @@ pub(crate) fn prepare(config: &SandboxConfig) -> Result<SandboxLaunch, SandboxEr
         .as_deref()
         .map(PathBuf::from)
         .ok_or_else(|| SandboxError::BackendUnavailable("bubblewrap path missing".to_string()))?;
+    let containment = diag.containment.as_ref().ok_or_else(|| {
+        SandboxError::BackendUnavailable("containment diagnostics missing".to_string())
+    })?;
+    let systemd_run = containment
+        .systemd_run_path
+        .as_deref()
+        .map(PathBuf::from)
+        .ok_or_else(|| SandboxError::BackendUnavailable("systemd-run path missing".to_string()))?;
+    let systemctl = containment
+        .systemctl_path
+        .as_deref()
+        .map(PathBuf::from)
+        .ok_or_else(|| SandboxError::BackendUnavailable("systemctl path missing".to_string()))?;
+    let runtime_dir = format!("/run/user/{}", getuid().as_raw());
 
     let workspace = fs::canonicalize(&config.workspace_host)
         .map_err(|_| SandboxError::Workspace("workspace path is missing".to_string()))?;
@@ -760,28 +1406,78 @@ pub(crate) fn prepare(config: &SandboxConfig) -> Result<SandboxLaunch, SandboxEr
         }
     }
 
+    if config.seed_files.len() > MAX_SEED_FILES {
+        return Err(SandboxError::InvalidConfig(
+            "too many staged seed files".to_string(),
+        ));
+    }
+    let mut seed_entries: Vec<(File, i32, String)> = Vec::new();
+    for seed in &config.seed_files {
+        let guest = validate_seed_guest_path(&seed.guest_path)?;
+        let (file, fd) = open_seed_file(&seed.host_path)?;
+        seed_entries.push((file, fd, guest));
+    }
+
     create_control_etc(&control)?;
     let (seccomp_file, seccomp_fd) = prepare_seccomp_fd(&control)?;
+    let mut guards = vec![seccomp_file];
 
-    let workspace_str = path_str(&workspace)?;
     let control_str = path_str(&control)?;
     let harness_str = path_str(&harness)?;
     let relay_str = path_str(&relay)?;
 
-    let mut args = bwrap_base_args(Some(seccomp_fd))?;
-    args.extend([
-        "--dir".to_string(),
-        "/workspace".to_string(),
+    let mut bwrap_args = bwrap_base_args(Some(seccomp_fd), &config.resource_limits)?;
+    let workspace_size = config.resource_limits.workspace_bytes().to_string();
+    bwrap_args.extend(
+        [
+            "--size",
+            workspace_size.as_str(),
+            "--tmpfs",
+            WORKSPACE_GUEST,
+        ]
+        .map(str::to_string),
+    );
+    let mut dirs: BTreeSet<String> = BTreeSet::new();
+    for dir in [
+        "/workspace/home",
+        "/workspace/work",
+        "/workspace/tmp",
+        "/workspace/home/.local",
+        "/workspace/home/.local/share",
+        "/workspace/home/.local/state",
+        "/workspace/home/.config",
+        "/workspace/home/.cache",
+    ] {
+        dirs.insert(dir.to_string());
+    }
+    for (_, _, guest) in &seed_entries {
+        dirs.extend(seed_parent_dirs(guest));
+    }
+    for dir in dirs {
+        bwrap_args.extend([
+            "--perms".to_string(),
+            "0700".to_string(),
+            "--dir".to_string(),
+            dir,
+        ]);
+    }
+    for (_, fd, guest) in &seed_entries {
+        bwrap_args.extend([
+            "--perms".to_string(),
+            "0600".to_string(),
+            "--file".to_string(),
+            fd.to_string(),
+            guest.clone(),
+        ]);
+    }
+    bwrap_args.extend([
         "--dir".to_string(),
         CONTROL_GUEST.to_string(),
-        "--bind".to_string(),
-        workspace_str.clone(),
-        WORKSPACE_GUEST.to_string(),
         "--ro-bind".to_string(),
-        control_str.clone(),
+        control_str,
         CONTROL_GUEST.to_string(),
         "--ro-bind".to_string(),
-        harness_str.clone(),
+        harness_str,
         HARNESS_GUEST.to_string(),
         "--ro-bind".to_string(),
         relay_str,
@@ -789,16 +1485,16 @@ pub(crate) fn prepare(config: &SandboxConfig) -> Result<SandboxLaunch, SandboxEr
     ]);
     for file in ["hosts", "resolv.conf", "passwd", "group", "nsswitch.conf"] {
         let host_file = control.join("etc").join(file);
-        args.extend([
+        bwrap_args.extend([
             "--ro-bind".to_string(),
             path_str(&host_file)?,
             format!("/etc/{file}"),
         ]);
     }
-    args.extend(["--remount-ro".to_string(), "/".to_string()]);
-    args.extend(["--chdir".to_string(), format!("{WORKSPACE_GUEST}/work")]);
+    bwrap_args.extend(["--remount-ro".to_string(), "/".to_string()]);
+    bwrap_args.extend(["--chdir".to_string(), format!("{WORKSPACE_GUEST}/work")]);
     for (key, value) in fixed_child_env() {
-        args.extend(["--setenv".to_string(), key.to_string(), value]);
+        bwrap_args.extend(["--setenv".to_string(), key.to_string(), value]);
     }
     for arg in &config.harness_args {
         if arg.contains('\0') {
@@ -807,25 +1503,38 @@ pub(crate) fn prepare(config: &SandboxConfig) -> Result<SandboxLaunch, SandboxEr
             ));
         }
     }
-    args.extend([
-        "--".to_string(),
+    let mut relay_command = vec![
         RELAY_GUEST.to_string(),
         "sandbox-relay".to_string(),
         "--unix-socket".to_string(),
         format!("{CONTROL_GUEST}/proxy.sock"),
         "--token-file".to_string(),
         format!("{CONTROL_GUEST}/token"),
+        "--file-limit-bytes".to_string(),
+        config.resource_limits.file_bytes().to_string(),
         "--".to_string(),
         HARNESS_GUEST.to_string(),
-    ]);
-    args.extend(config.harness_args.iter().cloned());
+    ];
+    relay_command.extend(config.harness_args.iter().cloned());
+    bwrap_args.extend(["--".to_string()].into_iter().chain(relay_command));
+
+    let mut command = vec![path_str(&bwrap)?];
+    command.extend(bwrap_args);
+    let unit = format!("peergent-acp-{}.scope", uuid::Uuid::new_v4().simple());
+    let args = systemd_scope_args(&unit, &config.resource_limits, runtime_max_secs, &command);
+    let scope = Some(ScopeHandle::new(systemctl, unit, runtime_dir.clone()));
+    for (file, _, _) in seed_entries {
+        guards.push(file);
+    }
     Ok(SandboxLaunch {
-        program: bwrap,
+        program: systemd_run,
         args,
-        host_cwd: workspace.clone(),
+        host_cwd: workspace,
         guest_cwd: PathBuf::from(format!("{WORKSPACE_GUEST}/work")),
         backend: "bubblewrap",
-        guards: vec![seccomp_file],
+        env: vec![("XDG_RUNTIME_DIR".to_string(), runtime_dir)],
+        scope,
+        guards,
     })
 }
 
@@ -835,7 +1544,7 @@ mod tests {
 
     #[test]
     fn base_args_include_required_namespace_and_mount_flags() {
-        let args = bwrap_base_args(None).unwrap();
+        let args = bwrap_base_args(None, &ResourceLimits::default()).unwrap();
         let joined = args.join(" ");
         for needle in [
             "--unshare-user",
@@ -851,6 +1560,7 @@ mod tests {
             "--clearenv",
             "--proc /proc",
             "--dev /dev",
+            "--size 67108864 --tmpfs /tmp",
             "--ro-bind /usr/bin /usr/bin",
             "--ro-bind /usr/lib /usr/lib",
             "--ro-bind /usr/share /usr/share",
@@ -859,11 +1569,20 @@ mod tests {
             assert!(joined.contains(needle), "missing {needle}: {joined}");
         }
         assert!(!joined.contains("--unshare-all"));
+        assert_eq!(
+            args.iter().filter(|arg| *arg == "/tmp").count(),
+            1,
+            "exactly one /tmp tmpfs expected: {joined}"
+        );
+        assert!(
+            joined.contains("--size 67108864 --tmpfs /tmp"),
+            "tmpfs /tmp must be sized"
+        );
     }
 
     #[test]
     fn mount_list_excludes_private_key_trees_and_usr_local() {
-        let args = bwrap_base_args(None).unwrap();
+        let args = bwrap_base_args(None, &ResourceLimits::default()).unwrap();
         for pair in args.windows(3) {
             if pair[0] != "--ro-bind" {
                 continue;
@@ -890,7 +1609,7 @@ mod tests {
     fn relative_path_entries_are_never_used_for_bwrap_resolution() {
         let dir = create_temp_dir("peergent-path-test-").unwrap();
         let fake = dir.path.join("bwrap");
-        fs::write(&fake, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::copy("/usr/bin/true", &fake).unwrap();
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
         let absolute = std::ffi::OsString::from(dir.path.as_os_str());
         assert_eq!(
@@ -900,6 +1619,165 @@ mod tests {
         let relative = format!(".{}", dir.path.display());
         assert!(resolve_bwrap_from_path(std::ffi::OsStr::new(&relative)).is_none());
         assert!(resolve_bwrap_from_path(std::ffi::OsStr::new(".:/nonexistent")).is_none());
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o4755)).unwrap();
+        assert!(resolve_bwrap_from_path(&absolute).is_none());
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(resolve_bwrap_from_path(&absolute).is_none());
+    }
+
+    #[test]
+    fn diagnose_invalid_limits_returns_top_level_invalid_limits() {
+        let invalid = ResourceLimits {
+            memory_mib: 1,
+            ..ResourceLimits::default()
+        };
+        let diag = diagnose(&invalid);
+        assert_eq!(diag.reason, "invalid_limits");
+        assert!(!diag.available);
+        assert_eq!(
+            diag.containment.as_ref().map(|c| c.reason.as_str()),
+            Some("invalid_limits")
+        );
+    }
+
+    #[test]
+    fn fixed_tool_resolution_uses_only_explicit_paths() {
+        assert!(resolve_fixed_tool(&["/definitely/missing"]).is_none());
+        let resolved = resolve_fixed_tool(&["/usr/bin/true", "/bin/true"]);
+        assert!(resolved.is_some());
+    }
+
+    #[test]
+    fn apparmor_profile_state_detection_handles_temp_root_states() {
+        let dir = create_temp_dir("peergent-aa-state-").unwrap();
+        let etc = dir.path.join("etc");
+        fs::create_dir_all(&etc).unwrap();
+        assert_eq!(
+            detect_apparmor_profile_state_in(&etc, None),
+            "not_applicable"
+        );
+        assert_eq!(
+            detect_apparmor_profile_state_in(&etc, Some(false)),
+            "not_applicable"
+        );
+        assert_eq!(detect_apparmor_profile_state_in(&etc, Some(true)), "absent");
+        fs::write(etc.join("bwrap"), "profile bwrap /usr/bin/bwrap {}\n").unwrap();
+        assert_eq!(
+            detect_apparmor_profile_state_in(&etc, Some(true)),
+            "present"
+        );
+        let disable = etc.join("disable");
+        fs::create_dir_all(&disable).unwrap();
+        fs::write(disable.join("bwrap"), "").unwrap();
+        assert_eq!(
+            detect_apparmor_profile_state_in(&etc, Some(true)),
+            "disabled"
+        );
+        fs::remove_file(disable.join("bwrap")).unwrap();
+        fs::write(etc.join("bwrap-userns-restrict"), "profile\n").unwrap();
+        assert_eq!(
+            detect_apparmor_profile_state_in(&etc, Some(true)),
+            "present"
+        );
+    }
+
+    #[test]
+    fn apparmor_remediation_never_suggests_sysctl_zero_and_notes_path() {
+        for state in ["absent", "disabled", "present"] {
+            let (detail, remediation) = apparmor_remediation(state, "/usr/local/bin/bwrap");
+            assert!(!detail.is_empty() && !remediation.is_empty());
+            assert!(
+                !remediation.contains("sysctl -w"),
+                "must not suggest changing sysctl"
+            );
+            assert!(
+                remediation.contains("do not set") || remediation.contains("do not disable"),
+                "remediation must explicitly warn against weakening sysctl: {remediation}"
+            );
+            assert!(remediation.contains("install-bwrap-apparmor.sh") || state != "absent");
+            assert!(remediation.contains("/usr/bin/bwrap"));
+        }
+        let (_, absent) = apparmor_remediation("absent", "/usr/bin/bwrap");
+        assert!(absent.contains("contrib/apparmor/bwrap"));
+        assert!(absent.contains("install-bwrap-apparmor.sh"));
+    }
+
+    #[test]
+    fn systemd_scope_args_include_required_properties_and_backstop() {
+        let limits = ResourceLimits::default();
+        let args = systemd_scope_args(
+            "peergent-acp-test.scope",
+            &limits,
+            125,
+            &["/usr/bin/bwrap".to_string(), "--foo".to_string()],
+        );
+        let joined = args.join(" ");
+        for needle in [
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            "--unit=peergent-acp-test.scope",
+            "-p MemoryMax=1073741824",
+            "-p MemorySwapMax=0",
+            "-p CPUQuota=100%",
+            "-p TasksMax=128",
+            "-p OOMPolicy=kill",
+            "-p KillMode=control-group",
+            "-p RuntimeMaxSec=125",
+            "-p TimeoutStopSec=1",
+            "-- /usr/bin/bwrap --foo",
+        ] {
+            assert!(joined.contains(needle), "missing {needle}: {joined}");
+        }
+    }
+
+    #[test]
+    fn seed_guest_paths_are_strict_and_parent_dirs_are_ordered() {
+        for bad in [
+            "/etc/passwd",
+            "/workspace/home/",
+            "/workspace/home/../etc",
+            "/workspace/home/.local//x",
+            "/workspace/home//x",
+        ] {
+            assert!(
+                validate_seed_guest_path(Path::new(bad)).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        let good = "/workspace/home/.local/share/opencode/auth.json";
+        assert_eq!(validate_seed_guest_path(Path::new(good)).unwrap(), good);
+        assert_eq!(
+            seed_parent_dirs(good),
+            vec![
+                "/workspace/home/.local",
+                "/workspace/home/.local/share",
+                "/workspace/home/.local/share/opencode"
+            ]
+        );
+    }
+
+    #[test]
+    fn seed_file_validation_rejects_wrong_mode_symlink_missing_and_oversize() {
+        let dir = create_temp_dir("peergent-seed-test-").unwrap();
+        let good = dir.path.join("good");
+        fs::write(&good, b"{}").unwrap();
+        fs::set_permissions(&good, fs::Permissions::from_mode(0o600)).unwrap();
+        let (_, fd) = open_seed_file(&good).unwrap();
+        assert!(fd >= 0);
+        let wrong = dir.path.join("wrong");
+        fs::write(&wrong, b"{}").unwrap();
+        fs::set_permissions(&wrong, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(open_seed_file(&wrong).is_err());
+        let link = dir.path.join("link");
+        std::os::unix::fs::symlink(&good, &link).unwrap();
+        assert!(open_seed_file(&link).is_err());
+        assert!(open_seed_file(&dir.path.join("missing")).is_err());
+        let big = dir.path.join("big");
+        fs::write(&big, vec![b'a'; (MAX_SEED_FILE_BYTES + 1) as usize]).unwrap();
+        fs::set_permissions(&big, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(open_seed_file(&big).is_err());
     }
 
     #[test]
@@ -943,16 +1821,215 @@ mod tests {
 
     #[test]
     fn diagnose_reports_consistent_closed_fields() {
-        let diag = diagnose();
+        let diag = diagnose(&ResourceLimits::default());
         assert_eq!(diag.supported_harnesses.is_empty(), !diag.available);
+        assert!(diag.apparmor_bwrap_profile.is_some());
+        assert!(diag.containment.is_some());
         if diag.available {
             assert_eq!(diag.backend, "bubblewrap");
             assert_eq!(diag.reason, "ok");
             assert_eq!(diag.userns_available, Some(true));
             assert_eq!(diag.supported_harnesses, vec!["opencode"]);
+            let containment = diag.containment.unwrap();
+            assert!(containment.enforced);
+            assert_eq!(containment.reason, "ok");
+            assert_eq!(containment.backend, "systemd_user_scope");
         } else {
             assert!(!diag.remediation.is_empty());
             assert!(!diag.detail.is_empty());
         }
+    }
+
+    fn proc_cmdline_contains(marker: &str) -> bool {
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !name.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            if String::from_utf8_lossy(&cmdline).contains(marker) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn scope_handle_kill_is_bounded_with_hanging_systemctl() {
+        let dir = create_temp_dir("peergent-fake-systemctl-").unwrap();
+        let fake = dir.path.join("systemctl");
+        fs::write(&fake, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let handle = ScopeHandle::new(fake, "peergent-test.scope".to_string(), "/tmp".to_string());
+        let started = Instant::now();
+        assert!(!handle.kill());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "bounded kill took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn scope_handle_kills_detached_setsid_scope_member() {
+        let diag = diagnose(&ResourceLimits::default());
+        if !diag.available {
+            eprintln!("skipping scope integration test: {}", diag.reason);
+            return;
+        }
+        let systemd_run = resolve_systemd_run().unwrap();
+        let systemctl = resolve_systemctl().unwrap();
+        let runtime_dir = format!("/run/user/{}", getuid().as_raw());
+        let unit = format!("peergent-unit-{}.scope", uuid::Uuid::new_v4().simple());
+        let marker = format!(
+            "peergent-scope-marker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let script =
+            format!("setsid /bin/sh -c 'sleep 30; true' {marker} >/dev/null 2>&1 & exit 0");
+        let command = vec!["/bin/sh".to_string(), "-c".to_string(), script];
+        let args = systemd_scope_args(&unit, &ResourceLimits::default(), 10, &command);
+        let outcome = run_bounded(
+            &systemd_run,
+            &args,
+            &[("XDG_RUNTIME_DIR", runtime_dir.as_str())],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(matches!(outcome, BoundedRun::Exited { status, .. } if status.success()));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !proc_cmdline_contains(&marker) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            proc_cmdline_contains(&marker),
+            "detached setsid scope member was not observable"
+        );
+        let handle = ScopeHandle::new(systemctl, unit.clone(), runtime_dir);
+        assert!(handle.kill(), "scope kill failed");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while proc_cmdline_contains(&marker) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !proc_cmdline_contains(&marker),
+            "detached scope member survived scope kill"
+        );
+    }
+
+    #[test]
+    fn probe_containment_reports_closed_reasons_for_injected_tools() {
+        let invalid = ResourceLimits {
+            memory_mib: 1,
+            ..ResourceLimits::default()
+        };
+        let (diag, _, _) = probe_containment(&invalid, None, None, "/tmp".to_string());
+        assert_eq!(diag.reason, "invalid_limits");
+        assert!(!diag.enforced);
+
+        let limits = ResourceLimits::default();
+        let (diag, _, _) = probe_containment(&limits, None, None, "/tmp".to_string());
+        assert_eq!(diag.reason, "systemd_run_missing");
+        let (diag, _, _) = probe_containment(
+            &limits,
+            Some(PathBuf::from("/usr/bin/true")),
+            None,
+            "/tmp".to_string(),
+        );
+        assert_eq!(diag.reason, "systemctl_missing");
+        let missing_runtime = "/definitely/missing-runtime-dir";
+        let (diag, _, _) = probe_containment(
+            &limits,
+            Some(PathBuf::from("/usr/bin/true")),
+            Some(PathBuf::from("/usr/bin/true")),
+            missing_runtime.to_string(),
+        );
+        assert!(
+            diag.reason == "systemd_user_unavailable" || diag.reason == "cgroup_v2_unavailable",
+            "unexpected missing-runtime reason: {}",
+            diag.reason
+        );
+
+        let dir = create_temp_dir("peergent-fake-systemd-run-").unwrap();
+        let runtime_dir = dir.path.join("runtime");
+        fs::create_dir_all(&runtime_dir).unwrap();
+        let fake = dir.path.join("systemd-run-ok");
+        fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let (diag, _, _) = probe_containment(
+            &limits,
+            Some(fake.clone()),
+            Some(PathBuf::from("/usr/bin/true")),
+            runtime_dir.to_string_lossy().into_owned(),
+        );
+        let controllers =
+            fs::read_to_string("/sys/fs/cgroup/cgroup.controllers").unwrap_or_default();
+        let has_controllers = ["memory", "cpu", "pids"]
+            .iter()
+            .all(|needed| controllers.split_whitespace().any(|item| item == *needed));
+        if has_controllers {
+            assert_eq!(diag.reason, "ok");
+            assert!(diag.enforced);
+        } else {
+            assert_eq!(diag.reason, "cgroup_v2_unavailable");
+        }
+
+        let failing = dir.path.join("systemd-run-fail");
+        fs::write(
+            &failing,
+            "#!/bin/sh\necho 'Failed to connect to bus: No such file' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&failing, fs::Permissions::from_mode(0o755)).unwrap();
+        let (diag, _, _) = probe_containment(
+            &limits,
+            Some(failing),
+            Some(PathBuf::from("/usr/bin/true")),
+            runtime_dir.to_string_lossy().into_owned(),
+        );
+        if has_controllers {
+            assert_eq!(diag.reason, "systemd_user_unavailable");
+            assert!(!diag.enforced);
+        }
+    }
+
+    #[test]
+    fn classify_bwrap_failure_keeps_apparmor_attribution_and_remediation() {
+        let (reason, detail, remediation, userns) = classify_bwrap_failure(
+            "setting up uid map: Permission denied",
+            Some(true),
+            "absent",
+            "/usr/bin/bwrap",
+        );
+        assert_eq!(reason, "userns_unavailable");
+        assert_eq!(userns, Some(false));
+        assert!(detail.contains("no bwrap AppArmor profile"));
+        assert!(remediation.contains("contrib/apparmor/bwrap"));
+        assert!(!remediation.contains("sysctl -w"));
+        let (reason, _, remediation, _) = classify_bwrap_failure(
+            "bwrap: unknown option --size",
+            Some(true),
+            "present",
+            "/usr/bin/bwrap",
+        );
+        assert_eq!(reason, "bwrap_flags_unsupported");
+        assert!(remediation.contains(">= 0.9.0"));
+        let (reason, _, _, _) = classify_bwrap_failure(
+            "some other error",
+            Some(false),
+            "not_applicable",
+            "/usr/bin/bwrap",
+        );
+        assert_eq!(reason, "probe_failed");
     }
 }

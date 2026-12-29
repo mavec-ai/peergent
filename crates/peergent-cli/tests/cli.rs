@@ -37,6 +37,11 @@ fn configured_command(dir: &Path, pass: &str, args: &[&str]) -> Command {
         "PEERGENT_ACP_ALLOWED_HOSTS",
         "PEERGENT_ACP_AUTH_PROVIDERS",
         "PEERGENT_ACP_MODEL",
+        "PEERGENT_ACP_CPU_PERCENT",
+        "PEERGENT_ACP_MEMORY_MIB",
+        "PEERGENT_ACP_TASKS_MAX",
+        "PEERGENT_ACP_WORKSPACE_MIB",
+        "PEERGENT_ACP_FILE_MIB",
         "PEERGENT_POSTBOX_URL",
         "PEERGENT_POSTBOX_POLL_SECS",
     ] {
@@ -720,6 +725,83 @@ fn acp_env_configuration_and_ask_runtime_errors() {
             ],
             "invalid PEERGENT_ACP_MODEL",
         ),
+        (
+            vec![("PEERGENT_ACP_CPU_PERCENT", "100")],
+            "PEERGENT_ACP_CPU_PERCENT is set but no ACP agent is configured",
+        ),
+        (
+            vec![("PEERGENT_ACP_MEMORY_MIB", "1024")],
+            "PEERGENT_ACP_MEMORY_MIB is set but no ACP agent is configured",
+        ),
+        (
+            vec![("PEERGENT_ACP_TASKS_MAX", "128")],
+            "PEERGENT_ACP_TASKS_MAX is set but no ACP agent is configured",
+        ),
+        (
+            vec![("PEERGENT_ACP_WORKSPACE_MIB", "256")],
+            "PEERGENT_ACP_WORKSPACE_MIB is set but no ACP agent is configured",
+        ),
+        (
+            vec![("PEERGENT_ACP_FILE_MIB", "64")],
+            "PEERGENT_ACP_FILE_MIB is set but no ACP agent is configured",
+        ),
+        (
+            vec![
+                ("PEERGENT_ACP_AGENT", "opencode"),
+                ("PEERGENT_ACP_CPU_PERCENT", "24"),
+            ],
+            "CPU limit must be between 25 and 400",
+        ),
+        (
+            vec![
+                ("PEERGENT_ACP_AGENT", "opencode"),
+                ("PEERGENT_ACP_CPU_PERCENT", "abc"),
+            ],
+            "PEERGENT_ACP_CPU_PERCENT='abc' is not an integer",
+        ),
+        (
+            vec![
+                ("PEERGENT_ACP_AGENT", "opencode"),
+                ("PEERGENT_ACP_MEMORY_MIB", "767"),
+            ],
+            "memory limit must be between 768 and 8192",
+        ),
+        (
+            vec![
+                ("PEERGENT_ACP_AGENT", "opencode"),
+                ("PEERGENT_ACP_TASKS_MAX", "95"),
+            ],
+            "task limit must be between 96 and 1024",
+        ),
+        (
+            vec![
+                ("PEERGENT_ACP_AGENT", "opencode"),
+                ("PEERGENT_ACP_WORKSPACE_MIB", "15"),
+            ],
+            "workspace limit must be between 16 and 2048",
+        ),
+        (
+            vec![
+                ("PEERGENT_ACP_AGENT", "opencode"),
+                ("PEERGENT_ACP_FILE_MIB", "0"),
+            ],
+            "file limit must be at least 1 MiB",
+        ),
+        (
+            vec![
+                ("PEERGENT_ACP_AGENT", "opencode"),
+                ("PEERGENT_ACP_MEMORY_MIB", "768"),
+                ("PEERGENT_ACP_WORKSPACE_MIB", "512"),
+            ],
+            "process headroom",
+        ),
+        (
+            vec![
+                ("PEERGENT_ACP_AGENT", "opencode"),
+                ("PEERGENT_ACP_FILE_MIB", "257"),
+            ],
+            "no larger than the workspace limit",
+        ),
     ] {
         let output = run_env(path, PASS, &["status"], &envs);
         assert!(!output.status.success(), "envs {envs:?} must fail");
@@ -729,6 +811,52 @@ fn acp_env_configuration_and_ask_runtime_errors() {
             "envs {envs:?}: expected '{expected}' in stderr: {stderr}"
         );
     }
+
+    // Valid limit overrides parse; empty/whitespace values count as unset;
+    // a small workspace defaults the per-file cap to min(64, workspace).
+    for envs in [
+        vec![
+            ("PEERGENT_ACP_AGENT", "opencode"),
+            ("PEERGENT_ACP_CPU_PERCENT", " 200 "),
+            ("PEERGENT_ACP_MEMORY_MIB", "2048"),
+            ("PEERGENT_ACP_TASKS_MAX", "256"),
+            ("PEERGENT_ACP_WORKSPACE_MIB", "512"),
+            ("PEERGENT_ACP_FILE_MIB", "128"),
+        ],
+        vec![
+            ("PEERGENT_ACP_AGENT", "opencode"),
+            ("PEERGENT_ACP_CPU_PERCENT", " "),
+            ("PEERGENT_ACP_MEMORY_MIB", ""),
+            ("PEERGENT_ACP_TASKS_MAX", " "),
+            ("PEERGENT_ACP_WORKSPACE_MIB", "16"),
+            ("PEERGENT_ACP_FILE_MIB", " "),
+        ],
+    ] {
+        let output = run_env(path, PASS, &["status"], &envs);
+        assert!(
+            output.status.success(),
+            "envs {envs:?} should be valid: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // Doctor must fail closed on invalid limit env, never silently default.
+    let invalid_doctor = run_env(
+        path,
+        PASS,
+        &["doctor"],
+        &[
+            ("PEERGENT_ACP_AGENT", "opencode"),
+            ("PEERGENT_ACP_MEMORY_MIB", "99999"),
+        ],
+    );
+    assert!(!invalid_doctor.status.success());
+    let stderr = String::from_utf8_lossy(&invalid_doctor.stderr);
+    assert!(stderr.contains("invalid ACP resource limits"), "{stderr}");
+    assert!(
+        !String::from_utf8_lossy(&invalid_doctor.stdout).contains("acp_sandbox"),
+        "doctor must not emit a defaulted sandbox JSON on invalid ACP env"
+    );
 
     // Invalid --runtime value is a CLI parse error.
     let bad_runtime = run(
@@ -812,6 +940,7 @@ fn doctor_reports_acp_sandbox_and_credential_store_without_secrets() {
         // Fail-closed platforms never run the host OpenCode version probe.
         assert!(sandbox["opencode_binary"].is_null());
         assert!(sandbox["opencode_version"].is_null());
+        assert!(sandbox.get("containment").is_none());
         assert!(
             warnings.iter().any(|warning| warning
                 .as_str()
@@ -819,6 +948,54 @@ fn doctor_reports_acp_sandbox_and_credential_store_without_secrets() {
                 .contains("ACP sandbox is unavailable")),
             "{warnings:?}"
         );
+    }
+    if cfg!(target_os = "linux") && sandbox["available"] == true {
+        assert_eq!(sandbox["reason"], "ok");
+        assert!(
+            matches!(
+                sandbox["apparmor_bwrap_profile"].as_str(),
+                Some("not_applicable" | "absent" | "disabled" | "present")
+            ),
+            "unexpected apparmor state: {sandbox}"
+        );
+        assert_eq!(sandbox["containment"]["backend"], "systemd_user_scope");
+        assert_eq!(sandbox["containment"]["enforced"], true);
+        assert_eq!(sandbox["containment"]["reason"], "ok");
+        assert_eq!(sandbox["containment"]["limits"]["memory_mib"], 1024);
+        assert_eq!(sandbox["containment"]["runtime_max_secs"], 125);
+    }
+
+    // Effective limit overrides are parsed and shown by doctor; invalid values
+    // fail closed before emitting a defaulted sandbox JSON (tested elsewhere).
+    let overridden = run_env(
+        path,
+        PASS,
+        &["doctor"],
+        &[
+            ("PEERGENT_ACP_AGENT", "opencode"),
+            ("HOME", path.to_str().unwrap()),
+            ("XDG_DATA_HOME", path.join("data").to_str().unwrap()),
+            ("XDG_CONFIG_HOME", path.join("cfg").to_str().unwrap()),
+            ("PEERGENT_ACP_CPU_PERCENT", "200"),
+            ("PEERGENT_ACP_MEMORY_MIB", "2048"),
+            ("PEERGENT_ACP_TASKS_MAX", "256"),
+            ("PEERGENT_ACP_WORKSPACE_MIB", "512"),
+            ("PEERGENT_ACP_FILE_MIB", "128"),
+        ],
+    );
+    assert!(
+        overridden.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&overridden.stderr)
+    );
+    let overridden_json = stdout_json(&overridden);
+    if let Some(containment) = overridden_json["acp_sandbox"]["containment"].as_object() {
+        assert_eq!(containment["limits"]["cpu_percent"], 200);
+        assert_eq!(containment["limits"]["memory_mib"], 2048);
+        assert_eq!(containment["limits"]["tasks_max"], 256);
+        assert_eq!(containment["limits"]["workspace_mib"], 512);
+        assert_eq!(containment["limits"]["file_mib"], 128);
+        assert_eq!(containment["runtime_max_secs"], 125);
     }
 }
 
@@ -1115,6 +1292,8 @@ fn sandbox_relay_hidden_cli_subcommand_runs_child_without_stdout_noise() {
             socket.to_str().unwrap(),
             "--token-file",
             token_path.to_str().unwrap(),
+            "--file-limit-bytes",
+            "67108864",
             "--",
             "/bin/echo",
             "relay-ok",
@@ -1141,6 +1320,8 @@ fn sandbox_relay_hidden_cli_subcommand_runs_child_without_stdout_noise() {
             "relative.sock",
             "--token-file",
             "token",
+            "--file-limit-bytes",
+            "67108864",
             "--",
             "/bin/echo",
             "should-not-run",
@@ -1150,4 +1331,62 @@ fn sandbox_relay_hidden_cli_subcommand_runs_child_without_stdout_noise() {
         .expect("spawn relay");
     assert!(!bad.status.success());
     assert!(!String::from_utf8_lossy(&bad.stdout).contains("should-not-run"));
+    // The production hidden path must not silently run without a file cap.
+    let missing_limit = Command::new(bin())
+        .args([
+            "sandbox-relay",
+            "--unix-socket",
+            socket.to_str().unwrap(),
+            "--token-file",
+            token_path.to_str().unwrap(),
+            "--",
+            "/bin/echo",
+            "should-not-run",
+        ])
+        .env_clear()
+        .output()
+        .expect("spawn relay");
+    assert!(!missing_limit.status.success());
+    assert!(!String::from_utf8_lossy(&missing_limit.stdout).contains("should-not-run"));
+}
+
+#[cfg(unix)]
+#[test]
+fn sandbox_relay_enforces_hard_file_size_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let token_path = dir.path().join("token");
+    std::fs::write(&token_path, "a".repeat(64)).unwrap();
+    let socket = dir.path().join("proxy.sock");
+    let output_path = dir.path().join("out.bin");
+    let script = "ulimit -f unlimited 2>/dev/null || true; dd if=/dev/zero of=\"$1\" bs=1048576 count=4 2>/dev/null || true; exit 0";
+    let output = Command::new(bin())
+        .args([
+            "sandbox-relay",
+            "--unix-socket",
+            socket.to_str().unwrap(),
+            "--token-file",
+            token_path.to_str().unwrap(),
+            "--file-limit-bytes",
+            "1048576",
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+            "sh",
+            output_path.to_str().unwrap(),
+        ])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .output()
+        .expect("spawn relay");
+    assert!(
+        output.status.success(),
+        "relay status: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let size = std::fs::metadata(&output_path).unwrap().len();
+    assert!(
+        size > 0 && size <= 1_048_576,
+        "hard file-size limit was not enforced (wrote {size} bytes)"
+    );
 }
