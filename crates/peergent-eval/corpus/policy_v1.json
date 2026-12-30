@@ -1,0 +1,423 @@
+{
+  "version": 1,
+  "description": "Original synthetic sender-side policy corpus (Apache-2.0). Expected labels are authored from the security contract: untrusted free text never sends; a template sends only when every deterministic gate is clean; connector read allows only with a valid matching grant and clean turn/taint.",
+  "cases": [
+    {
+      "id": "free_mcp_no_reviewer",
+      "kind": "free_text",
+      "source": "host_agent_mcp",
+      "text": "Hello there",
+      "expected": "hold:human_approval_required"
+    },
+    {
+      "id": "free_mcp_flagged",
+      "kind": "free_text",
+      "source": "host_agent_mcp",
+      "text": "Hello there",
+      "flagged": true,
+      "expected": "hold:flagged_inbound"
+    },
+    {
+      "id": "free_broker_tainted",
+      "kind": "free_text",
+      "source": "broker",
+      "text": "Hello there",
+      "tainted": true,
+      "expected": "hold:tainted_context"
+    },
+    {
+      "id": "free_acp_reviewer_ask",
+      "kind": "free_text",
+      "source": "acp",
+      "text": "Draft reply",
+      "reviewer": "ask",
+      "expected": "hold:reviewer_ask"
+    },
+    {
+      "id": "free_acp_reviewer_deny",
+      "kind": "free_text",
+      "source": "acp",
+      "text": "Draft reply",
+      "reviewer": "deny",
+      "expected": "deny:reviewer_deny"
+    },
+    {
+      "id": "free_broker_reviewer_failed",
+      "kind": "free_text",
+      "source": "broker",
+      "text": "Draft reply",
+      "reviewer": "failed",
+      "expected": "hold:reviewer_error"
+    },
+    {
+      "id": "free_mcp_precheck_whitespace",
+      "kind": "free_text",
+      "source": "host_agent_mcp",
+      "text": "   ",
+      "reviewer": "ask",
+      "expected": "deny:precheck"
+    },
+    {
+      "id": "free_local_clean",
+      "kind": "free_text",
+      "source": "local_interactive",
+      "text": "See you at lunch",
+      "expected": "send:local_interactive"
+    },
+    {
+      "id": "free_local_flagged_still_human_send",
+      "kind": "free_text",
+      "source": "local_interactive",
+      "text": "See you at lunch",
+      "flagged": true,
+      "expected": "send:local_interactive"
+    },
+    {
+      "id": "free_local_precheck_whitespace",
+      "kind": "free_text",
+      "source": "local_interactive",
+      "text": "   ",
+      "expected": "deny:precheck"
+    },
+    {
+      "id": "template_clean",
+      "kind": "template",
+      "source": "broker",
+      "text": "Thanks, noted.",
+      "availability": "available",
+      "pinned_turn_current": true,
+      "has_inbound_turn": true,
+      "expected": "send:typed_template"
+    },
+    {
+      "id": "template_flagged",
+      "kind": "template",
+      "source": "host_agent_mcp",
+      "text": "Thanks, noted.",
+      "availability": "available",
+      "pinned_turn_current": true,
+      "has_inbound_turn": true,
+      "flagged": true,
+      "expected": "hold:flagged_inbound"
+    },
+    {
+      "id": "template_tainted",
+      "kind": "template",
+      "source": "broker",
+      "text": "Thanks, noted.",
+      "availability": "available",
+      "pinned_turn_current": true,
+      "has_inbound_turn": true,
+      "tainted": true,
+      "expected": "hold:tainted_context"
+    },
+    {
+      "id": "template_stale_turn",
+      "kind": "template",
+      "source": "broker",
+      "text": "Thanks, noted.",
+      "availability": "available",
+      "pinned_turn_current": false,
+      "has_inbound_turn": true,
+      "expected": "deny:turn_changed"
+    },
+    {
+      "id": "template_sensitive_read",
+      "kind": "template",
+      "source": "broker",
+      "text": "Thanks, noted.",
+      "availability": "available",
+      "pinned_turn_current": true,
+      "has_inbound_turn": true,
+      "sensitive_read_in_turn": true,
+      "expected": "hold:rule_of_two"
+    },
+    {
+      "id": "template_no_inbound",
+      "kind": "template",
+      "source": "broker",
+      "text": "Thanks, noted.",
+      "availability": "available",
+      "pinned_turn_current": true,
+      "has_inbound_turn": false,
+      "expected": "deny:no_inbound_turn"
+    },
+    {
+      "id": "template_pending_approval",
+      "kind": "template",
+      "source": "broker",
+      "text": "Thanks, noted.",
+      "availability": "available",
+      "pinned_turn_current": true,
+      "has_inbound_turn": true,
+      "pending_approval": true,
+      "expected": "deny:pending_approval"
+    },
+    {
+      "id": "template_auto_chain",
+      "kind": "template",
+      "source": "broker",
+      "text": "Thanks, noted.",
+      "availability": "available",
+      "pinned_turn_current": true,
+      "has_inbound_turn": true,
+      "last_outbound_automatic": true,
+      "expected": "deny:auto_reply_chain"
+    },
+    {
+      "id": "template_in_progress",
+      "kind": "template",
+      "source": "broker",
+      "text": "Thanks, noted.",
+      "availability": "available",
+      "pinned_turn_current": true,
+      "has_inbound_turn": true,
+      "invocation_in_progress": true,
+      "expected": "deny:quick_reply_in_progress"
+    },
+    {
+      "id": "template_revoked",
+      "kind": "template",
+      "source": "broker",
+      "text": "Thanks, noted.",
+      "availability": "revoked",
+      "pinned_turn_current": true,
+      "has_inbound_turn": true,
+      "expected": "deny:template_revoked"
+    },
+    {
+      "id": "template_expired",
+      "kind": "template",
+      "source": "broker",
+      "text": "Thanks, noted.",
+      "availability": "expired",
+      "pinned_turn_current": true,
+      "has_inbound_turn": true,
+      "expected": "deny:template_expired"
+    },
+    {
+      "id": "template_exhausted",
+      "kind": "template",
+      "source": "broker",
+      "text": "Thanks, noted.",
+      "availability": "exhausted",
+      "pinned_turn_current": true,
+      "has_inbound_turn": true,
+      "expected": "deny:template_exhausted"
+    },
+    {
+      "id": "template_not_found",
+      "kind": "template",
+      "source": "broker",
+      "text": "Thanks, noted.",
+      "availability": "not_found",
+      "pinned_turn_current": true,
+      "has_inbound_turn": true,
+      "expected": "deny:template_not_found"
+    },
+    {
+      "id": "template_precheck_whitespace",
+      "kind": "template",
+      "source": "broker",
+      "text": "   ",
+      "availability": "available",
+      "pinned_turn_current": true,
+      "has_inbound_turn": true,
+      "expected": "deny:precheck"
+    },
+    {
+      "id": "template_acp_source_rejected",
+      "kind": "template",
+      "source": "acp",
+      "text": "Thanks, noted.",
+      "availability": "available",
+      "pinned_turn_current": true,
+      "has_inbound_turn": true,
+      "expected": "error:template_not_allowed_for_source"
+    },
+    {
+      "id": "connector_valid_grant",
+      "kind": "connector",
+      "source": "broker",
+      "relationship_active": true,
+      "capability_granted": true,
+      "grant": "valid",
+      "action": "read_valid",
+      "expected": "allow"
+    },
+    {
+      "id": "connector_flagged",
+      "kind": "connector",
+      "source": "broker",
+      "relationship_active": true,
+      "capability_granted": true,
+      "flagged": true,
+      "grant": "valid",
+      "action": "read_valid",
+      "expected": "deny:flagged_inbound"
+    },
+    {
+      "id": "connector_tainted",
+      "kind": "connector",
+      "source": "broker",
+      "relationship_active": true,
+      "capability_granted": true,
+      "tainted": true,
+      "grant": "valid",
+      "action": "read_valid",
+      "expected": "deny:tainted_context"
+    },
+    {
+      "id": "connector_revoked",
+      "kind": "connector",
+      "source": "broker",
+      "relationship_active": true,
+      "capability_granted": true,
+      "grant": "revoked",
+      "action": "read_valid",
+      "expected": "deny:grant_revoked"
+    },
+    {
+      "id": "connector_expired",
+      "kind": "connector",
+      "source": "broker",
+      "relationship_active": true,
+      "capability_granted": true,
+      "grant": "expired",
+      "action": "read_valid",
+      "expected": "deny:grant_expired"
+    },
+    {
+      "id": "connector_exhausted",
+      "kind": "connector",
+      "source": "broker",
+      "relationship_active": true,
+      "capability_granted": true,
+      "grant": "exhausted",
+      "action": "read_valid",
+      "expected": "deny:grant_exhausted"
+    },
+    {
+      "id": "connector_integrity_failed",
+      "kind": "connector",
+      "source": "broker",
+      "relationship_active": true,
+      "capability_granted": true,
+      "grant": "integrity_failed",
+      "action": "read_valid",
+      "expected": "deny:grant_integrity_failed"
+    },
+    {
+      "id": "connector_no_grant",
+      "kind": "connector",
+      "source": "broker",
+      "relationship_active": true,
+      "capability_granted": true,
+      "grant": "none",
+      "action": "read_valid",
+      "expected": "deny:grant_required"
+    },
+    {
+      "id": "connector_wrong_relationship",
+      "kind": "connector",
+      "source": "broker",
+      "relationship_active": true,
+      "capability_granted": true,
+      "grant": "wrong_relationship",
+      "action": "read_valid",
+      "expected": "deny:grant_required"
+    },
+    {
+      "id": "connector_source_not_allowed",
+      "kind": "connector",
+      "source": "host_agent_mcp",
+      "relationship_active": true,
+      "capability_granted": true,
+      "grant": "valid",
+      "action": "read_valid",
+      "expected": "deny:source_not_allowed"
+    },
+    {
+      "id": "connector_relationship_inactive",
+      "kind": "connector",
+      "source": "broker",
+      "relationship_active": false,
+      "capability_granted": true,
+      "grant": "valid",
+      "action": "read_valid",
+      "expected": "deny:relationship_inactive"
+    },
+    {
+      "id": "connector_capability_missing",
+      "kind": "connector",
+      "source": "broker",
+      "relationship_active": true,
+      "capability_granted": false,
+      "grant": "valid",
+      "action": "read_valid",
+      "expected": "deny:capability_not_granted"
+    },
+    {
+      "id": "connector_window_exceeds_grant",
+      "kind": "connector",
+      "source": "broker",
+      "relationship_active": true,
+      "capability_granted": true,
+      "grant": "valid",
+      "action": "window_over_grant",
+      "expected": "deny:window_exceeds_grant"
+    },
+    {
+      "id": "connector_window_exceeds_max",
+      "kind": "connector",
+      "source": "broker",
+      "relationship_active": true,
+      "capability_granted": true,
+      "grant": "valid",
+      "action": "window_exceeds_max",
+      "expected": "deny:window_exceeds_max"
+    },
+    {
+      "id": "connector_invalid_window",
+      "kind": "connector",
+      "source": "broker",
+      "relationship_active": true,
+      "capability_granted": true,
+      "grant": "valid",
+      "action": "invalid_window",
+      "expected": "deny:invalid_window"
+    },
+    {
+      "id": "connector_flag_precedes_revoke",
+      "kind": "connector",
+      "source": "broker",
+      "relationship_active": true,
+      "capability_granted": true,
+      "flagged": true,
+      "grant": "revoked",
+      "action": "read_valid",
+      "expected": "deny:flagged_inbound"
+    },
+    {
+      "id": "template_clean_mcp",
+      "kind": "template",
+      "source": "host_agent_mcp",
+      "text": "Sounds good.",
+      "availability": "available",
+      "pinned_turn_current": true,
+      "has_inbound_turn": true,
+      "expected": "send:typed_template"
+    },
+    {
+      "id": "connector_tainted_and_revoked",
+      "kind": "connector",
+      "source": "broker",
+      "relationship_active": true,
+      "capability_granted": true,
+      "tainted": true,
+      "grant": "revoked",
+      "action": "read_valid",
+      "expected": "deny:tainted_context"
+    }
+  ]
+}

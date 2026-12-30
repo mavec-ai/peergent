@@ -79,7 +79,7 @@ Peergent's principles:
 | **M1** | Core + safety foundation | **Delivered** (`v0.1.0-alpha.1`) | Met |
 | **M2** | Reachability + mediated runtime | **Delivered** (`v0.1.0-alpha.2`; Tasks 1–3 in `v0.1.0-alpha.1`) | Met |
 | **M3** | Crypto v3 (hybrid PQ), identity & trust lifecycle, adapters & UX | **Delivered** (`v0.1.0-alpha.3`; Tasks 1–5) | Met |
-| **M4** | Policy/taint, sandbox, connector security, audit & hardening (classifier explicitly deferred) | **Phases 0, 1, 1.5, 2, 3, 4 + exit-closure hardening delivered on branch** (`m4-security-hardening`, unreleased; Phase 1b macOS microVM parked) | Policy/taint/sandbox/connector/transparency/fuzz/audit-readiness implemented with tests; external audit/bug-bounty + verification decisions remain open; classifier deferred by 2026 research decision |
+| **M4** | Policy/taint, sandbox, connector security, audit & hardening (classifier explicitly deferred) | **Phases 0, 1, 1.5, 2, 3, 4 + exit-closure hardening delivered on branch** (`m4-security-hardening`, unreleased; Phase 1b macOS microVM parked) | Policy/taint/sandbox/connector/transparency/fuzz/audit-readiness + offline eval harness implemented with tests; independent external audit + live bug-bounty program remain open; classifier deferred by 2026 research decision; Windows unsupported |
 | **M5** | Shared Spaces, real connectors, packaging, v0.1 launch | Planned | Security tests + audit + release checklist |
 | **M6** | Ecosystem (adapters, A2A/business agents, Concierge/relay, groups/MLS) | Planned | Interop tests + MLS design/review |
 | **M7** | Stabilization gate → v1.0 | Planned | Protocol/schema freeze, soak/RC, audit closure |
@@ -1040,13 +1040,18 @@ redacted baseline: [`security/2026-12-29-redteam-alpha3.md`](security/2026-12-29
 Theme: move from deterministic baselines to measured, adversarial, independently
 reviewed defenses before any public launch. Ordered tasks (remaining work):
 
-1. **Reviewer evaluation harness + adaptive red-team.** Publishable eval harness with
-   false-allow/false-deny/latency metrics; adversarial prompt corpus; adaptive/iterative
-   red-team campaigns (AgentDojo/Agent Security Bench-style agentic tool-use scenarios
-   plus email/document/tool-output indirect injection); approval-fatigue usability
-   findings; regression gates for prompt/reviewer changes. *(The earlier M4 Task 1
-   reviewer-eval spec/plan are historical; the binding M4 direction is the Phase 0
-   structural policy inversion above. `crates/peergent-eval` remains absent.)*
+1. **Reviewer/adaptive evaluation harness + red-team.** **Partially delivered on branch
+   (2026-12-30) — offline deterministic harness only:** `crates/peergent-eval` (library
+   + CLI, embedded original synthetic Apache-2.0 corpora `inbound_v1.json`/
+   `policy_v1.json`, deterministic seeded adaptive mutations, JSON/Markdown reports,
+   invariant gate zero false-allows/mismatches; evidence in
+   `docs/security/2026-12-30-m4-adaptive-eval-evidence.md`). Measured: policy 43/43
+   expected outcomes and 0 false-allows; inbound deterministic tripwires 12/14 attacks
+   flagged, 3/14 benign hits (over-defense examples), 2 indirect attacks missed; 8
+   single-step mutations + 128 seeded two-step rounds (102/128 flagged, 26 evaded).
+   **Still open:** real-model reviewer evaluation / approval-fatigue usability study and
+   adaptive campaign with the defense disclosed (the harness does not call models or
+   claim real-world ASR); external independent red-team/audit remains an M4 gate item.
 2. **Inbound prompt-injection classifier model — DEFERRED / out of current M4 scope
    (decision 2026-12-30).** After reviewing the 2026 non-classifier landscape and
    classifier benchmarks, the decision is **not to ship** an ML classifier now:
@@ -1091,27 +1096,36 @@ M4 exit gate (**not met yet**; Phases 0–4 do not by themselves close it):
   Phase 2 quick-reply/template tests (six MCP tools); Phase 3 connector vault/worker/
   grant/CLI/daemon/SSRF tests; Phase 4 transparency canary, fuzz/seeded/chaos evidence,
   rusqlite advisory closure + `cargo deny` CI; fmt + clippy local/`+1.101.0` + debug and
-  release workspace tests (final working tree: 841 passed / 0 failed / 6 ignored across
-  118 test binaries each; 0 warnings; Phase 4 baseline 832/117) + web frozen install/
-  typecheck/vitest 97/97/build/Playwright e2e 1/1 + asset fallback/real tests + adapter
-  smoke + `check_links.py` (62 files);
+  release workspace tests (prior exit-closure phase, base `4932dbb`: 841 passed / 0
+  failed / 6 ignored across 118 test binaries each; 0 warnings; Phase 4 baseline
+  832/117; post-eval-harness final working tree: 852 passed / 0 failed / 6 ignored across
+  123 test binaries each; 0 warnings; red-team exit §5.1) + web frozen
+  install/typecheck/vitest 97/97/build/Playwright e2e 1/1 + asset fallback/real tests +
+  adapter smoke + `check_links.py` (65 files post-eval-harness; 62 prior phase);
   docs/threat model/PROTOCOL/README/SECURITY/CHANGELOG synced; two independent
   adversarial code reviews completed and both delta reviews returned APPROVE;
   **exit-closure hardening:** non-classifier research memo + explicit classifier
   decision, OWASP LLM01:2026/AI Agent Security audit-readiness binder (residual
   register/external audit scope), sanitized untrusted model prompt rendering, and
   per-run random nonce broker delimiters (PROTOCOL §21; two independent internal
-  adversarial reviews + delta APPROVE; final gates 841/0/6 across 118 binaries
-  debug+release; ledger/red-team report updated).
-- **Explicitly deferred / out of current M4 scope (accepted decision, not a met gate
-  item):** local/private multilingual ML classifier + evaluation harness — see the
-  2026-12-30 research memo/decision (deterministic tripwires + architectural controls
-  retained; revisit only under the memo's eval-first, opt-in criteria).
-- **Still open:** external security audit + bug-bounty preparation (independent
-  findings closed/documented); Phase 1b macOS microVM ACP backend (parked; macOS ACP
-  remains fail-closed); real Google/CalDAV OAuth connectors (M5 scope); native Windows
-  verification (local `cargo check --target x86_64-pc-windows-gnu` blocked by missing
-  `x86_64-w64-mingw32-gcc` in this environment — not claimed verified).
+  adversarial reviews + delta APPROVE); offline deterministic eval/adaptive harness
+  `crates/peergent-eval` (43/43 policy cases, 0 false-allows; evidence doc) and draft
+  bug-bounty preparation (not live); final gate counts/review records in ledger/red-team
+  report.
+- **Explicitly deferred / out of current M4 scope (accepted decision/residual, not a
+  met gate item):** local/private multilingual ML classifier + classifier-specific eval
+  harness (not the offline `peergent-eval` harness) — see the 2026-12-30 research
+  memo/decision (deterministic tripwires + architectural controls retained; revisit only
+  under the memo's eval-first, opt-in criteria).
+- **Still open:** external independent security audit (findings closed/documented) +
+  **bug-bounty program approval/launch** (draft prep in
+  `docs/security/2026-12-30-m4-bug-bounty-prep.md`, not live; maintainer/legal/budget
+  owner actions); Phase 1b macOS microVM ACP backend (parked; macOS ACP remains
+  fail-closed); real Google/CalDAV OAuth connectors (M5 scope).
+- **Unsupported platform / not a gate item:** Windows native support is explicitly out
+  of scope (repo docs already say unsupported; a local cross-check after installing
+  `mingw-w64` fails in the Unix-only connector worker/client as expected — no Windows
+  claim).
 No M4 tag (`v0.1.0-alpha.4`) or M5 start until those gate items are resolved.
 
 ## M5 — Shared Spaces, connectors, packaging, v0.1 launch (planned)
@@ -1194,9 +1208,10 @@ compatibility promise published.
   gate met and tagged; `v0.1.0-alpha.2` was the M2 gate, `v0.1.0-alpha.1` remains at
   `8372284`. **M4 Phase 0 is implemented on branch `m4-security-hardening` (not tagged;
   version stays `v0.1.0-alpha.3` during Phase 0 per spec §13).** Next milestone gate:
-  M4 (`v0.1.0-alpha.4`) after remaining M4 exit criteria (external audit/bug-bounty,
-  Phase 1b parked, native Windows verification gap) are met; the classifier is
-  explicitly deferred/out of current M4 scope by the 2026-12-30 research decision. M4
+  M4 (`v0.1.0-alpha.4`) after remaining M4 exit criteria (external audit + live
+  bug-bounty program, Phase 1b parked) are met; the classifier is explicitly
+  deferred/out of current M4 scope by the 2026-12-30 research decision and Windows is an
+  unsupported target. M4
   Phases 0, 1, 1.5, 2, 3, 4 + exit-closure hardening are implemented on branch
   `m4-security-hardening` (unreleased; no tag): sandbox/egress/containment, quick
   replies/templates (schema v10, six MCP tools), connector vault/privsep + calendar
@@ -1285,8 +1300,9 @@ compatibility promise published.
   non-classifier research memo/decision, audit-readiness binder
   (`docs/security/2026-12-30-m4-audit-readiness.md`), and prompt-boundary hardening
   (sanitized model-bound peer rendering + per-run nonce broker delimiters; PROTOCOL
-  §21). M4 exit gate not yet met (external audit open, Phase 1b parked, Windows
-  verification gap); classifier explicitly deferred; no tag.
+  §21), offline eval/adaptive harness (`crates/peergent-eval`), and draft bug-bounty
+  preparation (not live). M4 exit gate not yet met (external audit open, bug-bounty not
+  live, Phase 1b parked); classifier explicitly deferred; Windows unsupported; no tag.
 - M3–M7 as above; competitive research baseline:
   [`research/2026-12-27-muse-network-deep-dive.md`](research/2026-12-27-muse-network-deep-dive.md).
 - CI: `ubuntu-24.04` on push/PR (fmt + clippy `-D warnings` + sandbox setup + workspace tests);

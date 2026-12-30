@@ -3461,7 +3461,8 @@ of connector state, web grant management, and MCP connector tools are deferred t
 > **Additive to §20:** no schema, wire/protocol, envelope, or MCP tool-count change. This
 > section records the classifier decision and low-risk deterministic prompt-boundary
 > hardening from the 2026 non-classifier defense research; the M4 exit gate remains open
-> (external audit/bug bounty; Phase 1b parked; native Windows verification not claimed).
+> (independent external audit + live bug-bounty program; Phase 1b parked; Windows is an
+> unsupported target, not a gate item).
 
 **Classifier decision.** No ML/classifier for inbound prompt injection is shipped in the
 current M4 scope; it is explicitly deferred/out of scope after reviewing 2026
@@ -3502,3 +3503,15 @@ patterns / CaMeL / deterministic monitors, reproducibility commands/evidence ind
 residual-risk register, accepted decision (classifier deferred), suggested external
 audit scope/questions, and the open M4 exit-gate checklist. No tag or M4-complete claim
 is made.
+
+**Offline eval/adaptive harness (development tool, not runtime).** `crates/peergent-eval`
+(library + CLI `peergent-eval/1`, no `unsafe`, offline/sync, no daemon/store/network
+dependency) runs the production pure functions (`assess_inbound_text`,
+`evaluate_pre_review`, `evaluate_post_review`, `evaluate_template_invocation`,
+`evaluate_connector_action`) against embedded original synthetic corpora
+(`inbound_v1.json`, `policy_v1.json`) plus seeded deterministic mutations. Reports are
+JSON/Markdown; the exit gate requires zero policy false-allows/mismatches. It does not
+call models or claim real-world ASR; evidence in
+`docs/security/2026-12-30-m4-adaptive-eval-evidence.md`. Draft bug-bounty prep (not
+live): `docs/security/2026-12-30-m4-bug-bounty-prep.md`. Windows remains unsupported
+(not a gate item); external audit and live bug-bounty launch stay open.

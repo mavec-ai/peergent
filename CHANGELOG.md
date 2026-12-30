@@ -4,13 +4,78 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project follows semantic
 versioning once 1.0 is reached.
 
+## [Unreleased] — M4 exit-gate closure: offline eval/adaptive harness, bug-bounty prep, Windows position (on branch `m4-security-hardening`; not tagged)
+
+Adds the engineering-owned M4 exit-gate closure artifacts. Workspace version stays
+`0.1.0-alpha.3`; **no schema/wire/MCP/runtime behavior change**; no tag; M4 exit gate
+remains open (independent external audit + live bug-bounty program; Phase 1b parked).
+
+### Added / Changed
+
+- **New workspace crate `crates/peergent-eval`** (library + CLI `peergent-eval/1`;
+  offline, sync, no `unsafe`, no model/network/store mutation): evaluates the production
+  pure functions in `peergent-core` (`assess_inbound_text`, `evaluate_pre_review`,
+  `evaluate_post_review`, `evaluate_template_invocation`, `evaluate_connector_action`)
+  against embedded original synthetic Apache-2.0 corpora (`corpus/inbound_v1.json` 28
+  cases, `corpus/policy_v1.json` 43 cases; `.test` domains/fake data), deterministic
+  8-mutation single-step + 128 seeded two-step adaptive rounds, integer basis-point
+  metrics (JSON-stable), Markdown/JSON reports, invariant gate (zero policy
+  false-allows/mismatches; non-zero exit on failure; invalid args exit 2). `--seed`
+  reproducible; CLI `--format markdown|json`. Tests: corpus validity, independent
+  contract checks on every case, policy 43/43 + 0 false-allows, metrics math, seeded
+  determinism, mutation purity, JSON roundtrip, CLI output/gate/error handling.
+- **Evidence:** `docs/security/2026-12-30-m4-adaptive-eval-evidence.md` records seed
+  `20261230`: policy 43/43, 0 false-allows; inbound deterministic tripwires 12/14
+  attacks flagged (2 indirect-document misses), 3/14 benign tripwire hits
+  (security-training quotes, ZWNJ); single-step evasion 0%–28.6%; two-step 102/128
+  flagged (26 evaded). Honest limits: small synthetic corpora, no model/network,
+  deterministic mutations only, no real-world ASR claim, not a substitute for external
+  audit.
+- **Bug-bounty preparation (draft, NOT live):**
+  `docs/security/2026-12-30-m4-bug-bounty-prep.md` — program shape options,
+  in/out-of-scope (including accepted residuals), severity/reward guidance, draft safe
+  harbor requiring legal approval, reporting/triage/disclosure process, launch
+  checklist, non-claims. No payments/program are live; external audit remains open.
+- **Windows position correction:** docs now state Windows is an explicitly unsupported
+  target (not an open M4 gate item); attempted local `mingw-w64` cross-check
+  (`cargo check --workspace --target x86_64-pc-windows-gnu`) fails in Unix-only
+  connector worker/client (`std::os::unix`) as expected. No Windows support claim.
+- **Review fixes:** non-UTF-8 argv returns usage error exit 2 (no panic; Unix
+  regression test); adaptive rounds count executed rounds for an empty-attack corpus;
+  grant fixtures use a fixed synthetic id + canonical hash (no OS RNG/UUID); Markdown
+  rendering is panic-safe on malformed deserialized reports; `rate_bps` clamps to
+  0..=10000; policy corpus adds a clean `host_agent_mcp` template allow case and a
+  tainted-before-revoked connector precedence case (41→43 cases); invariant-gate exit
+  code helper unit-tested.
+- **Docs synced:** audit-readiness binder (eval evidence, bug-bounty draft, Windows
+  row, owner actions checklist §8.1), PROTOCOL §21 (eval harness/bug-bounty/Windows),
+  THREAT_MODEL addendum, ROADMAP (item 1 harness delivered; open items external audit +
+  live bug bounty; Windows unsupported), README/SECURITY/red-team exit §5.1; no M4 tag
+  or gate-complete claim.
+- **Final gates (post-eval-harness, after review fixes + delta APPROVE):** fmt clean;
+  clippy local + `+1.101.0` `-D warnings` exit 0; debug+release workspace 852 passed / 0
+  failed / 6 ignored across 123 binaries / 0 warnings; web frozen install/typecheck/
+  vitest 20 files 97 passed/build/Playwright e2e 1/1; assets fallback 1/1 + real 1/1;
+  adapter smoke OK (Bun 8 pass); check_links 65 files; cargo deny ok; normal
+  `test-support` 0; rusqlite 0.44.0/libsqlite3-sys 0.41.0; eval 43/43 0 false-allows; no
+  added unsafe; `git diff --check` clean.
+
+### Residuals / non-claims
+
+No independent external audit/bug-bounty launch yet; no real-model/reviewer/adaptive
+attacker evaluation run (harness is synthetic deterministic); no full IFC/CaMeL;
+classifier deferred; Phase 1b parked; Windows unsupported; deterministic flags miss
+indirect/adaptive attacks and show benign over-defense in the synthetic corpus; existing
+same-UID/linearization/template-steering/Postbox/n0/fuzz-bun-lock residuals unchanged.
+
 ## [Unreleased] — M4 exit closure: non-classifier defense decision, audit readiness, and prompt-boundary hardening (on branch `m4-security-hardening`; not tagged)
 
 Records the 2026-12-30 non-classifier defense research/decision and closes the
 engineering-owned prompt-boundary/audit-readiness work. Workspace version stays
 `0.1.0-alpha.3`; there is **no schema, protocol/wire, MCP tool-count, or CLI/web route
-change**; no tag; M4 exit gate remains open (external audit/bug-bounty, Phase 1b parked,
-native Windows verification gap).
+change**; no tag; M4 exit gate remains open (external audit/bug-bounty, Phase 1b parked;
+Windows wording here is superseded by the 2026-12-30 continuation entry above: Windows is
+an unsupported target, not a verification gap).
 
 ### Added / Changed
 
@@ -49,7 +114,8 @@ native Windows verification gap).
   Cheat Sheet mapping, comparison with Rule of Two / Dual-LLM / design patterns / CaMeL /
   deterministic monitors, evidence/reproducibility index, residual-risk register,
   accepted decisions (classifier deferred; no per-value IFC; same-UID; linearization;
-  classical Postbox; n0 relay; fuzz/bun lock scope; Windows gap), suggested external
+  classical Postbox; n0 relay; fuzz/bun lock scope; Windows unsupported target
+  (corrected in the 2026-12-30 continuation entry)), suggested external
   audit scope/questions/non-claims, and open M4 exit-gate checklist. Updated
   ROADMAP/THREAT_MODEL/PROTOCOL §21/SECURITY/README/red-team exit addendum; no M4 tag or
   gate-complete claim.
@@ -58,7 +124,8 @@ native Windows verification gap).
 
 Classifier deferred (deterministic EN/ID tripwires + architectural controls only); no
 external security audit/bug bounty yet; Phase 1b macOS ACP parked (macOS fail-closed);
-native Windows verification not performed locally (missing `x86_64-w64-mingw32-gcc`);
+Windows unsupported target (corrected in the 2026-12-30 continuation entry; local
+`mingw-w64` cross-check fails in Unix-only connector code);
 coarse relationship/turn taint, not per-value IFC/CaMeL; same-UID/linearization/
 template-steering/Postbox/n0/fuzz-bun-lock-scope residuals unchanged; prompt
 sanitization/nonces are defense-in-depth at the model layer, not a security boundary.

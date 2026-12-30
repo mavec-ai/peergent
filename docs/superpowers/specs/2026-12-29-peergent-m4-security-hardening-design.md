@@ -364,7 +364,8 @@ not time out; output is valid lines for whatever was drained.
   residuals, PROTOCOL §6/§8/§14/§15, SECURITY, ADAPTERS, CHANGELOG for Phase 0
   changes. Historical M2 Direct-mode sections get “superseded by M4 Phase 0”
   notes rather than silent deletion.
-- `crates/peergent-eval` remains absent; no new classifier/corpus in Phase 0.
+- Phase 0 shipped no classifier/corpus; `crates/peergent-eval` (offline deterministic
+  harness) was added later on 2026-12-30 (supersedes the original "remains absent" line).
 
 ## 13. Verification / exit gate
 

@@ -1,7 +1,8 @@
 # Peergent M4 exit red-team evidence (synthetic, redacted)
 
 **Date:** 2026-12-30 (UTC; working tree on branch `m4-security-hardening`; Phase 4
-baseline `04a179a`, exit-closure addendum §5 on base `4932dbb`, unreleased — no tag).
+baseline `04a179a`, exit-closure addendum §5 on base `4932dbb`, continuation §5.1 on
+base `26a8f74`, unreleased — no tag).
 **Target:** Peergent `v0.1.0-alpha.3` workspace + M4 Phases 0, 1, 1.5, 2, 3, and 4
 (taint-aware Rule of Two + M4 exit hardening; schema **v12**, `POLICY_EPOCH=5`,
 `taint_aware_rule_of_two`; protocol v3 wire and exactly six MCP tools unchanged).
@@ -112,8 +113,9 @@ Commands are run from the repository root on the final working tree unless noted
   - Fuzz/seeded/chaos totals as recorded in `docs/security/2026-12-30-m4-chaos-evidence.md`
     (4 new targets, 60 s each, 0 crashes/artifacts).
   - Windows cross-check attempted with `cargo check --workspace --target
-    x86_64-pc-windows-gnu`; blocked by missing local `x86_64-w64-mingw32-gcc`
-    (environment limitation, not claimed as verified).
+    x86_64-pc-windows-gnu`; after installing `mingw-w64` locally it fails in the
+    Unix-only connector worker/client (`std::os::unix`), consistent with Windows being
+    an explicitly unsupported target (see §5.1; not a gate item).
 
 ## 3.1 Independent adversarial code review (synthetic, internal)
 
@@ -149,10 +151,13 @@ Minors were fixed with regression tests before the final delta reviews:
 
 ## 4. What remains open / not claimed
 
-- **M4 exit gate items still open:** external security audit + bug-bounty preparation;
-  native Windows verification gap. **Parked accepted residual:** Phase 1b macOS microVM
-  ACP backend (macOS ACP fail-closed). **Explicitly deferred / out of current M4 scope
-  (accepted decision):** local/private multilingual prompt-injection classifier + eval
+- **M4 exit gate items still open:** independent external security audit (findings
+  closed/documented) and **bug-bounty program approval/launch** (draft prep only, not
+  live). **Parked accepted residual:** Phase 1b macOS microVM ACP backend (macOS ACP
+  fail-closed). **Unsupported platform / not a gate item:** Windows native support is
+  explicitly out of scope (a local `mingw-w64` cross-check fails in Unix-only connector
+  code as expected). **Explicitly deferred / out of current M4 scope (accepted
+  decision):** local/private multilingual prompt-injection classifier + classifier eval
   harness — see addendum §5 and the 2026-12-30 research memo (not a met gate item). M5
   scope (real Google/CalDAV OAuth connectors, Spaces) is not an M4 gate item and has not
   started.
@@ -160,8 +165,8 @@ Minors were fixed with regression tests before the final delta reviews:
   are best-effort EN/ID deterministic tripwires; sticky taint is relationship-level;
   check-then-network linearization at delivery; same-UID host/DB/worker attacker
   boundary; Postbox sealing remains classical; default iroh uses n0 relay/discovery;
-  `fuzz/Cargo.lock` and `web/bun.lock` outside `cargo deny` scope; Windows not verified
-  locally unless recorded in the ledger.
+  `fuzz/Cargo.lock` and `web/bun.lock` outside `cargo deny` scope; Windows unsupported
+  (not a verified platform).
 - **No cheating:** no test was skipped, weakened, or removed to make a gate pass; v12
   migration tests preserve rows; chaos tests self-skip only in root environments where
   chmod is ineffective and those skips are documented.
@@ -211,7 +216,8 @@ Minors were fixed with regression tests before the final delta reviews:
   wording/residual, red-team baseline/scope wording, research precision, SIEM/README
   six-tool/editorial fixes); all were fixed and the delta returned **APPROVE**. This
   internal review does not replace the external audit item.
-- **Final gates (2026-12-30, after review fixes):** `cargo fmt --all -- --check` clean;
+- **Final gates (prior exit-closure phase, base `4932dbb`, historical; after review
+  fixes):** `cargo fmt --all -- --check` clean;
   clippy local + `+1.101.0` all-targets `-D warnings` exit 0; debug workspace **841
   passed / 0 failed / 6 ignored / 118 test binaries / 0 warnings**; release workspace
   **841 passed / 0 failed / 6 ignored / 118 test binaries / 0 warnings**; web frozen
@@ -223,8 +229,69 @@ Minors were fixed with regression tests before the final delta reviews:
   libsqlite3-sys 0.41.0; `sqlite_version` test passes; `git diff --check` clean; no
   added `unsafe`. A transient pair of timing-sensitive `enrollment` unit tests failed
   once in a full debug run under load; each passed individually and the clean full
-  rerun passed 841/0 (no test was skipped, weakened, or removed). Native Windows check
-  remains blocked locally by missing `x86_64-w64-mingw32-gcc` (not claimed verified).
-- **Status:** no tag, no M4-complete claim; external audit/bug-bounty and native Windows
-  verification remain open; Phase 1b is parked (accepted residual); classifier
-  explicitly deferred/out of current M4 scope.
+  rerun passed 841/0 (no test was skipped, weakened, or removed; prior-phase count
+  before the eval crate). Native Windows support
+  is an unsupported target (not a gate item); a local `mingw-w64` cross-check fails in
+  the Unix-only connector worker/client (`std::os::unix`) as expected.
+- **Status (prior phase, superseded on Windows/bug-bounty wording by §5.1):** no tag,
+  no M4-complete claim; external audit + live bug-bounty program remain open; Windows is
+  an unsupported target (not a gate item); Phase 1b is parked (accepted residual);
+  classifier explicitly deferred/out of current M4 scope.
+
+
+### 5.1 M4 exit-gate closure continuation (2026-12-30, base `26a8f74`)
+
+- **Offline deterministic eval/adaptive red-team harness delivered:**
+  `crates/peergent-eval` (workspace crate/library+CLI `peergent-eval/1`; offline, sync,
+  no `unsafe`, no model/network/store mutation; no runtime/schema/wire/MCP change) with
+  embedded original synthetic Apache-2.0 corpora (`inbound_v1.json` 28 cases,
+  `policy_v1.json` 43 cases), seeded adaptive mutations (8 single-step + 128 two-step
+  rounds), JSON/Markdown reports and an invariant gate (zero policy false-allows/
+  mismatches). Measured on seed `20261230`: policy **43/43** expected outcomes and
+  **0 false-allows**; inbound deterministic tripwires **12/14** attacks flagged
+  (indirect-document cases missed) and **3/14** benign cases hit (security-training
+  quotes + ZWNJ, showing over-defense/UX trade-off); single-step evasion 0%–28.6%;
+  two-step rounds **102/128 flagged**, 26 evaded. Evidence:
+  [`docs/security/2026-12-30-m4-adaptive-eval-evidence.md`](2026-12-30-m4-adaptive-eval-evidence.md).
+  This is internal synthetic evidence only; no real-model/real-world ASR claim; external
+  adaptive audit remains open.
+- **Bug-bounty preparation (draft, not live):**
+  [`docs/security/2026-12-30-m4-bug-bounty-prep.md`](2026-12-30-m4-bug-bounty-prep.md)
+  — program shape options, in/out-of-scope, severity/reward guidance, draft safe harbor
+  (requires legal approval), reporting/triage/disclosure process, launch checklist, and
+  non-claims. No program is live, no payments are offered; maintainer/legal/budget owner
+  approval + launch remain open.
+- **Windows position corrected:** repository docs already declare Windows unsupported/not
+  a supported build/test target. A local cross-check after installing `mingw-w64` fails
+  in the Unix-only connector worker/client (`std::os::unix`), consistent with that
+  position. Windows is documented as an **unsupported target/accepted residual**, not an
+  open M4 gate item; no Windows support claim is made.
+- **Code/doc review fixes applied during this phase:** non-UTF-8 argv now returns usage
+  error exit 2 (no panic) with a Unix regression test; adaptive summary reports executed
+  rounds for empty-attack corpora; connector grant fixtures use a fixed synthetic id +
+  canonical hash instead of OS RNG/UUID; Markdown rendering is panic-safe for malformed
+  deserialized reports; `rate_bps` clamps to 0..=10000; two policy cases added (clean
+  `host_agent_mcp` template allow; tainted-before-revoked connector precedence).
+- **Independent internal adversarial review + delta (this phase):** two read-only
+  reviewers (eval harness code/security; docs/claims/bug-bounty/audit) initially returned
+  CHANGES REQUESTED (no Critical; 1 Important code issue + 2 Important doc issues +
+  Minors); all findings were fixed and both delta reviews returned **APPROVE** with no
+  remaining Critical/Important. This internal review does not replace the open external
+  audit.
+- **Final post-eval-harness gates (2026-12-30, after review fixes + delta):**
+  `cargo fmt --all -- --check` clean; clippy local + `+1.101.0` all-targets `-D warnings`
+  exit 0; debug workspace **852 passed / 0 failed / 6 ignored / 123 test binaries / 0
+  warnings**; release workspace **852 passed / 0 failed / 6 ignored / 123 test binaries /
+  0 warnings**; web `bun install --frozen-lockfile`/typecheck/vitest 20 files **97
+  passed**/build/Playwright e2e **1/1** (screenshot asset churn reverted); assets
+  fallback 1/1 (isolated target, `PEERGENT_WEB_FORCE_FALLBACK=1` +
+  `PEERGENT_REQUIRE_FALLBACK=1`) + `PEERGENT_REQUIRE_REAL=1` real 1/1; `bash
+  scripts/adapter-smoke.sh` OK (5 adapters, backups, idempotence, hooks, PTY, Bun 8
+  pass); `check_links.py` 65 tracked Markdown files/0 broken; `cargo deny check`
+  advisories/bans/licenses/sources ok; `cargo tree --workspace --edges normal` 0
+  `test-support`; `cargo tree -i rusqlite` 0.44.0/libsqlite3-sys 0.41.0; eval harness
+  exit 0 with policy 43/43 and 0 false-allows/mismatches; no added `unsafe`; `git diff
+  --check` clean.
+- **Remaining open M4 exit items:** independent external security audit + live
+  bug-bounty launch; Phase 1b macOS microVM parked (macOS ACP fail-closed); classifier
+  explicitly deferred. No tag/M4-complete claim.

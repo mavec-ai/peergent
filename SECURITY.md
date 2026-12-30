@@ -33,8 +33,12 @@ Phase 4; Phase 3/2 details remain in PROTOCOL §19/§18. **M4 exit-closure harde
 on the branch: non-classifier defense research memo/decision (ML classifier explicitly
 deferred/out of current scope), audit-readiness binder
 (`docs/security/2026-12-30-m4-audit-readiness.md`), sanitized untrusted model-bound peer
-rendering, and per-run random nonce broker delimiters (PROTOCOL §21); M4 exit gate
-remains open (external audit/bug-bounty, Phase 1b parked, Windows verification gap).
+rendering, and per-run random nonce broker delimiters (PROTOCOL §21); offline
+deterministic eval/adaptive red-team harness (`crates/peergent-eval`,
+`docs/security/2026-12-30-m4-adaptive-eval-evidence.md`); draft bug-bounty preparation
+(`docs/security/2026-12-30-m4-bug-bounty-prep.md`, not live). Windows is an explicitly
+unsupported target. M4 exit gate remains open (external audit + live bug-bounty
+program; Phase 1b parked).
 We take security reports seriously and welcome responsible disclosure.
 
 ## Reporting a vulnerability

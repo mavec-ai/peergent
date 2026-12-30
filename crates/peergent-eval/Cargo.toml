@@ -1,0 +1,19 @@
+[package]
+name = "peergent-eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Offline deterministic evaluation and adaptive red-team harness for Peergent inbound screening and sender-side policy"
+
+[dependencies]
+base64.workspace = true
+peergent-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

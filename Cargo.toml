@@ -17,6 +17,7 @@ members = [
     "crates/peergent-acp-mock",
     "crates/peergent-adapters",
     "crates/peergent-connector",
+    "crates/peergent-eval",
 ]
 
 [workspace.package]

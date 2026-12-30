@@ -1,7 +1,8 @@
 # M4 Audit Readiness & Non-Classifier Defense Mapping (2026-12-30)
 
 **Status:** working-tree audit binder for branch `m4-security-hardening` (base
-`4932dbb`; unreleased, no tag). **Not an audit report and not an M4 exit declaration.**
+`26a8f74`; prior exit-closure phase `4932dbb`; unreleased, no tag). **Not an audit report
+and not an M4 exit declaration.**
 The independent external audit, bug-bounty launch, and remaining gate items in §8
 remain open.
 
@@ -18,6 +19,11 @@ decisions without digging through plans/ledgers. Related evidence:
   fuzz/seeded/chaos/supply-chain evidence and non-claims.
 - [`docs/TRANSPARENCY.md`](../TRANSPARENCY.md) — who-can-see-what matrix and metadata
   notes.
+- [`docs/security/2026-12-30-m4-adaptive-eval-evidence.md`](2026-12-30-m4-adaptive-eval-evidence.md)
+  — offline deterministic eval/adaptive harness results (`crates/peergent-eval`,
+  28 inbound/43 policy cases).
+- [`docs/security/2026-12-30-m4-bug-bounty-prep.md`](2026-12-30-m4-bug-bounty-prep.md) —
+  draft bug-bounty preparation/scope/safe-harbor checklist (not live).
 - `docs/PROTOCOL.md` §17–§21, `docs/THREAT_MODEL.md` (Phase 0–4 + exit addendum),
   `SECURITY.md`, `docs/ADAPTERS.md`.
 
@@ -57,7 +63,7 @@ residual), **Not shipped** (explicitly out of current scope), **Open** (external
 | 8 | Budget capabilities with Rule of Two as a floor | **Implemented** | Pure truth table (3 legs → `RequireHumanApproval`), durable sticky taint latch, hostile taint blocks tools/templates/auto-draft, persisted flags + turn-correlated read/template fences, `approval_clears_taint` link/timestamp tie | Coarse relationship/turn taint, not per-value IFC/CaMeL; template steering on eligible unflagged templates |
 | 9 | Treat agent memory writes as privileged | **Implemented (no agent memory writes)** | No agent-writable persistent memory; rules/templates/jobs/approvals/user messages are human-only local gestures; inbound flags/latches cleared only by human `flags clear`/local compose/tied flagged approval | Future Spaces/attachments/memory features must preserve human-only writes; no runtime anomaly monitor |
 | 10 | Pin/sign/verify MCP servers and third-party tool packages; audit tool descriptions; monitor composition | **Partly** | Own local MCP server (six fixed tools, restricted `AgentHandle`), static adapter bundles with tests, connector worker strict protocol, cargo-deny CI, prompt/description reviewed; no remote/third-party tool registry support | No third-party MCP/tool marketplace yet; if added, need pin/sign/description hash reviews and composition limits |
-| 11 | Test against adaptive attackers with deployed defense disclosed; reject static-only ASR claims | **Partly / Open** | Synthetic red-team baseline + exit evidence, transparency canary, fuzz/seeded/chaos, internal adversarial review/delta, CI Linux sandbox/AppArmor/systemd + supply-chain job, 832+ workspace tests debug/release | **External independent audit/adaptive campaign not performed**; internal synthetic evidence only; no bug bounty live |
+| 11 | Test against adaptive attackers with deployed defense disclosed; reject static-only ASR claims | **Partly / Open** | Synthetic red-team baseline + exit evidence, transparency canary, fuzz/seeded/chaos, internal adversarial review/delta, offline deterministic eval/adaptive harness (`crates/peergent-eval`: 28 inbound/43 policy cases, 0 false-allows, 8 mutations + 128 seeded two-step rounds; evidence doc), CI Linux sandbox/AppArmor/systemd + supply-chain job, workspace tests debug/release | **External independent audit/adaptive campaign not performed**; eval harness is synthetic deterministic (no real model/real-world ASR claim); internal evidence only; no bug bounty live (draft prep only) |
 
 ---
 
@@ -79,7 +85,7 @@ https://cheatsheetseries.owasp.org/cheatsheets/AI_Agent_Security_Cheat_Sheet.htm
 | Monitoring & observability | Hash-chained append-only audit, closed event codes, web Activity/verify, doctor diagnostics, transparency canary; SSE live updates | Implemented; no SIEM/external alerting/anomaly detection |
 | Multi-agent security | 1:1 only, no sub-agent delegation or group orchestration; dual LLM-like separation between model and policy/worker; connector worker separate process | Not applicable yet; M6 group orchestration must design authz/delegation explicitly |
 | Data protection & privacy | No model/daemon access to connector secrets; vault ciphertext + separate passphrase; audit no content; local SQLite plaintext residual; display escaping | Implemented within local-first threat model; same-UID/OS compromise residual |
-| Secure testing & release gates | CI: fmt, clippy `-D warnings`, Linux sandbox setup, workspace tests, web e2e, `cargo deny`; synthetic red-team/chaos/fuzz evidence; internal adversarial reviews/delta; 6 pre-existing `#[ignore]` tests and documented root-conditioned permission-test self-skips; no tests skipped/weakened/removed to pass gates | Implemented; external audit/adaptive red-team open; Windows native verification blocked locally |
+| Secure testing & release gates | CI: fmt, clippy `-D warnings`, Linux sandbox setup, workspace tests, web e2e, `cargo deny`; synthetic red-team/chaos/fuzz evidence; offline deterministic eval/adaptive harness (`peergent-eval`); internal adversarial reviews/delta; 6 pre-existing `#[ignore]` tests and documented root-conditioned permission-test self-skips; no tests skipped/weakened/removed to pass gates | Implemented; external audit/adaptive red-team open; Windows unsupported target (not a gate item) |
 | Third-party agent skills/tools | Not supported as third-party marketplace; adapter/plugin static bundles checked by smoke/tests; no remote skill loader | Out of scope; if added, require content-hash pinning, review, sandboxing |
 
 ---
@@ -102,16 +108,24 @@ https://cheatsheetseries.owasp.org/cheatsheets/AI_Agent_Security_Cheat_Sheet.htm
 
 All commands run from the repository root unless noted. Commands below are the
 reproducible gate set. Prior Phase 4 baseline: 832 passed / 0 failed / 6 ignored across
-117 test binaries (debug and release). Current exit-closure final gates (2026-12-30,
-after review fixes): **formatting clean; clippy local + `+1.101.0` all-targets
-`-D warnings` exit 0; debug workspace 841 passed / 0 failed / 6 ignored across 118
-binaries / 0 warnings; release workspace 841 passed / 0 failed / 6 ignored across 118
-binaries / 0 warnings; web frozen install/typecheck/vitest 20 files/97 passed/build/
-Playwright e2e 1/1; assets fallback 1/1 + real 1/1; adapter smoke OK (Bun 8 pass);
-`check_links` 62 files OK; `cargo deny check` ok; normal `test-support` count 0;
-rusqlite 0.44.0/libsqlite3-sys 0.41.0; no added `unsafe`; `git diff --check` clean.**
-Windows native check remains blocked locally by missing `x86_64-w64-mingw32-gcc`
-(environment limitation, not claimed). Reproduce with:
+117 test binaries (debug and release). Prior exit-closure phase gates (base `4932dbb`,
+before the eval crate and bug-bounty docs): formatting clean; clippy local + `+1.101.0`
+all-targets `-D warnings` exit 0; debug+release workspace 841 passed / 0 failed / 6
+ignored across 118 binaries / 0 warnings; web 97/97 + e2e 1/1; assets/adapter/deny/tree
+green; `check_links` 62 files OK. **Current post-eval-harness final gates (2026-12-30,
+including `crates/peergent-eval` and the new docs): formatting clean; clippy local +
+`+1.101.0` all-targets `-D warnings` exit 0; debug+release workspace 852 passed / 0
+failed / 6 ignored across 123 binaries / 0 warnings; web frozen install/typecheck/vitest
+20 files/97 passed/build/Playwright e2e 1/1; assets fallback 1/1 (isolated target) +
+`PEERGENT_REQUIRE_REAL=1` real 1/1; adapter smoke OK (5 adapters, Bun 8 pass);
+`check_links` 65 files OK; `cargo deny check` ok; normal `test-support` count 0; rusqlite
+0.44.0/libsqlite3-sys 0.41.0; no added `unsafe`; `git diff --check` clean; eval harness
+43/43 policy cases with 0 false-allows/mismatches.** Records: red-team exit §5.1 and the
+active ledger. Windows native
+support: repository docs declare Windows unsupported; a local `cargo check --workspace
+--target x86_64-pc-windows-gnu` after installing `mingw-w64` fails in the Unix-only
+connector worker/client (`std::os::unix`) as expected — accepted residual, not a gate
+item. Reproduce with:
 
 ```bash
 # Formatting / lints
@@ -136,6 +150,9 @@ cargo test -p peergent-acp-mock --test acp_daemon --test acp_runtime
 cargo test -p peergent-cli --test connectors --test cli
 cargo test -p peergent-adapters --test hook
 cargo test -p peergent-web --test assets_real --test security --test read_api --test authority --test templates
+cargo test -p peergent-eval
+cargo run -p peergent-eval -- --format json --seed 20261230   # invariant gate: false_allows=0/mismatches=0
+cargo run -p peergent-eval -- --format markdown --seed 20261230
 
 # Fuzz (local nightly; 60 s each; see chaos evidence for stats)
 cargo +nightly fuzz build
@@ -160,12 +177,18 @@ Evidence artifacts:
   targets 60 s each 0 crashes, seeded malformed loops, vault/SQLite chaos, non-claims).
 - Transparency: `docs/TRANSPARENCY.md` + `crates/peergent/tests/transparency_flow.rs`.
 - Research/decision: `docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md`.
+- Offline eval/adaptive harness: `crates/peergent-eval` (library+CLI, embedded original
+  synthetic corpora, seeded deterministic mutations) and
+  `docs/security/2026-12-30-m4-adaptive-eval-evidence.md`; 43/43 policy cases matched,
+  0 false-allows, 12/14 inbound attacks flagged, 3/14 benign tripwire hits, 102/128
+  two-step adaptive rounds flagged (see evidence doc for interpretation/limits).
+- Bug-bounty prep (draft, not live): `docs/security/2026-12-30-m4-bug-bounty-prep.md`.
 - Prior gate results (Phase 4): debug/release 832 passed / 0 failed / 6 ignored across
   117 test binaries each; web 97 tests + e2e 1/1; assets fallback/real; adapter smoke;
   check_links 59; cargo deny ok; CI run `52816408152` green (test, supply-chain,
-  web-e2e). This phase adds prompt-sanitization/nonce tests; exact updated counts are
-  recorded in `.superpowers/sdd/2026-12-30-m4-exit-closure-audit-readiness/progress.md`
-  and the red-team exit report after final gates.
+  web-e2e). Prior exit-closure phase (base `4932dbb`) gate counts were 841/118 binaries
+  and 62 Markdown files; current post-eval-harness counts live in red-team exit §5.1
+  and the active ledger.
 
 ---
 
@@ -174,9 +197,9 @@ Evidence artifacts:
 | Risk / gap | Status / decision | Compensating control / next owner |
 |---|---|---|
 | ML/classifier for inbound prompt injection not shipped | **Accepted decision (2026-12-30): deferred / out of current M4 scope** after non-classifier research memo | Deterministic flags + taint + Rule of Two + human approval; revisit only per memo §5 criteria (eval-first, opt-in audit/warn, low hard-benign FPR) |
-| External security audit + bug bounty not performed/live | **Open M4 exit gate item** | Audit-readiness binder (this doc) + red-team/chaos evidence; owner must commission independent audit and close findings before M4 gate/tag |
+| External security audit + bug bounty not performed/live | **Open M4 exit gate item** | Audit-readiness binder (this doc) + red-team/chaos/eval evidence; draft bug-bounty policy/scope/safe-harbor checklist in `docs/security/2026-12-30-m4-bug-bounty-prep.md`; owner must commission independent audit, approve/launch program, and close findings before M4 gate/tag |
 | Phase 1b macOS microVM ACP backend | **Parked / fail-closed** | macOS ACP returns `opencode_loopback_incompatible`; Linux strict sandbox accepted for now; revisit with Apple Containerization entry criteria |
-| Native Windows verification | **Open verification gap** | Local `cargo check --workspace --target x86_64-pc-windows-gnu` blocked by missing `x86_64-w64-mingw32-gcc`; not claimed verified; CI currently Linux + local macOS |
+| Windows native support | **Out of scope / unsupported target (accepted residual, not a gate item)** | Repository docs state Windows is unsupported/not a supported build/test target; a local cross-check attempted after installing `mingw-w64` fails in the Unix-only connector worker/client (`std::os::unix`) as expected. CI is Linux + local macOS; any Windows support would need a separate scoped design/plan |
 | Same-UID attacker / keylogger / session theft | **Out of boundary (documented)** | 0600/0700, vault/worker separation, exact TTY/hash approval, hash-chained audit; not an OS/kernel boundary |
 | Coarse taint, no per-value IFC/CaMeL | **Accepted limitation** | Relationship latch + turn pinning + hostile taint + Rule of Two; revisit if M5 tool/attachment surface expands |
 | Deterministic flags EN/ID best-effort; multilingual/adaptive evasion | **Accepted limitation** | Flags are tightening tripwires, not sole authority; architectural controls bound consequences; classifier deferred |
@@ -190,6 +213,7 @@ Evidence artifacts:
 | Attachments/images/Spaces/multimodal not shipped | **M5 scope** | Do not expose before modality-boundary sanitization/validation, taint/provenance, and safe rendering (OWASP #3/#5/#6) are designed and tested |
 | No SIEM/anomaly detection/DLP/SSO/MDM; 1:1 only; 8,000-char text-only cap | **Scope limits** | Documented in THREAT_MODEL/SECURITY; architectural controls prioritized |
 | Internal adversarial review ≠ external audit | **Explicit non-claim** | Red-team exit reports internal review/delta results separately from open external audit item |
+| Offline eval/adaptive harness is synthetic, not a real-model/real-world eval | **Documented scope limit** | Fixed synthetic corpora (28 inbound/43 policy), deterministic seeded string mutations, production pure functions; measures tripwire/policy regressions and known evasions; no model/network/adaptive attacker claim; external audit/real-model eval still open |
 
 ---
 
@@ -224,9 +248,10 @@ provable IFC/CaMeL, classifier robustness, complete adaptive-attack immunity, ex
 crypto library audit, same-UID isolation, or Windows support. Suggested remediation
 tracking: Critical/High findings closed/documented before any M4 tag/M5 start.
 
-**Bug bounty prep (not live):** `SECURITY.md` private reporting channel exists; before
-launch, define in-scope components/out-of-scope residuals, safe harbor, severity/
-response targets, and a public hall-of-fame/transparency update process.
+**Bug bounty prep (not live):** draft scope/out-of-scope/severity/safe-harbor/reporting/
+launch checklist in [`docs/security/2026-12-30-m4-bug-bounty-prep.md`](2026-12-30-m4-bug-bounty-prep.md);
+`SECURITY.md` private reporting channel exists. Maintainers/legal/budget owner must
+approve and launch before any payout/public commitment.
 
 ---
 
@@ -240,14 +265,34 @@ response targets, and a public hall-of-fame/transparency update process.
 | Phase 3 connector vault/worker/grants | **Met (evidence)** | Real OAuth connectors M5 |
 | Phase 4 taint-aware Rule of Two + exit hardening | **Met (evidence)** | 832+ tests at Phase 4, fuzz/chaos, supply chain, transparency, reviews |
 | M4 exit-closure hardening (non-classifier decision + prompt-boundary hardening + audit binder) | **Implemented; final gates and independent review/delta passed** | Research memo + sanitization/nonce + audit binder; classifier deferred; two reviewers + delta APPROVE (docs review initially requested changes, all fixed/re-verified) |
-| External security audit + bug bounty prep | **Open** | Required for M4 exit gate/tag |
-| Classifier/eval harness | **Explicitly deferred/out of current scope (decision)** | Revisit criteria in research memo §5 |
+| Offline deterministic eval/adaptive red-team harness | **Implemented (evidence; synthetic only)** | `crates/peergent-eval` CLI/library + corpora + `docs/security/2026-12-30-m4-adaptive-eval-evidence.md`; policy 43/43, 0 false-allows; real-model/external adaptive campaign still open |
+| Bug-bounty preparation | **Draft ready; program not live** | `docs/security/2026-12-30-m4-bug-bounty-prep.md` (scope/severity/safe-harbor/launch checklist); maintainer/legal/budget approval + launch still open |
+| External independent security audit + live bug-bounty program | **Open** | Required for M4 exit gate/tag (draft prep only; not live) |
+| ML inbound classifier + classifier-specific eval harness | **Explicitly deferred/out of current scope (decision)** | Revisit criteria in research memo §5; does not refer to the offline `peergent-eval` harness |
 | Phase 1b macOS microVM ACP | **Parked (accepted residual)** | macOS ACP fail-closed |
-| Native Windows verification | **Open verification gap** | Local toolchain/gcc missing; not claimed |
-| fmt/clippy/tests debug+release/docs synced | **Met at final gates** | 841 passed/0 failed/6 ignored/118 binaries debug+release; 0 warnings; web 97/97 + e2e 1/1; assets/adapter/link/deny/tree checks green (ledger + red-team exit §5) |
+| Windows native support | **Unsupported target / out of scope (accepted residual)** | Documented unsupported; attempted mingw cross-check fails in Unix-only connector code; not an M4 gate claim |
+| fmt/clippy/tests debug+release/docs synced | **Met at final gates (post-eval-harness)** | 852 passed/0 failed/6 ignored/123 binaries debug+release; 0 warnings; web 97/97 + e2e 1/1; assets fallback/real; adapter smoke; check_links 65 files; deny/tree green; eval 43/43 0 false-allows (ledger + red-team exit §5.1) |
 
-**Conclusion:** the engineering-owned M4 implementation and evidence package is ready
-for independent external audit; final gates and internal adversarial review/delta passed
-(records: exit-closure progress ledger and red-team exit §5). The M4 exit gate remains
-**unmet** until the external audit/bug-bounty and remaining verification decisions are
+**Conclusion:** the engineering-owned M4 implementation and evidence package — now
+including the offline eval/adaptive harness and draft bug-bounty preparation — is ready
+for independent external audit; final gates and internal adversarial review/delta
+records live in the ledgers and red-team exit. The M4 exit gate remains **unmet** until
+the external audit and live bug-bounty program are completed/launched and findings
 closed. No tag is created and no M5 feature work is claimed.
+
+### 8.1 Owner actions before any M4 tag / M5 start (none of the external items are done)
+
+1. **Engage an independent external security auditor** with this binder and the red-team
+   exit/chaos/eval evidence; triage findings; fix/document Critical/High; publish/attach
+   the report (internal/public as appropriate).
+2. **Approve and launch the bug-bounty program** using the draft in
+   `docs/security/2026-12-30-m4-bug-bounty-prep.md`: choose program shape/budget/legal
+   terms, approve safe harbor/privacy/disclosure policy, configure private reporting and
+   triage owner/backup, then announce.
+3. **Close out the accepted decisions explicitly:** classifier deferred/out of current
+   M4 scope (per research memo); Phase 1b macOS ACP parked (macOS ACP fail-closed);
+   Windows unsupported target; no real-model/real-world eval claims.
+4. **Final gate re-run/sign-off** on the exact tag candidate: fmt/clippy, debug+release
+   workspace tests, web/e2e/assets, adapter smoke, link check, cargo deny, eval harness
+   invariant gate, fuzz/chaos evidence, audited dependency status, clean tree, no tag
+   until all above are recorded.

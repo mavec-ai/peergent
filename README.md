@@ -158,8 +158,14 @@ authorize a send.
 > audit-readiness binder mapping controls/residuals to OWASP LLM01:2026 and OWASP AI
 > Agent Security Cheat Sheet, sanitized untrusted model-bound peer rendering, and
 > per-run random nonce broker delimiters (PROTOCOL §21; no protocol/schema/MCP change).
-> M4 exit gate remains open (external audit/bug-bounty, Phase 1b parked, native Windows
-> verification gap); no tag.
+> Adds the offline deterministic eval/adaptive red-team harness
+> (`crates/peergent-eval`, evidence in
+> [`docs/security/2026-12-30-m4-adaptive-eval-evidence.md`](docs/security/2026-12-30-m4-adaptive-eval-evidence.md))
+> and draft bug-bounty preparation
+> ([`docs/security/2026-12-30-m4-bug-bounty-prep.md`](docs/security/2026-12-30-m4-bug-bounty-prep.md),
+> not live). Windows is an explicitly unsupported target (not a gate item). M4 exit
+> gate remains open (external audit + live bug-bounty program; Phase 1b parked); no
+> tag.
 > Do not treat this alpha as production security software.
 
 Peergent is an independent project, not affiliated with or endorsed by Meta. References to
@@ -967,6 +973,7 @@ crates/
   peergent-postbox/   blind Postbox protocol (classical sealing), TCP client, in-memory reference relay
   peergent-store/     SQLite persistence, schema v12 (policy_meta epoch 5 `taint_aware_rule_of_two`, quick-reply templates/uses/attempts/provenance, connector_action_grants/uses, turn_message_id on connector/quick-reply uses, inbound flags + sticky flag latches, submission attempts, idempotency keys, approval draft_hash + pending/sending uniqueness, rule proposals, user messages, ongoing jobs, generations/root pins/devices/legacy history), audit chain, Postbox outbox
   peergent-connector/ Connector credential vault (Argon2id + XChaCha20-Poly1305), metadata catalog, privilege-separated worker protocol/client, SSRF-safe calendar_http free/busy backend
+  peergent-eval/      offline deterministic eval/adaptive red-team harness (library + CLI; embedded synthetic corpora; no runtime dependency)
   peergent-transport/ unified Connection/Listener over hybrid PQNoise/TCP and iroh QUIC (X25519MLKEM768)
   peergent-llm/       OpenAI-compatible client, tightening-only reviewer triage, broker agent (proposals held/denied)
   peergent-sandbox/   Linux bwrap/seccomp launcher, per-run CONNECT egress proxy, relay, doctor diagnostics
@@ -1246,7 +1253,9 @@ are fine during 0.x; v1.0 waits for a measured stabilization gate. See
 bar against Muse Network, and versioning policy; research notes are in
 [docs/research/2026-12-27-muse-network-deep-dive.md](docs/research/2026-12-27-muse-network-deep-dive.md)
 and [docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md](docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md);
-audit binder in [docs/security/2026-12-30-m4-audit-readiness.md](docs/security/2026-12-30-m4-audit-readiness.md).
+audit binder in [docs/security/2026-12-30-m4-audit-readiness.md](docs/security/2026-12-30-m4-audit-readiness.md);
+eval evidence in [docs/security/2026-12-30-m4-adaptive-eval-evidence.md](docs/security/2026-12-30-m4-adaptive-eval-evidence.md);
+bug-bounty prep draft in [docs/security/2026-12-30-m4-bug-bounty-prep.md](docs/security/2026-12-30-m4-bug-bounty-prep.md).
 
 ## Security
 

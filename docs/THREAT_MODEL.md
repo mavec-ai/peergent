@@ -1659,8 +1659,9 @@ CA/self-hosted/intranet providers fail closed). Wall-clock rollback can extend p
 grant TTLs; slow/failing providers consume a use before execute (never refunded);
 linking alone grants no access until a human creates a grant; real Google/CalDAV OAuth/
 refresh/revocation flows, multi-device vault/connector sync, backup/restore of connector
-state, web grant management, MCP connector tools, ACP connector access, and Windows
-support are deferred (M5). Existing Phase 0/1.5/2 residuals (heuristic injection
+state, web grant management, MCP connector tools, and ACP connector access are deferred
+(M5); Windows is an explicitly unsupported target (out of scope, not a gate item).
+Existing Phase 0/1.5/2 residuals (heuristic injection
 detection, template selection steering, Postbox classical sealing/n0 relays, macOS ACP
 fail-closed/Phase 1b parked, regex/ML classifier deferred) remain unchanged.
 
@@ -1800,6 +1801,12 @@ maps trust boundaries and tests to OWASP LLM01:2026 #1–#11 and OWASP AI Agent 
 Cheat Sheet, compares with Rule of Two / Dual-LLM / design patterns / CaMeL /
 deterministic monitors, lists the residual-risk register and accepted decisions
 (classifier deferred; no per-value IFC; same-UID; linearization; classical Postbox; n0
-relay; fuzz/bun lock scope; Windows verification gap), and proposes external audit scope
-and non-claims. **M4 exit gate remains open** until the independent external audit /
-bug-bounty and remaining verification decisions are closed; no tag and no M5 start claim.
+relay; fuzz/bun lock scope; Windows unsupported target), and proposes external audit
+scope and non-claims. Offline deterministic eval/adaptive harness
+`crates/peergent-eval` measures production pure policy/inbound functions on embedded
+synthetic corpora (43/43 policy cases, 0 false-allows; adaptive mutation findings in
+`docs/security/2026-12-30-m4-adaptive-eval-evidence.md`); no model/network/real-world
+ASR claim. Draft bug-bounty preparation (not live) is in
+`docs/security/2026-12-30-m4-bug-bounty-prep.md`. **M4 exit gate remains open** until the
+independent external audit and live bug-bounty program are completed/launched; no tag
+and no M5 start claim.

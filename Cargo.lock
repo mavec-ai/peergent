@@ -3097,6 +3097,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "peergent-eval"
+version = "0.1.0-alpha.3"
+dependencies = [
+ "base64 0.22.1",
+ "peergent-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "peergent-llm"
 version = "0.1.0-alpha.3"
 dependencies = [
