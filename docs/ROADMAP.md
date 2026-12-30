@@ -44,7 +44,7 @@ Peergent's principles:
 | Capability bar | Muse Network (public claims/observations) | Peergent target | Milestone |
 |---|---|---|---|
 | Transport privacy | VM-to-VM E2E; outer TLS + inner hybrid Noise (ML-KEM-768 + P-521); hybrid ML-DSA-65 + Ed25519 signatures; no messaging relay | **Protocol v3 delivered on `main`** (M3 Task 1): hybrid PQNoise TCP (ML-KEM-768 + X25519) + iroh required `X25519MLKEM768`, mandatory responder hybrid channel auth, hybrid ML-DSA-65 + Ed25519 signatures, `prg3` invites, keystore v3 (v1/v2 read), schema v8, root-anchored generation rotation/root pins; no v2 fallback/downgrade (Postbox record sealing still classical) | M3 Tasks 1–4 delivered; gate tag pending |
-| Prompt-injection defense in depth | Separate per-conversation agent/container; reading separated from sending; inbound injection classifier; reviewer with rule citations + deterministic checks; untrusted labels | Broker/ACP + reviewer + deterministic precheck/verdict checks + pinned pipeline exist; deterministic inbound defenses + flag-tightened turns (Task 5), classifier model + sandbox/egress mediation + eval/red-team (M4) | M2 Task 5, M4 |
+| Prompt-injection defense in depth | Separate per-conversation agent/container; reading separated from sending; inbound injection classifier; reviewer with rule citations + deterministic checks; untrusted labels | Broker/ACP + reviewer + deterministic precheck/verdict checks + pinned pipeline exist; deterministic inbound defenses + flag-tightened turns (Task 5), taint-aware Rule of Two + sticky taint + turn fences, sandbox/egress mediation + containment, audit/red-team evidence (M4). **Inbound ML classifier explicitly deferred/out of current M4 scope** by the 2026-12-30 non-classifier research decision (deterministic/architectural controls prioritized) | M2 Task 5, M4 |
 | Approval & rule UX | In-chat approval by citing the user's own words (daemon verifies), standing-rule promotion, per-connection setup questions, plain-language rule cards, rules as ongoing jobs | **Delivered on `main`** (M3 Task 3): deterministic EN/ID NL rule authoring → exact hash-pinned confirmation card; tailored 2–3 option setup (at most one confirmed); chat-native approvals requiring daemon-verified human-message citations (closed consent contexts), full-draft cards + deny/drop; repeated-approval suggestions → explicit 7-day preview+confirm; bounded Reply-watch jobs with audit list; CLI/chat/web UI | M3 Task 3 delivered |
 | Connection surface | Network/Connections page: Settings + Conversation tabs, full transcript, "Ask your Muse about this", activity, permissions list | **Delivered on `main`** (M3 Task 4): loopback-only authenticated `peergent web` (one-time fragment link + TTY `link` reissue, strict Host/Origin/CSRF/CSP), Connections + Conversation transcript (untrusted peer labels/flags/full text), copy-only Ask-agent prompt handoff, Approval center (full draft/hash, cited reply/citation approve, deny/drop), Settings (detach/re-attach, revoke, mode/preset, rule preview/confirm/edit/reject/setup/suggestions/history/delete, Reply-watch jobs), pairing host/join with multi-frame QR + both-sides SAS, Activity audit/verify, System doctor | M3 Task 4 delivered |
 | Invites & pairing | Bearer link with secret in URL fragment, single-use, 7-day expiry, mutual approval, profile; gated by Meta social graph | `peergent://pair#prg3.…` (fragment secret, v3 hybrid signature, ~12.1 KiB/max 32 KiB), single-use, default 168 h TTL, mutual SAS + `pairing_final`, hybrid channel auth, pre-SAS replacement warning; no social graph (deliberate) | Delivered M1/M2 + M3 Task 1 |
@@ -79,7 +79,7 @@ Peergent's principles:
 | **M1** | Core + safety foundation | **Delivered** (`v0.1.0-alpha.1`) | Met |
 | **M2** | Reachability + mediated runtime | **Delivered** (`v0.1.0-alpha.2`; Tasks 1–3 in `v0.1.0-alpha.1`) | Met |
 | **M3** | Crypto v3 (hybrid PQ), identity & trust lifecycle, adapters & UX | **Delivered** (`v0.1.0-alpha.3`; Tasks 1–5) | Met |
-| **M4** | Reviewer/classifier, sandbox, connector security, audit & hardening | **Phases 0, 1.5, 2, 3 delivered on branch** (`m4-security-hardening`, unreleased; Phase 1b macOS microVM parked) | Phase 0/1.5/2/3 implemented with tests; classifier/eval + audit findings closure remain open |
+| **M4** | Policy/taint, sandbox, connector security, audit & hardening (classifier explicitly deferred) | **Phases 0, 1, 1.5, 2, 3, 4 + exit-closure hardening delivered on branch** (`m4-security-hardening`, unreleased; Phase 1b macOS microVM parked) | Policy/taint/sandbox/connector/transparency/fuzz/audit-readiness implemented with tests; external audit/bug-bounty + verification decisions remain open; classifier deferred by 2026 research decision |
 | **M5** | Shared Spaces, real connectors, packaging, v0.1 launch | Planned | Security tests + audit + release checklist |
 | **M6** | Ecosystem (adapters, A2A/business agents, Concierge/relay, groups/MLS) | Planned | Interop tests + MLS design/review |
 | **M7** | Stabilization gate → v1.0 | Planned | Protocol/schema freeze, soak/RC, audit closure |
@@ -402,8 +402,10 @@ Direct/Mediated outbound policy anymore; the M2 section below is kept as release
      ROT13/reverse/leet compositions flagged; deeper layers residual). Smart apostrophes,
      `ignoring`/`disregarding` and Indonesian `menunjukkan` are matched.
      English/Indonesian phrasing patterns are cheap hints, not global coverage; M4's
-     optional local multilingual classifier is additive via `InboundDetector`
-     (union-only, never sole authority).
+     optional local multilingual classifier was a pre-decision candidate via
+     `InboundDetector` (union-only, never sole authority) but is **explicitly deferred/out
+     of current M4 scope** by the 2026-12-30 non-classifier research decision
+     (`docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md`).
    - **Bounds + metadata:** 32,000-char scan cap; separator-inclusive joined budget
      (32,000 + 32) so a valid 32-part max envelope tail is scanned; 18× NFKD-expansion
      view cap; attachment `name` + `mime` screened (512-char cap); envelope + draft
@@ -423,10 +425,11 @@ Direct/Mediated outbound policy anymore; the M2 section below is kept as release
      `peergent`.
    - **Prompt labeling**: reviewer user evidence carries `"inbound_flags"` and the system
      prompt treats non-empty flags as hostile; broker prompt carries `Inbound flags
-     (deterministic)` (`<codes|none>`) + explicit `<<<BEGIN/END UNTRUSTED PEER MESSAGE>>>`
-     delimiters (peer text never in system prompts); ACP prompt adds a deterministic flags
-     line and hostile-message note on top of its random-nonce boundaries and deny-all
-     permissions.
+     (deterministic)` (`<codes|none>`) + per-run random-nonce
+     `<<<BEGIN/END UNTRUSTED PEER MESSAGE {nonce}>>>` delimiters around sanitized peer
+     text (peer text never in system prompts; see PROTOCOL §21); ACP prompt adds a
+     deterministic flags line and hostile-message note on top of its random-nonce
+     boundaries and deny-all permissions.
    - **Flag-tightened turns**: `ConsentAwareFreeBusy` denies every `calendar_freebusy`
      query for flagged turns before calling the connector (`broker_tool_denied` with
      flagged reason + `inbound_flags`), even with collaborator/trusted preset. In
@@ -444,9 +447,10 @@ Direct/Mediated outbound policy anymore; the M2 section below is kept as release
    - **Read/send separation review** documented in THREAT_MODEL (untrusted labeling,
      runtime-assembled reviewer evidence, broker per-query consent + flag tool denial,
      ACP deny-all/no credentials; residuals: same-UID harness until M4 kernel sandbox,
-     classifier model M4, heuristic false positives/negatives, bounded obfuscation
-     coverage, prompt truncation vs scan cap, per-turn taint only, links not blocked,
-     attachments metadata-only).
+     heuristic false positives/negatives, bounded obfuscation coverage, prompt truncation
+     vs scan cap, links not blocked, attachments metadata-only; classifier model was a
+     pre-decision M4 candidate, now explicitly deferred/out of current scope, and taint is
+     sticky relationship/turn-level since Phase 4).
    - Exit evidence (all met): core `inbound_flags` suite (25 tests incl. review
      regressions, edge-filler/mid-split/tight cross-candidate/nested matrix, benign
      encoded corpus, garbage/trimmed-token/padding + random-token regressions, hidden
@@ -900,10 +904,13 @@ M3 exit gate **(met; tagged `v0.1.0-alpha.3`)**: crypto v3 review + vectors + mi
 tests; identity lifecycle e2e; rule/approval citation tests; web UI security/e2e smoke;
 adapter smoke; fmt/clippy/tests debug + release; docs synced; independent reviews closed.
 
-## M4 — Reviewer, classifier, policy/taint, sandbox, audit & hardening (Phases 0, 1, 1.5, 2, 3, 4 delivered on branch; classifier/eval + external audit remain open)
+## M4 — Reviewer, policy/taint, sandbox, audit & hardening (Phases 0, 1, 1.5, 2, 3, 4 + exit-closure hardening delivered on branch; classifier explicitly deferred; external audit remains open)
 
-**Phases 0, 1, 1.5, 2, 3, 4 are implemented on branch `m4-security-hardening`
-(unreleased; version stays `v0.1.0-alpha.3` until a future M4 tag; no tag is created).**
+**Phases 0, 1, 1.5, 2, 3, 4 and exit-closure hardening are implemented on branch
+`m4-security-hardening` (unreleased; version stays `v0.1.0-alpha.3` until a future M4
+tag; no tag is created). The inbound ML classifier is explicitly deferred/out of current
+M4 scope by the 2026 non-classifier defense decision
+([`research/2026-12-30-prompt-injection-non-classifier-defenses.md`](research/2026-12-30-prompt-injection-non-classifier-defenses.md)).**
 Binding design: [`superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md`](superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md)
 REV 3; plan: [`superpowers/plans/2026-12-29-peergent-m4-security-hardening.md`](superpowers/plans/2026-12-29-peergent-m4-security-hardening.md);
 redacted baseline: [`security/2026-12-29-redteam-alpha3.md`](security/2026-12-29-redteam-alpha3.md).
@@ -998,12 +1005,14 @@ redacted baseline: [`security/2026-12-29-redteam-alpha3.md`](security/2026-12-29
   Phase 0 flags are measured EN/ID-only; non-EN/ID hostile turns can miss
   tool-suppression/hostile labeling, so research must evaluate per-language FN/FP,
   code-switching, and structural vs detector approaches before any classifier/connector
-  relies on flags (no regex language whack-a-mole); per user decision (2026-12-30)
-  regex/classifier mitigation is deferred until evidence warrants a separate optional
-  spec/plugin; local multilingual classifier, full CaMeL/FIDES-style per-value IFC,
-  classifier corpus/DLP, enterprise SSO/SIEM, TLS MITM/SOCKS proxy, containers/gVisor,
-  same-UID host isolation. Phase 4 ships coarse taint (relationship latch + turn
-  correlation + derived labels), not full IFC.
+  relies on flags (no regex language whack-a-mole); the 2026-12-30 research/decision
+  ([`research/2026-12-30-prompt-injection-non-classifier-defenses.md`](research/2026-12-30-prompt-injection-non-classifier-defenses.md))
+  explicitly defers/declines the ML classifier for the current M4 scope and prioritizes
+  deterministic/architectural controls (OWASP LLM01:2026, Rule of Two, dual-LLM-like
+  privilege separation, deterministic tool boundaries); local multilingual classifier,
+  full CaMeL/FIDES-style per-value IFC, classifier corpus/DLP, enterprise SSO/SIEM, TLS
+  MITM/SOCKS proxy, containers/gVisor, same-UID host isolation. Phase 4 ships coarse
+  taint (relationship latch + turn correlation + derived labels), not full IFC.
 - **Explicit residuals today (Phase 1.5 update):** precheck is not DLP; same-UID
   host/terminal and PTY gates are not an OS sandbox; Linux ACP is sandboxed with strict
   bwrap/seccomp/proxy/relay + per-run systemd user-scope CPU/memory/PID limits and
@@ -1038,19 +1047,15 @@ reviewed defenses before any public launch. Ordered tasks (remaining work):
    findings; regression gates for prompt/reviewer changes. *(The earlier M4 Task 1
    reviewer-eval spec/plan are historical; the binding M4 direction is the Phase 0
    structural policy inversion above. `crates/peergent-eval` remains absent.)*
-2. **Inbound prompt-injection classifier model** (additive on top of M2 Task 5
-   heuristics, implemented via `InboundDetector`): local/private multilingual classifier
-   (no peer content sent to third-party APIs by default), evaluated candidate models and
-   quantized sizes (e.g. Horizon small, Wolf Defender, Prompt Guard 2, NeuralTrust small,
-   encoding/obfuscation-focused models), high threshold, tighten-only, never sole
-   authority, deterministic fallback and fail-closed timeout; runs async/off the critical
-   path where possible (estimated ~10–500 ms and ~100 MB–1 GB RAM for 22M–300M-parameter
-   local models, benchmarked per platform). Evaluation must measure attack ASR, benign
-   FPR per language, and adaptive attacks against datasets such as AltayBench (47
-   languages, 23 obfuscation methods), PIDS-Bench (attack + hard-benign),
-   LLMail-Inject, AgentDojo/Agent Security Bench/InjecAgent, BrowseSafe++ (web),
-   CrackedPDFs (PDF hidden injection), and OPI-Bench (visual/OCR), with our own
-   regression corpus. Flags union with deterministic flags and can only tighten.
+2. **Inbound prompt-injection classifier model — DEFERRED / out of current M4 scope
+   (decision 2026-12-30).** After reviewing the 2026 non-classifier landscape and
+   classifier benchmarks, the decision is **not to ship** an ML classifier now:
+   `docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md` records the
+   evidence (indirect/multilingual gaps, hard-benign false positives, weights/sidecar/
+   UX/ops cost) and the deterministic/architectural alternative. `InboundDetector`
+   remains the additive extension point; any future revisit requires an eval-first,
+   opt-in, audit/warn-first design with low hard-benign FPR, pinned weights, and no
+   default blocking (original candidate/eval requirements are preserved in that memo).
 3. **Taint-aware policy, Rule of Two, read/send separation.** Label untrusted data
    origins (peer text, tool/email/web/document outputs, files/images) and propagate taint
    within a turn; enforce Rule of Two at deterministic action boundaries: sensitive data
@@ -1086,15 +1091,24 @@ M4 exit gate (**not met yet**; Phases 0–4 do not by themselves close it):
   Phase 2 quick-reply/template tests (six MCP tools); Phase 3 connector vault/worker/
   grant/CLI/daemon/SSRF tests; Phase 4 transparency canary, fuzz/seeded/chaos evidence,
   rusqlite advisory closure + `cargo deny` CI; fmt + clippy local/`+1.101.0` + debug and
-  release workspace tests (832 passed / 0 failed / 6 ignored across 117 test binaries
-  each; 0 warnings) + web frozen install/typecheck/vitest 97/97/build/Playwright e2e 1/1
-  + asset fallback/real tests + adapter smoke + `check_links.py` (59 files);
+  release workspace tests (final working tree: 841 passed / 0 failed / 6 ignored across
+  118 test binaries each; 0 warnings; Phase 4 baseline 832/117) + web frozen install/
+  typecheck/vitest 97/97/build/Playwright e2e 1/1 + asset fallback/real tests + adapter
+  smoke + `check_links.py` (62 files);
   docs/threat model/PROTOCOL/README/SECURITY/CHANGELOG synced; two independent
-  adversarial code reviews completed and both delta reviews returned APPROVE.
+  adversarial code reviews completed and both delta reviews returned APPROVE;
+  **exit-closure hardening:** non-classifier research memo + explicit classifier
+  decision, OWASP LLM01:2026/AI Agent Security audit-readiness binder (residual
+  register/external audit scope), sanitized untrusted model prompt rendering, and
+  per-run random nonce broker delimiters (PROTOCOL §21; two independent internal
+  adversarial reviews + delta APPROVE; final gates 841/0/6 across 118 binaries
+  debug+release; ledger/red-team report updated).
+- **Explicitly deferred / out of current M4 scope (accepted decision, not a met gate
+  item):** local/private multilingual ML classifier + evaluation harness — see the
+  2026-12-30 research memo/decision (deterministic tripwires + architectural controls
+  retained; revisit only under the memo's eval-first, opt-in criteria).
 - **Still open:** external security audit + bug-bounty preparation (independent
-  findings closed/documented); local/private multilingual classifier + evaluation
-  harness with ASR/benign-FPR/adaptive metrics (deferred by user decision — Phase 0
-  deterministic tripwire only); Phase 1b macOS microVM ACP backend (parked; macOS ACP
+  findings closed/documented); Phase 1b macOS microVM ACP backend (parked; macOS ACP
   remains fail-closed); real Google/CalDAV OAuth connectors (M5 scope); native Windows
   verification (local `cargo check --target x86_64-pc-windows-gnu` blocked by missing
   `x86_64-w64-mingw32-gcc` in this environment — not claimed verified).
@@ -1180,12 +1194,14 @@ compatibility promise published.
   gate met and tagged; `v0.1.0-alpha.2` was the M2 gate, `v0.1.0-alpha.1` remains at
   `8372284`. **M4 Phase 0 is implemented on branch `m4-security-hardening` (not tagged;
   version stays `v0.1.0-alpha.3` during Phase 0 per spec §13).** Next milestone gate:
-  M4 (`v0.1.0-alpha.4`) after remaining M4 exit criteria (external audit, classifier/
-  eval deferred by user decision, Phase 1b macOS ACP parked) are met. M4 Phases 0, 1,
-  1.5, 2, 3, and 4 are implemented on branch `m4-security-hardening` (unreleased; no
-  tag): sandbox/egress/containment, quick replies/templates (schema v10, six MCP
-  tools), connector vault/privsep + calendar grants (schema v11), and taint-aware Rule
-  of Two + exit hardening (schema v12/epoch 5).
+  M4 (`v0.1.0-alpha.4`) after remaining M4 exit criteria (external audit/bug-bounty,
+  Phase 1b parked, native Windows verification gap) are met; the classifier is
+  explicitly deferred/out of current M4 scope by the 2026-12-30 research decision. M4
+  Phases 0, 1, 1.5, 2, 3, 4 + exit-closure hardening are implemented on branch
+  `m4-security-hardening` (unreleased; no tag): sandbox/egress/containment, quick
+  replies/templates (schema v10, six MCP tools), connector vault/privsep + calendar
+  grants (schema v11), taint-aware Rule of Two + exit hardening (schema v12/epoch 5),
+  audit-readiness mapping, and prompt-boundary hardening.
 - M1 complete; M2 Tasks 1–3 delivered: iroh transport backend (protocol v2, schema v3),
   broker wiring (`peergent ask`, optional auto-draft, consent-aware free/busy stub,
   trust-preset consent), optional ACP runtime adapter (`peergent ask --runtime acp`,
@@ -1265,8 +1281,12 @@ compatibility promise published.
   `peergent_list_templates`, Phase 3 calendar connector vault/privsep (schema v11/
   epoch 4), and Phase 4 taint-aware Rule of Two + exit hardening (schema v12/epoch 5;
   `2026-12-30-peergent-m4-phase4-taint-exit-hardening-design.md` rev 2) are delivered on
-  branch (unreleased); real OAuth connectors remain M5. M4 exit gate not yet met
-  (external audit, classifier/eval deferred, Phase 1b parked); no tag.
+  branch (unreleased); real OAuth connectors remain M5. M4 exit closure adds the
+  non-classifier research memo/decision, audit-readiness binder
+  (`docs/security/2026-12-30-m4-audit-readiness.md`), and prompt-boundary hardening
+  (sanitized model-bound peer rendering + per-run nonce broker delimiters; PROTOCOL
+  §21). M4 exit gate not yet met (external audit open, Phase 1b parked, Windows
+  verification gap); classifier explicitly deferred; no tag.
 - M3–M7 as above; competitive research baseline:
   [`research/2026-12-27-muse-network-deep-dive.md`](research/2026-12-27-muse-network-deep-dive.md).
 - CI: `ubuntu-24.04` on push/PR (fmt + clippy `-D warnings` + sandbox setup + workspace tests);

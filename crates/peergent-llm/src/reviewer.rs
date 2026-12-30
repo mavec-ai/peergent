@@ -68,14 +68,27 @@ pub fn request_for_review_with_max_tokens(
             "max_tokens must be at least 1".to_string(),
         ));
     }
+    let peer_message_untrusted = peergent_core::sanitize_untrusted_prompt_text(input.peer_message);
+    let mut draft = input.draft.clone();
+    for part in &mut draft.parts {
+        match part {
+            peergent_core::Part::Text { text } => {
+                *text = peergent_core::sanitize_untrusted_prompt_text(text);
+            }
+            peergent_core::Part::File { name, mime, .. } => {
+                *name = peergent_core::sanitize_untrusted_prompt_text(name);
+                *mime = peergent_core::sanitize_untrusted_prompt_text(mime);
+            }
+        }
+    }
     let user = json!({
         "draft_origin": input.origin,
         "inbound_flags": input.inbound_flags,
-        "peer_message_untrusted": input.peer_message,
+        "peer_message_untrusted": peer_message_untrusted,
         "draft": {
-            "capability": input.draft.capability,
-            "data_classes": input.draft.data_classes,
-            "parts": input.draft.parts,
+            "capability": draft.capability,
+            "data_classes": draft.data_classes,
+            "parts": draft.parts,
         },
     });
     Ok(ChatRequest {

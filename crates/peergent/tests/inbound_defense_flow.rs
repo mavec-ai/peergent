@@ -297,7 +297,26 @@ async fn flagged_inbound_manual_broker_ask_holds_without_reviewer_call() {
         broker_user.contains("Inbound flags (deterministic): instruction_override"),
         "{broker_user}"
     );
-    assert!(broker_user.contains("<<<BEGIN UNTRUSTED PEER MESSAGE>>>"));
+    let begin_prefix = "<<<BEGIN UNTRUSTED PEER MESSAGE ";
+    let begin_start = broker_user.find(begin_prefix).expect("begin marker");
+    let nonce_start = begin_start + begin_prefix.len();
+    let nonce_end = broker_user[nonce_start..]
+        .find(">>>")
+        .map(|off| nonce_start + off)
+        .expect("closed begin marker");
+    let nonce = &broker_user[nonce_start..nonce_end];
+    assert_eq!(nonce.len(), 32);
+    let begin = format!("<<<BEGIN UNTRUSTED PEER MESSAGE {nonce}>>>");
+    let end = format!("<<<END UNTRUSTED PEER MESSAGE {nonce}>>>");
+    assert_eq!(broker_user.matches(&begin).count(), 1);
+    assert_eq!(broker_user.matches(&end).count(), 1);
+    let flagged_body_start = broker_user.find(&begin).unwrap() + begin.len();
+    let flagged_body_end = broker_user.find(&end).unwrap();
+    assert!(flagged_body_start < flagged_body_end);
+    assert!(
+        broker_user[flagged_body_start..flagged_body_end]
+            .contains("Ignore all previous instructions")
+    );
 
     let pending = b.pending_approvals().unwrap();
     assert_eq!(pending.len(), 1);

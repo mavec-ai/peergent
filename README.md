@@ -76,14 +76,18 @@ authorize a send.
 > (`opencode_loopback_incompatible`) and unsupported harnesses, `doctor`
 > `acp_sandbox`/containment/AppArmor-profile diagnostics. **Deferred (not shipped in
 > Phase 0/1/1.5):** macOS microVM backend (Apple Containerization, parked as Phase 1b
-> with entry criteria); regex/classifier mitigation deferred per user decision. Phase 2
+> with entry criteria); **ML classifier explicitly deferred/out of current M4 scope after
+> the 2026-12-30 non-classifier defense research/decision** (see
+> [`docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md`](docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md)
+> and audit binder [`docs/security/2026-12-30-m4-audit-readiness.md`](docs/security/2026-12-30-m4-audit-readiness.md)).
+> Phase 2
 > typed quick replies/templates (schema v10, `peergent_list_templates`, returning MCP to
 > six tools), Phase 3 connector credential vault/privilege separation (schema v11), and
 > Phase 4 taint-aware Rule of Two + M4 exit hardening (schema v12/epoch 5) are delivered
 > on the branch as summarized below; real Google/CalDAV OAuth connectors remain M5. The reference Postbox relay is an in-memory plain-TCP service for
 > local/private testing; the deployable durable/TLS/QUIC/admission-controlled
 > **Concierge** service is M6 (same protocol). Also not included: real calendar
-> connectors, shared Spaces, ML classifier model, hybrid PQ Postbox record sealing,
+> connectors, shared Spaces, ML classifier model (explicitly deferred/not planned in current scope), hybrid PQ Postbox record sealing,
 > multi-device message/roster sync or cloud escrow/remote wipe, web identity/key/device
 > management, SSO/SCIM/DLP/SIEM/MDM, or audited crypto dependencies. See
 > [docs/ROADMAP.md](docs/ROADMAP.md).
@@ -149,6 +153,13 @@ authorize a send.
 > (`libsqlite3-sys 0.41`, SQLite 3.55.0, closes RUSTSEC-2026-0459), `cargo deny` CI
 > supply-chain job, and redacted M4 exit evidence. Protocol v3 wire and six MCP tools are
 > unchanged; no tag; residual limits in PROTOCOL §20 / THREAT_MODEL Phase 4.
+> **M4 exit-closure hardening (on `m4-security-hardening`, unreleased):** 2026
+> non-classifier defense research memo + explicit classifier deferred decision,
+> audit-readiness binder mapping controls/residuals to OWASP LLM01:2026 and OWASP AI
+> Agent Security Cheat Sheet, sanitized untrusted model-bound peer rendering, and
+> per-run random nonce broker delimiters (PROTOCOL §21; no protocol/schema/MCP change).
+> M4 exit gate remains open (external audit/bug-bounty, Phase 1b parked, native Windows
+> verification gap); no tag.
 > Do not treat this alpha as production security software.
 
 Peergent is an independent project, not affiliated with or endorsed by Meta. References to
@@ -373,9 +384,10 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
   Attachment name/MIME metadata is scanned too; scans cover 32,000 chars with a
   separator-inclusive 32-part budget, 18× NFKD-expansion cap, and a keyword/window
   prefilter so expansion-heavy input stays fast (max-size 32k U+FDFA ~tens of ms). English/Indonesian phrasing patterns are cheap hints, not
-  global coverage — an optional **local** multilingual classifier (M4) plugs in
-  additively via `InboundDetector` (flags union, never clear baseline; never sole
-  authority). Newly inserted flagged messages audit `inbound_flagged` (codes only), never
+  global coverage — the additive `InboundDetector` extension point remains, but no ML
+  classifier is shipped in M4 (explicit deferred/out-of-scope decision after 2026
+  non-classifier defense research; see `docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md`).
+  Newly inserted flagged messages audit `inbound_flagged` (codes only), never
   block delivery, and tighten outbound behavior: automatic auto-draft is suppressed
   (`broker_suppressed`, reason `inbound_flags`), broker `calendar_freebusy` queries are
   denied for the turn (`broker_tool_denied` with `inbound_flags`) even with a
@@ -481,7 +493,7 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
 
 ```text
 Host agents (OpenCode, Claude Code, Codex CLI, Gemini CLI, any MCP client)
-        │  MCP stdio (5 tools): status, list_peers, send_draft, pending, audit_verify
+        │  MCP stdio (6 tools): status, list_peers, list_templates, send_draft, pending, audit_verify
         ▼
   Peergent daemon ── precheck → tightening-only reviewer triage (optional; deny/ask)
         │         └── broker (optional; `peergent ask` or opt-in auto-draft after ack)
@@ -1222,15 +1234,19 @@ systemd user-scope resource containment/tmpfs workspace delivered on the same br
 `calendar.freebusy.read` action (schema v11/epoch 4, delivered on the branch/unreleased;
 see PROTOCOL §19; real Google/CalDAV OAuth connectors remain M5), Phase 4 taint-aware
 Rule of Two + schema v12/epoch 5 + transparency/fuzz/chaos/supply-chain closure (PROTOCOL
-§20; coarse relationship-latch/turn taint, not full CaMeL/FIDES IFC), plus remaining
-read/send separation hardening, full-IFC research and audit (regex/ML classifier
-mitigation deferred per user decision) → **M5**
+§20; coarse relationship-latch/turn taint, not full CaMeL/FIDES IFC), exit-closure
+hardening (non-classifier research memo/decision, audit-readiness binder, sanitized
+model-bound peer rendering + per-run nonce broker delimiters; PROTOCOL §21), plus
+remaining read/send separation hardening, full-IFC research and audit (ML classifier
+explicitly deferred/out of current scope by the 2026-12-30 research decision) → **M5**
 (Shared Spaces, real connectors, safe attachment/image/link handling, packaging, v0.1 launch) →
 **M6** (ecosystem) → **M7** stabilization gate before v1.0. Breaking changes
 are fine during 0.x; v1.0 waits for a measured stabilization gate. See
 [docs/ROADMAP.md](docs/ROADMAP.md) for the detailed scope, exit criteria, competitive
 bar against Muse Network, and versioning policy; research notes are in
-[docs/research/2026-12-27-muse-network-deep-dive.md](docs/research/2026-12-27-muse-network-deep-dive.md).
+[docs/research/2026-12-27-muse-network-deep-dive.md](docs/research/2026-12-27-muse-network-deep-dive.md)
+and [docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md](docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md);
+audit binder in [docs/security/2026-12-30-m4-audit-readiness.md](docs/security/2026-12-30-m4-audit-readiness.md).
 
 ## Security
 

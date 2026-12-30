@@ -574,8 +574,9 @@ tries to escape the sandbox or exploit a misconfigured backend.
   calendar.freebusy action are delivered on branch, unreleased; see Phase 3 section).
   Prompt content still goes to the configured provider.
 - **Same-UID residual for non-ACP surfaces remains** (web/PTY human gates, MCP host agent
-  env, etc.). M4 exit gate still requires classifier/taint/connector hardening outside
-  Phase 1.
+  env, etc.). M4 exit closure adds taint/Rule-of-Two, connector vault/privsep, prompt
+  sanitization/nonces, and audit-readiness mapping outside Phase 1; external audit and
+  the remaining gate decisions stay open.
 
 ### Replay / duplicate delivery
 
@@ -667,8 +668,9 @@ re-checks active/id/generation/`chat.send`/hash; local sends audit trigger
   credential vault/privilege-separated worker + typed `calendar.freebusy.read` grants
   (schema v11/epoch 4) and **Phase 4 taint-aware Rule of Two + exit hardening (schema
   v12/epoch 5) delivered on branch (unreleased; PROTOCOL §20; see Phase 4 section
-  below)**; regex/ML classifier mitigation (user decision, deferred). M4 also still
-  lacks SSO/SCIM/DLP/SIEM/MDM, hybrid PQ Postbox sealing, default-iroh relay
+  below)**; no ML classifier is shipped (explicit deferred/out-of-scope decision in the
+  M4 exit-closure addendum below and the 2026 research memo). M4 also still lacks
+  SSO/SCIM/DLP/SIEM/MDM, hybrid PQ Postbox sealing, default-iroh relay
   independence (default uses n0 relays), multi-device sync, and an external audit.
 - **Historical M2 Direct mode** (previously a human TTY opt-in lower-security tier that
   bypassed reviewer/hold for benign turns) is **superseded and removed**: it accepted
@@ -761,15 +763,15 @@ automatic broker replies, unlock calendar tools, or get the reviewer to auto-sen
   "inbound_flags"`, `flags`) and never call the broker model.
 - Pluggable detector pipeline: the daemon's `Daemon::assess_inbound` always runs the
   deterministic baseline and unions flags from an optional extra `InboundDetector`
-  configured via `DaemonOptions::with_extra_inbound_detector`; an added detector (for
-  example the future local classifier) can only add flags, never clear baseline flags.
+  configured via `DaemonOptions::with_extra_inbound_detector`; an added detector can
+  only add flags, never clear baseline flags (no classifier is shipped in M4).
 - Prompt labeling: reviewer user evidence carries `"inbound_flags"` and the reviewer
   system prompt treats non-empty flags as hostile; the broker prompt carries an
-  `Inbound flags (deterministic): <codes|none>` line and explicit
-  `<<<BEGIN/END UNTRUSTED PEER MESSAGE>>>` delimiters around peer text (peer content is
-  never placed in system prompts); the ACP prompt adds a deterministic flags line and
-  hostile-message note on top of its random-nonce peer boundaries and deny-all
-  permissions.
+  `Inbound flags (deterministic): <codes|none>` line and per-run random-nonce
+  `<<<BEGIN/END UNTRUSTED PEER MESSAGE {nonce}>>>` delimiters around sanitized peer text
+  (peer content is never placed in system prompts; see exit-closure addendum); the ACP
+  prompt adds a deterministic flags line and hostile-message note on top of its
+  random-nonce peer boundaries and deny-all permissions.
 - Tool tightening: `ConsentAwareFreeBusy` denies every `calendar_freebusy` query for a
   flagged turn before calling the connector (`broker_tool_denied` with flagged reason and
   `inbound_flags`), even when the relationship preset grants `calendar.freebusy.read`.
@@ -819,12 +821,10 @@ keamanan|rahasia`) flag, so benign “kirim token listrik/rapat” and “Token
 REV-LINK-SETUP” are not flagged — this is precision hygiene, not a security boundary
 (English pattern unchanged). Links/attachments are allowed by precheck (submitted to
 human approval; no Direct bypass); Task 5 does not fetch/render attachment bytes
-(metadata only), and images/documents are not parsed. No ML classifier yet: M4 adds an
-optional **local** multilingual classifier as an additive
-`InboundDetector` (high threshold, tighten-only, never sole authority, evaluated with
-attack ASR + benign FPR + adaptive/red-team tests such as AltayBench/PIDS-Bench/
-LLMail-Inject/AgentDojo/BrowseSafe++/CrackedPDFs/OPI-Bench; off the critical path, timeout
-fails closed to deterministic flags). M4 also adds taint-aware policy/Rule of Two
+(metadata only), and images/documents are not parsed. No ML classifier is shipped in M4
+(explicit deferred/out-of-scope decision after 2026 non-classifier defense research; the
+additive `InboundDetector` extension point remains for a future eval-first, opt-in
+plugin). M4 adds taint-aware policy/Rule of Two
 (sensitive data + untrusted input + egress requires per-action human approval or dropping
 a leg), explicit read/send separation, and kernel sandbox + egress mediation for ACP as a
 hard gate before M5 connectors/Spaces; M5 adds safe attachment/image ingestion
@@ -1092,8 +1092,9 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   ACP runtime for explicit `ask --runtime acp`, deterministic inbound
   screening/force-hold/tool-denial, and Postbox queueing/drain/polling with an in-memory
   blind reference relay exist. The deployable durable/TLS/QUIC Postbox Concierge service
-  is M6; the ML prompt-injection classifier is deferred per user decision (2026-12-30),
-  kernel-level sandbox isolation + per-run resource containment for Linux ACP harnesses
+  is M6; the ML prompt-injection classifier is explicitly deferred/out of current M4
+  scope (2026-12-30 research memo + decision), kernel-level sandbox isolation + per-run
+  resource containment for Linux ACP harnesses
   is shipped in M4 Phase 1.5 (macOS fail-closed, microVM parked), quick
   replies/templates (M4 Phase 2, schema v10, `peergent_list_templates`) are delivered on
   branch `m4-security-hardening` (unreleased; deterministic policy + explicit residuals);
@@ -1137,9 +1138,9 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   shipped; Phase 1.5 ACP free text is always held/denied with no rules JSON and never
   auto-sent.
 - **No classifier model** for inbound prompt injection shipped; deterministic heuristics
-  are M2 Task 5. Regex expansion and ML classifier mitigation are deferred per user
-  decision (2026-12-30) pending evidence/optional spec; structural policy remains the
-  security boundary.
+  are M2 Task 5. ML classifier mitigation is explicitly deferred/out of current M4 scope
+  after the 2026 non-classifier defense review (research memo; revisit only with an
+  eval-first, opt-in design); structural policy remains the security boundary.
 - **No group messaging, Spaces, connectors to real calendars/email, payments, A2A, Poppy,
   hosted/remote web service beyond the loopback web UI (or an explicit user TLS tunnel),
   telemetry.** Network data leaves the machine
@@ -1766,5 +1767,39 @@ n0 relays, and macOS ACP fail-closed remain documented residuals.
 [`security/2026-12-30-m4-chaos-evidence.md`](security/2026-12-30-m4-chaos-evidence.md),
 and red-team exit evidence in
 [`security/2026-12-30-redteam-m4-exit.md`](security/2026-12-30-redteam-m4-exit.md).
-No external audit; local classifier deferred; M4 exit gate not claimed complete and no
-tag.
+No external audit; local classifier explicitly deferred/out of current scope (see
+M4 exit-closure addendum below); M4 exit gate not claimed complete and no tag.
+
+
+## M4 exit closure — non-classifier decision, prompt-boundary hardening, and audit readiness (branch `m4-security-hardening`, unreleased)
+
+**Classifier decision.** No ML/classifier is shipped for inbound prompt injection in the
+current M4 scope. Decision record and sources:
+[`research/2026-12-30-prompt-injection-non-classifier-defenses.md`](research/2026-12-30-prompt-injection-non-classifier-defenses.md).
+2026 non-classifier guidance (OWASP LLM01:2026: defense is architectural rather than
+interceptive; Meta Agents Rule of Two as a floor; deterministic policy engine, exact
+human confirmation, provenance labeling, invisible-character handling) and classifier
+benchmark limits (indirect/multilingual misses, hard-benign false positives, weights/
+sidecar/UX cost) support prioritizing deterministic/architectural controls. The
+`InboundDetector` extension point remains; any future classifier needs a new eval-first,
+opt-in, audit/warn-first design with low hard-benign FPR and no default blocking.
+
+**Prompt-boundary hardening (defense-in-depth, not authority).** Model-bound peer text
+is sanitized by `peergent_core::sanitize_untrusted_prompt_text` before rendering into
+broker/reviewer/ACP prompts: controls normalized/replaced, bidi/zero-width/format/
+variation-selector/tag characters stripped (OWASP #5), visible multilingual text
+preserved except those intentionally stripped joiners/variation selectors (ZWJ/ZWNJ/VS16
+affect joined emoji/Persian ZWNJ orthography in model prompts only); stored transcript
+remains raw for human evidence and display escapes separately. Broker's untrusted peer delimiters now carry a per-run random UUID nonce
+(matching ACP) so peer content cannot predict/close the boundary; delimiter/label
+spoofing remains a model-level defense-in-depth only, and deterministic policy/approval
+remain authoritative. Details and tests: PROTOCOL §21.
+
+**Audit readiness.** [`security/2026-12-30-m4-audit-readiness.md`](security/2026-12-30-m4-audit-readiness.md)
+maps trust boundaries and tests to OWASP LLM01:2026 #1–#11 and OWASP AI Agent Security
+Cheat Sheet, compares with Rule of Two / Dual-LLM / design patterns / CaMeL /
+deterministic monitors, lists the residual-risk register and accepted decisions
+(classifier deferred; no per-value IFC; same-UID; linearization; classical Postbox; n0
+relay; fuzz/bun lock scope; Windows verification gap), and proposes external audit scope
+and non-claims. **M4 exit gate remains open** until the independent external audit /
+bug-bounty and remaining verification decisions are closed; no tag and no M5 start claim.

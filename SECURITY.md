@@ -29,7 +29,12 @@ sensitive-read/template-egress fences, schema **v12** (`SCHEMA_VERSION=12`,
 audit, fuzz/seeded/chaos evidence, patched bundled SQLite via rusqlite 0.44
 (`libsqlite3-sys 0.41`, SQLite 3.55.0, fixes RUSTSEC-2026-0459), and `cargo deny`
 supply-chain CI. Full Phase 4 contract and residuals: PROTOCOL §20 and THREAT_MODEL
-Phase 4; Phase 3/2 details remain in PROTOCOL §19/§18.
+Phase 4; Phase 3/2 details remain in PROTOCOL §19/§18. **M4 exit-closure hardening** is also
+on the branch: non-classifier defense research memo/decision (ML classifier explicitly
+deferred/out of current scope), audit-readiness binder
+(`docs/security/2026-12-30-m4-audit-readiness.md`), sanitized untrusted model-bound peer
+rendering, and per-run random nonce broker delimiters (PROTOCOL §21); M4 exit gate
+remains open (external audit/bug-bounty, Phase 1b parked, Windows verification gap).
 We take security reports seriously and welcome responsible disclosure.
 
 ## Reporting a vulnerability
@@ -92,8 +97,9 @@ protocol v3, store schema v12 policy epoch 5, envelope v3, six MCP tools):
   macOS fail-closed), Postbox blind store-and-forward (v3 envelopes/
   sealing boundaries, legacy/corrupt outbox handling, schema v9 outbox migration cancelling
   legacy queued authority), bounded serve/pair display emitters (N-01), schema v9
-  downgrade guard + v8→v9 migration, audit/error hygiene, audit chain, five-tool MCP
-  boundary + restricted `AgentHandle`, CLI input handling;
+  downgrade guard + v8→v9 migration, audit/error hygiene, audit chain, MCP boundary
+  (Phase 0 five tools, raised to six tools by Phase 2 `peergent_list_templates`) +
+  restricted `AgentHandle`, CLI input handling;
 - local data migrations: keystore v3 writes + v1/v2 read, SQLite v1–v8 → v9 in-place
   migrations (v8→v9 policy epoch 2 required, `draft_hash` backfill, pending+sending
   legacy approval normalization/dedupe/close, corrupt legacy approval JSON fails closed,
@@ -146,7 +152,10 @@ OAuth connectors remain M5); **hybrid PQ sealing for Postbox records**
 no formal/commissioned audit of `clatter`, `ml-kem`, `ml-dsa`, or iroh/noq/rustls;
 clatter's lack of SEEC bad-RNG hardening; no independent executable exact-suite PQNoise
 interop (herrie covers BLAKE2s vectors only); no hybrid PQ ratchets; no classifier model
-(deferred; deterministic EN/ID tripwires only); Linux ACP kernel sandbox/egress/
+(explicitly deferred/out of current M4 scope after the 2026-12-30 non-classifier
+defense research/decision; deterministic EN/ID tripwires + architectural controls only;
+`docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md`); Linux ACP
+kernel sandbox/egress/
 containment delivered in Phase 1.5 (macOS fail-closed, Phase 1b parked); no SSO/SCIM,
 DLP, SIEM, or MDM; relationships are 1:1 only;
 draft text is text-only with an 8,000-character cap; no Spaces yet; web UI is
@@ -367,8 +376,10 @@ Phase 2 delivers quick replies/schema v10/`peergent_list_templates` on branch (s
 tools, unreleased; residuals in PROTOCOL §18); Phase 3 connector vault/privsep + typed
 `calendar.freebusy.read` grants are delivered on branch (schema v11/epoch 4, unreleased;
 PROTOCOL §19; real OAuth connectors remain M5); Phase 4 taint-aware Rule of Two + exit
-hardening (schema v12/epoch 5) is delivered on branch (PROTOCOL §20;
-`docs/TRANSPARENCY.md`; no external audit/classifier). Relationships are
+hardening (schema v12/epoch 5) is delivered on branch (PROTOCOL §20/§21;
+`docs/TRANSPARENCY.md`; audit-readiness binder
+`docs/security/2026-12-30-m4-audit-readiness.md`; no external audit; classifier
+explicitly deferred/out of current scope). Relationships are
 1:1 only, drafts are text-only with an 8,000-character cap, Postbox sealing is classical,
 and there is no SSO/SCIM, DLP, SIEM, or MDM integration. Hybrid PQ is
 shipped for transports, channel auth, invitations, pairing transcripts, and envelopes, but

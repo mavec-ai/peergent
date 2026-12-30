@@ -1,7 +1,7 @@
 # Peergent M4 exit red-team evidence (synthetic, redacted)
 
-**Date:** 2026-12-30 (UTC; working tree on branch `m4-security-hardening` at base commit
-`04a179a`, unreleased — no tag).
+**Date:** 2026-12-30 (UTC; working tree on branch `m4-security-hardening`; Phase 4
+baseline `04a179a`, exit-closure addendum §5 on base `4932dbb`, unreleased — no tag).
 **Target:** Peergent `v0.1.0-alpha.3` workspace + M4 Phases 0, 1, 1.5, 2, 3, and 4
 (taint-aware Rule of Two + M4 exit hardening; schema **v12**, `POLICY_EPOCH=5`,
 `taint_aware_rule_of_two`; protocol v3 wire and exactly six MCP tools unchanged).
@@ -16,8 +16,11 @@ endpoint credentials appear here.
 **Honest bottom line:** this report records deterministic and synthetic evidence and
 residuals. It does **not** declare the M4 exit gate met: the external security
 audit/bug-bounty item remains open, the local multilingual injection classifier is
-deferred by user decision, macOS ACP remains fail-closed, and Phase 1b (Apple
-Containerization microVM) is parked. No `v0.1.0-alpha.4` tag is created.
+explicitly deferred/out of current M4 scope after the 2026-12-30 non-classifier defense
+research/decision (see §5 addendum and
+`docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md`), macOS ACP
+remains fail-closed, and Phase 1b (Apple Containerization microVM) is parked. No
+`v0.1.0-alpha.4` tag is created.
 
 ---
 
@@ -147,9 +150,12 @@ Minors were fixed with regression tests before the final delta reviews:
 ## 4. What remains open / not claimed
 
 - **M4 exit gate items still open:** external security audit + bug-bounty preparation;
-  local/private multilingual prompt-injection classifier and evaluation harness
-  (deferred by user decision, not implemented in Phase 4); Phase 1b macOS microVM ACP
-  backend (parked); real Google/CalDAV OAuth connectors and M5 connector/Spaces work.
+  native Windows verification gap. **Parked accepted residual:** Phase 1b macOS microVM
+  ACP backend (macOS ACP fail-closed). **Explicitly deferred / out of current M4 scope
+  (accepted decision):** local/private multilingual prompt-injection classifier + eval
+  harness — see addendum §5 and the 2026-12-30 research memo (not a met gate item). M5
+  scope (real Google/CalDAV OAuth connectors, Spaces) is not an M4 gate item and has not
+  started.
 - **Known engineering residuals:** no full CaMeL/FIDES information-flow tracking; flags
   are best-effort EN/ID deterministic tripwires; sticky taint is relationship-level;
   check-then-network linearization at delivery; same-UID host/DB/worker attacker
@@ -159,3 +165,66 @@ Minors were fixed with regression tests before the final delta reviews:
 - **No cheating:** no test was skipped, weakened, or removed to make a gate pass; v12
   migration tests preserve rows; chaos tests self-skip only in root environments where
   chmod is ineffective and those skips are documented.
+
+
+## 5. M4 exit-closure addendum — non-classifier decision, prompt-boundary hardening, and audit readiness (2026-12-30)
+
+- **Classifier decision (changed from open deferral to explicit decision):** after
+  reviewing 2026 non-classifier guidance (OWASP LLM01:2026: defense is architectural
+  rather than interceptive; Meta Agents Rule of Two; deterministic policy engine/exact
+  confirmation/invisible-character handling) and classifier benchmark evidence
+  (indirect/multilingual gaps, hard-benign false positives, weights/sidecar/UX cost),
+  the inbound ML classifier is **not shipped** and is explicitly deferred/out of current
+  M4 scope. Full sources, comparisons, pros/cons, mapping, and revisit criteria:
+  [`docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md`](../research/2026-12-30-prompt-injection-non-classifier-defenses.md).
+  `InboundDetector` remains the additive extension point; any future revisit requires an
+  eval-first, opt-in, audit/warn-first design with low hard-benign FPR and no default
+  blocking.
+- **Prompt-boundary hardening (defense-in-depth; no schema/wire/MCP change):**
+  `peergent_core::sanitize_untrusted_prompt_text` strips bidi/zero-width/format/
+  variation-selector/tag characters and normalizes controls in model-bound peer text
+  (broker `render_parts_for_prompt`, reviewer `peer_message_untrusted`; raw transcript
+  preserved for human evidence/display escaping). Broker's untrusted peer delimiters now
+  use a per-run random UUID nonce matching ACP, so peer text cannot predict/close the
+  boundary. Tests: `crates/peergent-core/tests/prompt_sanitize.rs` (4),
+  `broker::tests::prompt_rendering_sanitizes_hidden_and_control_chars`,
+  `llm_contract` nonce freshness/spoof + reviewer sanitization, updated
+  `inbound_defense_flow` marker assertion. PROTOCOL §21 documents the contract;
+  deterministic policy/approval/sandbox remain authoritative (no "prompt injection
+  solved" claim).
+- **Audit readiness:** [`docs/security/2026-12-30-m4-audit-readiness.md`](2026-12-30-m4-audit-readiness.md)
+  is the binder for an independent reviewer: trust boundaries, OWASP LLM01:2026 #1–#11
+  and OWASP AI Agent Security Cheat Sheet mapping, research comparison (Rule of Two,
+  Dual-LLM, design patterns, CaMeL/IFC, deterministic monitors), evidence/reproducibility
+  index, residual-risk register, suggested audit scope/questions/non-claims, and open
+  M4 exit-gate checklist.
+- **Independent adversarial review of this addendum (internal, synthetic):** two
+  read-only reviewer subagents — (a) code/security review of the sanitizer/nonce/prompt
+  changes found **no Critical/Important** findings and **APPROVED**; 8 Minor items were
+  addressed (ZWJ/ZWNJ/VS trade-off docs+tests, internal `BrokerAgent::run` sanitization,
+  reviewer draft-part sanitization, strict 32-lowercase-hex nonce assertion, strict
+  nonce/body marker assertion in `inbound_defense_flow`, sanitize-before-truncate +
+  idempotence/empty tests, stale static-marker docs/comments, test staging); (b)
+  docs/claims review initially requested changes for 3 Important items (stale
+  classifier-as-requirement lines/spec notes, "no skipped tests" misstatement, gate
+  checklist/premature-met wording) + 6 Minor items (path/connector wording, sanitizer
+  wording/residual, red-team baseline/scope wording, research precision, SIEM/README
+  six-tool/editorial fixes); all were fixed and the delta returned **APPROVE**. This
+  internal review does not replace the external audit item.
+- **Final gates (2026-12-30, after review fixes):** `cargo fmt --all -- --check` clean;
+  clippy local + `+1.101.0` all-targets `-D warnings` exit 0; debug workspace **841
+  passed / 0 failed / 6 ignored / 118 test binaries / 0 warnings**; release workspace
+  **841 passed / 0 failed / 6 ignored / 118 test binaries / 0 warnings**; web frozen
+  install/typecheck/vitest 20 files **97 passed**/build/Playwright e2e **1/1**; assets
+  fallback 1/1 (isolated target) + `PEERGENT_REQUIRE_REAL=1` real 1/1; adapter smoke OK
+  (5 adapters, Bun 8 pass); `check_links.py` 62 tracked Markdown files/0 broken;
+  `cargo deny check` advisories/bans/licenses/sources ok; `cargo tree --workspace
+  --edges normal` 0 `test-support`; `cargo tree -i rusqlite` only 0.44.0 /
+  libsqlite3-sys 0.41.0; `sqlite_version` test passes; `git diff --check` clean; no
+  added `unsafe`. A transient pair of timing-sensitive `enrollment` unit tests failed
+  once in a full debug run under load; each passed individually and the clean full
+  rerun passed 841/0 (no test was skipped, weakened, or removed). Native Windows check
+  remains blocked locally by missing `x86_64-w64-mingw32-gcc` (not claimed verified).
+- **Status:** no tag, no M4-complete claim; external audit/bug-bounty and native Windows
+  verification remain open; Phase 1b is parked (accepted residual); classifier
+  explicitly deferred/out of current M4 scope.

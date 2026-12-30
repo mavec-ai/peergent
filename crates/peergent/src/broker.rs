@@ -212,8 +212,9 @@ impl From<crate::daemon::SubmitOutcome> for BrokerDraftOutcome {
     }
 }
 
-/// Render envelope parts as untrusted prompt context (text verbatim, file
-/// metadata only), then cap to `max_chars` on a UTF-8 boundary.
+/// Render envelope parts as untrusted prompt context (text and file metadata
+/// sanitized for model prompts by `sanitize_untrusted_prompt_text`, never raw
+/// hidden/control characters), then cap to `max_chars` on a UTF-8 boundary.
 pub(crate) fn render_parts_for_prompt(parts: &[Part], max_chars: usize) -> String {
     let mut out = String::new();
     for part in parts {
@@ -229,7 +230,8 @@ pub(crate) fn render_parts_for_prompt(parts: &[Part], max_chars: usize) -> Strin
             }
         }
     }
-    truncate_chars(out.trim(), max_chars)
+    let sanitized = peergent_core::sanitize_untrusted_prompt_text(out.trim());
+    truncate_chars(&sanitized, max_chars)
 }
 
 /// UTF-8-safe character truncation with an explicit marker.
@@ -1999,6 +2001,34 @@ mod tests {
         );
         assert!(truncated.ends_with("[truncated]"));
         assert!(truncated.starts_with("ééééé"));
+    }
+
+    #[test]
+    fn prompt_rendering_sanitizes_hidden_and_control_chars() {
+        let parts = vec![
+            Part::Text {
+                text: "Halo 👋\u{202E}\u{200B}\u{E0001}\u{FE0F}\u{1b}[31m\r\nbar".to_string(),
+            },
+            Part::File {
+                name: "evil\u{202E}.txt".to_string(),
+                sha256: "a".repeat(64),
+                mime: "text/plain".to_string(),
+                size: 3,
+            },
+        ];
+        let rendered = render_parts_for_prompt(&parts, 1_000);
+        assert!(rendered.starts_with("Halo 👋?[31m\nbar"), "{rendered:?}");
+        assert!(rendered.contains("[file: evil.txt (text/plain, 3 bytes)]"));
+        assert!(!rendered.contains('\u{202E}'));
+        assert!(!rendered.contains('\u{200B}'));
+        assert!(!rendered.contains('\u{E0001}'));
+        assert!(!rendered.contains('\u{FE0F}'));
+        assert!(!rendered.contains('\u{1b}'));
+
+        // Hidden characters before the limit must not consume the visible budget.
+        let noisy = format!("{}\u{202E}\u{200B}abcdef", "x".repeat(5));
+        let truncated = render_parts_for_prompt(&[Part::Text { text: noisy }], 5);
+        assert_eq!(truncated, "xxxxx\n[truncated]");
     }
 
     #[test]

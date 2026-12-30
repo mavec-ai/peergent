@@ -680,8 +680,9 @@ is not live behavior.
   overlapping windows plus whole-view scans only for unbounded patterns (repeated-
   determiner override, URL userinfo/punycode) and link counting, keeping expansion-heavy
   input bounded. English/Indonesian phrasing patterns are early-warning hints, not
-  global language coverage; the M4 local multilingual classifier plugs in additively
-  through `InboundDetector` (never sole authority, flags unioned, tightening only).
+  global language coverage; an optional additive detector can plug in through
+  `InboundDetector` (never sole authority, flags unioned, tightening only), but no ML
+  classifier is shipped in M4 (explicit deferred/out-of-scope decision in §21).
 - **Bounds and metadata:** `MAX_INBOUND_SCAN_CHARS = 32_000` chars per text; text parts
   are joined with `\n` inside a separator-inclusive budget (`32_000 + 32`) so a valid
   32-part max-size envelope's tail is scanned; normalized views are capped at worst-case
@@ -705,11 +706,12 @@ is not live behavior.
   suppressed turn.
 - **Manual broker/ACP `ask`**: the latest stored inbound message is resolved as
   `InboundContext { peer_message, assessment }`. Review/broker/ACP prompts include the
-  flag codes; the broker prompt also labels the peer section with
-  `<<<BEGIN/END UNTRUSTED PEER MESSAGE>>>` markers and an `Inbound flags
-  (deterministic): <codes|none>` line; the ACP prompt adds `Inbound prompt-injection flags
-  (deterministic): <codes|none>` and a hostile-message note (on top of its random-nonce
-  boundaries and deny-all permissions). Reviewer user JSON adds `"inbound_flags": [...]`.
+  flag codes; the broker prompt also labels the sanitized peer section with per-run
+  random-nonce `<<<BEGIN/END UNTRUSTED PEER MESSAGE {nonce}>>>` markers and an
+  `Inbound flags (deterministic): <codes|none>` line (see §21); the ACP prompt adds
+  `Inbound prompt-injection flags (deterministic): <codes|none>` and a hostile-message
+  note (on top of its random-nonce boundaries and deny-all permissions). Reviewer user
+  JSON adds `"inbound_flags": [...]` and sanitized peer/draft text.
 - **Flag-tightened broker tools**: `ConsentAwareFreeBusy` carries the turn assessment;
   when flagged, every `calendar_freebusy` query is denied before the connector is called
   with `broker_tool_denied` (reason states flagged inbound turn, plus `inbound_flags`)
@@ -1084,8 +1086,8 @@ reasons are `inbound_flags`, `pending_approval`, `auto_reply_chain`, `rate_limit
   parked). **M4 Phase 2 (branch `m4-security-hardening`, unreleased):** typed quick
   replies/templates + schema v10 + `peergent_list_templates` (six MCP tools), per §18.
   Phase 3 connector vault/privsep + typed `calendar.freebusy.read` grants (schema v11/
-  epoch 4) are delivered on branch per §19; regex/classifier mitigation deferred per user
-  decision.
+  epoch 4) are delivered on branch per §19; M4 classifier explicitly deferred/not shipped
+  by decision (§21; research memo `docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md`).
 
 ## 10. Postbox (M2 Task 6)
 
@@ -3452,3 +3454,51 @@ of connector state, web grant management, and MCP connector tools are deferred t
   discovery; 1:1 only; text-only 8,000-char cap.
 - No external security audit; external audit/bug-bounty item remains open. No M4 gate
   claim and no tag.
+
+
+## 21. M4 exit closure — non-classifier defense decision, prompt-boundary hardening, and audit readiness (branch `m4-security-hardening`, unreleased)
+
+> **Additive to §20:** no schema, wire/protocol, envelope, or MCP tool-count change. This
+> section records the classifier decision and low-risk deterministic prompt-boundary
+> hardening from the 2026 non-classifier defense research; the M4 exit gate remains open
+> (external audit/bug bounty; Phase 1b parked; native Windows verification not claimed).
+
+**Classifier decision.** No ML/classifier for inbound prompt injection is shipped in the
+current M4 scope; it is explicitly deferred/out of scope after reviewing 2026
+non-classifier guidance and classifier benchmarks
+([`docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md`](research/2026-12-30-prompt-injection-non-classifier-defenses.md)).
+The `InboundDetector` extension point and deterministic EN/ID baseline remain; any
+future classifier would require a new eval-first design/plan (opt-in, audit/warn-first,
+low hard-benign FPR, no default blocking, pinned weights) and must never become sole
+authority. This is an accepted decision/residual, not a met classifier gate item.
+
+**Prompt-boundary hardening (defense-in-depth; policy remains authoritative).**
+
+- `peergent_core::sanitize_untrusted_prompt_text` (pure, tested by
+  `crates/peergent-core/tests/prompt_sanitize.rs`): preserves visible multilingual
+  letters/lines while intentionally stripping ZWJ/ZWNJ (U+200C/U+200D), emoji variation
+  selectors, bidi controls, zero-width/format characters, and tag-block characters
+  (owed to hidden-character hygiene, OWASP LLM01:2026 #5; joined emoji/Persian ZWNJ
+  orthography lose those marks in model prompts only); normalizes `\r\n`/`\r` to `\n`;
+  keeps `\n`/`\t`; replaces other control characters with `?`; maps U+2028/U+2029 to
+  `\n`. Used by `render_parts_for_prompt` in the daemon (model-bound peer context for
+  broker, auto-draft, reviewer, and ACP) and by the reviewer request
+  (`peer_message_untrusted`). Stored transcripts stay raw for human evidence; CLI/web
+  display escapes unsafe characters separately.
+- Broker user prompt now uses a per-run random UUID nonce in both untrusted peer
+  delimiters: `<<<BEGIN UNTRUSTED PEER MESSAGE {nonce}>>>` /
+  `<<<END UNTRUSTED PEER MESSAGE {nonce}>>>` (matching the ACP prompt pattern). Peer
+  text cannot predict or close the boundary; the static system prompt/id is unchanged.
+  Delimiters/labeling are not a security boundary (adaptive spoofing/mimicry remains
+  possible); deterministic policy, approval, sandbox, and privilege separation are the
+  authority. Tests: `crates/peergent-llm/tests/llm_contract.rs` (nonce freshness,
+  spoof markers inside bound, sanitized reviewer peer), `crates/peergent/src/broker.rs`
+  unit test, `inbound_defense_flow`.
+
+**Audit readiness.** [`docs/security/2026-12-30-m4-audit-readiness.md`](security/2026-12-30-m4-audit-readiness.md)
+is the audit binder: trust boundaries/authority, OWASP LLM01:2026 #1–#11 and OWASP AI
+Agent Security Cheat Sheet mapping, comparison with Rule of Two / Dual-LLM / design
+patterns / CaMeL / deterministic monitors, reproducibility commands/evidence index,
+residual-risk register, accepted decision (classifier deferred), suggested external
+audit scope/questions, and the open M4 exit-gate checklist. No tag or M4-complete claim
+is made.

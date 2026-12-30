@@ -1,5 +1,12 @@
 # Peergent M4 Phase 1 — ACP OS sandbox, egress mediation, and doctor (design)
 
+> **Supersession note (2026-12-30):** the inbound ML/classifier model referenced as an
+> M4 deliverable in this historical design is **explicitly deferred/out of current M4
+> scope** after the 2026 non-classifier defense research/decision
+> (`docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md`); deterministic
+> and architectural controls remain the security boundary.
+
+
 **Status:** binding design for M4 Phase 1, rev 2 (2026-12-30; includes adversarial review C1–C5/I1–I8 and independent verification addendum P1-FS-01/P1-HARDEN-01/P1-INFO-01)
 **Branch:** `m4-security-hardening`
 **Scope:** Phase 1 only: a new `peergent-sandbox` crate, strict Linux-only

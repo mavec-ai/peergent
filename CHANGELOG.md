@@ -4,6 +4,65 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project follows semantic
 versioning once 1.0 is reached.
 
+## [Unreleased] — M4 exit closure: non-classifier defense decision, audit readiness, and prompt-boundary hardening (on branch `m4-security-hardening`; not tagged)
+
+Records the 2026-12-30 non-classifier defense research/decision and closes the
+engineering-owned prompt-boundary/audit-readiness work. Workspace version stays
+`0.1.0-alpha.3`; there is **no schema, protocol/wire, MCP tool-count, or CLI/web route
+change**; no tag; M4 exit gate remains open (external audit/bug-bounty, Phase 1b parked,
+native Windows verification gap).
+
+### Added / Changed
+
+- **Classifier decision:** inbound ML/classifier is **not shipped** and is explicitly
+  deferred/out of current M4 scope after reviewing 2026 non-classifier guidance
+  (OWASP LLM01:2026: defense is architectural rather than interceptive; Meta Agents Rule
+  of Two as a floor; deterministic policy engine/exact confirmation/invisible-character
+  handling) and classifier benchmark limits (indirect/multilingual misses, hard-benign
+  false positives, weights/sidecar/UX/ops cost). Research memo + decision record:
+  [`docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md`](docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md).
+  `InboundDetector` remains the additive extension point; future revisit requires an
+  eval-first, opt-in, audit/warn-first design with low hard-benign FPR and no default
+  blocking.
+- **Prompt-boundary hardening (defense-in-depth, TDD):**
+  `peergent_core::inbound::sanitize_untrusted_prompt_text` (exported from core) preserves
+  visible multilingual letters/lines while intentionally stripping ZWJ/ZWNJ, emoji
+  variation selectors, and bidi/zero-width/format/tag characters (OWASP LLM01:2026 #5;
+  joined emoji/Persian ZWNJ orthography lose those marks in model prompts only),
+  normalizes CRLF/CR, replaces other controls with `?`, maps line/paragraph separators
+  to `\n`; used by broker `render_parts_for_prompt` (broker/auto-draft/reviewer/ACP
+  peer context), broker `BrokerAgent::run` defense-in-depth, and reviewer request
+  (`peer_message_untrusted` plus draft text/file metadata). Stored transcripts stay raw
+  for human evidence; CLI/web display escapes separately.
+  Broker untrusted peer delimiters now use a per-run random UUID nonce
+  (`<<<BEGIN/END UNTRUSTED PEER MESSAGE {nonce}>>>`, matching ACP) so peer text cannot
+  predict/close the boundary (`uuid` added to workspace `peergent-llm` deps, already in
+  lockfile). Tests: `crates/peergent-core/tests/prompt_sanitize.rs` (6),
+  `broker::tests::prompt_rendering_sanitizes_hidden_and_control_chars`,
+  `llm_contract` nonce freshness/spoof + reviewer sanitization, updated
+  `inbound_defense_flow`; PROTOCOL §21 documents the contract and non-claims
+  (delimiters/sanitization are defense-in-depth; deterministic policy/approval/sandbox
+  remain authoritative).
+- **Audit readiness:** new
+  [`docs/security/2026-12-30-m4-audit-readiness.md`](docs/security/2026-12-30-m4-audit-readiness.md)
+  — trust boundaries/authority, OWASP LLM01:2026 #1–#11 and OWASP AI Agent Security
+  Cheat Sheet mapping, comparison with Rule of Two / Dual-LLM / design patterns / CaMeL /
+  deterministic monitors, evidence/reproducibility index, residual-risk register,
+  accepted decisions (classifier deferred; no per-value IFC; same-UID; linearization;
+  classical Postbox; n0 relay; fuzz/bun lock scope; Windows gap), suggested external
+  audit scope/questions/non-claims, and open M4 exit-gate checklist. Updated
+  ROADMAP/THREAT_MODEL/PROTOCOL §21/SECURITY/README/red-team exit addendum; no M4 tag or
+  gate-complete claim.
+
+### Residuals / non-claims
+
+Classifier deferred (deterministic EN/ID tripwires + architectural controls only); no
+external security audit/bug bounty yet; Phase 1b macOS ACP parked (macOS fail-closed);
+native Windows verification not performed locally (missing `x86_64-w64-mingw32-gcc`);
+coarse relationship/turn taint, not per-value IFC/CaMeL; same-UID/linearization/
+template-steering/Postbox/n0/fuzz-bun-lock-scope residuals unchanged; prompt
+sanitization/nonces are defense-in-depth at the model layer, not a security boundary.
+
 ## [Unreleased] — M4 Phase 4: taint-aware Rule of Two + M4 exit hardening (on branch `m4-security-hardening`; not tagged)
 
 Implements `docs/superpowers/specs/2026-12-30-peergent-m4-phase4-taint-exit-hardening-design.md`
@@ -11,7 +70,7 @@ Implements `docs/superpowers/specs/2026-12-30-peergent-m4-phase4-taint-exit-hard
 `0.1.0-alpha.3`; protocol v3/wire, envelope, exactly six MCP tools, and existing CLI/web
 routes are unchanged; schema **v12**, `POLICY_EPOCH=5`, description
 `taint_aware_rule_of_two`. No tag; M4 exit gate is not claimed complete (external audit
-and deferred classifier remain open).
+open; classifier decision recorded in the M4 exit-closure entry above).
 
 ### Added / Changed
 

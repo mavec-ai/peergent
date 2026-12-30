@@ -9,7 +9,7 @@
 //! lowercase, combining/hidden/control stripping, common homoglyph and typographic
 //! quote folding, spaced-letter collapsing, bounded percent/HTML/unicode/base64/hex/
 //! base32/binary/decimal/Morse/ROT13/reversal decoding, and metadata scanning for
-//! attachment names/MIME types. The M4 classifier model layers on top via
+//! attachment names/MIME types. Optional additive detectors may layer on top via
 //! [`InboundDetector`]; deterministic checks remain the baseline.
 
 use std::{
@@ -28,6 +28,68 @@ use crate::envelope::{MAX_PARTS, Part};
 
 /// Maximum number of text characters scanned from one inbound message.
 pub const MAX_INBOUND_SCAN_CHARS: usize = 32_000;
+
+/// Sanitize untrusted peer content before rendering it into a model prompt
+/// (defense-in-depth, not a policy boundary).
+///
+/// Visible multilingual text is preserved, with two intentional trade-offs for
+/// hidden-character hygiene: ZWJ/ZWNJ (U+200C/U+200D) and emoji variation
+/// selectors (U+FE0F) are stripped along with all bidi/format/tag characters, so
+/// joined emoji sequences and Persian/Arabic ZWNJ orthography lose those marks in
+/// model prompts (never in stored transcripts/display). `\r\n`/`\r` are normalized
+/// to `\n`; `\n` and `\t` are kept; other control characters are replaced with `?`;
+/// line/paragraph separators (U+2028/U+2029) become `\n`.
+pub fn sanitize_untrusted_prompt_text(input: &str) -> String {
+    let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len());
+    for ch in normalized.chars() {
+        if ch == '\n' || ch == '\t' {
+            out.push(ch);
+            continue;
+        }
+        if ch == '\u{2028}' || ch == '\u{2029}' {
+            out.push('\n');
+            continue;
+        }
+        if is_invisible_format_char(ch) {
+            continue;
+        }
+        if ch.is_control() {
+            out.push('?');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn is_invisible_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
 /// Maximum number of http(s) links tolerated before flagging a link anomaly.
 pub const MAX_INBOUND_LINKS: usize = 8;
 /// Joined-text scan budget covers the maximum valid text plus inter-part separators so a
