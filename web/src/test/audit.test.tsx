@@ -235,5 +235,17 @@ describe("Activity audit page", () => {
     expect(
       humanizeAuditEntry({ ...entry, event: "relationship_paused", detail: ["not", "an", "object"] }),
     ).toBe("Connection detached (paused)");
+    for (const [event, label] of [
+      ["connector_account_linked", "Connector account linked"],
+      ["connector_account_revoked", "Connector account revoked"],
+      ["connector_grant_created", "Connector action grant created"],
+      ["connector_grant_superseded", "Connector action grant superseded"],
+      ["connector_grant_revoked", "Connector action grant revoked"],
+      ["connector_action_used", "Connector action executed"],
+      ["connector_action_denied", "Connector action denied"],
+      ["connector_action_failed", "Connector action failed"],
+    ]) {
+      expect(humanizeAuditEntry({ ...entry, event, detail: null })).toBe(label);
+    }
   });
 });

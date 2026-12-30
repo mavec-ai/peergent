@@ -17,6 +17,7 @@ pub mod keystore;
 pub mod postbox;
 pub mod recovery;
 pub mod sas;
+pub mod sealed;
 mod secrets;
 pub mod transcripts;
 
@@ -50,6 +51,10 @@ pub use postbox::{
 };
 pub use recovery::RecoveryCode;
 pub use sas::{Sas, WORDLIST, derive_sas};
+pub use sealed::{
+    MAX_SEALED_PASSPHRASE_BYTES, MIN_SEALED_PASSPHRASE_BYTES, SEALED_FORMAT,
+    SEALED_MAX_DOMAIN_BYTES, SEALED_MAX_ENVELOPE_BYTES, SEALED_VERSION, open_secret, seal_secret,
+};
 pub use secrets::MAX_SECRET_BUNDLE_BYTES;
 pub use transcripts::{
     channel_auth_responder_bytes, device_enroll_complete_signing_bytes,

@@ -215,6 +215,8 @@ async fn read_api_exposes_exact_views_and_never_mutates() {
     assert_eq!(status["outboundPolicy"], "quick_replies_only");
     assert_eq!(status["reviewMode"], "strict");
     assert_eq!(status["brokerMode"], "manual");
+    assert_eq!(status["connectorMode"], "off");
+    assert_eq!(status["connectorGrantsActive"], 0);
     assert_eq!(status["acpMode"], "off");
     assert_eq!(status["postboxMode"], "off");
     assert_eq!(
@@ -239,6 +241,20 @@ async fn read_api_exposes_exact_views_and_never_mutates() {
     assert_eq!(doctor["audit"]["ok"], true);
     assert_eq!(doctor["keystoreExists"], true);
     assert_eq!(doctor["warnings"], json!([]));
+    assert_eq!(
+        doctor["connectors"],
+        json!({
+            "mode": "off",
+            "connectorConfigured": false,
+            "vaultPresent": false,
+            "vaultPermissionsOk": false,
+            "passphrasePresent": false,
+            "passphrasePermissionsOk": false,
+            "catalogState": "ok",
+            "catalogAccounts": 0,
+            "grantsActive": 0
+        })
+    );
     assert_eq!(doctor["status"]["agentId"], app.daemon.agent_id());
     let checks = doctor["checks"].as_array().unwrap();
     let ids: Vec<&str> = checks.iter().map(|c| c["id"].as_str().unwrap()).collect();
@@ -252,6 +268,7 @@ async fn read_api_exposes_exact_views_and_never_mutates() {
         "review_mode",
         "acp_runtime",
         "broker",
+        "connectors",
         "postbox",
         "inbound_listener",
     ] {

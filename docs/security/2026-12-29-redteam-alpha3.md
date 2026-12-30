@@ -559,3 +559,35 @@ wrong context within caps/TTL); template text/label are visible to host agents a
 providers and stored unencrypted in local SQLite; multilingual injection may evade
 heuristic flags; reserved uses are never refunded and Postbox withdrawal is best-effort;
 new-schema downgrade guard is schema v10/epoch 3 (old binaries reject it).
+
+
+## 11. M4 Phase 3 addendum — connector vault, worker, and typed calendar free/busy (on branch, unreleased)
+
+Phase 3 moves calendar credentials out of the daemon/broker/model/MCP/web into a sealed
+vault (Argon2id v0x13 + XChaCha20-Poly1305) decrypted only by a hidden
+privilege-separated `connector-worker` over an authenticated Unix socket, and gates the
+single typed read action `calendar.freebusy.read` behind human-issued bounded grants
+(schema v11/epoch 4). The reference `calendar_http` adapter enforces HTTPS/public-DNS/
+public-IP-only egress with redirects and env proxies disabled and closed error codes.
+Test evidence lives in `crates/peergent-core/tests/connector_action_contract.rs`,
+`crates/peergent-crypto/tests/sealed_contract.rs`,
+`crates/peergent-store/tests/m4_phase3_store.rs`,
+`crates/peergent-connector/tests/connector_contract.rs` (+ backend unit tests),
+`crates/peergent/tests/connector_flow.rs`, and `crates/peergent-cli/tests/connectors.rs`.
+Covered: strict action/grant serde/hash/bounds/policy order, sealed envelope tamper/
+domain/params/oversize, vault/catalog tamper/wrong-passphrase/sync/revoke, worker
+auth/plan/execute/replay/refusal/lifecycle/token unlink/vault reload, SSRF vectors +
+local loopback fake provider (bearer/status/redirect/headers/body/JSON caps), store
+migration/caps/supersede/atomic last-use/concurrency/prune, daemon grant flow/use
+consumption/no-refund/worker failure fail-closed/audit canary sweep, CLI non-TTY
+matrix/PTY link-sync-revoke/check spawn/status/doctor closed fields, adapter env
+scrubbing, six MCP tools + read-only connector status.
+
+Residuals (see PROTOCOL §19, THREAT_MODEL Phase 3): process separation is not a
+same-UID boundary (same-user process can read 0600 vault/passphrase or ptrace/control
+worker/daemon; passphrase strength matters); public DNS + public CA on port 443 only
+(private CA/self-hosted/intranet rejected); wall-clock rollback can extend TTL; failed
+executes consume a use (never refunded); root/OS compromise, keyloggers, CLI/web
+session theft defeat the design; real Google/CalDAV OAuth/refresh/revocation,
+multi-device connector sync/backup, web grant management, MCP connector tools, ACP
+access, and Windows remain deferred (M5).

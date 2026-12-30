@@ -44,6 +44,7 @@ fn wrappers_are_safe_and_secret_free_for_every_agent() {
         let wrapper = templates::mcp_wrapper_script(agent, binary, data);
         assert!(wrapper.contains("#!/bin/sh"));
         assert!(wrapper.contains("set -eu"));
+        assert!(wrapper.contains("unset PEERGENT_CONNECTOR_PASSPHRASE_FILE\n"));
         assert!(wrapper.contains("security find-generic-password -s peergent -w"));
         assert!(wrapper.contains("secret-tool lookup service peergent"));
         assert!(wrapper.contains(&format!("exec {quoted_bin} --data-dir {quoted_data} mcp")));
@@ -53,6 +54,9 @@ fn wrappers_are_safe_and_secret_free_for_every_agent() {
         let hook = templates::hook_launcher_script(agent, binary, data);
         assert!(hook.contains("#!/bin/sh"));
         assert!(hook.contains("unset PEERGENT_PASSPHRASE\n"));
+        assert!(hook.contains("unset PEERGENT_CONNECTOR_PASSPHRASE_FILE\n"));
+        assert!(!hook.contains("vault"));
+        assert!(!hook.contains("connector-worker"));
         assert!(!hook.contains("set -e"));
         assert!(!hook.contains("set -u"));
         assert!(hook.contains(&format!("BIN={quoted_bin}")));
@@ -96,6 +100,7 @@ fn opencode_plugin_js_is_self_contained_and_safe() {
     assert!(js.contains("const HOOK_TIMEOUT_MS = 2000;"));
     assert!(js.contains("64 * 1024"));
     assert!(js.contains("delete env.PEERGENT_PASSPHRASE"));
+    assert!(js.contains("delete env.PEERGENT_CONNECTOR_PASSPHRASE_FILE"));
     assert!(js.contains("const CACHE_MS = 5000;"));
     assert!(js.contains("const MAX_SESSIONS = 64;"));
     assert!(js.contains("const SESSION_TTL_MS = 30 * 60 * 1000;"));

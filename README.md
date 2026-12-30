@@ -76,10 +76,11 @@ authorize a send.
 > (`opencode_loopback_incompatible`) and unsupported harnesses, `doctor`
 > `acp_sandbox`/containment/AppArmor-profile diagnostics. **Deferred (not shipped in
 > Phase 0/1/1.5):** macOS microVM backend (Apple Containerization, parked as Phase 1b
-> with entry criteria); Phase 2 typed quick replies/templates, schema v10, and
-> `peergent_list_templates` (returning MCP to six tools); Phase 3 calendar connector
-> credential vault/privilege separation; regex/classifier mitigation deferred per user
-> decision. The reference Postbox relay is an in-memory plain-TCP service for
+> with entry criteria); regex/classifier mitigation deferred per user decision. Phase 2
+> typed quick replies/templates (schema v10, `peergent_list_templates`, returning MCP to
+> six tools) and Phase 3 connector credential vault/privilege separation (schema v11) are
+> delivered on the branch as summarized below; real Google/CalDAV OAuth connectors remain
+> M5. The reference Postbox relay is an in-memory plain-TCP service for
 > local/private testing; the deployable durable/TLS/QUIC/admission-controlled
 > **Concierge** service is M6 (same protocol). Also not included: real calendar
 > connectors, shared Spaces, ML classifier model, hybrid PQ Postbox record sealing,
@@ -104,6 +105,31 @@ authorize a send.
 > the host agent/provider, conservative no-refund uses, best-effort Postbox withdrawal).
 > Phase 0 historical notes below that say schema v9, five MCP tools, or
 > `outbound_policy: "human_approval_only"` are superseded by this Phase 2 summary.
+>
+> **M4 Phase 3 (delivered on `m4-security-hardening`, unreleased):** connector credential
+> vault + privilege-separated worker + typed `calendar.freebusy.read` action with schema
+> **v11** (`SCHEMA_VERSION=11`, `POLICY_EPOCH=4`, `description=quick_replies_and_connectors`).
+> Connector secrets live only in `<data_dir>/connectors/vault.v1` (0600, 0700 dir) sealed
+> with Argon2id v0x13 pinned params + XChaCha20-Poly1305 under domain
+> `peergent-connector-vault-v1`; an independent 0600 passphrase file
+> (`PEERGENT_CONNECTOR_PASSPHRASE_FILE`, default `<data_dir>/connectors/passphrase`) is
+> read only by the hidden `peergent connector-worker` and human CLI `connectors
+> link/sync/revoke-account`. The worker owns vault decryption, account handles, and the
+> SSRF-safe reference `calendar_http` free/busy egress over an authenticated Unix socket
+> (protocol v1 frames, constant-time 64-hex token, one-use hashed actions, bounded
+> pending/tombstones/threads, stdin-lifeline cleanup, idle timeout, Linux peer-UID check).
+> Humans link/revoke accounts and preview/create/revoke bounded per-relationship grants
+> only via TTY CLI (`peergent connectors accounts|sync|link|revoke-account|grant|grants|
+> revoke-grant|check`); one active grant per `(relationship, action)`, TTL 1–168 h
+> (remaining ≥60 s), max uses 1–100, max window 1–744 h, atomic consume-before-execute
+> with no refunds and fresh post-execute re-check. The broker uses the connector path
+> per query whenever connector mode is active (long-lived daemons flip from off to
+> `vault_worker` when vault/passphrase files appear; no stub fallback; worker failures
+> fail closed). `status`/doctor/MCP/web expose closed connector metadata only (no paths/
+> secrets/raw errors); MCP remains exactly six tools with read-only
+> `AgentHandle::connector_status()`. Residuals: process separation is not a same-UID
+> boundary; real Google/CalDAV OAuth, multi-device vault sync, web grant management, and
+> MCP connector tools remain M5. Full contract: PROTOCOL §19 and THREAT_MODEL.
 > Do not treat this alpha as production security software.
 
 Peergent is an independent project, not affiliated with or endorsed by Meta. References to
@@ -361,8 +387,11 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
   inbound turn also disables the `calendar_freebusy` tool for that broker run. Calendar
   free/busy access is gated by explicit per-relationship consent (`collaborator` or
   `trusted` preset grants `calendar.freebusy.read`; the default `restricted` does not) and
-  re-checked on every tool query; the built-in stub connector returns deterministic
-  synthetic slots until real connectors (Phase 3 vault/privsep; M5 connectors) arrive.
+  re-checked on every tool query. When connector mode is active (`vault_worker`, Phase 3),
+  the broker instead requires a human-issued bounded `calendar.freebusy.read` grant and
+  executes through the privilege-separated connector worker (`calendar_http`); the
+  deterministic synthetic stub is used only when connector mode is off. Real
+  CalDAV/Google OAuth connectors remain M5.
   Manual and auto-draft share the untrusted budget; local human `peergent send` is exempt.
 - **ACP runtime adapter (Phase 1.5: strict Linux sandbox + containment, opt-in manual)**:
   `peergent ask --runtime acp` runs only `opencode acp` inside Linux bubblewrap (explicit
@@ -625,9 +654,12 @@ to `restricted`, which grants only `chat.send` + `chat.read_history`; the broker
 runs `peergent peers set-preset --peer prg_<bob> --preset collaborator` (adds `file.share` +
 `calendar.freebusy.read`) or `trusted`. The daemon re-checks `active` +
 `calendar.freebusy.read` on every tool query, so revocation or a downgrade mid-run takes
-effect immediately. The default connector is a deterministic synthetic stub
-(`StubFreeBusyProvider`; first and last thirds busy, middle third free) — real CalDAV/Google
-connectors are M5, and no shell/network tools are exposed to the broker model.
+effect immediately. When connector mode is off, the default connector is a deterministic
+synthetic stub (`StubFreeBusyProvider`; first and last thirds busy, middle third free);
+when connector mode is `vault_worker` (Phase 3), the broker requires an active human-issued
+`calendar.freebusy.read` grant and uses the connector worker (`calendar_http`), failing
+closed if the grant/worker is missing/denied. Real CalDAV/Google OAuth connectors are M5,
+and no shell/network tools are exposed to the broker model.
 
 Auto-draft safety rails: only newly stored inbound envelopes trigger it (never duplicates),
 it runs detached after the ack pinned to the triggering relationship, and it is skipped
@@ -779,7 +811,7 @@ The MCP tools available to host agents are **exactly six** (Phase 2):
 
 | Tool | Purpose |
 |---|---|
-| `peergent_status` | local agent id, display name, key generation, peer count, pending count, `outbound_policy: "quick_replies_only"`, closed `outbound_policy_detail`, `quick_replies_active`, `review_mode: "reviewer"\|"strict"` (free-text triage only), broker/ACP/Postbox modes, `postbox_outbox_pending`, protocol version |
+| `peergent_status` | local agent id, display name, key generation, peer count, pending count, `outbound_policy: "quick_replies_only"`, closed `outbound_policy_detail`, `quick_replies_active`, `review_mode: "reviewer"\|"strict"` (free-text triage only), broker/ACP/Postbox modes, `connector_mode`/`connector_grants_active`, `postbox_outbox_pending`, protocol version (read-only `AgentHandle::connector_status()` exposes only mode/grants_active; no connector mutation/worker/account methods) |
 | `peergent_list_peers` | paired peers with state, trust preset, `key_state`/legacy flags, generation, endpoints, `listen_addr` (no `mode`/`lower_security_tier`) |
 | `peergent_list_templates` | zero-arg read-only: usable human-authored exact quick replies on active relationships (`choice_id`, `peer`, `relationship_id`, `label`, `text`, `data_classes`, `max_uses`, `remaining_uses`, `expires_at_ms`); text is intentionally visible to the host agent/provider, templates are not secrets |
 | `peergent_send_draft` | `{peer, text?, choice_id?, idempotency_key?}` — exactly one of `text` or `choice_id`; free text is always held/denied (never auto-sends); `choice_id` (from `peergent_list_templates`) may auto-send only as an unflagged inbound reply within caps, otherwise held/denied. Optional idempotency key 1–128 chars replays the stored outcome without consuming another use |
@@ -808,11 +840,19 @@ outbound delivery.
 
 | Command | Who | Description |
 |---|---|---|
-| `peergent init --name <name> [--device-name <name>]` | human | Create identity + empty store (schema v10 / policy epoch 3 `quick_replies_only`, keystore v3) in `--data-dir` (default `~/.peergent`); current device defaults to `Primary device` |
-| `peergent status` | human | Show identity/generation/device/keystore/provenance fields, peers (with `peer_key_generation`, `key_state`; no `mode`/`lower_security_tier`), pending approvals, `outbound_policy: "quick_replies_only"`, closed `outbound_policy_detail`, `quick_replies_active`, `review_mode` (free-text triage only), broker mode, ACP mode, `postbox_mode`, `postbox_outbox` counts, audit entries (no `direct_peers`) |
+| `peergent init --name <name> [--device-name <name>]` | human | Create identity + empty store (schema v11 / policy epoch 4 `quick_replies_and_connectors`, keystore v3) in `--data-dir` (default `~/.peergent`); current device defaults to `Primary device` |
+| `peergent status` | human | Show identity/generation/device/keystore/provenance fields, peers (with `peer_key_generation`, `key_state`; no `mode`/`lower_security_tier`), pending approvals, `outbound_policy: "quick_replies_only"`, closed `outbound_policy_detail`, `quick_replies_active`, `review_mode` (free-text triage only), broker mode, `connector_mode`, `connector_grants_active`, ACP mode, `postbox_mode`, `postbox_outbox` counts, audit entries (no `direct_peers`) |
 | `peergent templates create/list/revoke` | human (TTY create/revoke) | Manage human-authored immutable exact-text quick replies (`create` preview card + typed yes with absolute expiry/hash recheck; `list` read-only incl. terminal/corrupt rows; `revoke` immediate/idempotent) |
+| `peergent connectors accounts [--json]` | read-only | List connector account metadata from the fresh catalog (no passphrase/daemon) |
+| `peergent connectors sync` | human (TTY) | Rebuild catalog metadata from the unlocked vault (passphrase file) |
+| `peergent connectors link --kind calendar-http --endpoint URL --label LABEL --secret-file PATH` | human (TTY) | Link an encrypted connector account (owner-only 0600 secret file, card + typed yes; linking alone grants no access) |
+| `peergent connectors revoke-account <acct>` | human (TTY) | Remove an account from vault+catalog and revoke all grants (idempotent; independent daemon health) |
+| `peergent connectors grant --peer P --account A --action calendar.freebusy.read [--max-window-hours N] [--expires-in-hours N] [--max-uses N] [--dry-run]` | human (TTY except `--dry-run`) | Preview/create a bounded connector action grant (grant id/hash/absolute expiry + typed yes; stale 409) |
+| `peergent connectors grants [--peer P] [--json]` | read-only | List connector action grants including terminal/old relationships |
+| `peergent connectors revoke-grant <grant_id>` | human (TTY) | Revoke a connector action grant (idempotent) |
+| `peergent connectors check [--json]` | read-only | Metadata diagnostics + explicit worker spawn/ping to verify vault unlock |
 | `peergent flags clear --peer <peer>` | human (TTY) | Compare-and-clear the flagged-inbound quick-reply hold using the displayed `(flagged_message_id, set_at_ms)` token; does not approve the flagged message |
-| `peergent doctor` | human | Existing status + `adapters` + `acp_sandbox` (backend availability/reason/detail/remediation, userns/AppArmor probe + `apparmor_bwrap_profile` file state, serialized `containment` backend/enforced/reason/effective limits/runtime_max_secs, allowed hosts/providers, credential store kind/providers/oauth/missing, Linux OpenCode binary/version when ACP configured; no secrets) and warnings when ACP configured but sandbox/containment/credentials unavailable |
+| `peergent doctor` | human | Existing status + `connectors` (closed mode/vault/passphrase/catalog/grants diagnostics and warnings; no paths/secrets) + `adapters` + `acp_sandbox` (backend availability/reason/detail/remediation, userns/AppArmor probe + `apparmor_bwrap_profile` file state, serialized `containment` backend/enforced/reason/effective limits/runtime_max_secs, allowed hosts/providers, credential store kind/providers/oauth/missing, Linux OpenCode binary/version when ACP configured; no secrets) and warnings when ACP configured but sandbox/containment/credentials unavailable |
 | `peergent pair host [--listen ADDR] [--advertise ADDR] [--ttl-hours 168]` | human (TTY) | Create multi-endpoint invite (TCP + iroh by default), wait for invitee, confirm SAS, then serve inbound; `--advertise` is required for wildcard TCP binds |
 | `peergent pair join <INVITE> [--listen ADDR] [--advertise ADDR]` | human (TTY) | Join invite (races all advertised endpoints), confirm SAS, then serve inbound |
 | `peergent web [--bind 127.0.0.1:7778] [--public-url https://host[:port]]` | human (TTY) | Run the loopback-only local web UI (human control plane); non-loopback binds and non-HTTPS/invalid public origins rejected before binding; prints+flushes one-time sign-in URL in fragment; `link` + Enter reissues (old token invalidated), Ctrl-C graceful shutdown; no `--open`; no new MCP authority |
@@ -892,7 +932,8 @@ crates/
   peergent-core/      pure domain logic, rules, tightening triage verdict, submission policy, prechecks
   peergent-crypto/    v3 identity/generations, keystore v3/v2/v1, prg3 invites, dev1 enrollment codes, backups/recovery codes, SAS v3, hybrid signatures, Postbox primitives
   peergent-postbox/   blind Postbox protocol (classical sealing), TCP client, in-memory reference relay
-  peergent-store/     SQLite persistence, schema v10 (policy_meta epoch 3 `quick_replies_only`, quick-reply templates/uses/attempts/provenance, inbound flags + flag latches, submission attempts, idempotency keys, approval draft_hash + pending/sending uniqueness, rule proposals, user messages, ongoing jobs, generations/root pins/devices/legacy history), audit chain, Postbox outbox
+  peergent-store/     SQLite persistence, schema v11 (policy_meta epoch 4 `quick_replies_and_connectors`, quick-reply templates/uses/attempts/provenance, connector_action_grants/uses, inbound flags + flag latches, submission attempts, idempotency keys, approval draft_hash + pending/sending uniqueness, rule proposals, user messages, ongoing jobs, generations/root pins/devices/legacy history), audit chain, Postbox outbox
+  peergent-connector/ Connector credential vault (Argon2id + XChaCha20-Poly1305), metadata catalog, privilege-separated worker protocol/client, SSRF-safe calendar_http free/busy backend
   peergent-transport/ unified Connection/Listener over hybrid PQNoise/TCP and iroh QUIC (X25519MLKEM768)
   peergent-llm/       OpenAI-compatible client, tightening-only reviewer triage, broker agent (proposals held/denied)
   peergent-sandbox/   Linux bwrap/seccomp launcher, per-run CONNECT egress proxy, relay, doctor diagnostics
@@ -1156,8 +1197,10 @@ systemd user-scope resource containment/tmpfs workspace delivered on the same br
 (macOS fail-closed; microVM Phase 1b parked with entry criteria in the Phase 1.5 spec),
 **Phase 2** typed quick replies/templates + schema v10 + six MCP tools
 (`peergent_list_templates`, delivered on the branch/unreleased; see PROTOCOL §18),
-**Phase 3** calendar connector vault/privilege separation
-(deferred, not shipped), plus optional taint-aware policy/Rule of Two + read/send
+**Phase 3** calendar connector credential vault/privilege separation + typed
+`calendar.freebusy.read` action (schema v11/epoch 4, delivered on the branch/unreleased;
+see PROTOCOL §19; real Google/CalDAV OAuth connectors remain M5), plus optional
+taint-aware policy/Rule of Two + read/send
 separation and audit (regex/ML classifier mitigation deferred per user decision) → **M5**
 (Shared Spaces, real connectors, safe attachment/image/link handling, packaging, v0.1 launch) →
 **M6** (ecosystem) → **M7** stabilization gate before v1.0. Breaking changes

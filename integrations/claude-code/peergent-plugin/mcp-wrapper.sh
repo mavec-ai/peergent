@@ -1,6 +1,7 @@
 #!/bin/sh
 # Peergent Claude Code plugin MCP wrapper. Contains no secrets.
 set -eu
+unset PEERGENT_CONNECTOR_PASSPHRASE_FILE
 BIN=$(command -v peergent 2>/dev/null) || {
   printf '%s\n' "peergent: 'peergent' was not found on PATH; install the Peergent CLI first" >&2
   exit 1

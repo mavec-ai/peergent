@@ -1,6 +1,6 @@
 use peergent_core::{
-    CitationError, CoreError, JobValidationError, QuickReplyValidationError, RuleAuthoringError,
-    RuleValidationError,
+    CitationError, ConnectorValidationError, CoreError, JobValidationError,
+    QuickReplyValidationError, RuleAuthoringError, RuleValidationError,
 };
 use peergent_crypto::CryptoError;
 use peergent_llm::LlmError;
@@ -118,6 +118,24 @@ pub enum DaemonError {
     FlagLatchChanged,
     #[error("quick reply is blocked: {0:?}")]
     QuickReplyBlocked(QuickReplyBlock),
+    #[error("connector validation error: {0}")]
+    ConnectorValidation(#[from] ConnectorValidationError),
+    #[error("connector grant not found: {0}")]
+    ConnectorGrantNotFound(String),
+    #[error("connector grant changed; refresh the preview and confirm again")]
+    ConnectorGrantStale,
+    #[error("connector account not found")]
+    ConnectorAccountNotFound,
+    #[error("connector catalog is {0}")]
+    ConnectorCatalog(&'static str),
+    #[error("relationship does not grant calendar.freebusy.read")]
+    ConnectorCapabilityNotGranted,
+    #[error("connector grant limit reached: {0}")]
+    ConnectorGrantLimit(&'static str),
+    #[error("connector vault is not configured")]
+    ConnectorVaultMissing,
+    #[error("connector is unavailable: {0}")]
+    ConnectorUnavailable(&'static str),
     #[error("daemon lock poisoned")]
     LockPoisoned,
 }

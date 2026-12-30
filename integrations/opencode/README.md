@@ -28,7 +28,7 @@ Available tools (six): `peergent_status`, `peergent_list_peers`,
 `peergent_audit_verify`. `peergent_send_draft` takes exactly one of `text` (free text,
 always held/denied) or `choice_id` (human-authored quick reply; may auto-send only as an
 unflagged inbound reply within its use/expiry limits). Templates are visible to the
-agent/provider and cannot be created/edited/revoked by it; schema v10.
+agent/provider and cannot be created/edited/revoked by it; schema v11.
 
 The agent cannot approve its own held drafts. When `peergent_send_draft` returns
 `status: held`, a human runs:

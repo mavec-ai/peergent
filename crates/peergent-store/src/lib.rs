@@ -13,7 +13,8 @@ use std::{
 };
 
 use peergent_core::{
-    Approval, ApprovalStatus, Capability, CoreError, DenyKind, EndpointDescriptor, InboundFlag,
+    Approval, ApprovalStatus, Capability, ConnectorActionGrant, ConnectorDenyKind,
+    ConnectorValidationError, CoreError, DenyKind, EndpointDescriptor, InboundFlag,
     LegacyMessageEnvelope, MessageEnvelope, MessageKind, OngoingJob, OngoingJobStatus, Part,
     QuickReplyTemplate, QuickReplyValidationError, Relationship, RelationshipMode,
     RelationshipState, Rule, RuleProposal, RuleProposalOrigin, RuleProposalStatus, TrustPreset,
@@ -28,9 +29,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+mod connector_store;
 mod quick_reply_store;
 
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 /// Phase 0 approval-queue limits. Exported so the daemon and tests agree on
 /// the exact enforcement constants.
@@ -39,10 +41,10 @@ pub const MAX_PENDING_APPROVALS_GLOBAL: usize = 100;
 pub const UNTRUSTED_SUBMISSION_WINDOW_MS: u64 = 60_000;
 pub const UNTRUSTED_SUBMISSION_MAX_PER_WINDOW: usize = 10;
 pub const IDEMPOTENCY_TTL_MS: u64 = 86_400_000;
-/// Current policy epoch stored in `policy_meta`; v10 refuses other epochs.
-pub const POLICY_EPOCH: u32 = 3;
+/// Current policy epoch stored in `policy_meta`; v11 refuses other epochs.
+pub const POLICY_EPOCH: u32 = 4;
 /// Human-readable policy description stored in `policy_meta`.
-pub const POLICY_DESCRIPTION: &str = "quick_replies_only";
+pub const POLICY_DESCRIPTION: &str = "quick_replies_and_connectors";
 /// Closed approval trigger codes accepted on write.
 pub const CLOSED_APPROVAL_TRIGGERS: [&str; 4] = [
     "flagged_inbound",
@@ -188,6 +190,62 @@ pub struct QuickReplyRevokeResult {
 pub enum RevokeQuickReplyOutcome {
     Revoked(QuickReplyRevokeResult),
     NotFound,
+}
+
+/// One consumed connector action use row (never refunded).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorActionUse {
+    pub use_id: String,
+    pub grant_id: String,
+    pub relationship_id: String,
+    pub peer_agent_id: String,
+    pub account_handle: String,
+    pub action_id: String,
+    pub worker_action_id: String,
+    pub planned_hash: String,
+    pub outcome: ConnectorUseOutcome,
+    pub created_at_ms: u64,
+    pub resolved_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorUseOutcome {
+    Consumed,
+    Completed,
+    Failed,
+}
+
+impl ConnectorUseOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Consumed => "consumed",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConsumeConnectorUseOutcome {
+    Consumed(ConnectorActionUse),
+    Denied(ConnectorDenyKind),
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateConnectorGrantOutcome {
+    Created {
+        grant: ConnectorActionGrant,
+        superseded: Option<String>,
+    },
+    StaleActiveGrant,
+    LimitPerRelationship,
+    LimitGlobal,
+    RelationshipNotFound,
+    RelationshipInactive,
+    Invalid(ConnectorValidationError),
 }
 
 /// Closed use-row outcome.
@@ -1002,8 +1060,8 @@ CREATE TABLE policy_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
-INSERT INTO policy_meta (key, value) VALUES ('policy_epoch', '3');
-INSERT INTO policy_meta (key, value) VALUES ('description', 'quick_replies_only');
+INSERT INTO policy_meta (key, value) VALUES ('policy_epoch', '4');
+INSERT INTO policy_meta (key, value) VALUES ('description', 'quick_replies_and_connectors');
 
 CREATE TABLE submission_attempts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1102,6 +1160,45 @@ CREATE INDEX idx_quick_reply_uses_idem
   ON quick_reply_uses(relationship_id, idempotency_key_hash, created_at_ms);
 CREATE UNIQUE INDEX idx_quick_reply_one_reserved
   ON quick_reply_uses(relationship_id) WHERE outcome = 'reserved';
+
+CREATE TABLE connector_action_grants (
+  grant_id TEXT PRIMARY KEY,
+  relationship_id TEXT NOT NULL REFERENCES relationships(id),
+  peer_agent_id TEXT NOT NULL,
+  account_handle TEXT NOT NULL,
+  action_id TEXT NOT NULL,
+  max_window_ms INTEGER NOT NULL CHECK (max_window_ms BETWEEN 1 AND 2678400000),
+  max_uses INTEGER NOT NULL CHECK (max_uses BETWEEN 1 AND 100),
+  uses_count INTEGER NOT NULL DEFAULT 0 CHECK (uses_count >= 0 AND uses_count <= max_uses),
+  created_at_ms INTEGER NOT NULL,
+  expires_at_ms INTEGER NOT NULL,
+  revoked_at_ms INTEGER,
+  revoke_reason TEXT CHECK (revoke_reason IS NULL OR revoke_reason IN ('human_revoked','superseded','account_revoked')),
+  grant_hash TEXT NOT NULL,
+  CHECK ((revoked_at_ms IS NULL) = (revoke_reason IS NULL))
+);
+CREATE UNIQUE INDEX idx_connector_grants_one_active
+  ON connector_action_grants(relationship_id, action_id) WHERE revoked_at_ms IS NULL;
+CREATE INDEX idx_connector_grants_rel
+  ON connector_action_grants(relationship_id, created_at_ms, grant_id);
+CREATE INDEX idx_connector_grants_account
+  ON connector_action_grants(account_handle, revoked_at_ms);
+
+CREATE TABLE connector_action_uses (
+  use_id TEXT PRIMARY KEY,
+  grant_id TEXT NOT NULL REFERENCES connector_action_grants(grant_id) ON DELETE CASCADE,
+  relationship_id TEXT NOT NULL,
+  peer_agent_id TEXT NOT NULL,
+  account_handle TEXT NOT NULL,
+  action_id TEXT NOT NULL,
+  worker_action_id TEXT NOT NULL,
+  planned_hash TEXT NOT NULL,
+  outcome TEXT NOT NULL CHECK (outcome IN ('consumed','completed','failed')),
+  created_at_ms INTEGER NOT NULL,
+  resolved_at_ms INTEGER
+);
+CREATE INDEX idx_connector_uses_grant ON connector_action_uses(grant_id, created_at_ms);
+CREATE INDEX idx_connector_uses_rel ON connector_action_uses(relationship_id, created_at_ms);
 "#;
 
 /// A claimed in-flight approval (`pending -> sending`).
@@ -1270,6 +1367,7 @@ impl Store {
                 Self::migrate_v7_to_v8(&tx)?;
                 Self::migrate_v8_to_v9(&tx)?;
                 Self::migrate_v9_to_v10(&tx)?;
+                Self::migrate_v10_to_v11(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -1282,6 +1380,7 @@ impl Store {
                 Self::migrate_v7_to_v8(&tx)?;
                 Self::migrate_v8_to_v9(&tx)?;
                 Self::migrate_v9_to_v10(&tx)?;
+                Self::migrate_v10_to_v11(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -1293,6 +1392,7 @@ impl Store {
                 Self::migrate_v7_to_v8(&tx)?;
                 Self::migrate_v8_to_v9(&tx)?;
                 Self::migrate_v9_to_v10(&tx)?;
+                Self::migrate_v10_to_v11(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -1303,6 +1403,7 @@ impl Store {
                 Self::migrate_v7_to_v8(&tx)?;
                 Self::migrate_v8_to_v9(&tx)?;
                 Self::migrate_v9_to_v10(&tx)?;
+                Self::migrate_v10_to_v11(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -1312,6 +1413,7 @@ impl Store {
                 Self::migrate_v7_to_v8(&tx)?;
                 Self::migrate_v8_to_v9(&tx)?;
                 Self::migrate_v9_to_v10(&tx)?;
+                Self::migrate_v10_to_v11(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -1320,6 +1422,7 @@ impl Store {
                 Self::migrate_v7_to_v8(&tx)?;
                 Self::migrate_v8_to_v9(&tx)?;
                 Self::migrate_v9_to_v10(&tx)?;
+                Self::migrate_v10_to_v11(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -1327,17 +1430,25 @@ impl Store {
                 Self::migrate_v7_to_v8(&tx)?;
                 Self::migrate_v8_to_v9(&tx)?;
                 Self::migrate_v9_to_v10(&tx)?;
+                Self::migrate_v10_to_v11(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
             8 => {
                 Self::migrate_v8_to_v9(&tx)?;
                 Self::migrate_v9_to_v10(&tx)?;
+                Self::migrate_v10_to_v11(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
             9 => {
                 Self::migrate_v9_to_v10(&tx)?;
+                Self::migrate_v10_to_v11(&tx)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.commit()?;
+            }
+            10 => {
+                Self::migrate_v10_to_v11(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -1697,6 +1808,57 @@ impl Store {
                 params![relationship_id, message_id, u64_to_i64(set_at_ms)?],
             )?;
         }
+        Ok(())
+    }
+
+    /// v10 -> v11: bounded connector action consent grants and use ledger.
+    /// Creates no grants and enables no connector calls.
+    fn migrate_v10_to_v11(tx: &Connection) -> Result<(), StoreError> {
+        tx.execute_batch(
+            "CREATE TABLE connector_action_grants (
+                grant_id TEXT PRIMARY KEY,
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                peer_agent_id TEXT NOT NULL,
+                account_handle TEXT NOT NULL,
+                action_id TEXT NOT NULL,
+                max_window_ms INTEGER NOT NULL CHECK (max_window_ms BETWEEN 1 AND 2678400000),
+                max_uses INTEGER NOT NULL CHECK (max_uses BETWEEN 1 AND 100),
+                uses_count INTEGER NOT NULL DEFAULT 0 CHECK (uses_count >= 0 AND uses_count <= max_uses),
+                created_at_ms INTEGER NOT NULL,
+                expires_at_ms INTEGER NOT NULL,
+                revoked_at_ms INTEGER,
+                revoke_reason TEXT CHECK (revoke_reason IS NULL OR revoke_reason IN ('human_revoked','superseded','account_revoked')),
+                grant_hash TEXT NOT NULL,
+                CHECK ((revoked_at_ms IS NULL) = (revoke_reason IS NULL))
+             );
+             CREATE UNIQUE INDEX idx_connector_grants_one_active
+                ON connector_action_grants(relationship_id, action_id) WHERE revoked_at_ms IS NULL;
+             CREATE INDEX idx_connector_grants_rel
+                ON connector_action_grants(relationship_id, created_at_ms, grant_id);
+             CREATE INDEX idx_connector_grants_account
+                ON connector_action_grants(account_handle, revoked_at_ms);
+             CREATE TABLE connector_action_uses (
+                use_id TEXT PRIMARY KEY,
+                grant_id TEXT NOT NULL REFERENCES connector_action_grants(grant_id) ON DELETE CASCADE,
+                relationship_id TEXT NOT NULL,
+                peer_agent_id TEXT NOT NULL,
+                account_handle TEXT NOT NULL,
+                action_id TEXT NOT NULL,
+                worker_action_id TEXT NOT NULL,
+                planned_hash TEXT NOT NULL,
+                outcome TEXT NOT NULL CHECK (outcome IN ('consumed','completed','failed')),
+                created_at_ms INTEGER NOT NULL,
+                resolved_at_ms INTEGER
+             );
+             CREATE INDEX idx_connector_uses_grant
+                ON connector_action_uses(grant_id, created_at_ms);
+             CREATE INDEX idx_connector_uses_rel
+                ON connector_action_uses(relationship_id, created_at_ms);
+             INSERT INTO policy_meta (key, value) VALUES ('policy_epoch', '4')
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+             INSERT INTO policy_meta (key, value) VALUES ('description', 'quick_replies_and_connectors')
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        )?;
         Ok(())
     }
 

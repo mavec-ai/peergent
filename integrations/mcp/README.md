@@ -26,7 +26,7 @@ authored exact text; may auto-send only as an unflagged inbound reply within cap
 otherwise held/denied). Optional `idempotency_key` makes retries return the stored
 outcome without consuming another use. Template text is visible to the agent/provider
 and is not secret; agents cannot create/edit/revoke templates, clear flagged holds, or
-approve drafts. Store schema is v10 (seed/read-only hook requires exact v10+epoch 3).
+approve drafts. Store schema is v11 (seed/read-only hook requires exact v11+epoch 4); connector vault/worker are never accessed by adapters or hooks and wrappers unset `PEERGENT_CONNECTOR_PASSPHRASE_FILE`.
 
 Environment required at runtime: `PEERGENT_PASSPHRASE`, optional `PEERGENT_DATA_DIR`, and
 optional reviewer variables (`PEERGENT_REVIEWER_BASE_URL`, `PEERGENT_REVIEWER_MODEL`,

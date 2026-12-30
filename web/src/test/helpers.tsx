@@ -42,6 +42,8 @@ export const EMPTY_STATUS = {
   quickRepliesActive: 0,
   reviewMode: "strict",
   brokerMode: "off",
+  connectorMode: "off",
+  connectorGrantsActive: 0,
   acpMode: "off",
   postboxMode: "off",
   postboxOutbox: { pending: 0, deposited: 0, withdrawPending: 0 },

@@ -568,7 +568,9 @@ tries to escape the sandbox or exploit a misconfigured backend.
   binary inside its allowed capability are out of scope**; do not treat sandboxed ACP as
   isolation from a compromised host user. Egress allowlist is host-name based (DNS
   resolution/connect is host-controlled, TLS end-to-end); no TLS MITM/content inspection,
-  no connector vault/DLP yet. Prompt content still goes to the configured provider.
+  no connector DLP/content inspection (Phase 3 connector vault/privsep + typed
+  calendar.freebusy action are delivered on branch, unreleased; see Phase 3 section).
+  Prompt content still goes to the configured provider.
 - **Same-UID residual for non-ACP surfaces remains** (web/PTY human gates, MCP host agent
   env, etc.). M4 exit gate still requires classifier/taint/connector hardening outside
   Phase 1.
@@ -659,8 +661,10 @@ re-checks active/id/generation/`chat.send`/hash; local sends audit trigger
   `peergent_list_templates` (MCP six tools; only model-selectable auto-send path, still
   human-authored exact reply with deterministic policy/latch/provenance; see Phase 2
   section)** on the branch (unreleased); **deferred/parked:** macOS microVM ACP backend
-  (macOS fails closed; Phase 1b parked with entry criteria), Phase 3 calendar connector
-  vault/privsep, regex/ML classifier mitigation (user decision, deferred). M4 also still
+  (macOS fails closed; Phase 1b parked with entry criteria); **Phase 3 connector
+  credential vault/privilege-separated worker + typed `calendar.freebusy.read` grants
+  (schema v11/epoch 4) delivered on branch (unreleased; PROTOCOL §19)**; regex/ML
+  classifier mitigation (user decision, deferred). M4 also still
   lacks SSO/SCIM/DLP/SIEM/MDM, hybrid PQ Postbox sealing, default-iroh relay
   independence (default uses n0 relays), multi-device sync, and an external audit.
 - **Historical M2 Direct mode** (previously a human TTY opt-in lower-security tier that
@@ -1089,9 +1093,10 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   kernel-level sandbox isolation + per-run resource containment for Linux ACP harnesses
   is shipped in M4 Phase 1.5 (macOS fail-closed, microVM parked), quick
   replies/templates (M4 Phase 2, schema v10, `peergent_list_templates`) are delivered on
-  branch `m4-security-hardening` (unreleased; deterministic policy + explicit residuals),
-  while calendar connector vault/privsep (M4 Phase 3, deferred) and stored-connection
-  pooling are not implemented yet. Without
+  branch `m4-security-hardening` (unreleased; deterministic policy + explicit residuals);
+  calendar connector vault/privsep + typed `calendar.freebusy.read` grants (M4 Phase 3,
+  schema v11/epoch 4) are delivered on branch (unreleased; PROTOCOL §19), while real
+  Google/CalDAV OAuth connectors and stored-connection pooling are not implemented yet. Without
   a reachable iroh relay/direct path or a configured Postbox relay, a peer still needs a
   reachable TCP listen address (LAN, Tailscale, port-forward, or public host).
 - **M3 Tasks 1–5 hybrid PQ, identity lifecycle, rule/approval UX, local web control
@@ -1114,9 +1119,10 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   draft text is capped at 8,000 chars and text-only.
 - **Strict Linux ACP sandbox + per-run containment shipped in Phase 1.5; macOS
   fail-closed.** The built-in broker remains a bounded model agent with only
-  `calendar_freebusy` stub/tool and per-query consent wrapper; real calendar connectors
-  (CalDAV/Google) are Phase 3 (credential vault/privilege separation, typed actions, not
-  shipped). The optional ACP runtime runs only `opencode acp` inside Linux bubblewrap +
+  `calendar_freebusy`; Phase 3 (delivered on branch, unreleased) adds the encrypted
+  connector vault, privilege-separated worker, SSRF-safe `calendar_http` adapter, and
+  human-issued typed `calendar.freebusy.read` grants (stub only when connector mode is
+  off; see Phase 3 section). Real CalDAV/Google OAuth connectors remain M5. The optional ACP runtime runs only `opencode acp` inside Linux bubblewrap +
   seccomp + per-run CONNECT egress proxy/relay, with OpenCode v2 SQLite credential
   staging, deny-all ACP permissions, and a per-run systemd user scope enforcing
   CPU/memory/PID limits plus size-capped tmpfs workspace and RLIMIT_FSIZE (AppArmor bwrap
@@ -1151,10 +1157,11 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   containment + size-capped tmpfs workspace/RLIMIT_FSIZE + doctor `acp_sandbox`
   (containment/AppArmor profile state/limits); macOS/unsupported harnesses fail closed
   (macOS microVM Phase 1b parked). **Phase 2 (delivered on branch, unreleased)** adds
-  quick replies/templates schema v10 + `peergent_list_templates`; **not shipped:** Phase 3
-  connector vault/privsep, containers/gVisor, CPU/memory limits outside per-run scope (no
-  global aggregate cap), macOS microVM, full CaMeL interpreter, DLP, TLS MITM/SOCKS proxy,
-  or external security audit.
+  quick replies/templates schema v10 + `peergent_list_templates`; **Phase 3 connector
+  vault/privsep + typed `calendar.freebusy.read` grants (schema v11/epoch 4) delivered on
+  branch (unreleased); not shipped:** real CalDAV/Google OAuth connectors, containers/gVisor,
+  CPU/memory limits outside per-run scope (no global aggregate cap), macOS microVM, full
+  CaMeL interpreter, DLP, TLS MITM/SOCKS proxy, or external security audit.
 
 
 ## Rule, approval, citation, and bounded-job UX (M3 Task 3; approvals updated by M4 Phase 0)
@@ -1449,8 +1456,8 @@ authority store and no new MCP/agent tools.
   never opens the daemon/keystore/network, and accepts only CLI args + data dir.
 - **Counts-only, read-only hook output (no peer content into agent context).**
   `peergent hook` opens `<data_dir>/peergent.sqlite` with `Store::open_read_only`
-  (`SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`, exact schema v10 +
-  `policy_epoch=3` check; no
+  (`SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`, exact schema v11 +
+  `policy_epoch=4` check; no
   migration/pragma writes/lock dirs/backups). It counts pending approvals/proposals only
   for the newest relationship per peer in `Active`/`Paused` state (same scope as web),
   excludes expired proposals (`expires_at == now` expired), and returns counts + static
@@ -1579,4 +1586,73 @@ templates are not secrets and precheck is not DLP.
   DB-at-rest residual); same-UID/PTY/web-session theft, local clock/DB tamper/audit
   truncation, Postbox classical sealing/n0 defaults, macOS ACP fail-closed/Phase 1b
   parked, Phase 0/1.5 residuals remain as documented above. Note: read-only hook opens
-  require schema v10; corrupt or non-v10 stores silently disable reminders.
+  require schema v10 in this Phase 2 summary; Phase 3 (below) supersedes this with exact
+  schema v11 + `policy_epoch=4`; corrupt or wrong-schema stores silently disable
+  reminders.
+
+## M4 Phase 3 — connector credential vault, privilege-separated worker, and typed calendar free/busy action (branch `m4-security-hardening`, unreleased)
+
+Phase 3 supersedes Phase 2 schema/epoch pins (schema v11, `POLICY_EPOCH=4`,
+`quick_replies_and_connectors`); full contract is PROTOCOL §19. Real Google/CalDAV OAuth
+connectors remain M5.
+
+**Assets and authority.** Connector secrets and vault passphrase; vault ciphertext and
+decrypted account metadata; typed action requests/plans (`calendar.freebusy.read` only);
+grant ids/hashes/use counts/expiry/revocation; free/busy results returned to the broker;
+content-free audit/status/doctor. Local humans (TTY + fresh preview/hash/typed confirm)
+link/revoke accounts and preview/create/revoke grants; the model/host agent/MCP/web
+cannot read accounts/grants/worker/socket or create grants. The worker is a separate
+process owning vault decryption, account handles, and HTTP egress; the daemon holds only
+client paths/config and grant authority in SQLite.
+
+**Controls vs. Phase 3 threats.**
+- *Credential leakage into daemon/model/MCP/web/SQLite/audit/argv/env/errors*: secrets
+  are sealed with Argon2id v0x13 pinned params + XChaCha20-Poly1305 under a separate
+  vault domain; decrypted only in the worker or human CLI sync/link/revoke; passphrase
+  is a 0600 file read only by worker/human CLI, never argv/env content; worker spawn
+  clears env and passes paths/token-file only; token file is unlinked after read; errors
+  are closed `ConnectorErrorCode`; audit/status/doctor carry counts/metadata only; tests
+  sweep canary secrets across errors/stderr/argv/env/audit/status/doctor/CLI JSON/prompts/
+  SQLite/adapter templates.
+- *SSRF, redirects, DNS rebinding, and secret exfiltration by a provider*: endpoint
+  validation requires `https://` public DNS host, port 443, safe bounded path, no
+  userinfo/query/fragment; DNS resolves under a 2 s deadline and every address must be
+  public; ureq dials only validated IPs with `.https_only(true)`, redirects disabled
+  (3xx denied), env proxy disabled, bounded timeouts, exact 200 + exact
+  `application/json` + identity content-encoding + ≤256 KiB body + strict JSON ≤1024
+  raw slots normalized to 256. Test-only loopback endpoint exists only under `#[cfg(test)]`.
+- *Prompt-injected broker/tool abuse*: typed action is closed to the single read id;
+  policy re-checks source (Broker only), relationship active, capability, flagged
+  inbound, grant integrity/state/window/action; `plan` is one-use with 30 s TTL and
+  hash binding; `consume` increments uses atomically before execute and is never
+  refunded; post-execute fresh-clock re-check discards results if the relationship/
+  capability/grant was revoked, expired, or replaced mid-call; failures fail closed as
+  `ToolDenied(code)` (never the legacy stub when connector mode is active); write
+  actions and out-of-window spans are denied.
+- *Grant replay/concurrency/downgrade*: one active grant per `(relationship_id,
+  action_id)`; create requires expected active id + hash (stale 409), supersedes
+  atomically, caps 8/relationship + 200 global, TTL 1..=168 h with ≥60 s remaining,
+  uses 1..=100; immediate-transaction consume allows exactly one last use under
+  concurrency; terminal grants older than 30 d prune with uses via FK cascade.
+  Schema v11/epoch 4 is a downgrade guard (old binaries reject v11; read-only hook open
+  requires exact v11+epoch 4; v10→v11 creates empty tables only).
+- *Worker compromise/lifecycle*: 0700 run dir, 0600 socket/token, Linux `SO_PEERCRED`
+  UID checks, constant-time 64-hex token, strict 64 KiB frames with unknown-field
+  rejection, bounded 4 connection threads/32 pending/64 tombstones, passphrase file
+  metadata re-validated per request and vault reloaded on ciphertext hash change,
+  startup dead-pid run-dir sweep, stdin-lifeline EOF exit and cleanup, 15-min idle
+  timeout, lazy spawn and kill-on-drop with no secrets in stderr.
+
+**Residuals (explicit, honest).** Process separation is not a same-UID boundary: a
+same-user process can read the 0600 vault/passphrase file, attempt offline KDF guessing
+(vault Argon2id is memory-hard; passphrase file strength matters), or ptrace/manipulate
+the worker/daemon; root/OS compromise, keyloggers, and CLI/web session theft defeat the
+controls. `calendar_http` requires a public DNS name + public CA on port 443 (private
+CA/self-hosted/intranet providers fail closed). Wall-clock rollback can extend pending/
+grant TTLs; slow/failing providers consume a use before execute (never refunded);
+linking alone grants no access until a human creates a grant; real Google/CalDAV OAuth/
+refresh/revocation flows, multi-device vault/connector sync, backup/restore of connector
+state, web grant management, MCP connector tools, ACP connector access, and Windows
+support are deferred (M5). Existing Phase 0/1.5/2 residuals (heuristic injection
+detection, template selection steering, Postbox classical sealing/n0 relays, macOS ACP
+fail-closed/Phase 1b parked, regex/ML classifier deferred) remain unchanged.

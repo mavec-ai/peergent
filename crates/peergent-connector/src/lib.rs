@@ -1,0 +1,31 @@
+#![forbid(unsafe_code)]
+//! M4 Phase 3 connector security core: encrypted credential vault, metadata
+//! catalog, privilege-separated worker protocol/client, and the SSRF-safe
+//! reference `calendar_http` free/busy backend.
+
+pub mod backend;
+pub mod client;
+pub mod egress;
+pub mod error;
+pub mod protocol;
+pub mod vault;
+pub mod worker;
+
+pub use backend::{CalendarBackend, HttpCalendarBackend};
+pub use client::{
+    ConnectorActionClient, DEFAULT_CLIENT_TIMEOUT, MAX_CLIENT_TIMEOUT_SECS,
+    MIN_CLIENT_TIMEOUT_SECS, PlannedConnectorAction, WorkerCalendar, WorkerCalendarConfig,
+    WorkerPing,
+};
+pub use egress::{EndpointTarget, resolve_public_addrs, validate_endpoint_url};
+pub use error::{ConnectorError, ConnectorErrorCode, ConnectorResult};
+pub use protocol::{PROTOCOL_VERSION, Request, Response, WireSlot};
+pub use vault::{
+    AccountMetadata, CALENDAR_HTTP_KIND, CatalogState, MAX_VAULT_FILE_BYTES, VAULT_DOMAIN,
+    catalog_path_for_vault, catalog_state, connector_dir, default_passphrase_path, link_account,
+    list_accounts, read_catalog, read_passphrase_file, revoke_account, sync_catalog, vault_path,
+};
+pub use worker::{
+    WorkerConfig, run_worker, run_worker_cli, run_worker_with_backend,
+    run_worker_with_backend_until,
+};

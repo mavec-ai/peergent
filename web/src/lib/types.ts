@@ -280,6 +280,8 @@ export interface StatusView {
   quickRepliesActive: number;
   reviewMode: "reviewer" | "strict";
   brokerMode: string;
+  connectorMode: string;
+  connectorGrantsActive: number;
   acpMode: string;
   postboxMode: "on" | "off";
   postboxOutbox: { pending: number; deposited: number; withdrawPending: number };
@@ -301,10 +303,23 @@ export interface DoctorCheck {
   detail: string;
 }
 
+export interface ConnectorDiagnosticsView {
+  mode: string;
+  connectorConfigured: boolean;
+  vaultPresent: boolean;
+  vaultPermissionsOk: boolean;
+  passphrasePresent: boolean;
+  passphrasePermissionsOk: boolean;
+  catalogState: string;
+  catalogAccounts: number;
+  grantsActive: number;
+}
+
 export interface DoctorView {
   status: StatusView;
   audit: { ok: boolean; entries: number | null; error: string | null };
   keystoreExists: boolean;
+  connectors: ConnectorDiagnosticsView;
   checks: DoctorCheck[];
   warnings: string[];
 }

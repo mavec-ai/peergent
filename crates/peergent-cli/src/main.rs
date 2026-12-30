@@ -5,6 +5,7 @@
 //! raw inbound messages, revoking peers) live here and are intentionally NOT
 //! exposed over the MCP server used by host agents.
 
+mod connectors;
 #[cfg(test)]
 mod ux_tests;
 
@@ -224,6 +225,25 @@ enum Commands {
     Devices {
         #[command(subcommand)]
         command: DevicesCommands,
+    },
+    /// Manage the connector credential vault and calendar action grants
+    Connectors {
+        #[command(subcommand)]
+        command: connectors::ConnectorsCommands,
+    },
+    /// Internal privilege-separated connector worker
+    #[command(name = "connector-worker", hide = true)]
+    ConnectorWorker {
+        #[arg(long)]
+        vault: PathBuf,
+        #[arg(long)]
+        passphrase_file: PathBuf,
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        token_file: PathBuf,
+        #[arg(long)]
+        run_dir: PathBuf,
     },
     /// Manage human-authored typed quick replies (human-only create/revoke)
     Templates {
@@ -1010,7 +1030,7 @@ fn cli_transport_options(no_iroh: bool) -> TransportOptions {
     }
 }
 
-fn build_daemon_options(no_iroh: bool) -> CliResult<DaemonOptions> {
+fn build_daemon_options(dir: &Path, no_iroh: bool) -> CliResult<DaemonOptions> {
     let reviewer_max_tokens = parse_max_tokens_env(
         "PEERGENT_REVIEWER_MAX_TOKENS",
         peergent_llm::DEFAULT_REVIEWER_MAX_TOKENS,
@@ -1021,7 +1041,8 @@ fn build_daemon_options(no_iroh: bool) -> CliResult<DaemonOptions> {
     let broker = build_broker(reviewer.clone())?;
     let acp = build_acp()?;
     let postbox = build_postbox()?.map(|(client, _poll_secs)| client);
-    Ok(DaemonOptions {
+    let connector = connectors::build_connector_runtime(dir)?;
+    let mut options = DaemonOptions {
         reviewer,
         reviewer_max_tokens: Some(reviewer_max_tokens),
         transport: cli_transport_options(no_iroh),
@@ -1029,12 +1050,15 @@ fn build_daemon_options(no_iroh: bool) -> CliResult<DaemonOptions> {
         acp,
         extra_inbound_detector: None,
         postbox,
-    })
+        connector: None,
+    };
+    options = options.with_connector(connector);
+    Ok(options)
 }
 
 fn open_daemon(dir: &Path, no_iroh: bool) -> CliResult<Daemon> {
     let pass = passphrase()?;
-    let options = build_daemon_options(no_iroh)?;
+    let options = build_daemon_options(dir, no_iroh)?;
     Ok(Daemon::open_with_options(dir, &pass, options)?)
 }
 
@@ -1208,6 +1232,80 @@ fn doctor_warnings(status: &serde_json::Value) -> Vec<String> {
         warnings.push(
             "warning: root ML-DSA key is legacy-derived and remains legacy root authority; old v1 keystores/backups stay root-equivalent until you create a fresh identity".to_string(),
         );
+    }
+    if let Some(connectors) = status["connectors"].as_object() {
+        let vault_present = connectors
+            .get("vault_present")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let vault_ok = connectors
+            .get("vault_permissions_ok")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let pass_present = connectors
+            .get("passphrase_present")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let pass_ok = connectors
+            .get("passphrase_permissions_ok")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let configured = connectors
+            .get("connector_configured")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let catalog = connectors
+            .get("catalog_state")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("missing");
+        let grants_active = connectors
+            .get("grants_active")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if vault_present && !pass_present {
+            warnings.push(
+                "warning: connector vault is present but the passphrase file is missing; connector actions will fail closed until it is restored".to_string(),
+            );
+        }
+        if pass_present && !vault_present {
+            warnings.push(
+                "warning: connector passphrase file is present but the vault is missing; link an account or remove the stray passphrase file".to_string(),
+            );
+        }
+        if vault_present && !vault_ok {
+            warnings.push(
+                "warning: connector vault permissions are too open or not owner-controlled; run `chmod 600` on the vault (owner-only)".to_string(),
+            );
+        }
+        if pass_present && !pass_ok {
+            warnings.push(
+                "warning: connector passphrase file permissions are too open or not owner-controlled; run `chmod 600` on the passphrase file".to_string(),
+            );
+        }
+        if vault_present && catalog != "ok" {
+            warnings.push(format!(
+                "warning: connector catalog is {catalog}; run `peergent connectors sync` to rebuild it from the vault"
+            ));
+        }
+        if vault_present && !configured {
+            warnings.push(
+                "warning: connector vault is present but connector mode is off; check passphrase/vault paths".to_string(),
+            );
+        }
+        if grants_active > 0 && status["connector_mode"].as_str() == Some("off") {
+            warnings.push(
+                "warning: connector action grants are active but connector mode is off; the vault/passphrase is not configured".to_string(),
+            );
+        }
+        let mode = connectors
+            .get("mode")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("off");
+        if mode == "vault_worker" && !vault_present && !pass_present {
+            warnings.push(
+                "warning: connector mode is vault_worker (configured by env override) but neither the vault nor passphrase file exists; connector actions fail closed until configured".to_string(),
+            );
+        }
     }
     if let Some(adapters) = status["adapters"].as_object() {
         for agent in ["opencode", "claude-code", "codex", "gemini", "antigravity"] {
@@ -2140,6 +2238,8 @@ fn status_json(daemon: &Daemon) -> CliResult<serde_json::Value> {
         "quick_replies_active": policy.quick_replies_active,
         "review_mode": if daemon.has_reviewer() { "reviewer" } else { "strict" },
         "broker_mode": daemon.broker_mode(),
+        "connector_mode": daemon.connector_mode(),
+        "connector_grants_active": daemon.connector_grants_active(now_ms())?,
         "acp_mode": daemon.acp_agent().unwrap_or("off"),
         "postbox_mode": if daemon.postbox_enabled() { "on" } else { "off" },
         "postbox_outbox": postbox_outbox,
@@ -3188,6 +3288,25 @@ async fn run(cli: Cli) -> CliResult<()> {
                 println!("{}", serde_json::to_string_pretty(&acp_ask_json(&ask))?);
             }
         },
+        Commands::Connectors { command } => {
+            connectors::run_connectors_command(&dir, no_iroh, command).await?;
+        }
+        Commands::ConnectorWorker {
+            vault,
+            passphrase_file,
+            socket,
+            token_file,
+            run_dir,
+        } => {
+            let code = peergent_connector::run_worker_cli(peergent_connector::WorkerConfig {
+                vault_path: vault,
+                passphrase_file,
+                socket_path: socket,
+                token_file,
+                run_dir,
+            });
+            std::process::exit(code);
+        }
         Commands::Templates { command } => {
             run_templates_command(&dir, no_iroh, command).await?;
         }
@@ -3415,7 +3534,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                     let backup = read_backup_file(&input)?;
                     let secret = backup_secret()?;
                     let device_name = device_name.unwrap_or_else(|| "Recovered device".to_string());
-                    let options = build_daemon_options(no_iroh)?;
+                    let options = build_daemon_options(&dir, no_iroh)?;
                     let restored = Daemon::restore_from_backup(
                         &dir,
                         &local_pass,
@@ -3622,6 +3741,8 @@ async fn run(cli: Cli) -> CliResult<()> {
                 );
             }
             status["acp_sandbox"] = sandbox_value;
+            let connector_diag = serde_json::to_value(daemon.connector_diagnostics())?;
+            status["connectors"] = connector_diag;
             let warnings = doctor_warnings(&status);
             status["warnings"] = serde_json::json!(warnings);
             status["audit_ok"] = serde_json::json!(true);

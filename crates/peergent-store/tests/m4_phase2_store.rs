@@ -182,24 +182,24 @@ fn reserve_held(
     )
 }
 
-fn fresh_schema_is_v10_with_epoch_and_read_only() {
+fn fresh_schema_is_v11_with_epoch_and_read_only() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("peergent.sqlite");
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.policy_epoch().unwrap(), 3);
+    assert_eq!(store.policy_epoch().unwrap(), 4);
     drop(store);
     let conn = rusqlite::Connection::open(&path).unwrap();
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
     let ro = Store::open_read_only(&path).unwrap();
-    assert_eq!(ro.policy_epoch().unwrap(), 3);
+    assert_eq!(ro.policy_epoch().unwrap(), 4);
 }
 
 #[test]
 fn fresh_schema_v10_and_read_only_work() {
-    fresh_schema_is_v10_with_epoch_and_read_only();
+    fresh_schema_is_v11_with_epoch_and_read_only();
 }
 
 #[test]
@@ -1034,7 +1034,9 @@ fn v9_to_v10_migration_backfills_flags_and_current_turn_latch() {
         // Reverse-shape to v9: drop v10 tables, restore epoch 2/description.
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
-            "DROP TABLE quick_reply_uses;
+            "DROP TABLE connector_action_uses;
+         DROP TABLE connector_action_grants;
+         DROP TABLE quick_reply_uses;
              DROP TABLE quick_reply_attempts;
              DROP TABLE approval_quick_reply_provenance;
              DROP TABLE inbound_message_flags;
@@ -1047,7 +1049,7 @@ fn v9_to_v10_migration_backfills_flags_and_current_turn_latch() {
         .unwrap();
     }
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.policy_epoch().unwrap(), 3);
+    assert_eq!(store.policy_epoch().unwrap(), 4);
     let facts = store.quick_reply_policy_facts("rel-1", NOW, WALL).unwrap();
     assert_eq!(facts.latest_inbound_flags, Vec::new());
     let latch = facts.flag_latch.unwrap();
@@ -1085,10 +1087,10 @@ fn v9_read_only_is_rejected_and_future_schema_fails_closed() {
         Err(peergent_store::StoreError::Corrupt(ref m)) if m.contains("unsupported schema version 9")
     ));
     let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.pragma_update(None, "user_version", 11).unwrap();
+    conn.pragma_update(None, "user_version", 12).unwrap();
     drop(conn);
     assert!(matches!(
         Store::open(&path),
-        Err(peergent_store::StoreError::Corrupt(ref m)) if m.contains("unsupported schema version 11")
+        Err(peergent_store::StoreError::Corrupt(ref m)) if m.contains("unsupported schema version 12")
     ));
 }

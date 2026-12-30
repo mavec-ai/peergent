@@ -4,6 +4,63 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project follows semantic
 versioning once 1.0 is reached.
 
+## [Unreleased] — M4 Phase 3: connector credential vault, privilege-separated worker, typed calendar free/busy action (on branch `m4-security-hardening`; not tagged)
+
+Implements `docs/superpowers/specs/2026-12-30-peergent-m4-phase3-connector-vault-design.md`.
+Workspace version stays `0.1.0-alpha.3`; protocol v3/wire and six MCP tools unchanged;
+schema **v11**, `POLICY_EPOCH=4`, description `quick_replies_and_connectors`.
+
+### Added / Changed
+
+- **Connector vault + catalog** (`crates/peergent-connector`): `<data_dir>/connectors/
+  vault.v1` (0600, 0700 dir, atomic lock/write) sealed with Argon2id v0x13 pinned params
+  + XChaCha20-Poly1305 under domain `peergent-connector-vault-v1`; independent 0600
+  passphrase file (`PEERGENT_CONNECTOR_PASSPHRASE_FILE`, default
+  `<data_dir>/connectors/passphrase`; 12..=1024 bytes, newline/CRLF trimmed, never equal
+  to `PEERGENT_PASSPHRASE`); metadata-only `catalog.json` with `vault_sha256` (stale/
+  missing/corrupt fail closed; `connectors sync` rebuilds; vault sole authority).
+- **Privilege-separated worker**: hidden `peergent connector-worker --vault
+  --passphrase-file --socket --token-file --run-dir`; startup unlock fail-fast, token
+  file unlinked after read, 0700 run dir / 0600 socket, dead-pid sweep, short temp-dir
+  fallback for long paths, stdin-lifeline EOF/kill cleanup, 15-min idle timeout, Linux
+  `SO_PEERCRED` UID check, 64 KiB length-prefixed strict JSON frames (one request per
+  connection), constant-time 64-hex token, bounded 4 connections/32 pending/64
+  tombstones, one-use 30 s planned actions with `planned_hash`, vault reload on
+  ciphertext change, closed error codes; daemon client lazy-spawns with cleared env and
+  kills on drop.
+- **Typed action + grants**: closed `ConnectorAction` strict serde and canonical hash
+  (only `calendar.freebusy.read` executable; write ids denied `action_not_allowed`);
+  schema v11 `connector_action_grants`/`connector_action_uses` (v10→v11 migration
+  creates empty tables; reverse-shape fixtures drop v11; read-only exact v11 + epoch 4);
+  immutable grant hash, one active grant per `(relationship, action)`, create supersedes
+  atomically with expected active id/hash (stale 409), TTL 1–168 h (remaining ≥60 s),
+  max uses 1–100, max window 1–744 h, caps 8/relationship + 200 global, atomic
+  consume-before-execute (never refunded, concurrent last-use exactly one), finish
+  completed/failed, terminal prune >30 d cascades uses.
+- **Reference `calendar_http` adapter**: HTTPS public DNS host, port 443, safe bounded
+  path, no userinfo/query/fragment; 2 s DNS deadline + public-address-only custom
+  resolver; `.https_only`, redirects disabled, env proxy off, connect 2 s/read 4 s/
+  overall 7 s; exact status 200, exact `application/json`, identity encoding, ≤256 KiB
+  strict JSON ≤1024 raw slots normalized to 256; secret only in `Authorization:
+  Bearer`; closed error mapping; provider text never surfaced.
+- **Daemon/broker integration**: `DaemonOptions::with_connector` runtime independent of
+  broker model; dynamic `connector_mode` off/vault_worker; connector path wins over
+  legacy `with_freebusy`; missing client fails closed (`connector_unavailable`); policy
+  re-checks source/relationship/capability/flagged/grant/window, consumes a use, runs
+  execute, fresh-clock post-execute re-check discards revoked/expired/replaced results,
+  audits closed `connector_action_used/denied/failed` + existing broker events; human
+  daemon grant APIs (preview/create/list/list_all/revoke/account-revoke + audit
+  account linked/revoked); diagnostics typed closed (no paths/secrets/raw errors).
+- **CLI/status/web/MCP**: `connectors accounts|sync|link|revoke-account|grant|grants|
+  revoke-grant|check` (TTY + typed confirm for mutations, owner-only `--secret-file`,
+  fresh preview/hash/expiry, idempotent revokes, secret-removal independent of daemon
+  health, explicit check worker ping); status/doctor/`peergent_status`/web add
+  `connector_mode`/`connector_grants_active` and closed `connectors` diagnostics/
+  warnings; web System page + AuditSummary labels; `AgentHandle::connector_status()`
+  read-only; MCP stays six tools; adapter wrappers/hooks/plugins unset
+  `PEERGENT_CONNECTOR_PASSPHRASE_FILE`; docs (`PROTOCOL` §19, `THREAT_MODEL` Phase 3,
+  `SECURITY`, `README`, `ADAPTERS`, integrations, red-team addendum, changelog).
+
 ## [Unreleased] — M4 Phase 2: typed quick replies (on branch `m4-security-hardening`; not tagged)
 
 Implements `docs/superpowers/specs/2026-12-30-peergent-m4-phase2-typed-quick-replies-design.md`.

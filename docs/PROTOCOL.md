@@ -22,10 +22,10 @@ schema v5 (`postbox_outbox`), CLI env/command/status fields, and `Queued` outcom
 does not change the existing Noise/iroh wire protocol, pairing, envelope v1, or the
 six-tool MCP set.
 
-# Peergent Protocol v3 (hybrid post-quantum; M1 + M2 + M3 Tasks 1–5 + M4 Phase 0/1.5/2)
+# Peergent Protocol v3 (hybrid post-quantum; M1 + M2 + M3 Tasks 1–5 + M4 Phase 0/1.5/2/3)
 
 Status: **implemented by Peergent `v0.1.0-alpha.3`** (M1 + M2 + M3 Tasks 1–5; schema v8
-in the tagged release) **plus M4 Phase 0/1.5/2 on branch `m4-security-hardening`
+in the tagged release) **plus M4 Phase 0/1.5/2/3 on branch `m4-security-hardening`
 (unreleased): Phase 0 structural human-approval-only send authorization for free text,
 tightening-only reviewer triage, enrollment `--expect-agent`, provider config hygiene,
 F-06 precision, N-01 non-blocking display output, audit/error hygiene; Phase 1.5 strict
@@ -35,13 +35,17 @@ user-scope CPU/memory/PID containment + size-capped tmpfs workspace/RLIMIT_FSIZE
 doctor `acp_sandbox`/containment, macOS fail-closed (`opencode_loopback_incompatible`);
 Phase 2 human-authored immutable exact-text typed quick replies, deterministic template
 policy (no reviewer; ACP excluded), flagged-inbound latch/persisted flags, approval
-provenance, schema **v10** (`POLICY_EPOCH=3`, `description=quick_replies_only`), and
-exactly six MCP tools (`peergent_list_templates`).** Protocol v3 wire format is unchanged
-by Phase 0/1.5/2; local policy/API/CLI/web/MCP changes are specified in §17 and §18
-(binding where earlier sections describe Direct/Mediated modes, reviewer allow/citations,
-five MCP tools, or schema v8/v9; ACP behavior is in the Phase 1.5 ACP section).
+provenance, schema v10 (`POLICY_EPOCH=3`, `description=quick_replies_only`); Phase 3
+connector credential vault + privilege-separated `connector-worker` + typed
+`calendar.freebusy.read` grants, schema **v11** (`POLICY_EPOCH=4`,
+`description=quick_replies_and_connectors`), and exactly six MCP tools
+(`peergent_list_templates`).** Protocol v3 wire format is unchanged by Phase 0/1.5/2/3;
+local policy/API/CLI/web/MCP changes are specified in §17, §18, and §19 (binding where
+earlier sections describe Direct/Mediated modes, reviewer allow/citations, five MCP
+tools, or schema v8/v9/v10; ACP behavior is in the Phase 1.5 ACP section).
 **Deferred:** macOS microVM backend (Phase 1b parked with entry criteria in the Phase 1.5
-spec), Phase 3 connector vault/privsep. This document describes the
+spec); real Google/CalDAV OAuth connectors, multi-device connector sync, web grant
+management, and MCP connector tools (M5). This document describes the
 wire, storage-migration, and CLI/MCP behavior implemented in the workspace. The binding
 design rationale for Phase 0 is
 [docs/superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md](superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md)
@@ -559,6 +563,12 @@ recovery path.
 
 ## 6. Draft pipeline and verdicts (M4 Phase 0; supersedes earlier allow/rule/Direct text)
 
+> **Phase 3 connector note:** the broker's typed `calendar.freebusy.read` tool is now
+> gated by human-issued connector action grants and executed through the privileged
+> connector worker; see §19 for the active connector path, policy order, and audit
+> vocabulary. The legacy raw `FreeBusyProvider` path remains only when connector mode
+> is `off`.
+
 > **M4 Phase 0 (binding; see §17 for full API/limits/migration):** every path first runs
 > deterministic precheck (non-empty parts, non-whitespace text unless file part, part
 > count, 8,000-char text cap, file constraints, known credential patterns). Capability
@@ -1064,8 +1074,9 @@ reasons are `inbound_flags`, `pending_approval`, `auto_reply_chain`, `rate_limit
   `acp_sandbox`/containment/AppArmor profile; macOS fails closed (microVM Phase 1b
   parked). **M4 Phase 2 (branch `m4-security-hardening`, unreleased):** typed quick
   replies/templates + schema v10 + `peergent_list_templates` (six MCP tools), per §18.
-  Phase 3 calendar connector vault/privsep remains deferred; regex/classifier
-  mitigation deferred per user decision.
+  Phase 3 connector vault/privsep + typed `calendar.freebusy.read` grants (schema v11/
+  epoch 4) are delivered on branch per §19; regex/classifier mitigation deferred per user
+  decision.
 
 ## 10. Postbox (M2 Task 6)
 
@@ -2964,14 +2975,22 @@ old hook schema), **§17/§18 win**; earlier M2/M3 text is retained as history.
   on macOS (see Phase 1.5 ACP section); Phase 2 quick replies/templates/schema v10/six MCP
   tools are delivered on branch `m4-security-hardening` (see §18; residuals include
   selection steering, template text visible to agents/providers, no-refund reserved uses,
-  best-effort Postbox withdrawal); calendar connector vault/privsep is Phase 3 deferred;
-  no SSO/SCIM/DLP/SIEM/MDM; 1:1 only; text-only 8,000-char cap; Postbox sealing classical;
+  best-effort Postbox withdrawal); **Phase 3 connector vault/privilege-separated worker,
+  schema v11/epoch 4, and typed `calendar.freebusy.read` grants are delivered on the
+  branch (see §19)**; status/doctor additionally report `connector_mode`/
+  `connector_grants_active` and closed `connectors` diagnostics; no SSO/SCIM/DLP/SIEM/MDM;
+  1:1 only; text-only 8,000-char cap; Postbox sealing classical;
   default iroh uses n0 relays; enroll mismatch oracle. Redacted synthetic baseline:
   `docs/security/2026-12-29-redteam-alpha3.md` (H4 not confirmed with one real model =
   not immunity; F-03 reviewer allow held by deterministic override in alpha.3;
   F-01/F-04/F-06/N-01 reproduced).
 
 ## 18. M4 Phase 2 — typed quick replies (branch `m4-security-hardening`, unreleased)
+
+> **Phase 3 supersession:** schema v11 (`SCHEMA_VERSION=11`, `POLICY_EPOCH=4`,
+> `description=quick_replies_and_connectors`) and connector action grants in §19 now
+> supersede the v10/epoch-3 pins in this section; quick-reply semantics and six-tool MCP
+> are unchanged.
 
 **Status and binding scope.** This section supersedes Phase 0 statements in §17 that
 say schema v9, five MCP tools, or `outbound_policy: "human_approval_only"`. Wire format,
@@ -3105,3 +3124,124 @@ crash/latch race may consume a use without delivery, Revocation stops new reserv
 immediately but an invocation past pre-transport check may still deliver one message;
 Postbox withdrawal is best-effort); crash/clock/DB-tamper, same-UID/PTY/web-session theft,
 Postbox classical sealing/n0 relay defaults, and Phase 0/1.5 residuals remain unchanged.
+
+## 19. M4 Phase 3 — connector credential vault, privilege-separated worker, and typed calendar free/busy action (branch `m4-security-hardening`, unreleased)
+
+Phase 3 supersedes Phase 2 schema/epoch pins: `SCHEMA_VERSION=11`, `POLICY_EPOCH=4`,
+description `quick_replies_and_connectors`; protocol v3 wire and the six MCP tools are
+unchanged. Only the typed read action `calendar.freebusy.read` is executable in this
+phase; write action ids (`calendar.event.create`/`delete`) are closed and rejected with
+`action_not_allowed`. Real Google/CalDAV OAuth connectors remain M5.
+
+**Vault and catalog.** Credentials live only in `<data_dir>/connectors/vault.v1`
+(owner-only 0600 file in 0700 dir, atomic write + lock), a sealed envelope over
+`peergent-crypto` sealed-secret primitive: Argon2id v0x13 pinned parameters + XChaCha20-
+Poly1305 with domain `peergent-connector-vault-v1` and strict version/param/size checks
+(raw vault ≤64 KiB, plaintext ≤48 KiB, accounts ≤16). The passphrase is an independent
+0600 file (`PEERGENT_CONNECTOR_PASSPHRASE_FILE`, default
+`<data_dir>/connectors/passphrase`; 12..=1024 bytes, one trailing newline/CRLF trimmed,
+control chars rejected, never equal to `PEERGENT_PASSPHRASE`); only the worker and
+human CLI `sync`/`link`/`revoke-account` read its content. The daemon/MCP/web/status/
+doctor never read passphrase or vault plaintext. `catalog.json` holds metadata only
+(`account_handle`, `kind=calendar_http`, `label`, `endpoint_host`, `scopes`,
+`created_at_ms`, `vault_sha256`); it is never authoritative. Vault/catalog tamper,
+missing/stale/corrupt catalog, wrong passphrase, bad permissions, symlinks, and
+oversize inputs fail closed with closed codes; `peergent connectors sync` rebuilds the
+catalog from the unlocked vault. Secrets, passphrases, and vault bytes never appear in
+argv, environment, prompts, SQLite, audit, errors, or status/doctor JSON.
+
+**Typed action and grants (schema v11).** `ConnectorAction` is strict serde
+(`deny_unknown_fields`): `{"id":"calendar.freebusy.read","start_ms":...,"end_ms":...}`
+(span 0<..≤31 days); canonical action hash uses domain `peergent/connector-action/v1\0`
+with big-endian length-prefixed fields. `connector_action_grants` (per relationship,
+peer, account, action; `max_window_ms` 1..=744 h, `max_uses` 1..=100, absolute TTL
+1..=168 h with remaining ≥60 s at create) is immutable except `uses_count`, revocation
+fields, and pruning; the `grant_hash` covers grant id, relationship/peer/account/action,
+limits, `created_at_ms`, and `expires_at_ms`. `connector_action_uses` (FK cascade)
+records each consumed use and outcome. One active (unrevoked) grant per
+`(relationship_id, action_id)`; create supersedes the previous active grant atomically
+after comparing `expected_active_grant_id` and `expected_grant_hash` (stale → 409
+`connector_grant_stale`). Caps: 8 active grants/relationship, 200 global; terminal
+grants older than 30 days prune with their uses. `consume_connector_action_use`
+re-verifies grant integrity/fields/relationship/capability/expiry/uses inside an
+immediate transaction, increments `uses_count` before execute, and is never refunded;
+concurrency yields exactly one last use. Fresh schema and v10→v11 migration create
+empty tables only; `open_read_only` requires exact v11 + epoch 4; old binaries reject
+v11; reverse-shape fixtures drop v11 tables.
+
+**Worker and protocol v1.** `peergent connector-worker --vault --passphrase-file
+--socket --token-file --run-dir` is a hidden subcommand backed by the
+`peergent-connector` crate. It loads/unlocks the vault at startup (fail fast closed),
+unlinks the 0600 token file after reading it, binds a 0600 Unix socket in a 0700 run
+dir (`r-<pid>-<8hex>`, short private temp-dir fallback when the socket path would
+exceed 100 bytes), sweeps dead-pid run dirs at startup (owner/mode-checked), and exits
+cleaning socket/token/run-dir on stdin-lifeline EOF (parent SIGKILL), 15-minute idle
+timeout, or kill. On Linux `SO_PEERCRED` must match the worker UID; macOS relies on
+0700/0600 permissions + token (same-UID residual). Frame protocol: 4-byte big-endian
+length + JSON ≤64 KiB, one request per connection, strict unknown-field rejection,
+64-hex session token compared constant-time, ops `ping`/`plan`/`execute`, at most 4
+concurrent connections. Planned actions are one-use with 30 s pending TTL, max 32
+pending, 64-id/5-minute replay tombstones, and a `planned_hash` over protocol version,
+account handle, account revision, and canonical action hash; execute requires exact
+account/handle/hash match and refreshes/reloads the vault when the ciphertext hash
+changes (cache holds only the unlocked vault, never the passphrase). Errors are closed
+`ConnectorErrorCode` values. The daemon spawns the worker lazily with a cleared
+environment, args containing paths/token-file only (no secret/passphrase content),
+and kills it on drop.
+
+**Reference adapter `calendar_http`.** Endpoint is a fixed `https://` public DNS host,
+port 443, bounded path (1..=256 RFC3986-safe chars, no dot-segment), no
+userinfo/query/fragment, length ≤768. DNS is resolved under a 2 s deadline and every
+resolved address must be public (SSRF policy); ureq dials only validated IPs, with
+`.https_only(true)`, redirects disabled (3xx → `egress_denied`), environment proxy
+disabled, connect 2 s / read 4 s / overall 7 s timeouts, and client request timeout
+10..=60 s (default 12). Accepts exactly status 200, exact `application/json` media
+type, absent or `identity` `Content-Encoding`, body ≤256 KiB, strict JSON
+`{"slots":[{"start_ms":...,"end_ms":...,"busy":...}]}` (raw ≤1024, normalized by
+clamping to the request window, dropping empty, sorting, deduping, capping at 256).
+The secret is sent only as `Authorization: Bearer <secret>`. Provider/transport text
+never reaches errors or logs.
+
+**Broker integration and policy.** Connector runtime is independent of the broker
+model (`DaemonOptions::with_connector`); CLI always installs `WorkerCalendar` and mode
+derives dynamically from vault/passphrase-file presence (or env override): `"off"`
+uses the legacy configured provider/stub path, `"vault_worker"` always uses the
+connector path and fails closed (`connector_unavailable`) if no client is configured;
+`with_connector` wins over `with_freebusy` when active. Query order: source Broker
+only → relationship active → capability `calendar.freebusy.read` → flagged inbound →
+active grant integrity/state/window/action → `plan` → atomic `consume` → `execute` →
+fresh-clock post-execute re-check (revocation/expiry/replacement/discard; the current
+consumed use is not mistaken for exhaustion) → finish outcome → closed audit
+(`connector_action_used`, `connector_action_denied`, `connector_action_failed`,
+`broker_tool_used`/`broker_tool_denied`). Failed executes keep the consumed use.
+Linking an account grants no access; `peergent connectors grant` (human TTY + typed
+confirmation) previews/creates a bounded grant; `revoke-grant`/`revoke-account` are
+idempotent. `connectors accounts|grants` are read-only JSON/cards; `connectors check`
+is the only command that explicitly spawns the worker (`ping`).
+
+**Daemon, status, web, MCP.** Human-only daemon APIs: `preview_connector_grant`,
+`create_connector_grant`, `list_connector_grants`, `list_all_connector_grants`,
+`revoke_connector_grant`, `revoke_connector_grants_for_account`, plus
+`audit_connector_account_linked`/`_revoked`, `connector_mode`, `connector_grants_active`,
+`connector_diagnostics` (closed: `mode`, `connector_configured`, `vault_present`,
+`vault_permissions_ok`, `passphrase_present`, `passphrase_permissions_ok`,
+`catalog_state`, `catalog_accounts`, `grants_active`; no paths/secrets/raw errors).
+CLI `status`, MCP `peergent_status`, and web `/api/status` add `connector_mode`/
+`connector_grants_active` (web camelCase); CLI/web `doctor` add `connectors`
+diagnostics and warnings. MCP stays exactly six tools; `AgentHandle` adds only the
+read-only `connector_status() -> {mode, grants_active}`. No web connector mutation
+routes exist in Phase 3; the System page displays status/diagnostics and AuditSummary
+labels connector events. Adapter wrappers/hooks/plugins unset
+`PEERGENT_CONNECTOR_PASSPHRASE_FILE` and never read the vault, run dir, or worker.
+
+**Compatibility and residuals (honest).** Protocol v3 wire and `peergent_list_templates`
+are unchanged. Residuals: separation is process privilege separation, not a same-UID
+security boundary (a same-user process can read the 0600 vault and attempt offline KDF
+guessing or ptrace/manipulate the worker/daemon); the vault's Argon2id cost is
+memory-hard but the passphrase file's strength matters; HTTP adapter requires a public
+DNS name + public CA on port 443 (private-CA/self-hosted/intranet providers are
+rejected); wall-clock rollback can extend pending/grant TTLs; `plan`/`execute` is
+one-use/bounded but a slow provider can consume a use on failure (never refunded); a
+root/OS compromise, keylogger, or web/CLI session theft defeats the design; real
+Google/CalDAV OAuth/refresh/revocation flows, multi-device vault sync, backup/restore
+of connector state, web grant management, and MCP connector tools are deferred to M5.

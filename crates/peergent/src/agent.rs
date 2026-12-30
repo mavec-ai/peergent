@@ -19,6 +19,13 @@ use crate::{
     error::DaemonError,
 };
 
+/// Read-only connector status exposed to MCP/status surfaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AgentConnectorStatus {
+    pub mode: String,
+    pub grants_active: usize,
+}
+
 /// MCP-safe peer metadata (no ignored mode fields, no raw messages).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentPeer {
@@ -158,6 +165,14 @@ impl AgentHandle {
     /// Configured ACP agent label, if any.
     pub fn acp_agent(&self) -> Option<&str> {
         self.daemon.acp_agent()
+    }
+
+    /// Read-only connector mode and active-grant count (no account/grant/worker access).
+    pub fn connector_status(&self) -> Result<AgentConnectorStatus, DaemonError> {
+        Ok(AgentConnectorStatus {
+            mode: self.daemon.connector_mode().to_string(),
+            grants_active: self.daemon.connector_grants_active(crate::util::now_ms())?,
+        })
     }
 
     /// Usable human-authored quick-reply templates on active relationships.

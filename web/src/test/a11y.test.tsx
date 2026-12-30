@@ -34,6 +34,17 @@ const DOCTOR = {
   },
   audit: { ok: true, entries: 2, error: null },
   keystoreExists: true,
+  connectors: {
+    mode: "off",
+    connectorConfigured: false,
+    vaultPresent: false,
+    vaultPermissionsOk: false,
+    passphrasePresent: false,
+    passphrasePermissionsOk: false,
+    catalogState: "missing",
+    catalogAccounts: 0,
+    grantsActive: 0,
+  },
   checks: [{ id: "keystore", label: "Keystore readable", status: "ok", detail: "Keystore v3 opened." }],
   warnings: [],
 };

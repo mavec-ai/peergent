@@ -44,6 +44,8 @@ fn configured_command(dir: &Path, pass: &str, args: &[&str]) -> Command {
         "PEERGENT_ACP_FILE_MIB",
         "PEERGENT_POSTBOX_URL",
         "PEERGENT_POSTBOX_POLL_SECS",
+        "PEERGENT_CONNECTOR_PASSPHRASE_FILE",
+        "PEERGENT_CONNECTOR_TIMEOUT_SECS",
     ] {
         command.env_remove(var);
     }

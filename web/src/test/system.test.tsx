@@ -25,6 +25,8 @@ function makeDoctor(overrides: Partial<DoctorView> = {}): DoctorView {
       rootPqOrigin: "fresh",
       reviewMode: "reviewer",
       brokerMode: "on",
+      connectorMode: "vault_worker",
+      connectorGrantsActive: 1,
       acpMode: "off",
       postboxMode: "on",
       postboxOutbox: { pending: 1, deposited: 2, withdrawPending: 3 },
@@ -45,6 +47,17 @@ function makeDoctor(overrides: Partial<DoctorView> = {}): DoctorView {
     },
     audit: { ok: true, entries: 12, error: null },
     keystoreExists: true,
+    connectors: {
+      mode: "vault_worker",
+      connectorConfigured: true,
+      vaultPresent: true,
+      vaultPermissionsOk: true,
+      passphrasePresent: true,
+      passphrasePermissionsOk: true,
+      catalogState: "ok",
+      catalogAccounts: 1,
+      grantsActive: 1,
+    },
     checks: [
       { id: "keystore", label: "Keystore readable", status: "ok", detail: "Keystore v3 opened." },
       {
@@ -141,6 +154,10 @@ describe("System page", () => {
     expect(screen.getByRole("heading", { name: "Doctor checks" })).toBeInTheDocument();
     expect(screen.getByText("Keystore readable")).toBeInTheDocument();
     expect(screen.getAllByText("Broker model").length).toBeGreaterThan(0);
+    expect(screen.getByText("Connector vault")).toBeInTheDocument();
+    expect(screen.getByText("Vault worker")).toBeInTheDocument();
+    expect(screen.getByText(/active grants 1/)).toBeInTheDocument();
+    expect(screen.getByText(/Connector vault vault_worker/)).toBeInTheDocument();
     const brokerDetail = screen.getByText(/Broker configured for drafts only/);
     expect(brokerDetail.textContent).toContain("\\u{202E} <script>alert(1)</script>");
     expect(document.querySelector("script")).toBeNull();
@@ -181,6 +198,17 @@ describe("System page", () => {
           checks: [],
           warnings: [],
           keystoreExists: false,
+          connectors: {
+            mode: "off",
+            connectorConfigured: false,
+            vaultPresent: false,
+            vaultPermissionsOk: false,
+            passphrasePresent: false,
+            passphrasePermissionsOk: false,
+            catalogState: "missing",
+            catalogAccounts: 0,
+            grantsActive: 0,
+          },
           audit: { ok: false, entries: null, error: "chain file missing" },
         }),
       );

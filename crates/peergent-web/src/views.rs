@@ -12,12 +12,12 @@ use peergent_core::{
 };
 
 use crate::dto::{
-    ApprovalQuickReplyProvenanceView, ApprovalView, AuditEntryView, ConstraintsDto,
-    DoctorAuditView, DoctorCheck, DoctorView, EndpointDto, FlagLatchView, InboundListenerView,
-    JobView, JobsResponse, MessageView, MessagesResponse, OutboundPolicyDetailView, PartDto,
-    PeerView, PostboxOutboxDto, ProposalOriginDto, ProposalScopeLimitDto, ProposalView,
-    QuickReplyTemplateView, RuleView, RulesResponse, SetupSummaryView, StatusView, SuggestionView,
-    TemplatePreviewView, UserMessageView,
+    ApprovalQuickReplyProvenanceView, ApprovalView, AuditEntryView, ConnectorDiagnosticsView,
+    ConstraintsDto, DoctorAuditView, DoctorCheck, DoctorView, EndpointDto, FlagLatchView,
+    InboundListenerView, JobView, JobsResponse, MessageView, MessagesResponse,
+    OutboundPolicyDetailView, PartDto, PeerView, PostboxOutboxDto, ProposalOriginDto,
+    ProposalScopeLimitDto, ProposalView, QuickReplyTemplateView, RuleView, RulesResponse,
+    SetupSummaryView, StatusView, SuggestionView, TemplatePreviewView, UserMessageView,
 };
 
 pub fn part_to_dto(part: &Part) -> PartDto {
@@ -730,6 +730,8 @@ pub fn status_view(
         }
         .to_string(),
         broker_mode: daemon.broker_mode().to_string(),
+        connector_mode: daemon.connector_mode().to_string(),
+        connector_grants_active: daemon.connector_grants_active(now).unwrap_or(0),
         acp_mode: daemon.acp_agent().unwrap_or("off").to_string(),
         postbox_mode: if daemon.postbox_enabled() {
             "on"
@@ -877,6 +879,27 @@ pub fn doctor_view(daemon: &Daemon, status: StatusView, now: u64) -> DoctorView 
         status: "ok".to_string(),
         detail: format!("Broker mode: {}.", status.broker_mode),
     });
+    let connector_diag = daemon.connector_diagnostics();
+    let connector_ok = connector_diag.mode == "off"
+        || (connector_diag.vault_present
+            && connector_diag.vault_permissions_ok
+            && connector_diag.passphrase_present
+            && connector_diag.passphrase_permissions_ok
+            && connector_diag.catalog_state == "ok");
+    checks.push(DoctorCheck {
+        id: "connectors".to_string(),
+        label: "Connector vault".to_string(),
+        status: if connector_ok { "ok" } else { "warn" }.to_string(),
+        detail: format!(
+            "Connector mode: {}; vault present: {}, passphrase present: {}, catalog: {} ({} account(s)), active grants: {}.",
+            connector_diag.mode,
+            connector_diag.vault_present,
+            connector_diag.passphrase_present,
+            connector_diag.catalog_state,
+            connector_diag.catalog_accounts,
+            connector_diag.grants_active
+        ),
+    });
     checks.push(DoctorCheck {
         id: "postbox".to_string(),
         label: "Postbox outbox".to_string(),
@@ -937,6 +960,57 @@ pub fn doctor_view(daemon: &Daemon, status: StatusView, now: u64) -> DoctorView 
             legacy_v2_peers
         ));
     }
+    if connector_diag.vault_present && !connector_diag.passphrase_present {
+        warnings.push(
+            "Connector vault is present but the passphrase file is missing; connector actions fail closed until it is restored."
+                .to_string(),
+        );
+    }
+    if connector_diag.passphrase_present && !connector_diag.vault_present {
+        warnings.push(
+            "Connector passphrase file is present but the vault is missing; link an account or remove the stray passphrase file."
+                .to_string(),
+        );
+    }
+    if connector_diag.vault_present && !connector_diag.vault_permissions_ok {
+        warnings.push(
+            "Connector vault permissions are too open or not owner-controlled; set them to 0600."
+                .to_string(),
+        );
+    }
+    if connector_diag.passphrase_present && !connector_diag.passphrase_permissions_ok {
+        warnings.push(
+            "Connector passphrase file permissions are too open or not owner-controlled; set them to 0600."
+                .to_string(),
+        );
+    }
+    if connector_diag.vault_present && connector_diag.catalog_state != "ok" {
+        warnings.push(format!(
+            "Connector catalog is {}; run `peergent connectors sync` to rebuild it from the vault.",
+            connector_diag.catalog_state
+        ));
+    }
+    if connector_diag.grants_active > 0 && connector_diag.mode == "off" {
+        warnings.push(
+            "Connector action grants are active but connector mode is off; configure the vault/passphrase."
+                .to_string(),
+        );
+    }
+    if connector_diag.vault_present && !connector_diag.connector_configured {
+        warnings.push(
+            "Connector vault is present but connector mode is off; check passphrase/vault paths."
+                .to_string(),
+        );
+    }
+    if connector_diag.mode == "vault_worker"
+        && !connector_diag.vault_present
+        && !connector_diag.passphrase_present
+    {
+        warnings.push(
+            "Connector mode is vault_worker (configured by env override) but neither the vault nor passphrase file exists; connector actions fail closed until configured."
+                .to_string(),
+        );
+    }
     let _ = now;
     DoctorView {
         status,
@@ -946,6 +1020,17 @@ pub fn doctor_view(daemon: &Daemon, status: StatusView, now: u64) -> DoctorView 
             error: audit_error,
         },
         keystore_exists,
+        connectors: ConnectorDiagnosticsView {
+            mode: connector_diag.mode,
+            connector_configured: connector_diag.connector_configured,
+            vault_present: connector_diag.vault_present,
+            vault_permissions_ok: connector_diag.vault_permissions_ok,
+            passphrase_present: connector_diag.passphrase_present,
+            passphrase_permissions_ok: connector_diag.passphrase_permissions_ok,
+            catalog_state: connector_diag.catalog_state,
+            catalog_accounts: connector_diag.catalog_accounts,
+            grants_active: connector_diag.grants_active,
+        },
         checks,
         warnings,
     }

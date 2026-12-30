@@ -124,6 +124,7 @@ impl McpServer {
             .agent
             .quick_reply_policy_status()
             .map_err(|e| e.to_string())?;
+        let connector = self.agent.connector_status().map_err(|e| e.to_string())?;
         Ok(json!({
             "agent_id": self.agent.agent_id(),
             "display_name": self.agent.display_name(),
@@ -135,6 +136,8 @@ impl McpServer {
             "quick_replies_active": policy.quick_replies_active,
             "review_mode": if self.agent.has_reviewer() { "reviewer" } else { "strict" },
             "broker_mode": self.agent.broker_mode(),
+            "connector_mode": connector.mode,
+            "connector_grants_active": connector.grants_active,
             "acp_mode": self.agent.acp_agent().unwrap_or("off"),
             "postbox_mode": if self.agent.postbox_enabled() { "on" } else { "off" },
             "postbox_outbox_pending": postbox_outbox_pending,

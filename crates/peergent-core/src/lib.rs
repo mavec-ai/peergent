@@ -10,6 +10,7 @@ pub const PROTOCOL_VERSION: u32 = 3;
 pub mod approval;
 pub mod capability;
 pub mod citation;
+pub mod connector;
 pub mod device;
 pub mod endpoint;
 pub mod envelope;
@@ -35,6 +36,24 @@ pub use citation::{
     VerifiedCitation, has_affirmative_approval_cue, has_confirmation_cue, has_negative_cue,
     user_quote_hash, validate_user_message_text, verify_approval_citations,
     verify_rule_confirmation,
+};
+pub use connector::{
+    CONNECTOR_ACCOUNT_HANDLE_LEN, CONNECTOR_ACTION_CALENDAR_EVENT_CREATE,
+    CONNECTOR_ACTION_CALENDAR_EVENT_DELETE, CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ,
+    CONNECTOR_GRANT_ID_LEN, CONNECTOR_GRANT_RETENTION_MS, ConnectorAction, ConnectorActionClass,
+    ConnectorActionDecision, ConnectorActionGrant, ConnectorActionPolicyInput, ConnectorDenyKind,
+    ConnectorGrantPreview, ConnectorGrantRevokeReason, ConnectorGrantStatus,
+    ConnectorValidationError, DEFAULT_CONNECTOR_GRANT_TTL_HOURS, DEFAULT_CONNECTOR_GRANT_USES,
+    MAX_CONNECTOR_ACCOUNTS, MAX_CONNECTOR_ACTION_SPAN_MS, MAX_CONNECTOR_ENDPOINT_LEN,
+    MAX_CONNECTOR_GRANT_TTL_HOURS, MAX_CONNECTOR_GRANT_TTL_MS, MAX_CONNECTOR_GRANT_USES,
+    MAX_CONNECTOR_GRANT_WINDOW_MS, MAX_CONNECTOR_GRANTS_GLOBAL,
+    MAX_CONNECTOR_GRANTS_PER_RELATIONSHIP, MAX_CONNECTOR_LABEL_CHARS, MAX_CONNECTOR_SECRET_BYTES,
+    MAX_FREEBUSY_SLOTS, MIN_CONNECTOR_GRANT_REMAINING_TTL_MS, MIN_CONNECTOR_GRANT_TTL_HOURS,
+    MIN_CONNECTOR_GRANT_USES, connector_grant_hash, evaluate_connector_action,
+    is_valid_account_handle, is_valid_grant_id, new_account_handle, new_connector_grant_id,
+    preview_connector_grant, validate_connector_grant_action_id, validate_connector_grant_expiry,
+    validate_connector_grant_max_uses, validate_connector_grant_window_ms,
+    validate_connector_label, validate_connector_secret,
 };
 pub use device::{MAX_DEVICE_NAME_CHARS, new_device_id, validate_device_id, validate_device_name};
 pub use endpoint::{

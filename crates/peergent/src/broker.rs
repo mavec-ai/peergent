@@ -3,15 +3,21 @@
 
 use std::sync::Arc;
 
+use peergent_connector::ConnectorActionClient;
 use peergent_core::{
-    ApprovalStatus, Capability, InboundAssessment, MessageEnvelope, ONGOING_JOB_TASK,
+    ApprovalStatus, Capability, ConnectorAction, ConnectorActionDecision,
+    ConnectorActionPolicyInput, InboundAssessment, MessageEnvelope, ONGOING_JOB_TASK,
     OngoingJobStatus, Part, ProposalSource, RelationshipState, check_rate,
+    evaluate_connector_action,
 };
 use peergent_llm::{
     BrokerAgent, BrokerInput, BrokerProposal, BrokerQuickReply, ChatModel,
     DEFAULT_BROKER_MAX_TOKENS, FreeBusyProvider, FreeBusySlot, LlmError,
 };
-use peergent_store::{AuditEntry, MessageDirection, StoredMessage, StoredRelationship};
+use peergent_store::{
+    AuditEntry, ConnectorUseOutcome, ConsumeConnectorUseOutcome, MessageDirection, StoredMessage,
+    StoredRelationship,
+};
 use serde_json::json;
 
 use crate::{daemon::Daemon, error::DaemonError, util::now_ms};
@@ -398,6 +404,7 @@ struct ConsentAwareFreeBusy {
     relationship_id: String,
     peer_agent_id: String,
     connector: Arc<dyn FreeBusyProvider>,
+    connector_action: Option<Arc<dyn ConnectorActionClient>>,
     inbound: InboundAssessment,
 }
 
@@ -415,10 +422,293 @@ impl ConsentAwareFreeBusy {
             now_ms(),
         );
     }
+
+    fn audit_connector_denied(&self, action_id: &str, grant_id: Option<&str>, reason: &str) {
+        let _ = self.daemon.audit(
+            "connector_action_denied",
+            json!({
+                "rel_id": self.relationship_id,
+                "peer_agent_id": self.peer_agent_id,
+                "action_id": action_id,
+                "grant_id": grant_id,
+                "reason": reason,
+                "inbound_flags": self.inbound.codes(),
+            }),
+            now_ms(),
+        );
+    }
+
+    fn audit_connector_failed(
+        &self,
+        action_id: &str,
+        grant_id: &str,
+        use_id: Option<&str>,
+        error_code: &str,
+    ) {
+        let _ = self.daemon.audit(
+            "connector_action_failed",
+            json!({
+                "rel_id": self.relationship_id,
+                "peer_agent_id": self.peer_agent_id,
+                "action_id": action_id,
+                "grant_id": grant_id,
+                "use_id": use_id,
+                "error_code": error_code,
+            }),
+            now_ms(),
+        );
+    }
+
+    fn deny_connector(
+        &self,
+        action_id: &str,
+        grant_id: Option<&str>,
+        reason: &str,
+        tool_reason: &str,
+    ) -> Result<Vec<FreeBusySlot>, LlmError> {
+        self.audit_denied(tool_reason);
+        self.audit_connector_denied(action_id, grant_id, reason);
+        Err(LlmError::ToolDenied(tool_reason.to_string()))
+    }
+
+    fn query_connector(&self, start_ms: u64, end_ms: u64) -> Result<Vec<FreeBusySlot>, LlmError> {
+        let action = ConnectorAction::read(start_ms, end_ms);
+        let action_id = action.id();
+        let now = now_ms();
+        let (relationship_active, capability_granted, grant) = {
+            let store = self
+                .daemon
+                .lock_store()
+                .map_err(|_| LlmError::ToolDenied("connector_unavailable".to_string()))?;
+            let rel = store
+                .get_relationship(&self.relationship_id)
+                .map_err(|_| LlmError::ToolDenied("connector_unavailable".to_string()))?;
+            let relationship_active = rel
+                .as_ref()
+                .is_some_and(|rel| rel.relationship.state == RelationshipState::Active);
+            let capability_granted = rel.as_ref().is_some_and(|rel| {
+                rel.relationship
+                    .has_capability(Capability::CalendarFreebusyRead)
+            });
+            let grant = store
+                .active_connector_grant(&self.relationship_id, action_id)
+                .map_err(|_| LlmError::ToolDenied("connector_unavailable".to_string()))?;
+            (relationship_active, capability_granted, grant)
+        };
+        let input = ConnectorActionPolicyInput {
+            source: ProposalSource::Broker,
+            relationship_id: &self.relationship_id,
+            peer_agent_id: &self.peer_agent_id,
+            relationship_active,
+            capability_granted,
+            flagged_inbound: self.inbound.is_flagged(),
+            grant: grant.as_ref(),
+            action: &action,
+            now_ms: now,
+        };
+        match evaluate_connector_action(&input) {
+            ConnectorActionDecision::Deny(kind) => {
+                let reason = kind.as_str();
+                let tool_reason = match kind {
+                    peergent_core::ConnectorDenyKind::FlaggedInbound => {
+                        "inbound message flagged for prompt injection; calendar_freebusy disabled for this turn"
+                    }
+                    peergent_core::ConnectorDenyKind::RelationshipInactive => {
+                        "relationship is not active"
+                    }
+                    peergent_core::ConnectorDenyKind::CapabilityNotGranted => {
+                        "capability calendar.freebusy.read is not granted by the relationship preset"
+                    }
+                    _ => reason,
+                };
+                self.deny_connector(
+                    action_id,
+                    grant.as_ref().map(|g| g.grant_id.as_str()),
+                    reason,
+                    tool_reason,
+                )
+            }
+            ConnectorActionDecision::Allow { grant_id } => {
+                let Some(grant) = grant else {
+                    return self.deny_connector(
+                        action_id,
+                        Some(&grant_id),
+                        "grant_required",
+                        "grant_required",
+                    );
+                };
+                let Some(client) = self.connector_action.as_ref() else {
+                    return self.deny_connector(
+                        action_id,
+                        Some(&grant_id),
+                        "connector_unavailable",
+                        "connector_unavailable",
+                    );
+                };
+                let account_handle = grant.account_handle.clone();
+                let planned = match client.plan(&account_handle, &action) {
+                    Ok(planned) => planned,
+                    Err(err) => {
+                        let code = err.code_str();
+                        self.audit_connector_failed(action_id, &grant_id, None, code);
+                        return self.deny_connector(action_id, Some(&grant_id), code, code);
+                    }
+                };
+                let consumed = self
+                    .daemon
+                    .lock_store()
+                    .map_err(|_| LlmError::ToolDenied("connector_unavailable".to_string()))?
+                    .consume_connector_action_use(
+                        &grant_id,
+                        &self.relationship_id,
+                        &account_handle,
+                        action_id,
+                        &planned.worker_action_id,
+                        &planned.planned_hash,
+                        now,
+                    )
+                    .map_err(|_| LlmError::ToolDenied("connector_unavailable".to_string()))?;
+                let use_row = match consumed {
+                    ConsumeConnectorUseOutcome::Consumed(row) => row,
+                    ConsumeConnectorUseOutcome::Denied(kind) => {
+                        let reason = kind.as_str();
+                        return self.deny_connector(action_id, Some(&grant_id), reason, reason);
+                    }
+                };
+                let slots = match client.execute(&account_handle, &planned) {
+                    Ok(slots) => slots,
+                    Err(err) => {
+                        let code = err.code_str();
+                        let _ = self.daemon.lock_store().and_then(|mut store| {
+                            store.finish_connector_action_use(
+                                &use_row.use_id,
+                                ConnectorUseOutcome::Failed,
+                                now_ms(),
+                            )?;
+                            Ok(())
+                        });
+                        self.audit_connector_failed(
+                            action_id,
+                            &grant_id,
+                            Some(&use_row.use_id),
+                            code,
+                        );
+                        return self.deny_connector(action_id, Some(&grant_id), code, code);
+                    }
+                };
+                // Post-execute re-check with a fresh clock: discard the result if
+                // the relationship/capability/grant was revoked or expired mid-call.
+                let post_now = now_ms();
+                let (rel_active, capability_ok, refreshed_grant) = {
+                    let store = self
+                        .daemon
+                        .lock_store()
+                        .map_err(|_| LlmError::ToolDenied("connector_unavailable".to_string()))?;
+                    let rel = store
+                        .get_relationship(&self.relationship_id)
+                        .map_err(|_| LlmError::ToolDenied("connector_unavailable".to_string()))?;
+                    let active = rel
+                        .as_ref()
+                        .is_some_and(|rel| rel.relationship.state == RelationshipState::Active);
+                    let capability = rel.as_ref().is_some_and(|rel| {
+                        rel.relationship
+                            .has_capability(Capability::CalendarFreebusyRead)
+                    });
+                    let grant = store
+                        .get_connector_grant(&grant_id)
+                        .map_err(|_| LlmError::ToolDenied("connector_unavailable".to_string()))?;
+                    // The current call's use was already consumed atomically
+                    // before execute; evaluate the grant as it was when this
+                    // call was authorized so the final allowed use is not
+                    // mistaken for post-hoc exhaustion. Revocation, expiry,
+                    // replacement, or integrity changes still deny.
+                    let grant = grant.map(|mut grant| {
+                        grant.uses_count = grant.uses_count.saturating_sub(1);
+                        grant
+                    });
+                    (active, capability, grant)
+                };
+                let post_input = ConnectorActionPolicyInput {
+                    source: ProposalSource::Broker,
+                    relationship_id: &self.relationship_id,
+                    peer_agent_id: &self.peer_agent_id,
+                    relationship_active: rel_active,
+                    capability_granted: capability_ok,
+                    flagged_inbound: self.inbound.is_flagged(),
+                    grant: refreshed_grant.as_ref(),
+                    action: &action,
+                    now_ms: post_now,
+                };
+                match evaluate_connector_action(&post_input) {
+                    ConnectorActionDecision::Allow { .. } => {}
+                    ConnectorActionDecision::Deny(kind) => {
+                        let reason = kind.as_str();
+                        let _ = self.daemon.lock_store().and_then(|mut store| {
+                            store.finish_connector_action_use(
+                                &use_row.use_id,
+                                ConnectorUseOutcome::Failed,
+                                post_now,
+                            )?;
+                            Ok(())
+                        });
+                        return self.deny_connector(action_id, Some(&grant_id), reason, reason);
+                    }
+                }
+                let _ = self.daemon.lock_store().and_then(|mut store| {
+                    store.finish_connector_action_use(
+                        &use_row.use_id,
+                        ConnectorUseOutcome::Completed,
+                        post_now,
+                    )?;
+                    Ok(())
+                });
+                let mut slots = slots;
+                if slots.len() > MAX_FREEBUSY_SLOTS {
+                    slots.truncate(MAX_FREEBUSY_SLOTS);
+                }
+                let _ = self.daemon.audit(
+                    "connector_action_used",
+                    json!({
+                        "rel_id": self.relationship_id,
+                        "peer_agent_id": self.peer_agent_id,
+                        "action_id": action_id,
+                        "grant_id": grant_id,
+                        "use_id": use_row.use_id,
+                        "account_handle": account_handle,
+                        "worker_action_id": planned.worker_action_id,
+                        "planned_hash": planned.planned_hash,
+                        "start_ms": start_ms,
+                        "end_ms": end_ms,
+                        "slots": slots.len(),
+                    }),
+                    post_now,
+                );
+                let _ = self.daemon.audit(
+                    "broker_tool_used",
+                    json!({
+                        "rel_id": self.relationship_id,
+                        "peer_agent_id": self.peer_agent_id,
+                        "tool": "calendar_freebusy",
+                        "start_ms": start_ms,
+                        "end_ms": end_ms,
+                        "slots": slots.len(),
+                    }),
+                    post_now,
+                );
+                Ok(slots)
+            }
+        }
+    }
 }
 
 impl FreeBusyProvider for ConsentAwareFreeBusy {
     fn query(&self, start_ms: u64, end_ms: u64) -> Result<Vec<FreeBusySlot>, LlmError> {
+        // Connector mode is chosen per query from current filesystem/config
+        // state so a long-lived daemon flips on as soon as vault/passphrase
+        // files appear (or fails closed when they become broken/unreadable).
+        if self.daemon.connector_configured() {
+            return self.query_connector(start_ms, end_ms);
+        }
         if end_ms < start_ms {
             return Err(LlmError::InvalidAction(
                 "end_ms must be >= start_ms".to_string(),
@@ -1030,11 +1320,13 @@ impl Daemon {
         let model = options.model.clone();
         let max_steps = options.max_steps.max(1);
         let max_tokens = options.max_tokens.max(1);
+        let connector_action = self.connector_client();
         let scoped = Arc::new(ConsentAwareFreeBusy {
             daemon: self.clone(),
             relationship_id: rel_id.clone(),
             peer_agent_id: peer_agent_id.to_string(),
             connector: options.freebusy.clone(),
+            connector_action,
             inbound: assessment.clone(),
         });
         let run_result = tokio::task::spawn_blocking(move || {

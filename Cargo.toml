@@ -16,6 +16,7 @@ members = [
     "crates/peergent-web",
     "crates/peergent-acp-mock",
     "crates/peergent-adapters",
+    "crates/peergent-connector",
 ]
 
 [workspace.package]
@@ -39,6 +40,7 @@ peergent = { path = "crates/peergent" }
 peergent-mcp = { path = "crates/peergent-mcp" }
 peergent-web = { path = "crates/peergent-web" }
 peergent-adapters = { path = "crates/peergent-adapters" }
+peergent-connector = { path = "crates/peergent-connector" }
 
 agent-client-protocol = { version = "5.10.0", default-features = false }
 aho-corasick = "1"

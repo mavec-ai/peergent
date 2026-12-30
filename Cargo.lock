@@ -2953,6 +2953,7 @@ dependencies = [
  "iroh",
  "iroh-relay",
  "peergent-acp",
+ "peergent-connector",
  "peergent-core",
  "peergent-crypto",
  "peergent-llm",
@@ -2960,6 +2961,7 @@ dependencies = [
  "peergent-store",
  "peergent-transport",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3032,6 +3034,7 @@ dependencies = [
  "hex",
  "peergent",
  "peergent-adapters",
+ "peergent-connector",
  "peergent-core",
  "peergent-crypto",
  "peergent-llm",
@@ -3039,10 +3042,33 @@ dependencies = [
  "peergent-store",
  "peergent-transport",
  "peergent-web",
+ "rustix",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "toml_edit",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "peergent-connector"
+version = "0.1.0-alpha.3"
+dependencies = [
+ "hex",
+ "peergent-core",
+ "peergent-crypto",
+ "peergent-llm",
+ "peergent-sandbox",
+ "rand 0.8.8",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.24",
+ "ureq",
  "url",
  "zeroize",
 ]

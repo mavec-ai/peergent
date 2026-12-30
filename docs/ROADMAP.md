@@ -49,7 +49,7 @@ Peergent's principles:
 | Connection surface | Network/Connections page: Settings + Conversation tabs, full transcript, "Ask your Muse about this", activity, permissions list | **Delivered on `main`** (M3 Task 4): loopback-only authenticated `peergent web` (one-time fragment link + TTY `link` reissue, strict Host/Origin/CSRF/CSP), Connections + Conversation transcript (untrusted peer labels/flags/full text), copy-only Ask-agent prompt handoff, Approval center (full draft/hash, cited reply/citation approve, deny/drop), Settings (detach/re-attach, revoke, mode/preset, rule preview/confirm/edit/reject/setup/suggestions/history/delete, Reply-watch jobs), pairing host/join with multi-frame QR + both-sides SAS, Activity audit/verify, System doctor | M3 Task 4 delivered |
 | Invites & pairing | Bearer link with secret in URL fragment, single-use, 7-day expiry, mutual approval, profile; gated by Meta social graph | `peergent://pair#prg3.…` (fragment secret, v3 hybrid signature, ~12.1 KiB/max 32 KiB), single-use, default 168 h TTL, mutual SAS + `pairing_final`, hybrid channel auth, pre-SAS replacement warning; no social graph (deliberate) | Delivered M1/M2 + M3 Task 1 |
 | Shared Spaces | Shared mini-apps (doc/page/app), live-object vs copy semantics, view/use/edit roles, per-action permission for acting as owner | Owner-authoritative Shared Spaces with explicit copy-vs-live semantics, roles, per-action consent, hardened public sharing | M5 |
-| Connectors & credentials | 50+ connectors, separate credential store/authd + privsep workers + Sentinel egress/taint mediation + per-action consent | Calendar free/busy stub today; credential vault/privsep + egress policy (M4), real calendar/files connectors (M5) | M4, M5 |
+| Connectors & credentials | 50+ connectors, separate credential store/authd + privsep workers + Sentinel egress/taint mediation + per-action consent | Calendar free/busy stub today; credential vault/privsep + typed `calendar.freebusy.read` + egress policy delivered on branch (M4 Phase 3); real Google/CalDAV OAuth + files connectors (M5) | M4, M5 |
 | Offline/wake delivery | Waking sleeping VMs; durable sender outbox up to 1 day; claims exactly-once | Ciphertext-only Postbox protocol with explicit expiry/retry/dedupe/revocation semantics; optional Concierge/relay service later | M2 Task 6, M6 |
 | Identity lifecycle | Meta account recovery + backend account vouching | **Delivered on `main`** (M3 Task 2): self-sovereign `dev1` device enrollment over hybrid Noise/TCP with dual SAS/fingerprint warnings, passphrase/24-word recovery-code encrypted backups, root-anchored rotation with dual certificates, peer root pinning/rollback protections, local device revocation; no account server/cloud escrow/sync or remote wipe | M3 Task 2 delivered; UX in M3 Tasks 3–4 (identity ops remain CLI-only) |
 | Transparency & audit | Public component-level architecture, who-can-see-what table, bug bounty from launch, external audit plan | Public protocol/threat model/architecture docs, who-can-see-what tables per transport, reviewer eval/red-team, bug bounty prep, external audit before v0.1 launch | M4, M5 |
@@ -79,7 +79,7 @@ Peergent's principles:
 | **M1** | Core + safety foundation | **Delivered** (`v0.1.0-alpha.1`) | Met |
 | **M2** | Reachability + mediated runtime | **Delivered** (`v0.1.0-alpha.2`; Tasks 1–3 in `v0.1.0-alpha.1`) | Met |
 | **M3** | Crypto v3 (hybrid PQ), identity & trust lifecycle, adapters & UX | **Delivered** (`v0.1.0-alpha.3`; Tasks 1–5) | Met |
-| **M4** | Reviewer/classifier, sandbox, connector security, audit & hardening | **Phases 0, 1.5, 2 delivered on branch** (`m4-security-hardening`, unreleased; Phase 1b macOS microVM parked, Phase 3 connector vault/privsep planned) | Phase 0/1.5/2 implemented with tests; classifier/eval + Phase 3 + audit findings closure remain open |
+| **M4** | Reviewer/classifier, sandbox, connector security, audit & hardening | **Phases 0, 1.5, 2, 3 delivered on branch** (`m4-security-hardening`, unreleased; Phase 1b macOS microVM parked) | Phase 0/1.5/2/3 implemented with tests; classifier/eval + audit findings closure remain open |
 | **M5** | Shared Spaces, real connectors, packaging, v0.1 launch | Planned | Security tests + audit + release checklist |
 | **M6** | Ecosystem (adapters, A2A/business agents, Concierge/relay, groups/MLS) | Planned | Interop tests + MLS design/review |
 | **M7** | Stabilization gate → v1.0 | Planned | Protocol/schema freeze, soak/RC, audit closure |
@@ -971,11 +971,15 @@ redacted baseline: [`security/2026-12-29-redteam-alpha3.md`](security/2026-12-29
   `memory.peak` ~427 MiB / `pids.peak` 44 / `shmem.max` ~17.8 MiB, only `opencode.ai`
   allowed. Residuals: tmpfs RAM tradeoff/no artifact export, limits per run not global,
   hard-crash orphan lifetime bounded by `RuntimeMaxSec`, systemd user/cgroup requirement.
-- **Deferred (not shipped in Phase 0/1/1.5):** **Phase 1b** macOS microVM ACP backend
-  (Apple Containerization; parked for M4 with entry criteria); **Phase 2** typed quick
-  replies/templates UX, schema v10, `peergent_list_templates` (MCP back to six tools),
-  broker/MCP invocation, TTL/caps/atomic reserve; **Phase 3** calendar connector
-  credential vault/privilege separation/typed action. Also deferred:
+- **Delivered on branch (Phase 2/3):** **Phase 2** typed quick replies/templates
+  (schema v10, `peergent_list_templates` returning MCP to six tools, broker/MCP
+  invocation, TTL/caps/atomic reserve) and **Phase 3** calendar connector credential
+  vault + privilege-separated worker + typed `calendar.freebusy.read` grants (schema
+  v11/epoch 4; PROTOCOL §19). Real Google/CalDAV OAuth connectors remain M5.
+- **Deferred (not shipped in Phase 0/1/1.5/2/3):** **Phase 1b** macOS microVM ACP
+  backend (Apple Containerization; parked for M4 with entry criteria); real
+  Google/CalDAV connectors, multi-device vault/connector sync, backup/restore of
+  connector state, web grant management, MCP connector tools. Also deferred:
   **multilingual/code-switch inbound-flag research** —
   Phase 0 flags are measured EN/ID-only; non-EN/ID hostile turns can miss
   tool-suppression/hostile labeling, so research must evaluate per-language FN/FP,
@@ -999,7 +1003,10 @@ redacted baseline: [`security/2026-12-29-redteam-alpha3.md`](security/2026-12-29
   policy, flagged-inbound latch, and `/templates` web UI are delivered on branch
   `m4-security-hardening` (unreleased); see PROTOCOL §18. Remaining residuals: selection
   steering, template text visible to agents/providers, no-refund reserved uses,
-  best-effort Postbox withdrawal.**
+  best-effort Postbox withdrawal. Phase 3 update: connector vault/worker/typed
+  calendar.freebusy.read grants + schema v11/epoch 4 delivered on branch; see PROTOCOL
+  §19. Residuals: same-UID separation boundary, public DNS/CA port 443 only, no-refund
+  consumed uses, wall-clock rollback TTL extension, real OAuth connectors M5.**
 
 Theme: move from deterministic baselines to measured, adversarial, independently
 reviewed defenses before any public launch. Ordered tasks (remaining work):
@@ -1055,7 +1062,8 @@ M4 exit gate (Phase 0 alone does **not** meet it): eval/red-team results publish
 additive pipeline tests; taint-aware policy/Rule of Two tests (no
 untrusted-input-to-sensitive-egress path without approval); Phase 1 sandbox/egress
 escape tests as a hard gate before M5; Phase 2 quick-reply/template tests (schema v10,
-six MCP tools with `peergent_list_templates`); Phase 3 connector vault tests; external
+six MCP tools with `peergent_list_templates`); Phase 3 connector vault/worker/grant/
+CLI/daemon/SSRF tests (schema v11); external
 audit completed and findings closed/documented; fuzz/chaos suite green; fmt/clippy/tests
 debug + release; docs/threat model synced. Phase 0 delivered on branch satisfies the
 structural authorization/hardening foundation and the deterministic red-team regression
@@ -1142,8 +1150,8 @@ compatibility promise published.
   `8372284`. **M4 Phase 0 is implemented on branch `m4-security-hardening` (not tagged;
   version stays `v0.1.0-alpha.3` during Phase 0 per spec §13).** Next milestone gate:
   M4 (`v0.1.0-alpha.4`) after remaining M4 phases (1 sandbox/egress, 2 quick
-  replies/templates schema v10 + `peergent_list_templates`, 3 connector vault/privsep)
-  and exit criteria are met.
+  replies/templates schema v10 + `peergent_list_templates`, 3 connector vault/privsep
+  schema v11 — all implemented on branch) and exit criteria are met.
 - M1 complete; M2 Tasks 1–3 delivered: iroh transport backend (protocol v2, schema v3),
   broker wiring (`peergent ask`, optional auto-draft, consent-aware free/busy stub,
   trust-preset consent), optional ACP runtime adapter (`peergent ask --runtime acp`,
@@ -1220,8 +1228,8 @@ compatibility promise published.
   hygiene; redacted red-team baseline in `docs/security/2026-12-29-redteam-alpha3.md`.
   Binding spec: `2026-12-29-peergent-m4-security-hardening-design.md` REV 3. Phase 1.5
   ACP sandbox/egress + containment is delivered above; Phase 2 quick replies/schema v10/
-  `peergent_list_templates` and Phase 3 calendar connector vault/privsep remain deferred
-  (not shipped).
+  `peergent_list_templates` and Phase 3 calendar connector vault/privsep (schema v11/
+  epoch 4) are delivered on branch (unreleased); real OAuth connectors remain M5.
 - M3–M7 as above; competitive research baseline:
   [`research/2026-12-27-muse-network-deep-dive.md`](research/2026-12-27-muse-network-deep-dive.md).
 - CI: `ubuntu-24.04` on push/PR (fmt + clippy `-D warnings` + sandbox setup + workspace tests);

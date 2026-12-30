@@ -18,6 +18,7 @@
 # strong isolation run the agent under a separate OS account/sandbox that cannot read
 # PEERGENT_DATA_DIR or your secrets. See docs/THREAT_MODEL.md.
 set -eu
+unset PEERGENT_CONNECTOR_PASSPHRASE_FILE
 
 if [ -z "${PEERGENT_PASSPHRASE:-}" ]; then
     if command -v security >/dev/null 2>&1; then

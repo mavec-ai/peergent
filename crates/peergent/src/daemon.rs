@@ -55,6 +55,8 @@ pub(crate) const STORE_FILE: &str = "peergent.sqlite";
 /// payload, a human approval of an exact stored draft, or a human-authored typed
 /// quick reply bound to its reserved use/claim/message fence. No public
 /// constructor exists; only daemon code can mint and deliver with it.
+#[path = "daemon_connector.rs"]
+pub(crate) mod connector_impl;
 #[path = "daemon_quick_reply.rs"]
 pub(crate) mod quick_reply_impl;
 
@@ -300,6 +302,47 @@ impl TransportOptions {
     }
 }
 
+/// Runtime connector configuration held by the daemon independently of the
+/// broker model. Paths are metadata; the passphrase/secret content is read only
+/// by the worker or the human CLI.
+#[derive(Clone)]
+pub struct ConnectorRuntime {
+    pub client: Arc<dyn peergent_connector::ConnectorActionClient>,
+    pub vault_path: PathBuf,
+    pub passphrase_file: PathBuf,
+    pub force_configured: bool,
+}
+
+impl ConnectorRuntime {
+    pub fn new(
+        client: Arc<dyn peergent_connector::ConnectorActionClient>,
+        vault_path: PathBuf,
+        passphrase_file: PathBuf,
+    ) -> Self {
+        Self {
+            client,
+            vault_path,
+            passphrase_file,
+            force_configured: false,
+        }
+    }
+
+    pub fn with_force_configured(mut self, force_configured: bool) -> Self {
+        self.force_configured = force_configured;
+        self
+    }
+}
+
+impl std::fmt::Debug for ConnectorRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectorRuntime")
+            .field("vault_path", &self.vault_path)
+            .field("passphrase_file", &self.passphrase_file)
+            .field("force_configured", &self.force_configured)
+            .finish()
+    }
+}
+
 /// Options used when opening or initializing a daemon.
 #[derive(Default)]
 pub struct DaemonOptions {
@@ -312,6 +355,8 @@ pub struct DaemonOptions {
     pub transport: TransportOptions,
     /// Optional broker runtime (draft generation / auto-draft).
     pub broker: Option<BrokerOptions>,
+    /// Optional connector vault/worker runtime (Phase 3).
+    pub connector: Option<Arc<ConnectorRuntime>>,
     /// Optional ACP runtime for explicit `ask_acp` drafting.
     pub acp: Option<AcpRuntime>,
     /// Optional additional inbound screening detector composed after the built-in
@@ -351,6 +396,12 @@ impl DaemonOptions {
     /// Set broker runtime options.
     pub fn with_broker(mut self, broker: BrokerOptions) -> Self {
         self.broker = Some(broker);
+        self
+    }
+
+    /// Set the connector vault/worker runtime.
+    pub fn with_connector(mut self, connector: Arc<ConnectorRuntime>) -> Self {
+        self.connector = Some(connector);
         self
     }
 
@@ -402,6 +453,7 @@ pub(crate) struct DaemonInner {
     pub(crate) transport: TransportOptions,
     pub(crate) iroh: tokio::sync::Mutex<Option<Arc<IrohTransport>>>,
     pub(crate) broker: Option<BrokerOptions>,
+    pub(crate) connector: Option<Arc<ConnectorRuntime>>,
     /// Relationships with an auto-draft broker run currently in flight.
     pub(crate) auto_draft_inflight: Mutex<HashSet<String>>,
     pub(crate) acp: Option<AcpRuntime>,
@@ -444,6 +496,7 @@ impl Daemon {
                 reviewer_max_tokens: None,
                 transport: TransportOptions::default(),
                 broker: None,
+                connector: None,
                 acp: None,
                 extra_inbound_detector: None,
                 postbox: None,
@@ -486,6 +539,7 @@ impl Daemon {
                 reviewer_max_tokens: None,
                 transport: TransportOptions::default(),
                 broker: None,
+                connector: None,
                 acp: None,
                 extra_inbound_detector: None,
                 postbox: None,

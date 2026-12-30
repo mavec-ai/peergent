@@ -44,6 +44,8 @@ const CLEAR_ENV: &[&str] = &[
     "PEERGENT_ACP_FILE_MIB",
     "PEERGENT_POSTBOX_URL",
     "PEERGENT_POSTBOX_POLL_SECS",
+    "PEERGENT_CONNECTOR_PASSPHRASE_FILE",
+    "PEERGENT_CONNECTOR_TIMEOUT_SECS",
 ];
 
 fn run_with_env(args: &[&str], envs: &[(&str, &str)]) -> Output {

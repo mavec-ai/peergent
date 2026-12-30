@@ -1,0 +1,697 @@
+//! Encrypted connector vault, passphrase file parsing, and metadata catalog.
+//!
+//! Vault is the sole authority; catalog.json carries the vault ciphertext hash
+//! and is regenerated after every vault mutation. Secrets never leave this
+//! module except as zeroized strings handed to the worker HTTP backend.
+
+use std::{
+    fmt,
+    fs::{File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use peergent_core::{
+    CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ, MAX_CONNECTOR_ACCOUNTS, MAX_CONNECTOR_ENDPOINT_LEN,
+    MAX_CONNECTOR_LABEL_CHARS, new_account_handle, validate_connector_label,
+    validate_connector_secret,
+};
+use peergent_crypto::{CryptoError, open_secret, seal_secret};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::{
+    egress::validate_endpoint_url,
+    error::{ConnectorError, ConnectorErrorCode, ConnectorResult},
+};
+
+pub const VAULT_DIR_NAME: &str = "connectors";
+pub const VAULT_FILE_NAME: &str = "vault.v1";
+pub const CATALOG_FILE_NAME: &str = "catalog.json";
+pub const PASSPHRASE_FILE_NAME: &str = "passphrase";
+pub const LOCK_FILE_NAME: &str = "connectors.lock";
+pub const VAULT_DOMAIN: &str = "peergent-connector-vault-v1";
+pub const VAULT_VERSION: u8 = 1;
+pub const CATALOG_VERSION: u8 = 1;
+pub const CALENDAR_HTTP_KIND: &str = "calendar_http";
+pub const MAX_VAULT_FILE_BYTES: usize = 64 * 1024;
+pub const MAX_VAULT_PLAINTEXT_BYTES: usize = 48 * 1024;
+pub const MAX_CATALOG_FILE_BYTES: usize = 32 * 1024;
+pub const MAX_PASSPHRASE_FILE_BYTES: usize = 1026;
+pub const MIN_PASSPHRASE_BYTES: usize = 12;
+pub const MAX_PASSPHRASE_BYTES: usize = 1024;
+const LOCK_DEADLINE: Duration = Duration::from_secs(5);
+
+pub fn connector_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join(VAULT_DIR_NAME)
+}
+
+pub fn vault_path(data_dir: &Path) -> PathBuf {
+    connector_dir(data_dir).join(VAULT_FILE_NAME)
+}
+
+pub fn catalog_path_for_vault(vault_path: &Path) -> PathBuf {
+    vault_path
+        .parent()
+        .map(|parent| parent.join(CATALOG_FILE_NAME))
+        .unwrap_or_else(|| PathBuf::from(CATALOG_FILE_NAME))
+}
+
+pub fn default_passphrase_path(data_dir: &Path) -> PathBuf {
+    connector_dir(data_dir).join(PASSPHRASE_FILE_NAME)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountMetadata {
+    pub account_handle: String,
+    pub kind: String,
+    pub label: String,
+    pub endpoint_host: String,
+    pub scopes: Vec<String>,
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultAccount {
+    pub account_handle: String,
+    pub kind: String,
+    pub label: String,
+    pub endpoint_url: String,
+    pub secret: String,
+    pub scopes: Vec<String>,
+    pub created_at_ms: u64,
+    pub revision: u32,
+}
+
+impl fmt::Debug for VaultAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultAccount")
+            .field("account_handle", &self.account_handle)
+            .field("kind", &self.kind)
+            .field("label", &self.label)
+            .field("endpoint_host", &endpoint_host_of(&self.endpoint_url))
+            .field("scopes", &self.scopes)
+            .field("created_at_ms", &self.created_at_ms)
+            .field("revision", &self.revision)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for VaultAccount {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VaultPlaintext {
+    version: u8,
+    accounts: Vec<VaultAccount>,
+}
+
+impl Drop for VaultPlaintext {
+    fn drop(&mut self) {
+        for account in &mut self.accounts {
+            account.secret.zeroize();
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogFile {
+    version: u8,
+    vault_sha256: String,
+    accounts: Vec<AccountMetadata>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogState {
+    Ok,
+    Missing,
+    Stale,
+    Corrupt,
+}
+
+impl CatalogState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Missing => "missing",
+            Self::Stale => "stale",
+            Self::Corrupt => "corrupt",
+        }
+    }
+}
+
+fn endpoint_host_of(endpoint_url: &str) -> String {
+    url::Url::parse(endpoint_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn account_metadata(account: &VaultAccount) -> AccountMetadata {
+    AccountMetadata {
+        account_handle: account.account_handle.clone(),
+        kind: account.kind.clone(),
+        label: account.label.clone(),
+        endpoint_host: endpoint_host_of(&account.endpoint_url),
+        scopes: account.scopes.clone(),
+        created_at_ms: account.created_at_ms,
+    }
+}
+
+/// Read and strictly validate a 0600 passphrase file. Content is never logged.
+pub fn read_passphrase_file(path: &Path) -> ConnectorResult<Zeroizing<String>> {
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        return Err(ConnectorError::new(ConnectorErrorCode::VaultKeyUnavailable));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mut file = open_nofollow(path)
+            .map_err(|_| ConnectorError::new(ConnectorErrorCode::VaultKeyUnavailable))?;
+        let meta = file
+            .metadata()
+            .map_err(|_| ConnectorError::new(ConnectorErrorCode::VaultKeyUnavailable))?;
+        if !meta.file_type().is_file() || meta.mode() & 0o077 != 0 {
+            return Err(ConnectorError::new(ConnectorErrorCode::VaultKeyUnavailable));
+        }
+        if meta.uid() != rustix::process::getuid().as_raw() {
+            return Err(ConnectorError::new(ConnectorErrorCode::VaultKeyUnavailable));
+        }
+        let mut bytes = Zeroizing::new(Vec::new());
+        let mut limited = (&mut file).take((MAX_PASSPHRASE_FILE_BYTES + 1) as u64);
+        limited
+            .read_to_end(&mut bytes)
+            .map_err(|_| ConnectorError::new(ConnectorErrorCode::VaultKeyUnavailable))?;
+        if bytes.len() > MAX_PASSPHRASE_FILE_BYTES {
+            return Err(ConnectorError::new(ConnectorErrorCode::VaultKeyUnavailable));
+        }
+        if bytes.ends_with(b"\r\n") {
+            let new_len = bytes.len() - 2;
+            bytes.truncate(new_len);
+        } else if bytes.ends_with(b"\n") {
+            let new_len = bytes.len() - 1;
+            bytes.truncate(new_len);
+        }
+        if bytes.len() < MIN_PASSPHRASE_BYTES || bytes.len() > MAX_PASSPHRASE_BYTES {
+            return Err(ConnectorError::new(ConnectorErrorCode::VaultKeyUnavailable));
+        }
+        if bytes.iter().any(|b| *b < 0x20 || *b == 0x7f) {
+            return Err(ConnectorError::new(ConnectorErrorCode::VaultKeyUnavailable));
+        }
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| ConnectorError::new(ConnectorErrorCode::VaultKeyUnavailable))?;
+        Ok(Zeroizing::new(text.to_string()))
+    }
+}
+
+fn ensure_unix_private_dir(dir: &Path) -> ConnectorResult<()> {
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        return Err(ConnectorError::new(ConnectorErrorCode::VaultCorrupt));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        if let Ok(meta) = std::fs::symlink_metadata(dir) {
+            if !meta.file_type().is_dir()
+                || meta.uid() != rustix::process::getuid().as_raw()
+                || meta.permissions().mode() & 0o077 != 0
+            {
+                return Err(ConnectorError::new(ConnectorErrorCode::VaultCorrupt));
+            }
+            return Ok(());
+        }
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|_| ConnectorError::new(ConnectorErrorCode::VaultCorrupt))?;
+        }
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .map_err(|_| ConnectorError::new(ConnectorErrorCode::VaultCorrupt))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|_| ConnectorError::new(ConnectorErrorCode::VaultCorrupt))?;
+        Ok(())
+    }
+}
+
+fn random_suffix() -> String {
+    use rand::{RngCore, rngs::OsRng};
+    let mut bytes = [0u8; 8];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+}
+
+#[cfg(unix)]
+pub(crate) fn open_nofollow(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // O_NONBLOCK prevents a FIFO/special-file swap from blocking open() before
+    // fstat() can reject it; regular-file reads are unaffected.
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+}
+
+fn read_private_file(
+    path: &Path,
+    max_len: usize,
+    missing: ConnectorErrorCode,
+) -> ConnectorResult<Vec<u8>> {
+    #[cfg(not(unix))]
+    {
+        let _ = (path, max_len, missing);
+        return Err(ConnectorError::new(ConnectorErrorCode::Internal));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mut file = match open_nofollow(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ConnectorError::new(missing));
+            }
+            Err(_) => return Err(ConnectorError::new(ConnectorErrorCode::VaultCorrupt)),
+        };
+        let meta = file
+            .metadata()
+            .map_err(|_| ConnectorError::new(ConnectorErrorCode::VaultCorrupt))?;
+        if !meta.file_type().is_file()
+            || meta.uid() != rustix::process::getuid().as_raw()
+            || meta.mode() & 0o077 != 0
+        {
+            return Err(ConnectorError::new(ConnectorErrorCode::VaultCorrupt));
+        }
+        let mut bytes = Vec::new();
+        let mut limited = (&mut file).take((max_len + 1) as u64);
+        limited
+            .read_to_end(&mut bytes)
+            .map_err(|_| ConnectorError::new(ConnectorErrorCode::VaultCorrupt))?;
+        if bytes.len() > max_len {
+            return Err(ConnectorError::new(ConnectorErrorCode::VaultCorrupt));
+        }
+        Ok(bytes)
+    }
+}
+
+fn write_private_atomic(path: &Path, bytes: &[u8], max_len: usize) -> ConnectorResult<()> {
+    #[cfg(not(unix))]
+    {
+        let _ = (path, bytes, max_len);
+        return Err(ConnectorError::new(ConnectorErrorCode::Internal));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if bytes.is_empty() || bytes.len() > max_len {
+            return Err(ConnectorError::new(ConnectorErrorCode::VaultCorrupt));
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| ConnectorError::new(ConnectorErrorCode::VaultCorrupt))?;
+        ensure_unix_private_dir(parent)?;
+        let tmp = parent.join(format!(
+            ".tmp-{}-{}-{}",
+            std::process::id(),
+            random_suffix(),
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+        ));
+        let result = (|| -> ConnectorResult<()> {
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|_| ConnectorError::new(ConnectorErrorCode::VaultCorrupt))?;
+            file.write_all(bytes)
+                .map_err(|_| ConnectorError::new(ConnectorErrorCode::VaultCorrupt))?;
+            file.sync_all()
+                .map_err(|_| ConnectorError::new(ConnectorErrorCode::VaultCorrupt))?;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+                .map_err(|_| ConnectorError::new(ConnectorErrorCode::VaultCorrupt))?;
+            std::fs::rename(&tmp, path)
+                .map_err(|_| ConnectorError::new(ConnectorErrorCode::VaultCorrupt))?;
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    }
+}
+
+struct ConnectorLock {
+    _file: File,
+}
+
+fn acquire_lock(vault_path: &Path) -> ConnectorResult<ConnectorLock> {
+    #[cfg(not(unix))]
+    {
+        let _ = vault_path;
+        return Err(ConnectorError::new(ConnectorErrorCode::Internal));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = vault_path
+            .parent()
+            .ok_or_else(|| ConnectorError::new(ConnectorErrorCode::VaultCorrupt))?;
+        ensure_unix_private_dir(dir)?;
+        let lock_path = dir.join(LOCK_FILE_NAME);
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .map_err(|_| ConnectorError::new(ConnectorErrorCode::VaultCorrupt))?;
+        let started = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(ConnectorLock { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if started.elapsed() >= LOCK_DEADLINE {
+                        return Err(ConnectorError::new(ConnectorErrorCode::Timeout));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(std::fs::TryLockError::Error(_)) => {
+                    return Err(ConnectorError::new(ConnectorErrorCode::VaultCorrupt));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn parse_vault(bytes: &[u8], passphrase: &str) -> ConnectorResult<VaultPlaintext> {
+    let envelope = std::str::from_utf8(bytes)
+        .map_err(|_| ConnectorError::new(ConnectorErrorCode::VaultCorrupt))?;
+    let plaintext = open_secret(
+        passphrase,
+        VAULT_DOMAIN,
+        envelope,
+        MAX_VAULT_PLAINTEXT_BYTES,
+    )
+    .map_err(|err| match err {
+        CryptoError::DecryptionFailed => ConnectorError::new(ConnectorErrorCode::VaultLocked),
+        _ => ConnectorError::new(ConnectorErrorCode::VaultCorrupt),
+    })?;
+    let text = std::str::from_utf8(&plaintext)
+        .map_err(|_| ConnectorError::new(ConnectorErrorCode::VaultCorrupt))?;
+    let vault: VaultPlaintext = serde_json::from_str(text)
+        .map_err(|_| ConnectorError::new(ConnectorErrorCode::VaultCorrupt))?;
+    validate_vault(&vault)?;
+    Ok(vault)
+}
+
+fn validate_vault(vault: &VaultPlaintext) -> ConnectorResult<()> {
+    if vault.version != VAULT_VERSION || vault.accounts.len() > MAX_CONNECTOR_ACCOUNTS {
+        return Err(ConnectorError::new(ConnectorErrorCode::VaultCorrupt));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for account in &vault.accounts {
+        if account.kind != CALENDAR_HTTP_KIND
+            || !peergent_core::is_valid_account_handle(&account.account_handle)
+            || !seen.insert(account.account_handle.as_str())
+            || validate_connector_label(&account.label).is_err()
+            || validate_connector_secret(&account.secret).is_err()
+            || account.scopes != vec![CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ.to_string()]
+            || account.endpoint_url.len() > MAX_CONNECTOR_ENDPOINT_LEN
+            || account.revision == 0
+            || validate_endpoint_url(&account.endpoint_url).is_err()
+        {
+            return Err(ConnectorError::new(ConnectorErrorCode::VaultCorrupt));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn read_vault_file_bytes(vault_path: &Path) -> ConnectorResult<Vec<u8>> {
+    read_private_file(
+        vault_path,
+        MAX_VAULT_FILE_BYTES,
+        ConnectorErrorCode::VaultMissing,
+    )
+}
+
+fn load_vault_locked(vault_path: &Path, passphrase: &str) -> ConnectorResult<VaultPlaintext> {
+    let bytes = read_private_file(
+        vault_path,
+        MAX_VAULT_FILE_BYTES,
+        ConnectorErrorCode::VaultMissing,
+    )?;
+    parse_vault(&bytes, passphrase)
+}
+
+fn serialize_and_seal_vault(vault: &VaultPlaintext, passphrase: &str) -> ConnectorResult<String> {
+    validate_vault(vault)?;
+    let plaintext = Zeroizing::new(
+        serde_json::to_vec(vault)
+            .map_err(|_| ConnectorError::new(ConnectorErrorCode::VaultCorrupt))?,
+    );
+    seal_secret(
+        passphrase,
+        VAULT_DOMAIN,
+        &plaintext,
+        MAX_VAULT_PLAINTEXT_BYTES,
+    )
+    .map_err(|_| ConnectorError::new(ConnectorErrorCode::VaultCorrupt))
+}
+
+fn write_catalog_for_vault(vault_path: &Path, vault: &VaultPlaintext) -> ConnectorResult<()> {
+    let vault_bytes = read_private_file(
+        vault_path,
+        MAX_VAULT_FILE_BYTES,
+        ConnectorErrorCode::VaultMissing,
+    )?;
+    let catalog = CatalogFile {
+        version: CATALOG_VERSION,
+        vault_sha256: sha256_hex(&vault_bytes),
+        accounts: vault.accounts.iter().map(account_metadata).collect(),
+    };
+    let bytes = serde_json::to_vec(&catalog)
+        .map_err(|_| ConnectorError::new(ConnectorErrorCode::CatalogCorrupt))?;
+    write_private_atomic(
+        &catalog_path_for_vault(vault_path),
+        &bytes,
+        MAX_CATALOG_FILE_BYTES,
+    )
+}
+
+/// Link a new calendar_http account into the vault (vault written first, then
+/// catalog). Returns metadata only; the secret never leaves the vault/CLI.
+pub fn link_account(
+    vault_path: &Path,
+    passphrase: &str,
+    kind: &str,
+    label: &str,
+    endpoint_url: &str,
+    secret: &str,
+    now_ms: u64,
+) -> ConnectorResult<AccountMetadata> {
+    if kind != CALENDAR_HTTP_KIND {
+        return Err(ConnectorError::new(ConnectorErrorCode::InvalidAction));
+    }
+    let label = label.trim();
+    validate_connector_label(label)
+        .map_err(|_| ConnectorError::new(ConnectorErrorCode::Internal))?;
+    let target = validate_endpoint_url(endpoint_url)?;
+    validate_connector_secret(secret)
+        .map_err(|_| ConnectorError::new(ConnectorErrorCode::Internal))?;
+    let _lock = acquire_lock(vault_path)?;
+    let mut vault = match load_vault_locked(vault_path, passphrase) {
+        Ok(vault) => vault,
+        Err(err) if err.code() == ConnectorErrorCode::VaultMissing => VaultPlaintext {
+            version: VAULT_VERSION,
+            accounts: Vec::new(),
+        },
+        Err(err) => return Err(err),
+    };
+    if vault.accounts.len() >= MAX_CONNECTOR_ACCOUNTS {
+        return Err(ConnectorError::new(ConnectorErrorCode::RateLimited));
+    }
+    let account = VaultAccount {
+        account_handle: new_account_handle(),
+        kind: kind.to_string(),
+        label: label.to_string(),
+        endpoint_url: target.canonical_url,
+        secret: secret.to_string(),
+        scopes: vec![CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ.to_string()],
+        created_at_ms: now_ms,
+        revision: 1,
+    };
+    let metadata = account_metadata(&account);
+    vault.accounts.push(account);
+    let sealed = serialize_and_seal_vault(&vault, passphrase)?;
+    write_private_atomic(vault_path, sealed.as_bytes(), MAX_VAULT_FILE_BYTES)?;
+    write_catalog_for_vault(vault_path, &vault)?;
+    Ok(metadata)
+}
+
+/// Decrypt/list metadata (CLI/human; worker does not need catalog).
+pub fn list_accounts(vault_path: &Path, passphrase: &str) -> ConnectorResult<Vec<AccountMetadata>> {
+    let vault = load_vault_locked(vault_path, passphrase)?;
+    Ok(vault.accounts.iter().map(account_metadata).collect())
+}
+
+/// Read fresh catalog metadata without the passphrase. Both vault and catalog
+/// absent => empty list; mismatch/missing/corrupt fail closed.
+pub fn read_catalog(vault_path: &Path) -> ConnectorResult<Vec<AccountMetadata>> {
+    let catalog_path = catalog_path_for_vault(vault_path);
+    let catalog_bytes = match read_private_file(
+        &catalog_path,
+        MAX_CATALOG_FILE_BYTES,
+        ConnectorErrorCode::CatalogMissing,
+    ) {
+        Ok(bytes) => bytes,
+        Err(err) if err.code() == ConnectorErrorCode::CatalogMissing => {
+            return match std::fs::symlink_metadata(vault_path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+                Ok(_) => Err(ConnectorError::new(ConnectorErrorCode::CatalogMissing)),
+                Err(_) => Err(ConnectorError::new(ConnectorErrorCode::CatalogStale)),
+            };
+        }
+        Err(err) if err.code() == ConnectorErrorCode::VaultCorrupt => {
+            return Err(ConnectorError::new(ConnectorErrorCode::CatalogCorrupt));
+        }
+        Err(err) => return Err(err),
+    };
+    let catalog: CatalogFile = serde_json::from_slice(&catalog_bytes)
+        .map_err(|_| ConnectorError::new(ConnectorErrorCode::CatalogCorrupt))?;
+    if catalog.version != CATALOG_VERSION {
+        return Err(ConnectorError::new(ConnectorErrorCode::CatalogCorrupt));
+    }
+    let vault_bytes = match read_private_file(
+        vault_path,
+        MAX_VAULT_FILE_BYTES,
+        ConnectorErrorCode::VaultMissing,
+    ) {
+        Ok(bytes) => bytes,
+        Err(err) if err.code() == ConnectorErrorCode::VaultMissing => {
+            return Err(ConnectorError::new(ConnectorErrorCode::CatalogStale));
+        }
+        Err(_) => return Err(ConnectorError::new(ConnectorErrorCode::CatalogCorrupt)),
+    };
+    if sha256_hex(&vault_bytes) != catalog.vault_sha256 {
+        return Err(ConnectorError::new(ConnectorErrorCode::CatalogStale));
+    }
+    validate_catalog_accounts(&catalog.accounts)?;
+    Ok(catalog.accounts)
+}
+
+fn validate_catalog_accounts(accounts: &[AccountMetadata]) -> ConnectorResult<()> {
+    if accounts.len() > MAX_CONNECTOR_ACCOUNTS {
+        return Err(ConnectorError::new(ConnectorErrorCode::CatalogCorrupt));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for account in accounts {
+        if account.kind != CALENDAR_HTTP_KIND
+            || !peergent_core::is_valid_account_handle(&account.account_handle)
+            || !seen.insert(account.account_handle.as_str())
+            || account.label.is_empty()
+            || account.label.chars().count() > MAX_CONNECTOR_LABEL_CHARS
+            || account.endpoint_host.is_empty()
+            || account.scopes != vec![CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ.to_string()]
+        {
+            return Err(ConnectorError::new(ConnectorErrorCode::CatalogCorrupt));
+        }
+    }
+    Ok(())
+}
+
+/// Metadata-only catalog state (closed; never raw errors).
+pub fn catalog_state(vault_path: &Path) -> (CatalogState, usize) {
+    match read_catalog(vault_path) {
+        Ok(accounts) => (CatalogState::Ok, accounts.len()),
+        Err(err) => {
+            let state = match err.code() {
+                ConnectorErrorCode::CatalogMissing => CatalogState::Missing,
+                ConnectorErrorCode::CatalogStale => CatalogState::Stale,
+                _ => CatalogState::Corrupt,
+            };
+            (state, 0)
+        }
+    }
+}
+
+/// Rebuild catalog from the unlocked vault under the edit lock.
+pub fn sync_catalog(vault_path: &Path, passphrase: &str) -> ConnectorResult<Vec<AccountMetadata>> {
+    let _lock = acquire_lock(vault_path)?;
+    let vault = load_vault_locked(vault_path, passphrase)?;
+    write_catalog_for_vault(vault_path, &vault)?;
+    Ok(vault.accounts.iter().map(account_metadata).collect())
+}
+
+/// Remove an account from the vault; absent vault/account returns Ok(false).
+/// Rewrites catalog from the remaining vault when present.
+pub fn revoke_account(
+    vault_path: &Path,
+    passphrase: &str,
+    account_handle: &str,
+) -> ConnectorResult<bool> {
+    if !peergent_core::is_valid_account_handle(account_handle) {
+        return Err(ConnectorError::new(ConnectorErrorCode::AccountNotFound));
+    }
+    let _lock = acquire_lock(vault_path)?;
+    let mut vault = match load_vault_locked(vault_path, passphrase) {
+        Ok(vault) => vault,
+        Err(err) if err.code() == ConnectorErrorCode::VaultMissing => {
+            // Crash-window orphan catalog: without a vault no account can be
+            // current; remove any stale private catalog file.
+            let _ = std::fs::remove_file(catalog_path_for_vault(vault_path));
+            return Ok(false);
+        }
+        Err(err) => return Err(err),
+    };
+    let before = vault.accounts.len();
+    vault
+        .accounts
+        .retain(|account| account.account_handle != account_handle);
+    if vault.accounts.len() == before {
+        // Repair a stale/missing catalog even when the account is already gone
+        // (e.g. retry after a crash between vault and catalog writes).
+        write_catalog_for_vault(vault_path, &vault)?;
+        return Ok(false);
+    }
+    let sealed = serialize_and_seal_vault(&vault, passphrase)?;
+    write_private_atomic(vault_path, sealed.as_bytes(), MAX_VAULT_FILE_BYTES)?;
+    write_catalog_for_vault(vault_path, &vault)?;
+    Ok(true)
+}
+
+/// Worker-side unlocked account lookup (never serialized to the daemon).
+pub(crate) fn find_account<'a>(
+    vault: &'a VaultPlaintext,
+    account_handle: &str,
+) -> Option<&'a VaultAccount> {
+    vault
+        .accounts
+        .iter()
+        .find(|account| account.account_handle == account_handle)
+}
+
+pub(crate) fn vault_account_count(vault: &VaultPlaintext) -> usize {
+    vault.accounts.len()
+}

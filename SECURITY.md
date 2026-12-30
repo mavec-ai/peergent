@@ -15,8 +15,15 @@ typed quick replies with deterministic policy, schema **v10** (`SCHEMA_VERSION=1
 `POLICY_EPOCH=3`, `description=quick_replies_only`), six MCP tools
 (`peergent_list_templates` plus `choice_id` selection), durable flagged-inbound latch and
 persisted inbound flags, approval provenance, and `outbound_policy:
-"quick_replies_only"`. Phase 3 connector credential vault/privsep remains deferred and
-not shipped. Full Phase 2 contract and residuals: PROTOCOL §18 and THREAT_MODEL.
+"quick_replies_only"`. **M4 Phase 3** is also implemented on the branch: encrypted
+connector credential vault (`<data_dir>/connectors/vault.v1`, Argon2id v0x13 +
+XChaCha20-Poly1305, separate 0600 passphrase file), privilege-separated
+`peergent connector-worker` over an authenticated Unix socket, typed
+`calendar.freebusy.read` action with bounded human-issued grants, schema **v11**
+(`SCHEMA_VERSION=11`, `POLICY_EPOCH=4`, `description=quick_replies_and_connectors`),
+and a strict SSRF-safe reference `calendar_http` adapter. Real Google/CalDAV OAuth
+connectors remain M5. Full Phase 3 contract and residuals: PROTOCOL §19 and
+THREAT_MODEL; Phase 2 details remain in PROTOCOL §18.
 We take security reports seriously and welcome responsible disclosure.
 
 ## Reporting a vulnerability
@@ -39,8 +46,8 @@ for a fix before public disclosure.
 
 ## Scope
 
-In scope (M1 + M2 Tasks 1–6 + M3 Tasks 1–5 + M4 Phase 0/1.5/2 on branch; protocol v3,
-store schema v10 policy epoch 3, envelope v3, six MCP tools):
+In scope (M1 + M2 Tasks 1–6 + M3 Tasks 1–5 + M4 Phase 0/1.5/2/3 on branch; protocol v3,
+store schema v11 policy epoch 4, envelope v3, six MCP tools):
 - pairing protocol and invite handling (single-use expiring signed multi-endpoint `prg3`
   invites, maximal 32 KiB code cap, hybrid Ed25519 + ML-DSA-65 signatures, atomic consume,
   v2 `prg1`/payload rejection, channel-auth-ordered pairing, SAS v3, pre-SAS replacement
@@ -123,8 +130,11 @@ ACP harnesses is delivered on Linux in **M4 Phase 1.5** (macOS ACP fails closed;
 Phase 1b parked); typed quick replies/templates, schema v10, and
 `peergent_list_templates` (**M4 Phase 2, delivered on branch `m4-security-hardening`,
 unreleased; MCP has six tools**; residuals: selection steering, template text visible to
-agents/providers, no-refund uses, best-effort withdrawal); calendar connector credential vault/privsep
-(**M4 Phase 3, deferred**; real connectors M5); **hybrid PQ sealing for Postbox records**
+agents/providers, no-refund uses, best-effort withdrawal); calendar connector credential
+vault/privsep + typed `calendar.freebusy.read` grants (**M4 Phase 3, delivered on branch
+`m4-security-hardening`, unreleased**, schema v11/epoch 4; residuals: same-UID boundary,
+public DNS/CA port 443 only, no-refund uses, wall-clock TTL extension; real Google/CalDAV
+OAuth connectors remain M5); **hybrid PQ sealing for Postbox records**
 (records remain classical X25519/XChaCha20Poly1305 carrying v3 hybrid-signed envelopes);
 no formal/commissioned audit of `clatter`, `ml-kem`, `ml-dsa`, or iroh/noq/rustls;
 clatter's lack of SEEC bad-RNG hardening; no independent executable exact-suite PQNoise
@@ -281,8 +291,11 @@ rotation are outside the lock protection; compromise of the local OS/account.
   OS sandbox; Linux ACP is sandboxed/resource-contained in Phase 1.5 (macOS fails closed);
   Phase 2 quick replies/schema v10/`peergent_list_templates` are delivered on branch
   `m4-security-hardening` (unreleased; six MCP tools; selection steering/template text
-  visibility/no-refund uses/best-effort withdrawal residuals); calendar connector
-  vault/privsep is Phase 3 (not shipped).
+  visibility/no-refund uses/best-effort withdrawal residuals); Phase 3 calendar
+  connector vault/privsep + typed `calendar.freebusy.read` grants (schema v11/epoch 4)
+  are delivered on branch `m4-security-hardening` (unreleased; residuals: same-UID
+  boundary, public DNS/CA port 443 only, no-refund uses, wall-clock TTL extension; real
+  Google/CalDAV OAuth connectors remain M5).
 - Reviewer/broker endpoints must be HTTPS unless loopback; explicit timeouts; non-2xx
   errors fail closed; provider output token budgets configurable (defaults 1024/4096);
   extra headers validated and never logged.
@@ -331,8 +344,9 @@ network metadata is visible to observers and relay operators (default iroh uses 
 relays/DNS-PKARR discovery; `--no-iroh` disables). Phase 1.5 delivers Linux ACP kernel
 sandbox/egress mediation/containment (macOS ACP fails closed; microVM Phase 1b parked);
 Phase 2 delivers quick replies/schema v10/`peergent_list_templates` on branch (six MCP
-tools, unreleased; residuals in PROTOCOL §18); Phase 3 connector vault/privsep is not
-shipped. Relationships are
+tools, unreleased; residuals in PROTOCOL §18); Phase 3 connector vault/privsep + typed
+`calendar.freebusy.read` grants are delivered on branch (schema v11/epoch 4, unreleased;
+PROTOCOL §19; real OAuth connectors remain M5). Relationships are
 1:1 only, drafts are text-only with an 8,000-character cap, Postbox sealing is classical,
 and there is no SSO/SCIM, DLP, SIEM, or MDM integration. Hybrid PQ is
 shipped for transports, channel auth, invitations, pairing transcripts, and envelopes, but

@@ -20,18 +20,21 @@ pub mod util;
 pub mod wire;
 
 pub use acp::AcpAsk;
-pub use agent::{AgentHandle, AgentTemplate};
+pub use agent::{AgentConnectorStatus, AgentHandle, AgentTemplate};
 pub use broker::{
     AUTO_DRAFT_MAX_ATTEMPTS_PER_WINDOW, AUTO_DRAFT_MAX_PER_WINDOW, AUTO_DRAFT_TASK,
     AUTO_DRAFT_WINDOW_MS, BrokerDraft, BrokerDraftOutcome, BrokerOptions,
     MAX_BROKER_PEER_MESSAGE_CHARS, MAX_BROKER_TASK_CHARS, MAX_FREEBUSY_SLOTS, MAX_FREEBUSY_SPAN_MS,
     StubFreeBusyProvider,
 };
+pub use daemon::connector_impl::{
+    ConnectorDiagnostics, ConnectorGrantPreviewView, ConnectorGrantView,
+};
 pub use daemon::quick_reply_impl::{OutboundPolicyDetail, QuickReplyPolicyStatus};
 pub use daemon::{
-    APPROVAL_CLAIM_LEASE_MS, Daemon, DaemonOptions, InboundMessage, ResolveOutcome, RuleExpiry,
-    SubmitOutcome, TransportOptions, approval_message_id, relationship_key_state,
-    verify_inbound_envelope,
+    APPROVAL_CLAIM_LEASE_MS, ConnectorRuntime, Daemon, DaemonOptions, InboundMessage,
+    ResolveOutcome, RuleExpiry, SubmitOutcome, TransportOptions, approval_message_id,
+    relationship_key_state, verify_inbound_envelope,
 };
 pub use enrollment::{
     DeviceEnrollPrompt, DeviceEnrollmentOutcome, DeviceJoinHost, DeviceJoinOptions,

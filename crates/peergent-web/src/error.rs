@@ -243,6 +243,51 @@ impl From<DaemonError> for ApiError {
                 "invalid_request",
                 "Postbox is not configured.",
             ),
+            DaemonError::ConnectorValidation(err) => ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                err.code(),
+                "Connector request is invalid.",
+            ),
+            DaemonError::ConnectorGrantNotFound(_) => ApiError::new(
+                StatusCode::NOT_FOUND,
+                "connector_grant_not_found",
+                "Connector grant not found.",
+            ),
+            DaemonError::ConnectorGrantStale => ApiError::new(
+                StatusCode::CONFLICT,
+                "connector_grant_stale",
+                "Connector grant changed; refresh and confirm again.",
+            ),
+            DaemonError::ConnectorAccountNotFound => ApiError::new(
+                StatusCode::NOT_FOUND,
+                "account_not_found",
+                "Connector account not found.",
+            ),
+            DaemonError::ConnectorCapabilityNotGranted => ApiError::new(
+                StatusCode::FORBIDDEN,
+                "capability_not_granted",
+                "Relationship does not grant calendar.freebusy.read.",
+            ),
+            DaemonError::ConnectorGrantLimit(_) => ApiError::new(
+                StatusCode::CONFLICT,
+                "connector_grant_limit",
+                "Connector grant limit reached.",
+            ),
+            DaemonError::ConnectorCatalog(state) => ApiError::new(
+                StatusCode::CONFLICT,
+                "connector_catalog_unavailable",
+                format!("Connector catalog is {state}."),
+            ),
+            DaemonError::ConnectorVaultMissing => ApiError::new(
+                StatusCode::CONFLICT,
+                "connector_unavailable",
+                "Connector vault is not configured.",
+            ),
+            DaemonError::ConnectorUnavailable(_) => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "connector_unavailable",
+                "Connector is unavailable.",
+            ),
             DaemonError::Store(_)
             | DaemonError::Crypto(_)
             | DaemonError::Core(_)

@@ -33,6 +33,8 @@ fn run(data_dir: &Path, args: &[&str]) -> std::process::Output {
         .env_remove("PEERGENT_ACP_TIMEOUT_SECS")
         .env_remove("PEERGENT_POSTBOX_URL")
         .env_remove("PEERGENT_POSTBOX_POLL_SECS")
+        .env_remove("PEERGENT_CONNECTOR_PASSPHRASE_FILE")
+        .env_remove("PEERGENT_CONNECTOR_TIMEOUT_SECS")
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap()

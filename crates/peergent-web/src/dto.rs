@@ -387,6 +387,8 @@ pub struct StatusView {
     pub quick_replies_active: usize,
     pub review_mode: String,
     pub broker_mode: String,
+    pub connector_mode: String,
+    pub connector_grants_active: usize,
     pub acp_mode: String,
     pub postbox_mode: String,
     pub postbox_outbox: PostboxOutboxDto,
@@ -423,8 +425,23 @@ pub struct DoctorView {
     pub status: StatusView,
     pub audit: DoctorAuditView,
     pub keystore_exists: bool,
+    pub connectors: ConnectorDiagnosticsView,
     pub checks: Vec<DoctorCheck>,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorDiagnosticsView {
+    pub mode: String,
+    pub connector_configured: bool,
+    pub vault_present: bool,
+    pub vault_permissions_ok: bool,
+    pub passphrase_present: bool,
+    pub passphrase_permissions_ok: bool,
+    pub catalog_state: String,
+    pub catalog_accounts: usize,
+    pub grants_active: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
