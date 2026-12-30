@@ -122,9 +122,11 @@ impl ConnectorActionClient for MockConnectorClient {
         if self.fail_execute.load(Ordering::SeqCst) {
             return Err(ConnectorError::new(ConnectorErrorCode::ProviderUnreachable));
         }
+        // Distinct slot canary inside the 1000..7000 request window: audit may
+        // carry request bounds + slot count, never slot bounds/busy contents.
         Ok(vec![FreeBusySlot {
-            start_ms: 1_000,
-            end_ms: 7_000,
+            start_ms: 1_501,
+            end_ms: 2_502,
             busy: true,
         }])
     }
@@ -464,6 +466,14 @@ async fn connector_grants_gate_broker_tool_and_consume_uses() {
     let audit = audit_text(&b);
     assert!(!audit.contains(CANARY_SECRET));
     assert!(!audit.contains(VAULT_PASS));
+    assert!(
+        !audit.contains("\"start_ms\":1501") && !audit.contains("\"end_ms\":2502"),
+        "audit must not contain returned slot bounds: {audit}"
+    );
+    assert!(
+        !audit.contains("\"busy\":"),
+        "audit must not contain slot busy contents: {audit}"
+    );
     let _ = b_listener;
     let _ = deliver_text;
 }

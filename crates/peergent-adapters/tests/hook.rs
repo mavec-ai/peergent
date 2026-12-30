@@ -513,6 +513,41 @@ fn missing_corrupt_wrong_schema_and_corrupt_rows_are_silent() {
         .unwrap();
     assert_eq!(version, 7, "hook must never migrate");
 
+    // Current v12/epoch 5 is accepted read-only; a reverse-shaped v11/epoch 4
+    // store is silent and never migrated/upgraded by the hook.
+    let v12 = seeded_dir();
+    assert_eq!(
+        read_pending_summary(v12.path(), NOW).unwrap(),
+        PendingSummary {
+            pending_approvals: 2,
+            pending_proposals: 2,
+        }
+    );
+    let v11 = seeded_dir();
+    {
+        let conn = Connection::open(v11.path().join("peergent.sqlite")).unwrap();
+        conn.execute_batch(
+            "UPDATE policy_meta SET value = '4' WHERE key = 'policy_epoch';
+             UPDATE policy_meta SET value = 'quick_replies_and_connectors' WHERE key = 'description';
+             PRAGMA user_version = 11;",
+        )
+        .unwrap();
+    }
+    assert_eq!(read_pending_summary(v11.path(), NOW), None);
+    let conn = Connection::open(v11.path().join("peergent.sqlite")).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 11, "hook must never migrate v11 to v12");
+    let epoch: String = conn
+        .query_row(
+            "SELECT value FROM policy_meta WHERE key = 'policy_epoch'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(epoch, "4");
+
     let bad_row = seeded_dir();
     {
         let conn = Connection::open(bad_row.path().join("peergent.sqlite")).unwrap();

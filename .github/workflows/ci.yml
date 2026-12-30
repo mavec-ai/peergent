@@ -103,6 +103,18 @@ jobs:
           PEERGENT_SEED_BIN: target/debug/examples/seed_pending
         run: bash scripts/adapter-smoke.sh
 
+  supply-chain:
+    name: supply-chain (cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-deny (pinned)
+        run: cargo install cargo-deny --version 0.22.3 --locked
+      - name: Check advisories, licenses, bans, sources
+        run: cargo deny check
+
   web-e2e:
     name: web-e2e (ubuntu-latest)
     runs-on: ubuntu-latest

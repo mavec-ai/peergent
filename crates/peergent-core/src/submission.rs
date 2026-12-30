@@ -120,6 +120,8 @@ impl AuthorizationBasis {
 #[serde(rename_all = "snake_case")]
 pub enum HoldTrigger {
     FlaggedInbound,
+    TaintedContext,
+    RuleOfTwo,
     HumanApprovalRequired,
     ReviewerAsk,
     ReviewerError,
@@ -130,10 +132,34 @@ impl HoldTrigger {
     pub const fn as_str(self) -> &'static str {
         match self {
             HoldTrigger::FlaggedInbound => "flagged_inbound",
+            HoldTrigger::TaintedContext => "tainted_context",
+            HoldTrigger::RuleOfTwo => "rule_of_two",
             HoldTrigger::HumanApprovalRequired => "human_approval_required",
             HoldTrigger::ReviewerAsk => "reviewer_ask",
             HoldTrigger::ReviewerError => "reviewer_error",
         }
+    }
+
+    /// Parse a closed approval trigger code.
+    pub fn from_closed_code(code: &str) -> Option<Self> {
+        Some(match code {
+            "flagged_inbound" => HoldTrigger::FlaggedInbound,
+            "tainted_context" => HoldTrigger::TaintedContext,
+            "rule_of_two" => HoldTrigger::RuleOfTwo,
+            "human_approval_required" => HoldTrigger::HumanApprovalRequired,
+            "reviewer_ask" => HoldTrigger::ReviewerAsk,
+            "reviewer_error" => HoldTrigger::ReviewerError,
+            _ => return None,
+        })
+    }
+
+    /// Whether a human approval of this hold counts as repeatable consent
+    /// evidence for standing-rule suggestions. Taint/flag holds never do.
+    pub const fn counts_as_standing_rule_consent(self) -> bool {
+        matches!(
+            self,
+            HoldTrigger::HumanApprovalRequired | HoldTrigger::ReviewerAsk
+        )
     }
 }
 
@@ -159,6 +185,7 @@ pub enum DenyKind {
     CapabilityMissing,
     DeliveryFailed,
     DeliveryUnknown,
+    TurnChanged,
 }
 
 impl DenyKind {
@@ -183,6 +210,7 @@ impl DenyKind {
             DenyKind::CapabilityMissing => "capability_missing",
             DenyKind::DeliveryFailed => "delivery_failed",
             DenyKind::DeliveryUnknown => "delivery_unknown",
+            DenyKind::TurnChanged => "turn_changed",
         }
     }
 
@@ -213,6 +241,7 @@ impl DenyKind {
             DenyKind::CapabilityMissing => "relationship does not allow chat.send",
             DenyKind::DeliveryFailed => "message delivery failed",
             DenyKind::DeliveryUnknown => "message delivery outcome is unknown",
+            DenyKind::TurnChanged => "the conversation turn changed; retry with the latest message",
         }
     }
 }
@@ -242,6 +271,7 @@ pub struct SubmissionInput<'a> {
     pub has_chat_send: bool,
     pub parts: &'a [Part],
     pub inbound_flags: &'a [InboundFlag],
+    pub conversation_tainted: bool,
     pub reviewer_configured: bool,
 }
 
@@ -297,6 +327,12 @@ pub fn evaluate_pre_review(
             reason: "Inbound message was flagged for prompt injection; human approval required.",
         }));
     }
+    if input.conversation_tainted {
+        return Ok(PreReview::Decided(SubmissionDecision::Hold {
+            trigger: HoldTrigger::TaintedContext,
+            reason: "Conversation is tainted until a human resets the flagged-inbound hold; human approval required.",
+        }));
+    }
     if !input.reviewer_configured {
         return Ok(PreReview::Decided(SubmissionDecision::Hold {
             trigger: HoldTrigger::HumanApprovalRequired,
@@ -346,8 +382,10 @@ pub struct TemplateInvocationInput<'a> {
     pub has_chat_send: bool,
     pub parts: &'a [Part],
     pub availability: TemplateAvailability,
-    pub inbound_flags: &'a [InboundFlag],
-    pub flagged_latched: bool,
+    pub current_turn_flagged: bool,
+    pub conversation_tainted: bool,
+    pub pinned_turn_current: bool,
+    pub sensitive_read_in_turn: bool,
     pub has_inbound_turn: bool,
     pub pending_approval: bool,
     pub last_outbound_automatic: bool,
@@ -405,10 +443,23 @@ pub fn evaluate_template_invocation(
             violations: Vec::new(),
         });
     }
-    if input.flagged_latched || !input.inbound_flags.is_empty() {
+    if !input.pinned_turn_current {
+        return Ok(SubmissionDecision::Deny {
+            kind: DenyKind::TurnChanged,
+            reason: DenyKind::TurnChanged.reason(),
+            violations: Vec::new(),
+        });
+    }
+    if input.current_turn_flagged {
         return Ok(SubmissionDecision::Hold {
             trigger: HoldTrigger::FlaggedInbound,
             reason: "Inbound message was flagged for prompt injection; human approval required.",
+        });
+    }
+    if input.conversation_tainted {
+        return Ok(SubmissionDecision::Hold {
+            trigger: HoldTrigger::TaintedContext,
+            reason: "Conversation is tainted until a human resets the flagged-inbound hold; human approval required.",
         });
     }
     if input.pending_approval {
@@ -430,6 +481,12 @@ pub fn evaluate_template_invocation(
             kind: DenyKind::QuickReplyInProgress,
             reason: DenyKind::QuickReplyInProgress.reason(),
             violations: Vec::new(),
+        });
+    }
+    if input.sensitive_read_in_turn {
+        return Ok(SubmissionDecision::Hold {
+            trigger: HoldTrigger::RuleOfTwo,
+            reason: "A sensitive calendar read occurred in this conversation turn; human approval required before sending.",
         });
     }
     Ok(SubmissionDecision::Send {

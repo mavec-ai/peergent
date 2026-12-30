@@ -585,9 +585,16 @@ fn connector_cli_link_check_worker_reload_and_revoke_flow() {
         passphrase_file.clone(),
         12,
     );
+    // Stale dead-pid run dir under connectors/ is swept on the next spawn.
+    let stale = dir.path().join("connectors").join("r-1999999999-deadbeef");
+    std::fs::create_dir(&stale).unwrap();
+    std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(stale.join("s"), b"stale").unwrap();
+    std::fs::set_permissions(stale.join("s"), std::fs::Permissions::from_mode(0o600)).unwrap();
     let client = peergent_connector::WorkerCalendar::new(config);
     let ping = peergent_connector::ConnectorActionClient::ping(&client).unwrap();
     assert_eq!(ping.accounts, 1);
+    assert!(!stale.exists(), "dead-pid connector run dir must be swept");
     // Link a second account directly through the human vault API while the
     // worker is running; the next ping must reload the ciphertext.
     let meta2 = peergent_connector::link_account(

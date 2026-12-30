@@ -31,6 +31,7 @@ fn input<'a>(
         has_chat_send: true,
         parts,
         inbound_flags: flags,
+        conversation_tainted: false,
         reviewer_configured,
     }
 }
@@ -340,8 +341,10 @@ fn template_input<'a>(
         has_chat_send: true,
         parts,
         availability: TemplateAvailability::Available,
-        inbound_flags: flags,
-        flagged_latched: false,
+        current_turn_flagged: !flags.is_empty(),
+        conversation_tainted: false,
+        pinned_turn_current: true,
+        sensitive_read_in_turn: false,
         has_inbound_turn: true,
         pending_approval: false,
         last_outbound_automatic: false,
@@ -424,7 +427,7 @@ fn template_policy_availability_and_ordering_matrix() {
     // No inbound turn precedes flagged hold.
     let mut no_turn = template_input(ProposalSource::HostAgentMcp, &parts, &flags);
     no_turn.has_inbound_turn = false;
-    no_turn.flagged_latched = true;
+    no_turn.conversation_tainted = true;
     assert!(matches!(
         evaluate_template_invocation(&no_turn).unwrap(),
         SubmissionDecision::Deny {
@@ -433,20 +436,30 @@ fn template_policy_availability_and_ordering_matrix() {
         }
     ));
 
-    // Flagged turn/latch holds before pending/chain/in-flight; no reviewer run.
-    for (in_flags, latched) in [(&flags[..], false), (&[][..], true)] {
-        let mut input = template_input(ProposalSource::Broker, &parts, in_flags);
-        input.flagged_latched = latched;
-        input.pending_approval = true;
-        input.last_outbound_automatic = true;
-        input.invocation_in_progress = true;
-        match evaluate_template_invocation(&input).unwrap() {
-            SubmissionDecision::Hold {
-                trigger: HoldTrigger::FlaggedInbound,
-                reason,
-            } => assert!(reason.contains("flagged")),
-            other => panic!("expected flagged hold, got {other:?}"),
-        }
+    // Flagged turn holds flagged_inbound before pending/chain/in-flight; latch-only
+    // holds tainted_context. No reviewer run for either.
+    let mut flagged_turn = template_input(ProposalSource::Broker, &parts, &flags);
+    flagged_turn.pending_approval = true;
+    flagged_turn.last_outbound_automatic = true;
+    flagged_turn.invocation_in_progress = true;
+    match evaluate_template_invocation(&flagged_turn).unwrap() {
+        SubmissionDecision::Hold {
+            trigger: HoldTrigger::FlaggedInbound,
+            reason,
+        } => assert!(reason.contains("flagged")),
+        other => panic!("expected flagged hold, got {other:?}"),
+    }
+    let mut tainted = template_input(ProposalSource::Broker, &parts, &[]);
+    tainted.conversation_tainted = true;
+    tainted.pending_approval = true;
+    tainted.last_outbound_automatic = true;
+    tainted.invocation_in_progress = true;
+    match evaluate_template_invocation(&tainted).unwrap() {
+        SubmissionDecision::Hold {
+            trigger: HoldTrigger::TaintedContext,
+            reason,
+        } => assert!(reason.contains("tainted")),
+        other => panic!("expected tainted hold, got {other:?}"),
     }
 
     for (field, kind) in [

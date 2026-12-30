@@ -307,7 +307,9 @@ its own draft / alter rules / read peer messages.
   approve/flag tools). The server receives a restricted `AgentHandle` facade, not a raw
   `Daemon`; zero-argument tools reject unknown arguments and `send_draft` requires exactly
   one of `text` or `choice_id` (from `peergent_list_templates`, human-authored immutable
-  exact text; may auto-send only on unflagged inbound turns within caps; ACP excluded) plus
+  exact text; may auto-send only on unflagged inbound turns without sticky taint or a
+  completed same-turn sensitive calendar read, within caps; ACP excluded; Phase 4 adds
+  sticky taint/turn fences below) plus
   optional `idempotency_key` 1–128 chars. Template text is visible to the agent/provider
   by design (non-secret); selection steering is a documented residual.
 - Every MCP draft goes through `submit_host_agent_draft` (`HostAgentMcp`): precheck →
@@ -663,8 +665,9 @@ re-checks active/id/generation/`chat.send`/hash; local sends audit trigger
   section)** on the branch (unreleased); **deferred/parked:** macOS microVM ACP backend
   (macOS fails closed; Phase 1b parked with entry criteria); **Phase 3 connector
   credential vault/privilege-separated worker + typed `calendar.freebusy.read` grants
-  (schema v11/epoch 4) delivered on branch (unreleased; PROTOCOL §19)**; regex/ML
-  classifier mitigation (user decision, deferred). M4 also still
+  (schema v11/epoch 4) and **Phase 4 taint-aware Rule of Two + exit hardening (schema
+  v12/epoch 5) delivered on branch (unreleased; PROTOCOL §20; see Phase 4 section
+  below)**; regex/ML classifier mitigation (user decision, deferred). M4 also still
   lacks SSO/SCIM/DLP/SIEM/MDM, hybrid PQ Postbox sealing, default-iroh relay
   independence (default uses n0 relays), multi-device sync, and an external audit.
 - **Historical M2 Direct mode** (previously a human TTY opt-in lower-security tier that
@@ -1095,8 +1098,9 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   replies/templates (M4 Phase 2, schema v10, `peergent_list_templates`) are delivered on
   branch `m4-security-hardening` (unreleased; deterministic policy + explicit residuals);
   calendar connector vault/privsep + typed `calendar.freebusy.read` grants (M4 Phase 3,
-  schema v11/epoch 4) are delivered on branch (unreleased; PROTOCOL §19), while real
-  Google/CalDAV OAuth connectors and stored-connection pooling are not implemented yet. Without
+  schema v11/epoch 4) and taint-aware Rule of Two (M4 Phase 4, schema v12/epoch 5) are
+  delivered on branch (unreleased; PROTOCOL §19/§20), while real Google/CalDAV OAuth
+  connectors and stored-connection pooling are not implemented yet. Without
   a reachable iroh relay/direct path or a configured Postbox relay, a peer still needs a
   reachable TCP listen address (LAN, Tailscale, port-forward, or public host).
 - **M3 Tasks 1–5 hybrid PQ, identity lifecycle, rule/approval UX, local web control
@@ -1158,8 +1162,9 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   (containment/AppArmor profile state/limits); macOS/unsupported harnesses fail closed
   (macOS microVM Phase 1b parked). **Phase 2 (delivered on branch, unreleased)** adds
   quick replies/templates schema v10 + `peergent_list_templates`; **Phase 3 connector
-  vault/privsep + typed `calendar.freebusy.read` grants (schema v11/epoch 4) delivered on
-  branch (unreleased); not shipped:** real CalDAV/Google OAuth connectors, containers/gVisor,
+  vault/privsep + typed `calendar.freebusy.read` grants (schema v11/epoch 4) and
+  taint-aware Rule of Two (schema v12/epoch 5) delivered on branch (unreleased); not
+  shipped:** real CalDAV/Google OAuth connectors, containers/gVisor,
   CPU/memory limits outside per-run scope (no global aggregate cap), macOS microVM, full
   CaMeL interpreter, DLP, TLS MITM/SOCKS proxy, or external security audit.
 
@@ -1456,8 +1461,8 @@ authority store and no new MCP/agent tools.
   never opens the daemon/keystore/network, and accepts only CLI args + data dir.
 - **Counts-only, read-only hook output (no peer content into agent context).**
   `peergent hook` opens `<data_dir>/peergent.sqlite` with `Store::open_read_only`
-  (`SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`, exact schema v11 +
-  `policy_epoch=4` check; no
+  (`SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`, exact schema v12 +
+  `policy_epoch=5` check; no
   migration/pragma writes/lock dirs/backups). It counts pending approvals/proposals only
   for the newest relationship per peer in `Active`/`Paused` state (same scope as web),
   excludes expired proposals (`expires_at == now` expired), and returns counts + static
@@ -1586,14 +1591,14 @@ templates are not secrets and precheck is not DLP.
   DB-at-rest residual); same-UID/PTY/web-session theft, local clock/DB tamper/audit
   truncation, Postbox classical sealing/n0 defaults, macOS ACP fail-closed/Phase 1b
   parked, Phase 0/1.5 residuals remain as documented above. Note: read-only hook opens
-  require schema v10 in this Phase 2 summary; Phase 3 (below) supersedes this with exact
-  schema v11 + `policy_epoch=4`; corrupt or wrong-schema stores silently disable
-  reminders.
+  require schema v10 in this Phase 2 summary; Phase 3/4 (below) supersede this with exact schema v12 + `policy_epoch=5`; corrupt or
+  wrong-schema stores silently disable reminders.
 
 ## M4 Phase 3 — connector credential vault, privilege-separated worker, and typed calendar free/busy action (branch `m4-security-hardening`, unreleased)
 
 Phase 3 supersedes Phase 2 schema/epoch pins (schema v11, `POLICY_EPOCH=4`,
-`quick_replies_and_connectors`); full contract is PROTOCOL §19. Real Google/CalDAV OAuth
+`quick_replies_and_connectors`); Phase 4 further supersedes with schema v12/epoch 5
+(`taint_aware_rule_of_two`); full contracts are PROTOCOL §19/§20. Real Google/CalDAV OAuth
 connectors remain M5.
 
 **Assets and authority.** Connector secrets and vault passphrase; vault ciphertext and
@@ -1634,8 +1639,9 @@ client paths/config and grant authority in SQLite.
   atomically, caps 8/relationship + 200 global, TTL 1..=168 h with ≥60 s remaining,
   uses 1..=100; immediate-transaction consume allows exactly one last use under
   concurrency; terminal grants older than 30 d prune with uses via FK cascade.
-  Schema v11/epoch 4 is a downgrade guard (old binaries reject v11; read-only hook open
-  requires exact v11+epoch 4; v10→v11 creates empty tables only).
+  Schema v11/epoch 4 was the Phase 3 downgrade guard (old binaries reject v11; read-only
+  hook open requires exact current schema — superseded by v12/epoch 5 in the Phase 4
+  section below; v10→v11 creates empty tables only).
 - *Worker compromise/lifecycle*: 0700 run dir, 0600 socket/token, Linux `SO_PEERCRED`
   UID checks, constant-time 64-hex token, strict 64 KiB frames with unknown-field
   rejection, bounded 4 connection threads/32 pending/64 tombstones, passphrase file
@@ -1656,3 +1662,109 @@ state, web grant management, MCP connector tools, ACP connector access, and Wind
 support are deferred (M5). Existing Phase 0/1.5/2 residuals (heuristic injection
 detection, template selection steering, Postbox classical sealing/n0 relays, macOS ACP
 fail-closed/Phase 1b parked, regex/ML classifier deferred) remain unchanged.
+
+## M4 Phase 4 — taint-aware Rule of Two and exit hardening (branch `m4-security-hardening`, unreleased)
+
+**Assets and authority.** Unchanged authority: only a local human gesture sends
+(`LocalInteractive`) or approves the exact stored draft hash (`HumanApproval`); broker/
+ACP/MCP free text is always held/denied; rules never authorize sends; six MCP tools;
+connector secrets stay in the Phase 3 vault/worker boundary. Phase 4 adds sticky
+conversation taint, persisted-flag authority, turn correlation, and a deterministic
+Rule-of-Two fence so a completed sensitive calendar read cannot feed an automatic
+template send in the same turn.
+
+**Rule-of-Two leg mapping.** Leg A = untrusted peer input (peer text and derived
+provider/tool content); Leg B = sensitive data access (completed
+`calendar.freebusy.read` in the same turn; production connector worker path only —
+legacy raw `freebusy` stub/embedder providers are synthetic/non-sensitive); Leg C =
+external egress/state change (message/template send or queue deposit). Pure
+`peergent_core::taint::evaluate_rule_of_two` returns `Allow` for 0–2 legs and
+`RequireHumanApproval` only when all three are present. In the contract, all broker/MCP
+free text is already held; the new live path is C-with-B (template invocation/queue
+after a same-turn read) which holds `rule_of_two` with no send/queue/use consumed, and
+C-with-A (`flagged_inbound` / sticky `tainted_context`) which holds `HeldFlagged`/
+`HeldTainted` and cancels queued templates at dispatch/drain (`RuleOfTwoHold`/
+`TaintedHold`). **Stronger-than-minimum policy:** the pure `HostileTaint` enum/helpers
+(`None`/`CurrentTurnFlagged`/`StickyConversationTaint`/`Both`, closed code, blocks
+automated sensitive read/template autosend) encode that any hostile taint blocks those
+automations; the daemon/store enforce this through the persisted deterministic
+`InboundFlag` codes (e.g. `instruction_override`, `credential_exfiltration`), the
+durable latch, and sensitive-read fences, suppressing broker/legacy tools and
+auto-draft and holding free text/templates with `tainted_context` rather than waiting
+for a second leg.
+
+**Sticky taint controls.** A flagged inbound sets the durable
+`relationship_flag_latches` row; subsequent benign inbound does **not** clear it.
+Persisted `inbound_flags` are authoritative and unioned with current detector output
+(missing/corrupt row fails closed as `Corrupt`). Broker/legacy tool, auto-draft,
+template offer/invocation, ACP free-text, and MCP snapshot paths all consult the same
+daemon fact loader. Human approval clears only a `flagged_inbound` hold tied to the
+current latch: `approval_clears_taint` requires the current latch's flagged message id
+to equal the `approval_taint_links.flagged_message_id` snapshotted atomically at hold
+creation (via `ApprovalTaintSource`: pinned source turn for broker/ACP/template runs —
+pinned `None` for an empty-turn run records no link, even if a flagged inbound arrives
+mid-run — or current latch message for unpinned MCP free text),
+`approval.created_at_ms >= latch.set_at_ms`, and trigger `flagged_inbound`; never
+`human_approval_required`/`tainted_context`/`rule_of_two`. An old hold created after a
+newer flagged latch therefore cannot clear that newer latch. Explicit human
+`flags clear` and a local human-origin compose send are the other reset legs. Under
+sticky taint the catalog/legacy tools are denied before consuming grant uses; after a
+completed read, a mid-run inbound change yields `turn_changed`, discards returned
+slots, and marks the connector use failed (no refund); if the `Completed` transition
+cannot be durably written, slots are not returned and the tool fails closed
+(`connector_unavailable`).
+
+**Provider egress boundary.** The configured broker/reviewer provider is an explicitly
+configured egress destination: it receives peer text/draft/task/rules/templates and
+calendar free/busy slots only after a valid grant. Slots can never flow into automatic
+template egress after a same-turn read (`rule_of_two` forces human approval of the
+exact held template); approved free text/templates sent by a human remain permitted.
+The `calendar_http` provider sees only the bearer secret and requested time window.
+Audit events and connector diagnostics carry closed codes/ids/counts and
+`turn_message_id` only — never peer text, draft/template text, calendar slot contents
+(only window bounds and slot count), secrets, passphrases, provider bodies, or paths.
+Local human `status`/`doctor` intentionally expose local data dir, device id, peer
+ids/endpoints, and modes for the local operator, and MCP `peergent_list_templates`
+intentionally returns exact template text for selection; MCP pending metadata and
+status stay content-free of peer/draft/secret content. See
+[`docs/TRANSPARENCY.md`](TRANSPARENCY.md) for the full who-can-see-what matrix, exact
+surface notes (web path IDs behind reverse proxy, invite fragment, status/doctor
+fields, MCP template visibility, ACP proxy token/mountinfo, relay/discovery metadata),
+the trigger legend, and automated canary-test coverage.
+
+**Turn correlation and atomicity.** Schema v12/epoch 5 adds `turn_message_id` to
+connector/quick-reply use rows and `approval_taint_links`, with rowid-only
+latest-inbound ordering. Store consume checks (flags → latch → turn) and
+reserve/queue-commit/drain checks (template/integrity/expiry → inbound turn → pinned
+turn current → flags → latch → pending/chain/in-progress → sensitive read) run
+atomically inside their transactions before incrementing uses; a newer inbound during
+broker/tool execution yields `turn_changed` with no stale auto-send. Consume `None`
+matches only the no-inbound state (strict); reserve/sensitive-read `None` resolves the
+latest inbound for direct store callers while the daemon always pins an explicit id.
+Concurrent read-vs-reserve/commit is tested: a commit that wins before the read
+completes is still caught as `RuleOfTwoHold` at drain and never auto-sent. Approval
+cards/JSON display raw closed codes (`flagged_inbound`, `tainted_context`,
+`rule_of_two`, `human_approval_required`, `reviewer_ask`, `reviewer_error`). Schema
+v12/epoch 5 is the downgrade guard: old binaries reject it; read-only hooks require
+exact v12 + `policy_epoch=5`.
+
+**H6/TOCTOU updates.** H6 (per-turn flag reset by a benign follow-up) is closed at the
+policy boundary by sticky taint, but flags remain best-effort EN/ID deterministic
+tripwires (unflagged multilingual/adaptive injection still reaches model context; no
+full IFC/CaMeL). TOCTOU linearization residual remains explicit: the transactional
+fence precedes network delivery, so a taint/read/turn change between the final check
+and packet/relay write may still deliver one already-authorized message; claim only
+that fences reject new auto-sends, queue commits, and drain deposits at their
+transactional checkpoints. Same-UID DB/host attackers, approval fatigue, template
+selection steering on already-eligible unflagged templates, classical Postbox sealing,
+n0 relays, and macOS ACP fail-closed remain documented residuals.
+
+**Phase 4 verification links.** `crates/peergent-core/tests/taint_contract.rs`,
+`crates/peergent-store/tests/m4_phase4_store.rs`,
+`crates/peergent/tests/taint_flow.rs`,
+`crates/peergent/tests/transparency_flow.rs`, fuzz/seeded/chaos evidence in
+[`security/2026-12-30-m4-chaos-evidence.md`](security/2026-12-30-m4-chaos-evidence.md),
+and red-team exit evidence in
+[`security/2026-12-30-redteam-m4-exit.md`](security/2026-12-30-redteam-m4-exit.md).
+No external audit; local classifier deferred; M4 exit gate not claimed complete and no
+tag.

@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 peergent = { path = "../crates/peergent" }
+peergent-connector = { path = "../crates/peergent-connector" }
 peergent-core = { path = "../crates/peergent-core" }
 peergent-crypto = { path = "../crates/peergent-crypto" }
 peergent-postbox = { path = "../crates/peergent-postbox" }
@@ -68,6 +69,34 @@ bench = false
 [[bin]]
 name = "import_secret_bundle"
 path = "fuzz_targets/import_secret_bundle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sealed_envelope"
+path = "fuzz_targets/sealed_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "connector_frame"
+path = "fuzz_targets/connector_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "calendar_response"
+path = "fuzz_targets/calendar_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "endpoint_url"
+path = "fuzz_targets/endpoint_url.rs"
 test = false
 doc = false
 bench = false

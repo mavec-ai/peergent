@@ -54,6 +54,7 @@ pub use sas::{Sas, WORDLIST, derive_sas};
 pub use sealed::{
     MAX_SEALED_PASSPHRASE_BYTES, MIN_SEALED_PASSPHRASE_BYTES, SEALED_FORMAT,
     SEALED_MAX_DOMAIN_BYTES, SEALED_MAX_ENVELOPE_BYTES, SEALED_VERSION, open_secret, seal_secret,
+    validate_sealed_envelope,
 };
 pub use secrets::MAX_SECRET_BUNDLE_BYTES;
 pub use transcripts::{

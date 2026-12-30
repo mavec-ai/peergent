@@ -22,11 +22,12 @@ Tools (agent-safe, exactly six): `peergent_status`, `peergent_list_peers`,
 
 `peergent_send_draft` requires `peer` and exactly one of `text` (free text, always
 held/denied for human approval) or `choice_id` (from `peergent_list_templates`, human
-authored exact text; may auto-send only as an unflagged inbound reply within caps,
-otherwise held/denied). Optional `idempotency_key` makes retries return the stored
+authored exact text; may auto-send only as an unflagged inbound reply with no sticky
+taint latch and no completed same-turn sensitive calendar read, within caps, otherwise
+held/denied). Optional `idempotency_key` makes retries return the stored
 outcome without consuming another use. Template text is visible to the agent/provider
 and is not secret; agents cannot create/edit/revoke templates, clear flagged holds, or
-approve drafts. Store schema is v11 (seed/read-only hook requires exact v11+epoch 4); connector vault/worker are never accessed by adapters or hooks and wrappers unset `PEERGENT_CONNECTOR_PASSPHRASE_FILE`.
+approve drafts. Store schema is v12 (seed/read-only hook requires exact v12+epoch 5); connector vault/worker are never accessed by adapters or hooks and wrappers unset `PEERGENT_CONNECTOR_PASSPHRASE_FILE`.
 
 Environment required at runtime: `PEERGENT_PASSPHRASE`, optional `PEERGENT_DATA_DIR`, and
 optional reviewer variables (`PEERGENT_REVIEWER_BASE_URL`, `PEERGENT_REVIEWER_MODEL`,

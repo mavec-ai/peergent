@@ -95,7 +95,7 @@ fn fresh_schema_is_v7_with_generation_root_and_device_structures() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
     let identity_cols: Vec<String> = conn
         .prepare("SELECT name FROM pragma_table_info('identity')")
         .unwrap()
@@ -227,7 +227,7 @@ fn v6_database_migrates_to_v7_with_root_pin_backfill_and_no_devices() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
 }
 
 #[test]

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use peergent_connector::ConnectorActionClient;
 use peergent_core::{
     ApprovalStatus, Capability, ConnectorAction, ConnectorActionDecision,
-    ConnectorActionPolicyInput, InboundAssessment, MessageEnvelope, ONGOING_JOB_TASK,
+    ConnectorActionPolicyInput, InboundAssessment, InboundFlag, MessageEnvelope, ONGOING_JOB_TASK,
     OngoingJobStatus, Part, ProposalSource, RelationshipState, check_rate,
     evaluate_connector_action,
 };
@@ -245,6 +245,7 @@ pub(crate) fn truncate_chars(input: &str, max_chars: usize) -> String {
 /// Latest inbound message context for a relationship.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct InboundContext {
+    pub(crate) message_id: Option<String>,
     pub(crate) peer_message: String,
     pub(crate) assessment: InboundAssessment,
 }
@@ -405,11 +406,23 @@ struct ConsentAwareFreeBusy {
     peer_agent_id: String,
     connector: Arc<dyn FreeBusyProvider>,
     connector_action: Option<Arc<dyn ConnectorActionClient>>,
+    turn_message_id: Option<String>,
+    turn_flags: Vec<InboundFlag>,
     inbound: InboundAssessment,
 }
 
 impl ConsentAwareFreeBusy {
-    fn audit_denied(&self, reason: &str) {
+    fn load_taint(&self) -> Result<crate::daemon::taint_impl::TurnTaintSnapshot, LlmError> {
+        self.daemon
+            .load_turn_taint(
+                &self.relationship_id,
+                self.turn_message_id.as_deref(),
+                &self.turn_flags,
+            )
+            .map_err(|_| LlmError::ToolDenied("connector_unavailable".to_string()))
+    }
+
+    fn audit_denied_with_flags(&self, reason: &str, flags: &[&str]) {
         let _ = self.daemon.audit(
             "broker_tool_denied",
             json!({
@@ -417,13 +430,24 @@ impl ConsentAwareFreeBusy {
                 "peer_agent_id": self.peer_agent_id,
                 "tool": "calendar_freebusy",
                 "reason": reason,
-                "inbound_flags": self.inbound.codes(),
+                "inbound_flags": flags,
+                "turn_message_id": self.turn_message_id,
             }),
             now_ms(),
         );
     }
 
-    fn audit_connector_denied(&self, action_id: &str, grant_id: Option<&str>, reason: &str) {
+    fn audit_denied(&self, reason: &str) {
+        self.audit_denied_with_flags(reason, &self.inbound.codes());
+    }
+
+    fn audit_connector_denied_with_flags(
+        &self,
+        action_id: &str,
+        grant_id: Option<&str>,
+        reason: &str,
+        flags: &[&str],
+    ) {
         let _ = self.daemon.audit(
             "connector_action_denied",
             json!({
@@ -432,7 +456,8 @@ impl ConsentAwareFreeBusy {
                 "action_id": action_id,
                 "grant_id": grant_id,
                 "reason": reason,
-                "inbound_flags": self.inbound.codes(),
+                "inbound_flags": flags,
+                "turn_message_id": self.turn_message_id,
             }),
             now_ms(),
         );
@@ -454,9 +479,23 @@ impl ConsentAwareFreeBusy {
                 "grant_id": grant_id,
                 "use_id": use_id,
                 "error_code": error_code,
+                "turn_message_id": self.turn_message_id,
             }),
             now_ms(),
         );
+    }
+
+    fn deny_connector_with_flags(
+        &self,
+        action_id: &str,
+        grant_id: Option<&str>,
+        reason: &str,
+        tool_reason: &str,
+        flags: &[&str],
+    ) -> Result<Vec<FreeBusySlot>, LlmError> {
+        self.audit_denied_with_flags(tool_reason, flags);
+        self.audit_connector_denied_with_flags(action_id, grant_id, reason, flags);
+        Err(LlmError::ToolDenied(tool_reason.to_string()))
     }
 
     fn deny_connector(
@@ -466,15 +505,18 @@ impl ConsentAwareFreeBusy {
         reason: &str,
         tool_reason: &str,
     ) -> Result<Vec<FreeBusySlot>, LlmError> {
-        self.audit_denied(tool_reason);
-        self.audit_connector_denied(action_id, grant_id, reason);
-        Err(LlmError::ToolDenied(tool_reason.to_string()))
+        let flags = self.inbound.codes();
+        self.deny_connector_with_flags(action_id, grant_id, reason, tool_reason, &flags)
     }
 
     fn query_connector(&self, start_ms: u64, end_ms: u64) -> Result<Vec<FreeBusySlot>, LlmError> {
         let action = ConnectorAction::read(start_ms, end_ms);
         let action_id = action.id();
         let now = now_ms();
+        let taint = self.load_taint()?;
+        if !taint.turn_current {
+            return self.deny_connector(action_id, None, "turn_changed", "turn_changed");
+        }
         let (relationship_active, capability_granted, grant) = {
             let store = self
                 .daemon
@@ -501,7 +543,8 @@ impl ConsentAwareFreeBusy {
             peer_agent_id: &self.peer_agent_id,
             relationship_active,
             capability_granted,
-            flagged_inbound: self.inbound.is_flagged(),
+            flagged_inbound: !taint.flags.is_empty(),
+            conversation_tainted: taint.latch.is_some(),
             grant: grant.as_ref(),
             action: &action,
             now_ms: now,
@@ -563,6 +606,7 @@ impl ConsentAwareFreeBusy {
                         &self.relationship_id,
                         &account_handle,
                         action_id,
+                        self.turn_message_id.as_deref(),
                         &planned.worker_action_id,
                         &planned.planned_hash,
                         now,
@@ -597,8 +641,47 @@ impl ConsentAwareFreeBusy {
                     }
                 };
                 // Post-execute re-check with a fresh clock: discard the result if
-                // the relationship/capability/grant was revoked or expired mid-call.
+                // taint/turn changed mid-call or the relationship/capability/grant
+                // was revoked or expired.
                 let post_now = now_ms();
+                let post_taint = match self.load_taint() {
+                    Ok(taint) => taint,
+                    Err(_) => {
+                        let _ = self.daemon.lock_store().and_then(|mut store| {
+                            store.finish_connector_action_use(
+                                &use_row.use_id,
+                                ConnectorUseOutcome::Failed,
+                                post_now,
+                            )?;
+                            Ok(())
+                        });
+                        return self.deny_connector(
+                            action_id,
+                            Some(&grant_id),
+                            "connector_unavailable",
+                            "connector_unavailable",
+                        );
+                    }
+                };
+                let live_codes: Vec<&'static str> =
+                    post_taint.flags.iter().map(|flag| flag.as_str()).collect();
+                if !post_taint.turn_current {
+                    let _ = self.daemon.lock_store().and_then(|mut store| {
+                        store.finish_connector_action_use(
+                            &use_row.use_id,
+                            ConnectorUseOutcome::Failed,
+                            post_now,
+                        )?;
+                        Ok(())
+                    });
+                    return self.deny_connector_with_flags(
+                        action_id,
+                        Some(&grant_id),
+                        "turn_changed",
+                        "turn_changed",
+                        &live_codes,
+                    );
+                }
                 let (rel_active, capability_ok, refreshed_grant) = {
                     let store = self
                         .daemon
@@ -634,7 +717,8 @@ impl ConsentAwareFreeBusy {
                     peer_agent_id: &self.peer_agent_id,
                     relationship_active: rel_active,
                     capability_granted: capability_ok,
-                    flagged_inbound: self.inbound.is_flagged(),
+                    flagged_inbound: !post_taint.flags.is_empty(),
+                    conversation_tainted: post_taint.latch.is_some(),
                     grant: refreshed_grant.as_ref(),
                     action: &action,
                     now_ms: post_now,
@@ -651,17 +735,54 @@ impl ConsentAwareFreeBusy {
                             )?;
                             Ok(())
                         });
-                        return self.deny_connector(action_id, Some(&grant_id), reason, reason);
+                        return self.deny_connector_with_flags(
+                            action_id,
+                            Some(&grant_id),
+                            reason,
+                            reason,
+                            &live_codes,
+                        );
                     }
                 }
-                let _ = self.daemon.lock_store().and_then(|mut store| {
-                    store.finish_connector_action_use(
-                        &use_row.use_id,
-                        ConnectorUseOutcome::Completed,
-                        post_now,
-                    )?;
-                    Ok(())
+                // Fail closed if the Completed transition cannot be confirmed
+                // (disk/lock/SQLite failure): without a durable 'completed' row
+                // the same-turn Rule-of-Two read fact would vanish while slots
+                // were still returned to the model.
+                let completed = self.daemon.lock_store().and_then(|mut store| {
+                    store
+                        .finish_connector_action_use(
+                            &use_row.use_id,
+                            ConnectorUseOutcome::Completed,
+                            post_now,
+                        )
+                        .map_err(crate::DaemonError::from)
                 });
+                match completed {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => {
+                        let _ = self.daemon.lock_store().and_then(|mut store| {
+                            store.finish_connector_action_use(
+                                &use_row.use_id,
+                                ConnectorUseOutcome::Failed,
+                                post_now,
+                            )?;
+                            Ok(())
+                        });
+                        self.audit_connector_failed(
+                            action_id,
+                            &grant_id,
+                            Some(&use_row.use_id),
+                            "connector_unavailable",
+                        );
+                        return self.deny_connector_with_flags(
+                            action_id,
+                            Some(&grant_id),
+                            "connector_unavailable",
+                            "connector_unavailable",
+                            &live_codes,
+                        );
+                    }
+                }
                 let mut slots = slots;
                 if slots.len() > MAX_FREEBUSY_SLOTS {
                     slots.truncate(MAX_FREEBUSY_SLOTS);
@@ -680,6 +801,7 @@ impl ConsentAwareFreeBusy {
                         "start_ms": start_ms,
                         "end_ms": end_ms,
                         "slots": slots.len(),
+                        "turn_message_id": self.turn_message_id,
                     }),
                     post_now,
                 );
@@ -692,6 +814,7 @@ impl ConsentAwareFreeBusy {
                         "start_ms": start_ms,
                         "end_ms": end_ms,
                         "slots": slots.len(),
+                        "turn_message_id": self.turn_message_id,
                     }),
                     post_now,
                 );
@@ -709,17 +832,24 @@ impl FreeBusyProvider for ConsentAwareFreeBusy {
         if self.daemon.connector_configured() {
             return self.query_connector(start_ms, end_ms);
         }
+        let taint = self.load_taint()?;
+        if !taint.turn_current {
+            self.audit_denied("turn_changed");
+            return Err(LlmError::ToolDenied("turn_changed".to_string()));
+        }
+        if !taint.flags.is_empty() {
+            let reason = "inbound message flagged for prompt injection; calendar_freebusy disabled for this turn".to_string();
+            self.audit_denied(&reason);
+            return Err(LlmError::ToolDenied(reason));
+        }
+        if taint.latch.is_some() {
+            self.audit_denied("tainted_context");
+            return Err(LlmError::ToolDenied("tainted_context".to_string()));
+        }
         if end_ms < start_ms {
             return Err(LlmError::InvalidAction(
                 "end_ms must be >= start_ms".to_string(),
             ));
-        }
-        // A flagged inbound turn disables calendar access for the whole run, even
-        // when the relationship preset grants calendar.freebusy.read.
-        if self.inbound.is_flagged() {
-            let reason = "inbound message flagged for prompt injection; calendar_freebusy disabled for this turn".to_string();
-            self.audit_denied(&reason);
-            return Err(LlmError::ToolDenied(reason));
         }
         // Re-check consent on every tool call so revocation or a preset
         // downgrade during a broker run takes effect immediately.
@@ -853,12 +983,14 @@ impl Daemon {
             });
         }
         let context = self.latest_inbound_context(&rel_id)?;
+        let turn_message_id = context.message_id.clone();
         self.broker_draft(
             peer_agent_id,
             &context.peer_message,
             task,
             "ask",
             Some(&rel_id),
+            turn_message_id,
             context.assessment,
             None,
             true,
@@ -870,20 +1002,27 @@ impl Daemon {
         &self,
         relationship_id: &str,
     ) -> Result<InboundContext, DaemonError> {
-        let messages = self.lock_store()?.list_messages(relationship_id)?;
-        let Some(message) = messages
-            .iter()
-            .rev()
-            .find(|message| message.direction == MessageDirection::Inbound)
-        else {
+        let message = {
+            let store = self.lock_store()?;
+            store.latest_inbound_message(relationship_id)?
+        };
+        let Some(message) = message else {
             return Ok(InboundContext::default());
         };
+        let message_id = message.envelope.id().to_string();
+        // Persisted flags are authoritative (missing/corrupt row is Corrupt);
+        // union current detector assessment tighten-only.
+        let (flags, _) = self.load_conversation_taint(
+            relationship_id,
+            self.assess_inbound(message.envelope.parts()).flags(),
+        )?;
         Ok(InboundContext {
+            message_id: Some(message_id),
             peer_message: render_parts_for_prompt(
                 message.envelope.parts(),
                 MAX_BROKER_PEER_MESSAGE_CHARS,
             ),
-            assessment: self.assess_inbound(message.envelope.parts()),
+            assessment: InboundAssessment::new(flags),
         })
     }
 
@@ -947,31 +1086,45 @@ impl Daemon {
         // flags are defense in depth for flagged inbound content.
         if let Ok(current) = self.peer(&peer_id)
             && current.relationship.id == rel_id
-            && let Some(reason) = auto_draft_suppression_for_turn(&assessment)
         {
-            if let Some(job_id) = &job_id {
-                let _ = self.audit_ongoing_job_suppressed(
-                    job_id,
-                    &rel_id,
-                    &peer_id,
-                    reason,
-                    Some(envelope.id.as_str()),
-                    &assessment.codes(),
-                    now,
-                );
-            } else {
-                let mut detail = json!({
-                    "rel_id": rel_id,
-                    "peer_agent_id": peer_id,
-                    "source": "auto",
-                    "reason": reason,
+            let (effective_flags, tainted) = self
+                .load_conversation_taint(&rel_id, assessment.flags())
+                .unwrap_or_else(|_| (assessment.flags().to_vec(), true));
+            let suppression =
+                auto_draft_suppression_for_turn(&assessment).or(if !effective_flags.is_empty() {
+                    Some("inbound_flags")
+                } else if tainted {
+                    Some("tainted_context")
+                } else {
+                    None
                 });
-                if reason == "inbound_flags" {
-                    detail["flags"] = json!(assessment.codes());
+            if let Some(reason) = suppression {
+                let codes: Vec<&'static str> =
+                    effective_flags.iter().map(|flag| flag.as_str()).collect();
+                if let Some(job_id) = &job_id {
+                    let _ = self.audit_ongoing_job_suppressed(
+                        job_id,
+                        &rel_id,
+                        &peer_id,
+                        reason,
+                        Some(envelope.id.as_str()),
+                        &codes,
+                        now,
+                    );
+                } else {
+                    let mut detail = json!({
+                        "rel_id": rel_id,
+                        "peer_agent_id": peer_id,
+                        "source": "auto",
+                        "reason": reason,
+                    });
+                    if !codes.is_empty() {
+                        detail["flags"] = json!(codes);
+                    }
+                    let _ = self.audit("broker_suppressed", detail, now);
                 }
-                let _ = self.audit("broker_suppressed", detail, now);
+                return;
             }
-            return;
         }
         let suppression = (|| -> Result<Option<&'static str>, DaemonError> {
             let store = self.lock_store()?;
@@ -1203,6 +1356,7 @@ impl Daemon {
                 task,
                 source,
                 Some(&rel_id),
+                Some(envelope.id.clone()),
                 assessment,
                 job_context,
                 true,
@@ -1218,6 +1372,7 @@ impl Daemon {
         task: &str,
         source: &'static str,
         expected_relationship_id: Option<&str>,
+        turn_message_id: Option<String>,
         assessment: InboundAssessment,
         job: Option<(String, u32, u32)>,
         attempt_reserved: bool,
@@ -1229,6 +1384,7 @@ impl Daemon {
                 task,
                 source,
                 expected_relationship_id,
+                turn_message_id,
                 assessment,
                 job.clone(),
                 attempt_reserved,
@@ -1266,6 +1422,7 @@ impl Daemon {
         task: &str,
         source: &'static str,
         expected_relationship_id: Option<&str>,
+        turn_message_id: Option<String>,
         assessment: InboundAssessment,
         job: Option<(String, u32, u32)>,
         attempt_reserved: bool,
@@ -1295,26 +1452,30 @@ impl Daemon {
         let rel_id = peer.relationship.id.clone();
         let rules = self.lock_store()?.list_rules(&rel_id)?;
         let now = now_ms();
-        let quick_replies: Vec<BrokerQuickReply> = if assessment.is_flagged() {
-            Vec::new()
-        } else {
-            self.lock_store()?
-                .list_usable_quick_reply_templates(&rel_id, now)?
-                .into_iter()
-                .map(|template| BrokerQuickReply {
-                    remaining_uses: template.uses_remaining(),
-                    expires_at_ms: template.expires_at_ms,
-                    choice_id: template.choice_id,
-                    label: template.label,
-                    text: template.text,
-                })
-                .collect()
-        };
+        let (effective_flags, conversation_tainted) =
+            self.load_conversation_taint(&rel_id, assessment.flags())?;
+        let effective_assessment = InboundAssessment::new(effective_flags);
+        let quick_replies: Vec<BrokerQuickReply> =
+            if effective_assessment.is_flagged() || conversation_tainted {
+                Vec::new()
+            } else {
+                self.lock_store()?
+                    .list_usable_quick_reply_templates(&rel_id, now)?
+                    .into_iter()
+                    .map(|template| BrokerQuickReply {
+                        remaining_uses: template.uses_remaining(),
+                        expires_at_ms: template.expires_at_ms,
+                        choice_id: template.choice_id,
+                        label: template.label,
+                        text: template.text,
+                    })
+                    .collect()
+            };
         // Callers render/truncate peer content; only trim here so the
         // truncation marker is never appended twice.
         let peer_message = peer_message.trim().to_string();
         let peer_message_for_review = peer_message.clone();
-        let inbound_flags: Vec<&'static str> = assessment.codes();
+        let inbound_flags: Vec<&'static str> = effective_assessment.codes();
         let flags_for_broker = inbound_flags.clone();
         let task_owned = task.to_string();
         let model = options.model.clone();
@@ -1327,7 +1488,9 @@ impl Daemon {
             peer_agent_id: peer_agent_id.to_string(),
             connector: options.freebusy.clone(),
             connector_action,
-            inbound: assessment.clone(),
+            turn_message_id: turn_message_id.clone(),
+            turn_flags: assessment.flags().to_vec(),
+            inbound: effective_assessment.clone(),
         });
         let run_result = tokio::task::spawn_blocking(move || {
             let agent =
@@ -1389,9 +1552,10 @@ impl Daemon {
                         ProposalSource::Broker,
                         origin_label,
                         &peer_message_for_review,
-                        assessment.flags(),
+                        effective_assessment.flags(),
                         Some(&rel_id),
                         attempt_reserved,
+                        turn_message_id.as_deref(),
                         now_after,
                     )
                     .await?;
@@ -1405,7 +1569,8 @@ impl Daemon {
                         ProposalSource::Broker,
                         origin_label,
                         Some(&rel_id),
-                        assessment.flags(),
+                        turn_message_id.as_deref(),
+                        effective_assessment.flags(),
                         None,
                         now_after,
                     )

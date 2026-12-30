@@ -1142,7 +1142,7 @@ fn fresh_store_and_v4_database_migrate_to_schema_v7_with_outbox_and_pq_columns()
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         for (table, cols) in [
             ("identity", "('ml_dsa_pub','ml_kem_pub')"),
             ("relationships", "('peer_ml_dsa_pub','peer_ml_kem_pub')"),
@@ -1260,7 +1260,7 @@ fn fresh_store_and_v4_database_migrate_to_schema_v7_with_outbox_and_pq_columns()
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
 }
 
 #[test]
@@ -2210,7 +2210,7 @@ fn v5_database_migrates_to_v7_with_legacy_history_and_display_only_envelopes() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
 
     let identity = store.get_identity().unwrap().unwrap();
     assert_eq!(identity.agent_id, "prg_alice");

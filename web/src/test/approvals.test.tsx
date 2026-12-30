@@ -436,4 +436,25 @@ describe("Approvals center", () => {
     expect(screen.getByText(/held draft is not dropped/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Approve & send/ })).toBeEnabled();
   });
+
+  it("displays tainted_context and rule_of_two closed trigger codes consistently", async () => {
+    for (const trigger of ["tainted_context", "rule_of_two"]) {
+      installBackend({
+        approvals: [
+          makeApproval({
+            approvalId: `appr_${trigger}`,
+            trigger,
+            reason:
+              trigger === "rule_of_two"
+                ? "A sensitive calendar read occurred in this conversation turn; human approval required before sending."
+                : "Conversation is tainted until a human resets the flagged-inbound hold; human approval required.",
+          }),
+        ],
+      });
+      const view = renderAppAt("/approvals");
+      expect(await screen.findAllByText(trigger)).not.toHaveLength(0);
+      expect(screen.getByRole("button", { name: /Approve & send/ })).toBeEnabled();
+      view.unmount();
+    }
+  });
 });

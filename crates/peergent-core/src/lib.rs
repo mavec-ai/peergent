@@ -26,6 +26,7 @@ pub mod rule_authoring;
 pub mod rule_proposal;
 pub mod setup;
 pub mod submission;
+pub mod taint;
 pub mod verdict;
 
 pub use approval::{Approval, ApprovalStatus, Draft, draft_hash};
@@ -109,5 +110,10 @@ pub use submission::{
     SubmissionDecision, SubmissionInput, SubmissionKind, SubmissionPolicyError,
     TemplateInvocationInput, derive_data_classes, evaluate_post_review, evaluate_pre_review,
     evaluate_template_invocation,
+};
+pub use taint::{
+    HostileTaint, RuleOfTwoDecision, RuleOfTwoInput, TaintLeg, approval_clears_taint,
+    evaluate_rule_of_two, hostile_taint_blocks_automated_sensitive_read,
+    hostile_taint_blocks_template_autosend, hostile_taint_code,
 };
 pub use verdict::{MAX_TRIAGE_REASON_CHARS, ReviewerVerdict, VerdictDecision};

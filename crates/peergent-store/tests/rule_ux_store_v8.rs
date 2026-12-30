@@ -268,7 +268,7 @@ fn fresh_schema_is_v8_and_v7_migration_preserves_data() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         for table in ["user_messages", "rule_proposals", "ongoing_jobs"] {
             let count: i64 = conn
                 .query_row(
@@ -315,7 +315,7 @@ fn fresh_schema_is_v8_and_v7_migration_preserves_data() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
 }
 
 #[test]

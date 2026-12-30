@@ -64,7 +64,7 @@ impl McpServer {
                         "protocolVersion": protocol,
                         "capabilities": {"tools": {}},
                         "serverInfo": {"name": "peergent", "version": env!("CARGO_PKG_VERSION")},
-                        "instructions": "peergent lets you coordinate with paired people's agents. Every free-text draft you submit waits for explicit human approval; no free text is sent automatically. A configured reviewer is tightening-only triage (it can deny or ask, never approve). Quick replies are human-authored exact replies listed by peergent_list_templates; you may select one by choice_id with peergent_send_draft, and it may auto-send only as a reply to an unflagged inbound turn within expiry/use limits. Flagged turns hold the reply for explicit human approval. Template text is visible to you and your model provider; templates are not secret. When a peer is unreachable and an optional blind Postbox relay is configured, an approved or typed-template draft may be durably queued instead of sent; queued means local/relay queueing, not recipient receipt. You cannot approve drafts, create/edit/revoke quick replies, change rules or modes, read raw peer messages, or read held draft content."
+                        "instructions": "peergent lets you coordinate with paired people's agents. Every free-text draft you submit waits for explicit human approval; no free text is sent automatically. A configured reviewer is tightening-only triage (it can deny or ask, never approve). Quick replies are human-authored exact replies listed by peergent_list_templates; you may select one by choice_id with peergent_send_draft, and it may auto-send only as a reply to an unflagged inbound turn within expiry/use limits. Flagged inbound messages set a sticky conversation taint until a human clears it; flagged/tainted turns hold the reply for explicit human approval, and a template selected after a sensitive calendar read in the same turn also holds for human approval (no use consumed). Template text is visible to you and your model provider; templates are not secret. When a peer is unreachable and an optional blind Postbox relay is configured, an approved or typed-template draft may be durably queued instead of sent; queued means local/relay queueing, not recipient receipt. You cannot approve drafts, create/edit/revoke quick replies, change rules or modes, read raw peer messages, or read held draft content."
                     }),
                 ))
             }
@@ -353,12 +353,12 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "peergent_list_templates",
-            "description": "List human-authored quick-reply templates currently usable on active relationships. Exact text is intentionally visible for selection; templates may auto-send only on unflagged inbound turns within expiry/use limits. You cannot create, edit, or revoke them.",
+            "description": "List human-authored quick-reply templates currently usable on active relationships. Exact text is intentionally visible for selection; templates may auto-send only on unflagged inbound turns with no sticky taint latch and no completed same-turn sensitive calendar read, within expiry/use limits. You cannot create, edit, or revoke them.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
         }),
         json!({
             "name": "peergent_send_draft",
-            "description": "Send to a peer by providing exactly one of: text (free text — always held for human approval or denied, never sent automatically) or choice_id (a quick reply from peergent_list_templates — may auto-send only as an unflagged inbound reply within caps; otherwise held or denied). An optional idempotency_key (1-128 chars) makes retries return the stored outcome without consuming another use. You cannot approve drafts, create/edit/revoke quick replies, or change rules/modes.",
+            "description": "Send to a peer by providing exactly one of: text (free text — always held for human approval or denied, never sent automatically) or choice_id (a quick reply from peergent_list_templates — may auto-send only as an unflagged inbound reply with no sticky taint latch and no completed same-turn sensitive calendar read, within caps; otherwise held or denied). An optional idempotency_key (1-128 chars) makes retries return the stored outcome without consuming another use. You cannot approve drafts, create/edit/revoke quick replies, or change rules/modes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

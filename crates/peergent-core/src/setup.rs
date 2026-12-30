@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Approval, ApprovalStatus, Capability, ExpiryBasis, Rule, RuleEffect, canonical_rule_text,
-    rule_authoring::RULE_CAPABILITIES, rule_proposal::PROMOTION_RULE_TTL_MS,
+    Approval, ApprovalStatus, Capability, ExpiryBasis, HoldTrigger, Rule, RuleEffect,
+    canonical_rule_text, rule_authoring::RULE_CAPABILITIES, rule_proposal::PROMOTION_RULE_TTL_MS,
 };
 
 const TTL_7D_MS: u64 = 7 * 86_400_000;
@@ -207,10 +207,8 @@ pub fn standing_rule_suggestions(
         if approval.status != ApprovalStatus::Approved
             || approval.relationship_id != relationship_id
             || approval.draft.capability != Capability::ChatSend
-            || matches!(
-                approval.trigger.as_str(),
-                "flagged_inbound" | "reviewer_error"
-            )
+            || HoldTrigger::from_closed_code(approval.trigger.as_str())
+                .is_some_and(|trigger| !trigger.counts_as_standing_rule_consent())
         {
             continue;
         }

@@ -126,16 +126,19 @@ pub fn seal_secret(
     Ok(json)
 }
 
-/// Open a sealed envelope; header/format errors are `InvalidSealed`, AEAD/auth
-/// failures (wrong passphrase or tamper) are `DecryptionFailed`.
-pub fn open_secret(
-    passphrase: &str,
-    domain: &str,
+struct ParsedSealed {
+    salt: [u8; SALT_LEN],
+    nonce: [u8; NONCE_LEN],
+    ciphertext: Vec<u8>,
+}
+
+/// Pure pre-KDF envelope validation (format/version/KDF params/base64/bounds).
+/// Used by `open_secret` and fuzz/seeded tests so malformed headers fail before
+/// any expensive Argon2 work.
+fn parse_sealed_envelope(
     envelope: &str,
     max_plaintext: usize,
-) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
-    validate_passphrase(passphrase)?;
-    validate_domain(domain)?;
+) -> Result<ParsedSealed, CryptoError> {
     if envelope.is_empty() || envelope.len() > SEALED_MAX_ENVELOPE_BYTES {
         return Err(CryptoError::InvalidSealed(format!(
             "sealed envelope must be 1..={SEALED_MAX_ENVELOPE_BYTES} bytes"
@@ -180,6 +183,33 @@ pub fn open_secret(
             "sealed ciphertext size out of bounds".to_string(),
         ));
     }
+    Ok(ParsedSealed {
+        salt,
+        nonce,
+        ciphertext,
+    })
+}
+
+/// Validate a sealed envelope's format/header/base64/ciphertext bounds without
+/// running the KDF or decrypting. Pure, bounded, and suitable for fuzzing.
+pub fn validate_sealed_envelope(envelope: &str, max_plaintext: usize) -> Result<(), CryptoError> {
+    parse_sealed_envelope(envelope, max_plaintext).map(|_| ())
+}
+
+/// Open a sealed envelope; header/format errors are `InvalidSealed`, AEAD/auth
+/// failures (wrong passphrase or tamper) are `DecryptionFailed`.
+pub fn open_secret(
+    passphrase: &str,
+    domain: &str,
+    envelope: &str,
+    max_plaintext: usize,
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    validate_passphrase(passphrase)?;
+    validate_domain(domain)?;
+    let parsed = parse_sealed_envelope(envelope, max_plaintext)?;
+    let salt = parsed.salt;
+    let nonce = parsed.nonce;
+    let ciphertext = parsed.ciphertext;
     let key = derive_key(passphrase, &salt, M_COST_KIB, T_COST, P_COST)?;
     let cipher = XChaCha20Poly1305::new_from_slice(&*key)
         .map_err(|e| CryptoError::InvalidSealed(e.to_string()))?;

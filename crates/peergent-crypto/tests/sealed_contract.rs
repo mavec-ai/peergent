@@ -1,4 +1,4 @@
-use peergent_crypto::{CryptoError, open_secret, seal_secret};
+use peergent_crypto::{CryptoError, open_secret, seal_secret, validate_sealed_envelope};
 
 const PASS: &str = "correct horse battery staple";
 const DOMAIN: &str = "peergent-connector-vault-v1";
@@ -72,4 +72,40 @@ fn sealed_rejects_tamper_bounds_and_bad_params_before_kdf() {
         seal_secret(PASS, "", b"x", 64),
         Err(CryptoError::InvalidSealed(_))
     ));
+}
+
+#[test]
+fn validate_sealed_envelope_matches_pre_kdf_checks_without_running_argon2() {
+    let sealed = seal_secret(PASS, DOMAIN, b"vault bytes", 64).unwrap();
+    assert!(validate_sealed_envelope(&sealed, 64).is_ok());
+    // Ciphertext bound is enforced without KDF.
+    assert!(matches!(
+        validate_sealed_envelope(&sealed, 4),
+        Err(CryptoError::InvalidSealed(_))
+    ));
+    // Mutated pinned params, format/version, malformed JSON, unknown fields,
+    // truncation and oversize are all InvalidSealed before KDF.
+    for (key, value) in [
+        ("m_cost_kib", serde_json::json!(1_000_000_000u32)),
+        ("t_cost", serde_json::json!(0)),
+        ("p_cost", serde_json::json!(2)),
+        ("format", serde_json::json!("other")),
+        ("version", serde_json::json!(2)),
+        ("kdf", serde_json::json!("pbkdf2")),
+        ("extra", serde_json::json!(1)),
+    ] {
+        let mut v: serde_json::Value = serde_json::from_str(&sealed).unwrap();
+        v[key] = value;
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            validate_sealed_envelope(&v.to_string(), 64),
+            Err(CryptoError::InvalidSealed(_))
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+    }
+    assert!(validate_sealed_envelope("", 64).is_err());
+    assert!(validate_sealed_envelope("{", 64).is_err());
+    assert!(validate_sealed_envelope(&sealed[..sealed.len() / 2], 64).is_err());
+    let oversize = "x".repeat(peergent_crypto::SEALED_MAX_ENVELOPE_BYTES + 1);
+    assert!(validate_sealed_envelope(&oversize, 64).is_err());
 }

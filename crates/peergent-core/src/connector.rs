@@ -618,6 +618,7 @@ pub enum ConnectorDenyKind {
     RelationshipInactive,
     CapabilityNotGranted,
     FlaggedInbound,
+    TaintedContext,
     GrantRequired,
     GrantIntegrityFailed,
     GrantRevoked,
@@ -627,6 +628,7 @@ pub enum ConnectorDenyKind {
     InvalidWindow,
     WindowExceedsGrant,
     WindowExceedsMax,
+    TurnChanged,
 }
 
 impl ConnectorDenyKind {
@@ -636,6 +638,7 @@ impl ConnectorDenyKind {
             Self::RelationshipInactive => "relationship_inactive",
             Self::CapabilityNotGranted => "capability_not_granted",
             Self::FlaggedInbound => "flagged_inbound",
+            Self::TaintedContext => "tainted_context",
             Self::GrantRequired => "grant_required",
             Self::GrantIntegrityFailed => "grant_integrity_failed",
             Self::GrantRevoked => "grant_revoked",
@@ -645,6 +648,7 @@ impl ConnectorDenyKind {
             Self::InvalidWindow => "invalid_window",
             Self::WindowExceedsGrant => "window_exceeds_grant",
             Self::WindowExceedsMax => "window_exceeds_max",
+            Self::TurnChanged => "turn_changed",
         }
     }
 }
@@ -656,6 +660,7 @@ pub struct ConnectorActionPolicyInput<'a> {
     pub relationship_active: bool,
     pub capability_granted: bool,
     pub flagged_inbound: bool,
+    pub conversation_tainted: bool,
     pub grant: Option<&'a ConnectorActionGrant>,
     pub action: &'a ConnectorAction,
     pub now_ms: u64,
@@ -682,6 +687,9 @@ pub fn evaluate_connector_action(
     }
     if input.flagged_inbound {
         return ConnectorActionDecision::Deny(D::FlaggedInbound);
+    }
+    if input.conversation_tainted {
+        return ConnectorActionDecision::Deny(D::TaintedContext);
     }
     let Some(grant) = input.grant else {
         return ConnectorActionDecision::Deny(D::GrantRequired);

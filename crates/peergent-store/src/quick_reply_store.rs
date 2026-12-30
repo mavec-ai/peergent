@@ -7,21 +7,22 @@ use std::{
 };
 
 use peergent_core::{
-    Approval, ApprovalStatus, Capability, DenyKind, InboundFlag, MAX_QUICK_REPLIES_GLOBAL,
-    MAX_QUICK_REPLIES_PER_RELATIONSHIP, MAX_STORED_QUICK_REPLIES_PER_RELATIONSHIP, MessageEnvelope,
-    QUICK_REPLY_MAX_PER_WINDOW, QUICK_REPLY_TERMINAL_RETENTION_MS, QUICK_REPLY_USE_LEASE_MS,
-    QUICK_REPLY_WINDOW_MS, QuickReplyRevokeReason, QuickReplyTemplate, QuickReplyValidationError,
-    RelationshipState, TemplateAvailability, is_valid_choice_id, normalize_template_label,
-    preview_quick_reply, validate_create_expiry, validate_max_uses, validate_template_text,
+    Approval, ApprovalStatus, CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ, Capability, DenyKind,
+    InboundFlag, MAX_QUICK_REPLIES_GLOBAL, MAX_QUICK_REPLIES_PER_RELATIONSHIP,
+    MAX_STORED_QUICK_REPLIES_PER_RELATIONSHIP, MessageEnvelope, QUICK_REPLY_MAX_PER_WINDOW,
+    QUICK_REPLY_TERMINAL_RETENTION_MS, QUICK_REPLY_USE_LEASE_MS, QUICK_REPLY_WINDOW_MS,
+    QuickReplyRevokeReason, QuickReplyTemplate, QuickReplyValidationError, RelationshipState,
+    TemplateAvailability, is_valid_choice_id, normalize_template_label, preview_quick_reply,
+    validate_create_expiry, validate_max_uses, validate_template_text,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
     ApprovalApprovedCommit, ApprovalQuickReplyProvenance, ClearLatchOutcome,
     CommitQuickReplyUseOutcome, CreateQuickReplyOutcome, IdempotencyUseLookup,
-    InboundInsertOutcome, NewPostboxOutbox, QuickReplyBlock, QuickReplyDispatchStatus,
-    QuickReplyIdempotencyContext, QuickReplyPolicyFacts, QuickReplyRevokeResult,
-    QuickReplyUseOutcome, QuickReplyUseReservation, RelationshipFlagLatch,
+    InboundInsertOutcome, LatestInboundState, NewPostboxOutbox, QuickReplyBlock,
+    QuickReplyDispatchStatus, QuickReplyIdempotencyContext, QuickReplyPolicyFacts,
+    QuickReplyRevokeResult, QuickReplyUseOutcome, QuickReplyUseReservation, RelationshipFlagLatch,
     ReserveQuickReplyOutcome, RevokeQuickReplyOutcome, Store, StoreError, i64_to_u64, u64_to_i64,
 };
 
@@ -31,7 +32,7 @@ const TEMPLATE_COLUMNS: &str = "choice_id, relationship_id, peer_agent_id, label
 
 const USE_COLUMNS: &str = "use_id, choice_id, relationship_id, template_hash, draft_hash, \
     message_id, outcome, claim_id, generation, reserved_at_ms, created_at_ms, resolved_at_ms, \
-    idempotency_key_hash, request_fingerprint";
+    idempotency_key_hash, request_fingerprint, turn_message_id";
 
 struct RawQuickReplyTemplate {
     choice_id: String,
@@ -121,12 +122,10 @@ struct StoredQuickReplyUse {
     generation: i64,
     reserved_at_ms: i64,
     request_fingerprint: Option<String>,
+    turn_message_id: Option<String>,
 }
 
-#[allow(clippy::type_complexity)]
-fn map_use_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<(
+type RawQuickReplyUseRow = (
     String,
     String,
     String,
@@ -141,7 +140,10 @@ fn map_use_row(
     Option<i64>,
     Option<String>,
     Option<String>,
-)> {
+    Option<String>,
+);
+
+fn map_use_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawQuickReplyUseRow> {
     Ok((
         row.get(0)?,
         row.get(1)?,
@@ -157,28 +159,11 @@ fn map_use_row(
         row.get(11)?,
         row.get(12)?,
         row.get(13)?,
+        row.get(14)?,
     ))
 }
 
-#[allow(clippy::type_complexity)]
-fn raw_use_into(
-    raw: (
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        i64,
-        i64,
-        i64,
-        Option<i64>,
-        Option<String>,
-        Option<String>,
-    ),
-) -> Result<StoredQuickReplyUse, StoreError> {
+fn raw_use_into(raw: RawQuickReplyUseRow) -> Result<StoredQuickReplyUse, StoreError> {
     let (
         use_id,
         choice_id,
@@ -194,6 +179,7 @@ fn raw_use_into(
         _resolved_at_ms,
         _idempotency_key_hash,
         request_fingerprint,
+        turn_message_id,
     ) = raw;
     Ok(StoredQuickReplyUse {
         use_id,
@@ -207,6 +193,7 @@ fn raw_use_into(
         generation,
         reserved_at_ms,
         request_fingerprint,
+        turn_message_id,
     })
 }
 
@@ -232,7 +219,14 @@ fn use_by_message_conn(
     raw.map(raw_use_into).transpose()
 }
 
-fn latch_conn(
+pub(super) fn latch_exists_conn(
+    conn: &Connection,
+    relationship_id: &str,
+) -> Result<bool, StoreError> {
+    Ok(latch_conn(conn, relationship_id)?.is_some())
+}
+
+pub(super) fn latch_conn(
     conn: &Connection,
     relationship_id: &str,
 ) -> Result<Option<RelationshipFlagLatch>, StoreError> {
@@ -254,10 +248,27 @@ fn latch_conn(
     }
 }
 
-fn latest_inbound_flags_conn(
+/// Single source of truth for “latest inbound”: insertion order, never wall time.
+pub(super) fn latest_inbound_message_id_conn(
     conn: &Connection,
     relationship_id: &str,
-) -> Result<Vec<InboundFlag>, StoreError> {
+) -> Result<Option<String>, StoreError> {
+    let id = conn
+        .query_row(
+            "SELECT id FROM messages
+             WHERE relationship_id = ?1 AND direction = 'inbound'
+             ORDER BY rowid DESC LIMIT 1",
+            params![relationship_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(id)
+}
+
+pub(super) fn latest_inbound_state_conn(
+    conn: &Connection,
+    relationship_id: &str,
+) -> Result<Option<LatestInboundState>, StoreError> {
     let row: Option<(String, Option<String>)> = conn
         .query_row(
             "SELECT m.id, f.flags_json
@@ -270,7 +281,7 @@ fn latest_inbound_flags_conn(
         )
         .optional()?;
     let Some((message_id, flags_json)) = row else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let Some(flags_json) = flags_json else {
         return Err(StoreError::Corrupt(format!(
@@ -282,7 +293,55 @@ fn latest_inbound_flags_conn(
             "stored inbound flags for {message_id} are invalid JSON: {e}"
         ))
     })?;
-    Ok(flags)
+    Ok(Some(LatestInboundState { message_id, flags }))
+}
+
+pub(super) fn latest_inbound_flags_conn(
+    conn: &Connection,
+    relationship_id: &str,
+) -> Result<Vec<InboundFlag>, StoreError> {
+    Ok(latest_inbound_state_conn(conn, relationship_id)?
+        .map(|state| state.flags)
+        .unwrap_or_default())
+}
+
+pub(super) fn turn_is_current_conn(
+    conn: &Connection,
+    relationship_id: &str,
+    turn_message_id: Option<&str>,
+) -> Result<bool, StoreError> {
+    let latest = latest_inbound_message_id_conn(conn, relationship_id)?;
+    Ok(latest.as_deref() == turn_message_id)
+}
+
+pub(super) fn sensitive_read_in_turn_conn(
+    conn: &Connection,
+    relationship_id: &str,
+    turn_message_id: Option<&str>,
+) -> Result<bool, StoreError> {
+    let turn_id = match turn_message_id {
+        Some(id) => Some(id.to_string()),
+        None => latest_inbound_message_id_conn(conn, relationship_id)?,
+    };
+    let Some(turn_id) = turn_id else {
+        return Ok(false);
+    };
+    let exists: i64 = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM connector_action_uses
+            WHERE relationship_id = ?1
+              AND action_id = ?2
+              AND outcome = 'completed'
+              AND turn_message_id = ?3
+        )",
+        params![
+            relationship_id,
+            CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ,
+            turn_id
+        ],
+        |row| row.get(0),
+    )?;
+    Ok(exists == 1)
 }
 
 fn has_inbound_turn_conn(conn: &Connection, relationship_id: &str) -> Result<bool, StoreError> {
@@ -600,16 +659,28 @@ impl Store {
         if !has_inbound_turn_conn(conn, &item.relationship_id)? {
             return Ok(Err(QuickReplyBlock::Denied(DenyKind::NoInboundTurn)));
         }
-        let latched = latch_conn(conn, &item.relationship_id)?.is_some();
+        let pinned_turn = match use_row.turn_message_id.as_deref() {
+            Some(turn) => Some(turn.to_string()),
+            None => latest_inbound_message_id_conn(conn, &item.relationship_id)?,
+        };
+        if !turn_is_current_conn(conn, &item.relationship_id, pinned_turn.as_deref())? {
+            return Ok(Err(QuickReplyBlock::Denied(DenyKind::TurnChanged)));
+        }
         let flags = latest_inbound_flags_conn(conn, &item.relationship_id)?;
-        if latched || !flags.is_empty() {
+        if !flags.is_empty() {
             return Ok(Err(QuickReplyBlock::FlaggedHold));
+        }
+        if latch_conn(conn, &item.relationship_id)?.is_some() {
+            return Ok(Err(QuickReplyBlock::TaintedHold));
         }
         if pending_approval_conn(conn, &item.relationship_id)? {
             return Ok(Err(QuickReplyBlock::Denied(DenyKind::PendingApproval)));
         }
         if last_outbound_automatic_conn(conn, &item.relationship_id)? {
             return Ok(Err(QuickReplyBlock::Denied(DenyKind::AutoReplyChain)));
+        }
+        if sensitive_read_in_turn_conn(conn, &item.relationship_id, pinned_turn.as_deref())? {
+            return Ok(Err(QuickReplyBlock::RuleOfTwoHold));
         }
         Ok(Ok(true))
     }
@@ -1100,6 +1171,7 @@ impl Store {
         expected_generation: u64,
         use_id: &str,
         message_id: &str,
+        turn_message_id: Option<&str>,
         idempotency: Option<&QuickReplyIdempotencyContext>,
         now: u64,
         wall_now: u64,
@@ -1177,11 +1249,22 @@ impl Store {
             tx.commit()?;
             return Ok(ReserveQuickReplyOutcome::Denied(DenyKind::NoInboundTurn));
         }
-        let latched = latch_conn(&tx, relationship_id)?.is_some();
+        let pinned_turn = match turn_message_id {
+            Some(turn) => Some(turn.to_string()),
+            None => latest_inbound_message_id_conn(&tx, relationship_id)?,
+        };
+        if !turn_is_current_conn(&tx, relationship_id, pinned_turn.as_deref())? {
+            tx.commit()?;
+            return Ok(ReserveQuickReplyOutcome::Denied(DenyKind::TurnChanged));
+        }
         let flags = latest_inbound_flags_conn(&tx, relationship_id)?;
-        if latched || !flags.is_empty() {
+        if !flags.is_empty() {
             tx.commit()?;
             return Ok(ReserveQuickReplyOutcome::HeldFlagged);
+        }
+        if latch_conn(&tx, relationship_id)?.is_some() {
+            tx.commit()?;
+            return Ok(ReserveQuickReplyOutcome::HeldTainted);
         }
         if pending_approval_conn(&tx, relationship_id)? {
             tx.commit()?;
@@ -1196,6 +1279,10 @@ impl Store {
             return Ok(ReserveQuickReplyOutcome::Denied(
                 DenyKind::QuickReplyInProgress,
             ));
+        }
+        if sensitive_read_in_turn_conn(&tx, relationship_id, pinned_turn.as_deref())? {
+            tx.commit()?;
+            return Ok(ReserveQuickReplyOutcome::HeldRuleOfTwo);
         }
         let changed = tx.execute(
             "UPDATE quick_reply_templates
@@ -1216,8 +1303,8 @@ impl Store {
             "INSERT INTO quick_reply_uses
                 (use_id, choice_id, relationship_id, template_hash, draft_hash, message_id,
                  outcome, claim_id, generation, reserved_at_ms, created_at_ms, resolved_at_ms,
-                 idempotency_key_hash, request_fingerprint)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'reserved', ?7, ?8, ?9, ?10, NULL, ?11, ?12)",
+                 idempotency_key_hash, request_fingerprint, turn_message_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'reserved', ?7, ?8, ?9, ?10, NULL, ?11, ?12, ?13)",
             params![
                 use_id,
                 choice_id,
@@ -1231,6 +1318,7 @@ impl Store {
                 u64_to_i64(wall_now)?,
                 idempotency.map(|ctx| ctx.key_hash.as_str()),
                 idempotency.map(|ctx| ctx.fingerprint.as_str()),
+                pinned_turn.as_deref(),
             ],
         )?;
         let mut updated = template;
@@ -1318,16 +1406,32 @@ impl Store {
         if !has_inbound_turn_conn(&self.conn, &use_row.relationship_id)? {
             return Ok(QuickReplyDispatchStatus::Denied(DenyKind::NoInboundTurn));
         }
-        let latched = latch_conn(&self.conn, &use_row.relationship_id)?.is_some();
+        let pinned_turn = match use_row.turn_message_id.as_deref() {
+            Some(turn) => Some(turn.to_string()),
+            None => latest_inbound_message_id_conn(&self.conn, &use_row.relationship_id)?,
+        };
+        if !turn_is_current_conn(&self.conn, &use_row.relationship_id, pinned_turn.as_deref())? {
+            return Ok(QuickReplyDispatchStatus::Denied(DenyKind::TurnChanged));
+        }
         let flags = latest_inbound_flags_conn(&self.conn, &use_row.relationship_id)?;
-        if latched || !flags.is_empty() {
+        if !flags.is_empty() {
             return Ok(QuickReplyDispatchStatus::FlaggedHold);
+        }
+        if latch_conn(&self.conn, &use_row.relationship_id)?.is_some() {
+            return Ok(QuickReplyDispatchStatus::TaintedHold);
         }
         if pending_approval_conn(&self.conn, &use_row.relationship_id)? {
             return Ok(QuickReplyDispatchStatus::Denied(DenyKind::PendingApproval));
         }
         if last_outbound_automatic_conn(&self.conn, &use_row.relationship_id)? {
             return Ok(QuickReplyDispatchStatus::Denied(DenyKind::AutoReplyChain));
+        }
+        if sensitive_read_in_turn_conn(
+            &self.conn,
+            &use_row.relationship_id,
+            pinned_turn.as_deref(),
+        )? {
+            return Ok(QuickReplyDispatchStatus::RuleOfTwoHold);
         }
         Ok(QuickReplyDispatchStatus::Allowed)
     }
@@ -1402,10 +1506,23 @@ impl Store {
         if template.is_expired(now) {
             return Ok(QuickReplyDispatchStatus::Denied(DenyKind::TemplateExpired));
         }
-        let latched = latch_conn(&self.conn, &use_row.relationship_id)?.is_some();
+        // Match the reserve/queue-commit precedence: pinned turn current
+        // (turn_changed) before flags/latch/pending/superseded/read. (The
+        // queued outbound message itself is latest now, so no inbound-turn
+        // check here; the stored pinned turn still detects newer inbound.)
+        let pinned_turn = match use_row.turn_message_id.as_deref() {
+            Some(turn) => Some(turn.to_string()),
+            None => latest_inbound_message_id_conn(&self.conn, &use_row.relationship_id)?,
+        };
+        if !turn_is_current_conn(&self.conn, &use_row.relationship_id, pinned_turn.as_deref())? {
+            return Ok(QuickReplyDispatchStatus::Denied(DenyKind::TurnChanged));
+        }
         let flags = latest_inbound_flags_conn(&self.conn, &use_row.relationship_id)?;
-        if latched || !flags.is_empty() {
+        if !flags.is_empty() {
             return Ok(QuickReplyDispatchStatus::FlaggedHold);
+        }
+        if latch_conn(&self.conn, &use_row.relationship_id)?.is_some() {
+            return Ok(QuickReplyDispatchStatus::TaintedHold);
         }
         if pending_approval_conn(&self.conn, &use_row.relationship_id)? {
             return Ok(QuickReplyDispatchStatus::Denied(DenyKind::PendingApproval));
@@ -1423,6 +1540,13 @@ impl Store {
             return Ok(QuickReplyDispatchStatus::Denied(
                 DenyKind::QueuedReplySuperseded,
             ));
+        }
+        if sensitive_read_in_turn_conn(
+            &self.conn,
+            &use_row.relationship_id,
+            pinned_turn.as_deref(),
+        )? {
+            return Ok(QuickReplyDispatchStatus::RuleOfTwoHold);
         }
         Ok(QuickReplyDispatchStatus::Allowed)
     }
@@ -1556,7 +1680,16 @@ impl Store {
         wall_now: u64,
     ) -> Result<QuickReplyPolicyFacts, StoreError> {
         let flag_latch = latch_conn(&self.conn, relationship_id)?;
-        let latest_inbound_flags = latest_inbound_flags_conn(&self.conn, relationship_id)?;
+        let latest_state = latest_inbound_state_conn(&self.conn, relationship_id)?;
+        let latest_inbound_flags = latest_state
+            .as_ref()
+            .map(|state| state.flags.clone())
+            .unwrap_or_default();
+        let turn_message_id = latest_state.map(|state| state.message_id);
+        let turn_current = turn_message_id.is_some();
+        let conversation_tainted = flag_latch.is_some();
+        let sensitive_read_in_turn =
+            sensitive_read_in_turn_conn(&self.conn, relationship_id, turn_message_id.as_deref())?;
         let has_inbound_turn = has_inbound_turn_conn(&self.conn, relationship_id)?;
         let pending_approval = pending_approval_conn(&self.conn, relationship_id)?;
         let last_outbound_automatic = last_outbound_automatic_conn(&self.conn, relationship_id)?;
@@ -1573,6 +1706,10 @@ impl Store {
             pending_approval,
             last_outbound_automatic,
             invocation_in_progress,
+            turn_message_id,
+            turn_current,
+            conversation_tainted,
+            sensitive_read_in_turn,
         })
     }
 
@@ -1724,6 +1861,63 @@ impl Store {
         }
         tx.commit()?;
         Ok(InboundInsertOutcome::Inserted)
+    }
+
+    /// Latest inbound message id by insertion order (rowid DESC).
+    pub fn latest_inbound_message_id(
+        &self,
+        relationship_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        latest_inbound_message_id_conn(&self.conn, relationship_id)
+    }
+
+    /// Persisted latest-inbound flags + id (missing/corrupt flags row is Corrupt).
+    pub fn latest_inbound_state(
+        &self,
+        relationship_id: &str,
+    ) -> Result<Option<LatestInboundState>, StoreError> {
+        latest_inbound_state_conn(&self.conn, relationship_id)
+    }
+
+    /// Persisted flags of the latest inbound (no inbound -> empty).
+    pub fn latest_inbound_flags(
+        &self,
+        relationship_id: &str,
+    ) -> Result<Vec<InboundFlag>, StoreError> {
+        latest_inbound_flags_conn(&self.conn, relationship_id)
+    }
+
+    /// Persisted flags for a specific inbound message id; missing/corrupt is Corrupt.
+    pub fn inbound_message_flags(&self, message_id: &str) -> Result<Vec<InboundFlag>, StoreError> {
+        let flags_json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT f.flags_json FROM inbound_message_flags f
+                 JOIN messages m ON m.id = f.message_id
+                 WHERE f.message_id = ?1 AND m.direction = 'inbound'",
+                params![message_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(flags_json) = flags_json else {
+            return Err(StoreError::Corrupt(format!(
+                "inbound message {message_id} has no persisted flags"
+            )));
+        };
+        serde_json::from_str(&flags_json).map_err(|e| {
+            StoreError::Corrupt(format!(
+                "stored inbound flags for {message_id} are invalid JSON: {e}"
+            ))
+        })
+    }
+
+    /// True when a completed calendar read is correlated to the pinned turn.
+    pub fn sensitive_read_in_turn(
+        &self,
+        relationship_id: &str,
+        turn_message_id: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        sensitive_read_in_turn_conn(&self.conn, relationship_id, turn_message_id)
     }
 
     /// Current durable flagged-inbound latch for a relationship.

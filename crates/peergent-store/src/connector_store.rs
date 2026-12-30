@@ -19,7 +19,8 @@ const GRANT_COLUMNS: &str = "grant_id, relationship_id, peer_agent_id, account_h
     revoked_at_ms, revoke_reason, grant_hash";
 
 const USE_COLUMNS: &str = "use_id, grant_id, relationship_id, peer_agent_id, account_handle, \
-    action_id, worker_action_id, planned_hash, outcome, created_at_ms, resolved_at_ms";
+    action_id, worker_action_id, planned_hash, outcome, created_at_ms, resolved_at_ms, \
+    turn_message_id";
 
 struct RawGrant {
     grant_id: String,
@@ -108,6 +109,7 @@ type RawUseRow = (
     String,
     i64,
     Option<i64>,
+    Option<String>,
 );
 
 fn map_raw_use(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawUseRow> {
@@ -123,6 +125,7 @@ fn map_raw_use(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawUseRow> {
         row.get(8)?,
         row.get(9)?,
         row.get(10)?,
+        row.get(11)?,
     ))
 }
 
@@ -149,6 +152,7 @@ fn raw_use_into(raw: RawUseRow) -> Result<ConnectorActionUse, StoreError> {
         outcome,
         created_at_ms: i64_to_u64(raw.9)?,
         resolved_at_ms: raw.10.map(i64_to_u64).transpose()?,
+        turn_message_id: raw.11,
     })
 }
 
@@ -441,6 +445,7 @@ impl Store {
         relationship_id: &str,
         account_handle: &str,
         action_id: &str,
+        turn_message_id: Option<&str>,
         worker_action_id: &str,
         planned_hash: &str,
         now: u64,
@@ -489,6 +494,26 @@ impl Store {
                 ConnectorDenyKind::ActionNotAllowed,
             ));
         }
+        // Taint/turn checks happen inside the same immediate transaction before
+        // any grant use increment or use-row insert (never burn a use on deny).
+        if !crate::quick_reply_store::latest_inbound_flags_conn(&tx, relationship_id)?.is_empty() {
+            tx.commit()?;
+            return Ok(ConsumeConnectorUseOutcome::Denied(
+                ConnectorDenyKind::FlaggedInbound,
+            ));
+        }
+        if crate::quick_reply_store::latch_exists_conn(&tx, relationship_id)? {
+            tx.commit()?;
+            return Ok(ConsumeConnectorUseOutcome::Denied(
+                ConnectorDenyKind::TaintedContext,
+            ));
+        }
+        if !crate::quick_reply_store::turn_is_current_conn(&tx, relationship_id, turn_message_id)? {
+            tx.commit()?;
+            return Ok(ConsumeConnectorUseOutcome::Denied(
+                ConnectorDenyKind::TurnChanged,
+            ));
+        }
         if grant.relationship_id != relationship_id
             || grant.account_handle != account_handle
             || grant.action_id != action_id
@@ -534,8 +559,8 @@ impl Store {
             "INSERT INTO connector_action_uses
                 (use_id, grant_id, relationship_id, peer_agent_id, account_handle,
                  action_id, worker_action_id, planned_hash, outcome, created_at_ms,
-                 resolved_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'consumed', ?9, NULL)",
+                 resolved_at_ms, turn_message_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'consumed', ?9, NULL, ?10)",
             params![
                 use_id,
                 grant_id,
@@ -546,6 +571,7 @@ impl Store {
                 worker_action_id,
                 planned_hash,
                 u64_to_i64(now)?,
+                turn_message_id,
             ],
         )?;
         tx.commit()?;
@@ -561,6 +587,7 @@ impl Store {
             outcome: ConnectorUseOutcome::Consumed,
             created_at_ms: now,
             resolved_at_ms: None,
+            turn_message_id: turn_message_id.map(str::to_string),
         }))
     }
 

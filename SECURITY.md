@@ -22,8 +22,14 @@ XChaCha20-Poly1305, separate 0600 passphrase file), privilege-separated
 `calendar.freebusy.read` action with bounded human-issued grants, schema **v11**
 (`SCHEMA_VERSION=11`, `POLICY_EPOCH=4`, `description=quick_replies_and_connectors`),
 and a strict SSRF-safe reference `calendar_http` adapter. Real Google/CalDAV OAuth
-connectors remain M5. Full Phase 3 contract and residuals: PROTOCOL §19 and
-THREAT_MODEL; Phase 2 details remain in PROTOCOL §18.
+connectors remain M5. **M4 Phase 4** is also implemented on the branch: taint-aware
+Rule of Two with sticky conversation taint, persisted-flag authority, turn-correlated
+sensitive-read/template-egress fences, schema **v12** (`SCHEMA_VERSION=12`,
+`POLICY_EPOCH=5`, `description=taint_aware_rule_of_two`), transparency/metadata-leak
+audit, fuzz/seeded/chaos evidence, patched bundled SQLite via rusqlite 0.44
+(`libsqlite3-sys 0.41`, SQLite 3.55.0, fixes RUSTSEC-2026-0459), and `cargo deny`
+supply-chain CI. Full Phase 4 contract and residuals: PROTOCOL §20 and THREAT_MODEL
+Phase 4; Phase 3/2 details remain in PROTOCOL §19/§18.
 We take security reports seriously and welcome responsible disclosure.
 
 ## Reporting a vulnerability
@@ -46,8 +52,8 @@ for a fix before public disclosure.
 
 ## Scope
 
-In scope (M1 + M2 Tasks 1–6 + M3 Tasks 1–5 + M4 Phase 0/1.5/2/3 on branch; protocol v3,
-store schema v11 policy epoch 4, envelope v3, six MCP tools):
+In scope (M1 + M2 Tasks 1–6 + M3 Tasks 1–5 + M4 Phases 0/1/1.5/2/3/4 on branch;
+protocol v3, store schema v12 policy epoch 5, envelope v3, six MCP tools):
 - pairing protocol and invite handling (single-use expiring signed multi-endpoint `prg3`
   invites, maximal 32 KiB code cap, hybrid Ed25519 + ML-DSA-65 signatures, atomic consume,
   v2 `prg1`/payload rejection, channel-auth-ordered pairing, SAS v3, pre-SAS replacement
@@ -82,7 +88,8 @@ store schema v11 policy epoch 4, envelope v3, six MCP tools):
   authority), approval integrity/coalescing/caps/idempotency, deterministic inbound
   prompt-injection defenses (F-06 Indonesian precision), broker runtime, optional ACP
   runtime adapter (process isolation, env scrubbing, deny-all permissions, bounded
-  output; same-UID/unsandboxed residual), Postbox blind store-and-forward (v3 envelopes/
+  output; historical Phase 0 residual, superseded by Phase 1.5 Linux sandbox/egress and
+  macOS fail-closed), Postbox blind store-and-forward (v3 envelopes/
   sealing boundaries, legacy/corrupt outbox handling, schema v9 outbox migration cancelling
   legacy queued authority), bounded serve/pair display emitters (N-01), schema v9
   downgrade guard + v8→v9 migration, audit/error hygiene, audit chain, five-tool MCP
@@ -139,7 +146,9 @@ OAuth connectors remain M5); **hybrid PQ sealing for Postbox records**
 no formal/commissioned audit of `clatter`, `ml-kem`, `ml-dsa`, or iroh/noq/rustls;
 clatter's lack of SEEC bad-RNG hardening; no independent executable exact-suite PQNoise
 interop (herrie covers BLAKE2s vectors only); no hybrid PQ ratchets; no classifier model
-or kernel sandbox yet; no SSO/SCIM, DLP, SIEM, or MDM; relationships are 1:1 only;
+(deferred; deterministic EN/ID tripwires only); Linux ACP kernel sandbox/egress/
+containment delivered in Phase 1.5 (macOS fail-closed, Phase 1b parked); no SSO/SCIM,
+DLP, SIEM, or MDM; relationships are 1:1 only;
 draft text is text-only with an 8,000-character cap; no Spaces yet; web UI is
 loopback-only (user TLS tunnel/proxy is trusted; browser/session/same-UID/PTY residuals
 in `docs/THREAT_MODEL.md`); harness adapters/hooks run with user permissions and inherit
@@ -295,7 +304,12 @@ rotation are outside the lock protection; compromise of the local OS/account.
   connector vault/privsep + typed `calendar.freebusy.read` grants (schema v11/epoch 4)
   are delivered on branch `m4-security-hardening` (unreleased; residuals: same-UID
   boundary, public DNS/CA port 443 only, no-refund uses, wall-clock TTL extension; real
-  Google/CalDAV OAuth connectors remain M5).
+  Google/CalDAV OAuth connectors remain M5); Phase 4 taint-aware Rule of Two (schema
+  v12/epoch 5) is delivered on branch (sticky taint, persisted flags, turn correlation;
+  residuals: best-effort EN/ID flags, no full IFC/CaMeL, template selection steering on
+  eligible unflagged templates, check-then-network linearization, `fuzz/Cargo.lock`/
+  `web/bun.lock` outside `cargo deny` scope, no external audit; PROTOCOL §20,
+  `docs/TRANSPARENCY.md`).
 - Reviewer/broker endpoints must be HTTPS unless loopback; explicit timeouts; non-2xx
   errors fail closed; provider output token budgets configurable (defaults 1024/4096);
   extra headers validated and never logged.
@@ -307,8 +321,10 @@ rotation are outside the lock protection; compromise of the local OS/account.
   (case-insensitively), no fs/terminal client capabilities, every permission request
   denied, 1 MiB frame and 8 MiB per-run stream caps, output cap, PID-reuse-safe
   timeout/process-group cleanup; no rules JSON in prompt; drafts always held/denied
-  after precheck/triage (never auto-sent). Harness is same-UID/unsandboxed with
-  inherited non-Peergent env (Phase 1 sandbox deferred).
+  after precheck/triage (never auto-sent; Phase 4 adds sticky taint/turn fences).
+  *(Phase 0 historical: same-UID/unsandboxed; superseded by Phase 1.5 strict Linux
+  bwrap + seccomp + CONNECT proxy/relay + systemd user-scope containment; macOS ACP
+  fails closed and Phase 1b microVM is parked.)*
 - Outbound policy: single human-approval-only policy; historical Direct mode removed as
   an outbound policy (CLI/web toggles and mode fields gone; stored mode ignored/hidden);
   all untrusted free text is held/denied; local exact TTY send and exact-hash approval
@@ -319,8 +335,12 @@ rotation are outside the lock protection; compromise of the local OS/account.
   label peer content untrusted and carry flags; newly inserted flagged messages audit
   `inbound_flagged` (codes only); auto-draft suppressed, broker calendar tool denied,
   untrusted drafts on flagged turns hold with `flagged_inbound` before triage, optional
-  additive `InboundDetector` union (tightening only); flags are per-turn in the latest
-  inbound turn, not persistent (H6 residual); F-06 Indonesian precision fix.
+  additive `InboundDetector` union (tightening only); Phase 4 makes taint sticky via
+  durable `relationship_flag_latches`, treats persisted flags as authoritative (unioned
+  with detector, missing/corrupt fails closed), pins `turn_message_id` on connector/
+  quick-reply uses, and holds same-turn sensitive read → template egress as
+  `rule_of_two`; flags remain best-effort EN/ID tripwires, not a classifier; F-06
+  Indonesian precision fix.
 - Postbox: blind store-and-forward with opaque sealed records (ephemeral X25519 +
   XChaCha20Poly1305, context-bound key/AAD; classical sealing over v3 hybrid-signed
   envelopes; sender authenticity solely from the inner hybrid signature + pinned keys and
@@ -346,7 +366,9 @@ sandbox/egress mediation/containment (macOS ACP fails closed; microVM Phase 1b p
 Phase 2 delivers quick replies/schema v10/`peergent_list_templates` on branch (six MCP
 tools, unreleased; residuals in PROTOCOL §18); Phase 3 connector vault/privsep + typed
 `calendar.freebusy.read` grants are delivered on branch (schema v11/epoch 4, unreleased;
-PROTOCOL §19; real OAuth connectors remain M5). Relationships are
+PROTOCOL §19; real OAuth connectors remain M5); Phase 4 taint-aware Rule of Two + exit
+hardening (schema v12/epoch 5) is delivered on branch (PROTOCOL §20;
+`docs/TRANSPARENCY.md`; no external audit/classifier). Relationships are
 1:1 only, drafts are text-only with an 8,000-character cap, Postbox sealing is classical,
 and there is no SSO/SCIM, DLP, SIEM, or MDM integration. Hybrid PQ is
 shipped for transports, channel auth, invitations, pairing transcripts, and envelopes, but
@@ -382,7 +404,7 @@ protect secrets or sensitive personal data in adversarial settings.
   backups, exclusive staging/atomic commit/rollback, sanitized config parse errors,
   `.claude.json` 0600, idempotence; secret-free wrappers (MCP wrapper sole passphrase
   reader via MCP env/OS keychain); hook launchers unset passphrase/fail open silently;
-  read-only query-only counts-only `peergent hook` (exact schema v9 + `policy_epoch=2`
+  read-only query-only counts-only `peergent hook` (exact schema v12 + `policy_epoch=5`
   check, no peer content/IDs/blocking fields); Antigravity SessionStart-only single
   nested `systemMessage`; total read-only `doctor` adapter diagnosis with stale warnings;
   adapter smoke + CI incl. Bun plugin runtime tests, PTY confirmation, and live CLI

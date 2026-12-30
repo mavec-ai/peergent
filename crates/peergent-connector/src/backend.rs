@@ -51,6 +51,23 @@ struct RawSlot {
     busy: bool,
 }
 
+/// Pure strict parser/normalizer for a provider response body (no network/HTTP
+/// headers). Shared by the HTTP backend and fuzz/seeded tests.
+pub fn parse_freebusy_response_body(
+    bytes: &[u8],
+    window_start: u64,
+    window_end: u64,
+) -> ConnectorResult<Vec<FreeBusySlot>> {
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        return Err(ConnectorError::new(ConnectorErrorCode::ResponseTooLarge));
+    }
+    // Empty or malformed bodies fail as ProviderBadResponse (matches the prior
+    // serde-based behavior; only oversize bodies are ResponseTooLarge).
+    let parsed: RawSlotsResponse = serde_json::from_slice(bytes)
+        .map_err(|_| ConnectorError::new(ConnectorErrorCode::ProviderBadResponse))?;
+    normalize_slots(parsed.slots, window_start, window_end)
+}
+
 fn normalize_slots(
     raw: Vec<RawSlot>,
     window_start: u64,
@@ -191,9 +208,7 @@ impl HttpCalendarBackend {
         if bytes.len() > MAX_RESPONSE_BYTES {
             return Err(ConnectorError::new(ConnectorErrorCode::ResponseTooLarge));
         }
-        let parsed: RawSlotsResponse = serde_json::from_slice(&bytes)
-            .map_err(|_| ConnectorError::new(ConnectorErrorCode::ProviderBadResponse))?;
-        normalize_slots(parsed.slots, *start_ms, *end_ms)
+        parse_freebusy_response_body(&bytes, *start_ms, *end_ms)
     }
 }
 

@@ -88,7 +88,11 @@ impl Daemon {
             });
         }
         let context = self.latest_inbound_context(&rel_id)?;
-        let peer_message = context.peer_message;
+        let crate::broker::InboundContext {
+            message_id,
+            peer_message,
+            assessment,
+        } = context;
         let agent = runtime.agent_label().to_string();
         self.acp_draft(
             &runtime,
@@ -97,8 +101,9 @@ impl Daemon {
             task,
             &peer_message,
             &agent,
-            context.assessment,
+            assessment,
             true,
+            message_id.as_deref(),
         )
         .await
     }
@@ -168,6 +173,7 @@ impl Daemon {
         agent: &str,
         assessment: InboundAssessment,
         attempt_reserved: bool,
+        source_turn_message_id: Option<&str>,
     ) -> Result<AcpAsk, DaemonError> {
         let flag_codes = assessment.codes();
         let report = runtime
@@ -267,6 +273,7 @@ impl Daemon {
                         assessment.flags(),
                         Some(rel_id),
                         attempt_reserved,
+                        source_turn_message_id,
                         now_after,
                     )
                     .await;

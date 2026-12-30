@@ -148,13 +148,16 @@ fn reserve(
             use_id,
             message_id,
             None,
+            None,
             NOW,
             WALL,
         )
         .unwrap()
     {
         ReserveQuickReplyOutcome::Reserved(r) => Ok(r),
-        ReserveQuickReplyOutcome::HeldFlagged => Err(DenyKind::QueuedReplySuperseded),
+        ReserveQuickReplyOutcome::HeldFlagged
+        | ReserveQuickReplyOutcome::HeldTainted
+        | ReserveQuickReplyOutcome::HeldRuleOfTwo => Err(DenyKind::QueuedReplySuperseded),
         ReserveQuickReplyOutcome::Denied(code) => Err(code),
     }
 }
@@ -174,6 +177,7 @@ fn reserve_held(
                 use_id,
                 message_id,
                 None,
+                None,
                 NOW,
                 WALL,
             )
@@ -186,15 +190,15 @@ fn fresh_schema_is_v11_with_epoch_and_read_only() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("peergent.sqlite");
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.policy_epoch().unwrap(), 4);
+    assert_eq!(store.policy_epoch().unwrap(), 5);
     drop(store);
     let conn = rusqlite::Connection::open(&path).unwrap();
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
     let ro = Store::open_read_only(&path).unwrap();
-    assert_eq!(ro.policy_epoch().unwrap(), 4);
+    assert_eq!(ro.policy_epoch().unwrap(), 5);
 }
 
 #[test]
@@ -640,6 +644,7 @@ fn idempotency_recovery_sent_queued_failed_live_and_conflict() {
             1,
             "tuse_idem",
             "tplmsg_idem",
+            None,
             Some(&ctx),
             NOW,
             WALL,
@@ -722,6 +727,7 @@ fn idempotency_recovery_sent_queued_failed_live_and_conflict() {
             1,
             "tuse_dead",
             "tplmsg_dead",
+            None,
             Some(&ctx2),
             NOW,
             WALL,
@@ -800,13 +806,15 @@ fn pending_approval_and_queued_dispatch_are_strict() {
             .unwrap(),
         QuickReplyDispatchStatus::Allowed
     );
-    // New inbound supersedes queued auto reply and cancels dispatch.
+    // New inbound changes the pinned turn; Phase 4 precedence reports
+    // turn_changed (still cancels dispatch, never deposits), superseding
+    // Phase 2's queued_reply_superseded code for this case.
     add_inbound(&mut store, "m-new", "newer");
     assert_eq!(
         store
             .quick_reply_queued_dispatch_status("tplmsg_q", 1, NOW)
             .unwrap(),
-        QuickReplyDispatchStatus::Denied(DenyKind::QueuedReplySuperseded)
+        QuickReplyDispatchStatus::Denied(DenyKind::TurnChanged)
     );
     // Paused relationship + revoke still lists withdraw row and marks use failed.
     let paused = stored_relationship("rel-paused", "prg_p2", RelationshipState::Paused);
@@ -1049,7 +1057,7 @@ fn v9_to_v10_migration_backfills_flags_and_current_turn_latch() {
         .unwrap();
     }
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.policy_epoch().unwrap(), 4);
+    assert_eq!(store.policy_epoch().unwrap(), 5);
     let facts = store.quick_reply_policy_facts("rel-1", NOW, WALL).unwrap();
     assert_eq!(facts.latest_inbound_flags, Vec::new());
     let latch = facts.flag_latch.unwrap();
@@ -1087,10 +1095,10 @@ fn v9_read_only_is_rejected_and_future_schema_fails_closed() {
         Err(peergent_store::StoreError::Corrupt(ref m)) if m.contains("unsupported schema version 9")
     ));
     let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.pragma_update(None, "user_version", 12).unwrap();
+    conn.pragma_update(None, "user_version", 13).unwrap();
     drop(conn);
     assert!(matches!(
         Store::open(&path),
-        Err(peergent_store::StoreError::Corrupt(ref m)) if m.contains("unsupported schema version 12")
+        Err(peergent_store::StoreError::Corrupt(ref m)) if m.contains("unsupported schema version 13")
     ));
 }

@@ -4,6 +4,126 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project follows semantic
 versioning once 1.0 is reached.
 
+## [Unreleased] — M4 Phase 4: taint-aware Rule of Two + M4 exit hardening (on branch `m4-security-hardening`; not tagged)
+
+Implements `docs/superpowers/specs/2026-12-30-peergent-m4-phase4-taint-exit-hardening-design.md`
+(rev 2, with hostile design review resolutions). Workspace version stays
+`0.1.0-alpha.3`; protocol v3/wire, envelope, exactly six MCP tools, and existing CLI/web
+routes are unchanged; schema **v12**, `POLICY_EPOCH=5`, description
+`taint_aware_rule_of_two`. No tag; M4 exit gate is not claimed complete (external audit
+and deferred classifier remain open).
+
+### Added / Changed
+
+- **Pure taint policy** (`crates/peergent-core/src/taint.rs`): `TaintLeg`,
+  `RuleOfTwoInput`, `RuleOfTwoDecision`, total `evaluate_rule_of_two` over all 8 A/B/C
+  combinations (0–2 legs `Allow`, all 3 legs `RequireHumanApproval`), closed
+  `HostileTaint` enum/helpers (stronger-than-minimum; production enforces via persisted
+  `InboundFlag` codes + latch + read fences), `approval_clears_taint` (trigger +
+  timestamp + snapshotted flagged-message link equality); new hold triggers
+  `tainted_context`/`rule_of_two` with `from_closed_code`, and
+  `counts_as_standing_rule_consent` false for flagged/tainted/rule-of-two/reviewer
+  errors; `DenyKind::TurnChanged`; `ConnectorDenyKind::{TaintedContext, TurnChanged}`;
+  template invocation inputs (`current_turn_flagged`, `conversation_tainted`,
+  `pinned_turn_current`, `sensitive_read_in_turn`); setup/rule suggestions exclude new
+  holds; tests `crates/peergent-core/tests/taint_contract.rs`.
+- **Schema v12 / epoch 5** (`crates/peergent-store`): fresh DDL + `migrate_v11_to_v12`
+  adding nullable `turn_message_id` + indexes to `connector_action_uses` and
+  `quick_reply_uses` and `approval_taint_links` table (rows/audit preserved; all
+  v1..v11 paths chain; migrated approvals have no link so cannot clear a latch);
+  `validate_v12_shape` on both opens (turn columns + `approval_taint_links`);
+  read-only requires exact v12 + epoch 5; rowid-only latest-inbound ordering;
+  missing/corrupt flags row (missing row or invalid JSON) fails closed `Corrupt`;
+  `sensitive_read_in_turn`, `latest_inbound_state`, `latest_inbound_flags`,
+  `inbound_message_flags`; `consume_connector_action_use(..., turn_message_id, ...)`
+  performs atomic flags → latch → turn checks before increment (denied consumes no
+  use; records turn id; `Denied(FlaggedInbound|TaintedContext|TurnChanged)`);
+  `QuickReplyFacts`/`reserve_quick_reply_use(..., turn_message_id, ...)` resolves/records
+  pinned turn; new `QuickReplyDispatchStatus::{TaintedHold, RuleOfTwoHold}` and hold/
+  deny codes; commit-check/queued-dispatch fences with `turn_changed` precedence;
+  `hold_approval_atomic_for_turn` snapshots the source/latch flagged message into
+  `approval_taint_links`; tests `crates/peergent-store/tests/m4_phase4_store.rs` (9
+  including concurrent read-vs-reserve/commit invariant, corrupt flags JSON, v11
+  quick-reply migration row, queue-commit `TaintedHold`/`TurnChanged`).
+- **Daemon / broker / ACP / MCP taint wiring** (`crates/peergent`): new
+  `daemon_taint.rs` single fact loader (`TurnTaintSnapshot`, `load_turn_taint`,
+  `load_conversation_taint`); persisted flags authoritative (unioned with detector,
+  fail closed on corrupt); sticky taint suppresses auto-draft/job, broker/legacy
+  calendar tools (no grant consumed), template offers, and holds templates/free text;
+  approval latch clear restricted to a `flagged_inbound` hold whose snapshotted
+  flagged-message link equals the current latch (`approval_taint_links`, plus
+  timestamp/trigger), so holds for older turns never clear a newer latch;
+  `ApprovalTaintSource::{Pinned(Option<&str>), CurrentLatch}` makes empty-turn
+  broker/ACP runs record no link (a flagged inbound arriving mid-run cannot be cleared
+  by approving that empty-turn draft) while unpinned MCP free text snapshots the
+  current latch; broker/ACP runs pin `turn_message_id` into tool consume, template
+  invocation, and hold source turn (ACP uses the message id captured by
+  `latest_inbound_context`); completed same-turn sensitive read → template egress held `rule_of_two` (no
+  outbound, no use consumed); newer inbound mid-run → `turn_changed` with slots
+  discarded, connector use failed (no refund), and live flagged codes in the denial
+  audit; an unconfirmed `Completed` transition fails closed (`connector_unavailable`,
+  slots not returned, use marked failed) so the same-turn read fact cannot vanish;
+  `turn_changed` template denials are retryable under MCP idempotency; queued template
+  dispatch/drain cancels with no deposit (`turn_changed` before flags/latch/superseded);
+  legacy raw free/busy stub/custom embedder providers declared synthetic/non-sensitive
+  and outside the production read fence; MCP snapshot loads latest inbound id, MCP
+  template descriptions mention sticky taint + same-turn read holds; closed trigger
+  mappings for `tainted_context`/`rule_of_two`/`turn_changed`. Tests
+  `crates/peergent/tests/taint_flow.rs` (10 including positive tied approval clear,
+  overlapping newer latch non-clear, empty-turn broker mid-run non-clear, actual
+  template `HeldTainted`, failed `Completed` fail-closed), `inbound_defense_flow.rs`
+  sticky auto-draft suppression, `mcp_contract.rs` tainted template hold,
+  `acp_daemon.rs` tainted ACP hold + empty-turn ACP mid-run non-clear.
+- **Postbox/drain + surfaces:** `PostboxCommitRejection`/`DaemonError` mappings for new
+  holds; drain cancels non-`Allowed` statuses with no deposit; human-approved queued
+  drafts unaffected by later taint; CLI/web/MCP/adapters and frontend fixtures updated
+  to v12/epoch 5; approval UI/JSON display raw closed trigger codes; store test for
+  queued template drain Rule-of-Two/Tainted cancellation and non-template queued draft.
+- **Transparency & metadata audit:** new [`docs/TRANSPARENCY.md`](docs/TRANSPARENCY.md)
+  who-can-see-what matrix for Noise/TCP, iroh+n0, Postbox, ACP/provider, broker/reviewer
+  provider, connector vault/worker/`calendar_http`, local CLI/web/MCP/adapters/hooks,
+  and OS/SQLite/audit; metadata notes (web path IDs behind reverse proxy, invite
+  fragment, status/doctor, MCP template visibility, ACP proxy token/mountinfo, relay
+  metadata, fuzz/deny scope) and trigger-code legend; `transparency_flow.rs` canary
+  sweep over allowed vs forbidden surfaces.
+- **Fuzz / seeded / chaos:** pure `peergent_crypto::validate_sealed_envelope`
+  (pre-KDF header/params/base64/bounds, shared by `open_secret`) and
+  `peergent_connector::backend::parse_freebusy_response_body` (strict bounded parser;
+  empty body keeps `ProviderBadResponse`, only oversize is `ResponseTooLarge`);
+  four new fuzz targets (`sealed_envelope`, `connector_frame`, `calendar_response`,
+  `endpoint_url`; `fuzz/Cargo.toml` adds `peergent-connector`); always-on seeded
+  malformed loops (`sealed_contract`, `connector_malformed`, Postbox `protocol_seal`);
+  chaos tests `connector_chaos` (truncated vault/catalog, unwritable connectors dir,
+  failed-sync catalog intact, repair via sync), `m4_phase4_chaos` (truncated/garbage
+  SQLite fail both opens, unwritable parent, future `user_version` rejected without
+  modification), worker dead-PID run-dir sweep; evidence in
+  [`docs/security/2026-12-30-m4-chaos-evidence.md`](docs/security/2026-12-30-m4-chaos-evidence.md).
+- **Supply chain:** `rusqlite 0.32.1 -> 0.44.0` with bundled `libsqlite3-sys 0.41.0`
+  (SQLite 3.55.0, closes bundled-SQLite `RUSTSEC-2026-0459`); runtime version test
+  `crates/peergent-store/tests/sqlite_version.rs` (≥3.54.0); `deny.toml` (empty advisory
+  ignore list, explicit license allowlist, wildcard deny, crates.io-only sources);
+  workspace path crates carry explicit `version = "0.1.0-alpha.3"`; `cargo deny check`
+  clean; CI `supply-chain` job (`cargo-deny 0.22.3`).
+- **Docs & exit evidence:** new redacted synthetic report
+  [`docs/security/2026-12-30-redteam-m4-exit.md`](docs/security/2026-12-30-redteam-m4-exit.md)
+  (H1–H8 disposition, H9–H14, evidence, open M4 gate items); PROTOCOL §20 contract +
+  supersession notes in §6/§18/§19 + Phase 4 section in THREAT_MODEL; ROADMAP M4
+  checklist/current state, README, SECURITY, ADAPTERS, integration READMEs updated to
+  v12/epoch 5 and stale five-tool/schema v9/Phase 3-deferred/four-fuzz-target claims
+  fixed. No M4 gate/tag claim.
+
+### Residuals (honest)
+
+Flags remain best-effort EN/ID deterministic tripwires (no classifier/ML; no full
+CaMeL/FIDES per-value IFC); sticky taint is relationship-level; template selection
+steering on already-eligible unflagged templates remains; transactional fences precede
+network delivery (one already-authorized message may deliver if taint changes in
+between); same-UID DB/host/worker attackers and keyloggers/session theft remain outside
+the boundary; legacy raw `freebusy` stub/custom embedder providers are synthetic/
+non-sensitive only; Postbox sealing remains classical; default iroh uses n0 relay/
+discovery; `fuzz/Cargo.lock` and `web/bun.lock` are outside `cargo deny` workspace
+scope; macOS ACP remains fail-closed (Phase 1b parked); no external security audit.
+
 ## [Unreleased] — M4 Phase 3: connector credential vault, privilege-separated worker, typed calendar free/busy action (on branch `m4-security-hardening`; not tagged)
 
 Implements `docs/superpowers/specs/2026-12-30-peergent-m4-phase3-connector-vault-design.md`.

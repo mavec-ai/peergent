@@ -39,6 +39,7 @@ fn input<'a>(
         relationship_active: true,
         capability_granted: true,
         flagged_inbound: false,
+        conversation_tainted: false,
         grant,
         action,
         now_ms: NOW,

@@ -7,14 +7,15 @@ extension), and **Antigravity CLI/App/IDE** (native plugin; Google replaced Gemi
 consumer tiers with Antigravity CLI on 2026-06-18), plus read-only counts-only hooks,
 best-effort reminders, and adapter-aware `peergent doctor`.
 
-Protocol v3 is unchanged. Store schema is **v11** (`policy_epoch=4`,
-`quick_replies_and_connectors`; Phase 3 connector grants add v11 tables) and MCP exposes
-**exactly six** tools in M4 Phase 0/2/3 (on branch `m4-security-hardening`,
-unreleased). Read-only hook open requires exact v11 + `policy_epoch == 4` (no
-migration/pragma writes); hooks/adapters never read the connector vault, worker run
-dir, passphrase file, or worker socket. Wrappers/hooks/plugins unset
+Protocol v3 is unchanged. Store schema is **v12** (`policy_epoch=5`,
+`taint_aware_rule_of_two`; Phase 4 adds turn-correlation columns on connector and
+quick-reply uses) and MCP exposes **exactly six** tools in M4 Phase 0/2/3/4 (on branch
+`m4-security-hardening`, unreleased). Read-only hook open requires exact v12 +
+`policy_epoch == 5` (no migration/pragma writes); hooks/adapters never read the connector
+vault, worker run dir, passphrase file, or worker socket. Wrappers/hooks/plugins unset
 `PEERGENT_CONNECTOR_PASSPHRASE_FILE`; `peergent_status` adds `connector_mode` and
-`connector_grants_active` only (no connector tools or mutation paths). Adapters add
+`connector_grants_active` only (no connector tools or mutation paths; sticky taint and
+Rule-of-Two holds are daemon policy, not adapter authority). Adapters add
 **no** agent authority: approvals, rule confirmation, raw transcripts, revocation, and
 setup remain human-only; every free-text draft from a harness goes through MCP and
 always waits for human approval or is denied (no mode/rule/reviewer can authorize a
@@ -277,9 +278,9 @@ peergent hook --agent <opencode|claude-code|codex|gemini|antigravity> --event <E
 - Reads **no stdin** (harness payloads ignored), never requires `PEERGENT_PASSPHRASE`,
   never opens the daemon/keystore, never uses the network, never creates `.locks`, temp
   files, or backups. It opens `<data_dir>/peergent.sqlite` via `Store::open_read_only`
-  (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`, exact schema `user_version == 11`
-  + `policy_epoch == 4` check, no migration/pragma writes). Missing/corrupt/wrong-schema
-  stores (including pre-v11) or corrupt rows → no output, exit 0. SQLite may create
+  (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`, exact schema `user_version == 12`
+  + `policy_epoch == 5` check, no migration/pragma writes). Missing/corrupt/wrong-schema
+  stores (including pre-v12) or corrupt rows → no output, exit 0. SQLite may create
   `-wal`/`-shm` read-side sidecars when a WAL database
   has no sidecars and no writer; the main DB/rows/audit are never written.
 - Counts match the web Approval/Status scope: only the newest relationship per peer

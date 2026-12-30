@@ -32,7 +32,7 @@ use thiserror::Error;
 mod connector_store;
 mod quick_reply_store;
 
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 
 /// Phase 0 approval-queue limits. Exported so the daemon and tests agree on
 /// the exact enforcement constants.
@@ -41,13 +41,15 @@ pub const MAX_PENDING_APPROVALS_GLOBAL: usize = 100;
 pub const UNTRUSTED_SUBMISSION_WINDOW_MS: u64 = 60_000;
 pub const UNTRUSTED_SUBMISSION_MAX_PER_WINDOW: usize = 10;
 pub const IDEMPOTENCY_TTL_MS: u64 = 86_400_000;
-/// Current policy epoch stored in `policy_meta`; v11 refuses other epochs.
-pub const POLICY_EPOCH: u32 = 4;
+/// Current policy epoch stored in `policy_meta`; v12 refuses other epochs.
+pub const POLICY_EPOCH: u32 = 5;
 /// Human-readable policy description stored in `policy_meta`.
-pub const POLICY_DESCRIPTION: &str = "quick_replies_and_connectors";
+pub const POLICY_DESCRIPTION: &str = "taint_aware_rule_of_two";
 /// Closed approval trigger codes accepted on write.
-pub const CLOSED_APPROVAL_TRIGGERS: [&str; 4] = [
+pub const CLOSED_APPROVAL_TRIGGERS: [&str; 6] = [
     "flagged_inbound",
+    "tainted_context",
+    "rule_of_two",
     "human_approval_required",
     "reviewer_ask",
     "reviewer_error",
@@ -65,6 +67,12 @@ fn hold_reason_for_trigger(trigger: &str) -> &'static str {
     match trigger {
         "flagged_inbound" => {
             "Inbound message was flagged for prompt injection; human approval required."
+        }
+        "tainted_context" => {
+            "Conversation is tainted until a human resets the flagged-inbound hold; human approval required."
+        }
+        "rule_of_two" => {
+            "A sensitive calendar read occurred in this conversation turn; human approval required before sending."
         }
         "reviewer_ask" => "Reviewer triage requires human approval.",
         "reviewer_error" => "Reviewer triage failed; human approval required.",
@@ -150,6 +158,8 @@ pub enum InboundInsertOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickReplyBlock {
     FlaggedHold,
+    TaintedHold,
+    RuleOfTwoHold,
     Denied(DenyKind),
 }
 
@@ -157,6 +167,8 @@ impl QuickReplyBlock {
     pub const fn code(self) -> &'static str {
         match self {
             QuickReplyBlock::FlaggedHold => "flagged_inbound",
+            QuickReplyBlock::TaintedHold => "tainted_context",
+            QuickReplyBlock::RuleOfTwoHold => "rule_of_two",
             QuickReplyBlock::Denied(kind) => kind.as_str(),
         }
     }
@@ -206,6 +218,7 @@ pub struct ConnectorActionUse {
     pub outcome: ConnectorUseOutcome,
     pub created_at_ms: u64,
     pub resolved_at_ms: Option<u64>,
+    pub turn_message_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,6 +326,8 @@ impl QuickReplyUseReservation {
 pub enum ReserveQuickReplyOutcome {
     Reserved(QuickReplyUseReservation),
     HeldFlagged,
+    HeldTainted,
+    HeldRuleOfTwo,
     Denied(DenyKind),
 }
 
@@ -321,6 +336,8 @@ pub enum ReserveQuickReplyOutcome {
 pub enum QuickReplyDispatchStatus {
     Allowed,
     FlaggedHold,
+    TaintedHold,
+    RuleOfTwoHold,
     Denied(DenyKind),
 }
 
@@ -341,6 +358,17 @@ pub struct QuickReplyPolicyFacts {
     pub pending_approval: bool,
     pub last_outbound_automatic: bool,
     pub invocation_in_progress: bool,
+    pub turn_message_id: Option<String>,
+    pub turn_current: bool,
+    pub conversation_tainted: bool,
+    pub sensitive_read_in_turn: bool,
+}
+
+/// Persisted latest-inbound turn snapshot (rowid insertion order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatestInboundState {
+    pub message_id: String,
+    pub flags: Vec<InboundFlag>,
 }
 
 /// Content-free provenance for approvals held from a quick-reply invocation.
@@ -370,6 +398,20 @@ pub enum IdempotencyUseLookup {
 pub struct ApprovalApprovedCommit {
     pub finished: bool,
     pub latch_cleared: Option<RelationshipFlagLatch>,
+}
+
+/// Where a `flagged_inbound` approval's taint-link snapshot comes from.
+///
+/// `Pinned` is used by broker/ACP runs (including `None` when the run started
+/// with no inbound turn: no link is recorded, even if a flagged inbound arrives
+/// mid-run). `CurrentLatch` is used by direct MCP free-text holds with no pinned
+/// run, where snapshotting the current latch is the correct source context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalTaintSource<'a> {
+    /// Source/pinned conversation turn (None records no taint link).
+    Pinned(Option<&'a str>),
+    /// Snapshot the current `relationship_flag_latches.flagged_message_id`.
+    CurrentLatch,
 }
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -1060,8 +1102,8 @@ CREATE TABLE policy_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
-INSERT INTO policy_meta (key, value) VALUES ('policy_epoch', '4');
-INSERT INTO policy_meta (key, value) VALUES ('description', 'quick_replies_and_connectors');
+INSERT INTO policy_meta (key, value) VALUES ('policy_epoch', '5');
+INSERT INTO policy_meta (key, value) VALUES ('description', 'taint_aware_rule_of_two');
 
 CREATE TABLE submission_attempts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1127,6 +1169,11 @@ CREATE TABLE approval_quick_reply_provenance (
   recorded_at_ms INTEGER NOT NULL
 );
 
+CREATE TABLE approval_taint_links (
+  approval_id TEXT PRIMARY KEY REFERENCES approvals(id) ON DELETE CASCADE,
+  flagged_message_id TEXT NOT NULL
+);
+
 CREATE TABLE quick_reply_attempts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   relationship_id TEXT NOT NULL REFERENCES relationships(id),
@@ -1150,10 +1197,13 @@ CREATE TABLE quick_reply_uses (
   created_at_ms INTEGER NOT NULL,
   resolved_at_ms INTEGER,
   idempotency_key_hash TEXT,
-  request_fingerprint TEXT
+  request_fingerprint TEXT,
+  turn_message_id TEXT REFERENCES messages(id)
 );
 CREATE INDEX idx_quick_reply_uses_choice
   ON quick_reply_uses(choice_id, created_at_ms);
+CREATE INDEX idx_quick_reply_uses_turn
+  ON quick_reply_uses(relationship_id, turn_message_id, outcome);
 CREATE INDEX idx_quick_reply_uses_rel
   ON quick_reply_uses(relationship_id, created_at_ms);
 CREATE INDEX idx_quick_reply_uses_idem
@@ -1195,11 +1245,26 @@ CREATE TABLE connector_action_uses (
   planned_hash TEXT NOT NULL,
   outcome TEXT NOT NULL CHECK (outcome IN ('consumed','completed','failed')),
   created_at_ms INTEGER NOT NULL,
-  resolved_at_ms INTEGER
+  resolved_at_ms INTEGER,
+  turn_message_id TEXT REFERENCES messages(id)
 );
 CREATE INDEX idx_connector_uses_grant ON connector_action_uses(grant_id, created_at_ms);
 CREATE INDEX idx_connector_uses_rel ON connector_action_uses(relationship_id, created_at_ms);
+CREATE INDEX idx_connector_uses_turn
+  ON connector_action_uses(relationship_id, turn_message_id, outcome);
 "#;
+
+/// Verify the v12 turn-correlation columns exist (shape check independent of
+/// user_version/epoch so a forged/malformed v12 DB fails closed on both opens).
+fn validate_v12_shape(conn: &Connection) -> Result<(), StoreError> {
+    conn.prepare("SELECT turn_message_id FROM connector_action_uses LIMIT 0")
+        .map_err(|_| StoreError::Corrupt("connector_action_uses missing v12 shape".to_string()))?;
+    conn.prepare("SELECT turn_message_id FROM quick_reply_uses LIMIT 0")
+        .map_err(|_| StoreError::Corrupt("quick_reply_uses missing v12 shape".to_string()))?;
+    conn.prepare("SELECT flagged_message_id FROM approval_taint_links LIMIT 0")
+        .map_err(|_| StoreError::Corrupt("approval_taint_links missing v12 shape".to_string()))?;
+    Ok(())
+}
 
 /// A claimed in-flight approval (`pending -> sending`).
 ///
@@ -1249,6 +1314,7 @@ impl Store {
         store.configure(true)?;
         store.migrate()?;
         store.validate_policy_epoch()?;
+        validate_v12_shape(&store.conn)?;
         Ok(store)
     }
 
@@ -1293,6 +1359,7 @@ impl Store {
                 epoch.as_deref().unwrap_or("missing")
             )));
         }
+        validate_v12_shape(&conn)?;
         Ok(Self {
             conn,
             lock_dir: None,
@@ -1368,6 +1435,7 @@ impl Store {
                 Self::migrate_v8_to_v9(&tx)?;
                 Self::migrate_v9_to_v10(&tx)?;
                 Self::migrate_v10_to_v11(&tx)?;
+                Self::migrate_v11_to_v12(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -1381,6 +1449,7 @@ impl Store {
                 Self::migrate_v8_to_v9(&tx)?;
                 Self::migrate_v9_to_v10(&tx)?;
                 Self::migrate_v10_to_v11(&tx)?;
+                Self::migrate_v11_to_v12(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -1393,6 +1462,7 @@ impl Store {
                 Self::migrate_v8_to_v9(&tx)?;
                 Self::migrate_v9_to_v10(&tx)?;
                 Self::migrate_v10_to_v11(&tx)?;
+                Self::migrate_v11_to_v12(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -1404,6 +1474,7 @@ impl Store {
                 Self::migrate_v8_to_v9(&tx)?;
                 Self::migrate_v9_to_v10(&tx)?;
                 Self::migrate_v10_to_v11(&tx)?;
+                Self::migrate_v11_to_v12(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -1414,6 +1485,7 @@ impl Store {
                 Self::migrate_v8_to_v9(&tx)?;
                 Self::migrate_v9_to_v10(&tx)?;
                 Self::migrate_v10_to_v11(&tx)?;
+                Self::migrate_v11_to_v12(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -1423,6 +1495,7 @@ impl Store {
                 Self::migrate_v8_to_v9(&tx)?;
                 Self::migrate_v9_to_v10(&tx)?;
                 Self::migrate_v10_to_v11(&tx)?;
+                Self::migrate_v11_to_v12(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -1431,6 +1504,7 @@ impl Store {
                 Self::migrate_v8_to_v9(&tx)?;
                 Self::migrate_v9_to_v10(&tx)?;
                 Self::migrate_v10_to_v11(&tx)?;
+                Self::migrate_v11_to_v12(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -1438,17 +1512,25 @@ impl Store {
                 Self::migrate_v8_to_v9(&tx)?;
                 Self::migrate_v9_to_v10(&tx)?;
                 Self::migrate_v10_to_v11(&tx)?;
+                Self::migrate_v11_to_v12(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
             9 => {
                 Self::migrate_v9_to_v10(&tx)?;
                 Self::migrate_v10_to_v11(&tx)?;
+                Self::migrate_v11_to_v12(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
             10 => {
                 Self::migrate_v10_to_v11(&tx)?;
+                Self::migrate_v11_to_v12(&tx)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.commit()?;
+            }
+            11 => {
+                Self::migrate_v11_to_v12(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -1857,6 +1939,31 @@ impl Store {
              INSERT INTO policy_meta (key, value) VALUES ('policy_epoch', '4')
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value;
              INSERT INTO policy_meta (key, value) VALUES ('description', 'quick_replies_and_connectors')
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        )?;
+        Ok(())
+    }
+
+    /// v11 -> v12: Phase 4 taint/Rule-of-Two turn correlation + downgrade guard.
+    /// Existing rows keep NULL turn_message_id (legacy/migrated); new daemon writes
+    /// always pin the turn. Bumps policy epoch/description so older binaries reject.
+    fn migrate_v11_to_v12(tx: &Connection) -> Result<(), StoreError> {
+        tx.execute_batch(
+            "ALTER TABLE connector_action_uses
+                ADD COLUMN turn_message_id TEXT REFERENCES messages(id);
+             ALTER TABLE quick_reply_uses
+                ADD COLUMN turn_message_id TEXT REFERENCES messages(id);
+             CREATE INDEX idx_connector_uses_turn
+                ON connector_action_uses(relationship_id, turn_message_id, outcome);
+             CREATE INDEX idx_quick_reply_uses_turn
+                ON quick_reply_uses(relationship_id, turn_message_id, outcome);
+             CREATE TABLE IF NOT EXISTS approval_taint_links (
+                approval_id TEXT PRIMARY KEY REFERENCES approvals(id) ON DELETE CASCADE,
+                flagged_message_id TEXT NOT NULL
+             );
+             INSERT INTO policy_meta (key, value) VALUES ('policy_epoch', '5')
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+             INSERT INTO policy_meta (key, value) VALUES ('description', 'taint_aware_rule_of_two')
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
         )?;
         Ok(())
@@ -2786,6 +2893,31 @@ impl Store {
     }
 
     /// List messages for a relationship in chronological order.
+    /// Latest inbound message by insertion order (rowid), used for turn/taint
+    /// correlation instead of wall-clock timestamps.
+    pub fn latest_inbound_message(
+        &self,
+        relationship_id: &str,
+    ) -> Result<Option<StoredMessage>, StoreError> {
+        let raw: Option<(String, String, String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT relationship_id, direction, envelope_json, created_at_ms
+                 FROM messages
+                 WHERE relationship_id = ?1 AND direction = 'inbound'
+                 ORDER BY rowid DESC LIMIT 1",
+                params![relationship_id],
+                Self::map_message_row,
+            )
+            .optional()?;
+        match raw {
+            None => Ok(None),
+            Some((rel, dir, json, created)) => {
+                Ok(Some(Self::message_from_raw(rel, dir, json, created)?))
+            }
+        }
+    }
+
     pub fn list_messages(&self, relationship_id: &str) -> Result<Vec<StoredMessage>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT relationship_id, direction, envelope_json, created_at_ms
@@ -2914,6 +3046,39 @@ impl Store {
         &mut self,
         approval: &Approval,
     ) -> Result<HoldApprovalOutcome, StoreError> {
+        self.hold_approval_atomic_for_source(approval, ApprovalTaintSource::CurrentLatch)
+    }
+
+    /// Convenience wrapper: pinned source turn (None records no taint link).
+    pub fn hold_approval_atomic_for_turn(
+        &mut self,
+        approval: &Approval,
+        source_turn_message_id: Option<&str>,
+    ) -> Result<HoldApprovalOutcome, StoreError> {
+        self.hold_approval_atomic_for_source(
+            approval,
+            ApprovalTaintSource::Pinned(source_turn_message_id),
+        )
+    }
+
+    /// Snapshot the current latch message id for an unpinned MCP free-text hold.
+    pub fn hold_approval_atomic_for_current_latch(
+        &mut self,
+        approval: &Approval,
+    ) -> Result<HoldApprovalOutcome, StoreError> {
+        self.hold_approval_atomic_for_source(approval, ApprovalTaintSource::CurrentLatch)
+    }
+
+    /// Like `hold_approval_atomic`, but for a `flagged_inbound` hold also
+    /// snapshots the source according to `source` into `approval_taint_links`
+    /// so a later human approval can clear the durable latch only when it is
+    /// tied to that exact flagged message (not merely a timestamp). Other
+    /// triggers never get a taint link.
+    pub fn hold_approval_atomic_for_source(
+        &mut self,
+        approval: &Approval,
+        source: ApprovalTaintSource<'_>,
+    ) -> Result<HoldApprovalOutcome, StoreError> {
         if approval.status != ApprovalStatus::Pending {
             return Err(StoreError::Corrupt(
                 "hold_approval_atomic requires a pending approval".to_string(),
@@ -3017,8 +3182,42 @@ impl Store {
                 payload_json,
             ],
         )?;
+        if approval.trigger == "flagged_inbound" {
+            let linked_turn: Option<String> = match source {
+                ApprovalTaintSource::Pinned(turn) => turn.map(str::to_string),
+                ApprovalTaintSource::CurrentLatch => tx
+                    .query_row(
+                        "SELECT flagged_message_id FROM relationship_flag_latches
+                         WHERE relationship_id = ?1",
+                        params![approval.relationship_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?,
+            };
+            if let Some(flagged_message_id) = linked_turn {
+                tx.execute(
+                    "INSERT OR IGNORE INTO approval_taint_links
+                        (approval_id, flagged_message_id)
+                     VALUES (?1, ?2)",
+                    params![approval.id, flagged_message_id],
+                )?;
+            }
+        }
         tx.commit()?;
         Ok(HoldApprovalOutcome::Created(approval.clone()))
+    }
+
+    /// Flagged message id snapshotted when a `flagged_inbound` approval was held.
+    pub fn approval_taint_link(&self, approval_id: &str) -> Result<Option<String>, StoreError> {
+        let link = self
+            .conn
+            .query_row(
+                "SELECT flagged_message_id FROM approval_taint_links WHERE approval_id = ?1",
+                params![approval_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(link)
     }
 
     /// Fetch an approval by id.
@@ -3129,6 +3328,19 @@ impl Store {
     }
 
     /// Read the Phase 0 policy epoch stored in the database.
+    /// Current stored policy description (read-only diagnostics/tests).
+    pub fn policy_description(&self) -> Result<String, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT value FROM policy_meta WHERE key = 'description'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| {
+                StoreError::Corrupt("policy description missing from policy_meta".to_string())
+            })
+    }
+
     pub fn policy_epoch(&self) -> Result<u32, StoreError> {
         let value: Option<String> = self
             .conn

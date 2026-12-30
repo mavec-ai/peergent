@@ -900,10 +900,10 @@ M3 exit gate **(met; tagged `v0.1.0-alpha.3`)**: crypto v3 review + vectors + mi
 tests; identity lifecycle e2e; rule/approval citation tests; web UI security/e2e smoke;
 adapter smoke; fmt/clippy/tests debug + release; docs synced; independent reviews closed.
 
-## M4 — Reviewer, classifier, policy/taint, sandbox, audit & hardening (Phase 0 delivered on branch; Phase 1–3 + remaining tasks planned)
+## M4 — Reviewer, classifier, policy/taint, sandbox, audit & hardening (Phases 0, 1, 1.5, 2, 3, 4 delivered on branch; classifier/eval + external audit remain open)
 
-**Phase 0 delivered on branch `m4-security-hardening` (unreleased; version stays
-`v0.1.0-alpha.3` until the M4 tag): structural send authorization + hardening.**
+**Phases 0, 1, 1.5, 2, 3, 4 are implemented on branch `m4-security-hardening`
+(unreleased; version stays `v0.1.0-alpha.3` until a future M4 tag; no tag is created).**
 Binding design: [`superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md`](superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md)
 REV 3; plan: [`superpowers/plans/2026-12-29-peergent-m4-security-hardening.md`](superpowers/plans/2026-12-29-peergent-m4-security-hardening.md);
 redacted baseline: [`security/2026-12-29-redteam-alpha3.md`](security/2026-12-29-redteam-alpha3.md).
@@ -976,7 +976,21 @@ redacted baseline: [`security/2026-12-29-redteam-alpha3.md`](security/2026-12-29
   invocation, TTL/caps/atomic reserve) and **Phase 3** calendar connector credential
   vault + privilege-separated worker + typed `calendar.freebusy.read` grants (schema
   v11/epoch 4; PROTOCOL §19). Real Google/CalDAV OAuth connectors remain M5.
-- **Deferred (not shipped in Phase 0/1/1.5/2/3):** **Phase 1b** macOS microVM ACP
+- **Delivered on branch (Phase 4, PROTOCOL §20):** taint-aware Rule of Two + M4 exit
+  hardening (schema **v12**/epoch 5, `taint_aware_rule_of_two`, PROTOCOL §20): pure
+  `peergent_core::taint` truth-table/hostile helpers; durable sticky
+  `relationship_flag_latches`; persisted inbound flags authoritative (unioned with
+  detector, missing/corrupt fails closed); `turn_message_id` on connector/quick-reply
+  uses with rowid-only latest inbound; deterministic fences (tool denial/auto-draft/
+  template offer/hold/cancel) and `rule_of_two` hold for same-turn sensitive read →
+  template auto-send (no use consumed/no outbound); mid-call `turn_changed` discards
+  slots and fails use (no refund); approval only clears a tied `flagged_inbound` latch;
+  [`docs/TRANSPARENCY.md`](TRANSPARENCY.md) matrix + canary sweep; four new fuzz targets plus seeded/
+  chaos evidence (`docs/security/2026-12-30-m4-chaos-evidence.md`); `rusqlite 0.44`
+  (SQLite 3.55.0) closes RUSTSEC-2026-0459 + `deny.toml` + CI `supply-chain` job;
+  redacted red-team exit report (`docs/security/2026-12-30-redteam-m4-exit.md`).
+  Classifier/ML remains deferred; no M4 gate or tag claim.
+- **Deferred (not shipped in Phase 0/1/1.5/2/3/4):** **Phase 1b** macOS microVM ACP
   backend (Apple Containerization; parked for M4 with entry criteria); real
   Google/CalDAV connectors, multi-device vault/connector sync, backup/restore of
   connector state, web grant management, MCP connector tools. Also deferred:
@@ -986,9 +1000,10 @@ redacted baseline: [`security/2026-12-29-redteam-alpha3.md`](security/2026-12-29
   code-switching, and structural vs detector approaches before any classifier/connector
   relies on flags (no regex language whack-a-mole); per user decision (2026-12-30)
   regex/classifier mitigation is deferred until evidence warrants a separate optional
-  spec/plugin; local multilingual classifier, taint-aware policy/Rule of Two, full
-  CaMeL-style interpreter/classifier corpus/DLP, enterprise SSO/SIEM, TLS MITM/SOCKS
-  proxy, containers/gVisor, same-UID host isolation.
+  spec/plugin; local multilingual classifier, full CaMeL/FIDES-style per-value IFC,
+  classifier corpus/DLP, enterprise SSO/SIEM, TLS MITM/SOCKS proxy, containers/gVisor,
+  same-UID host isolation. Phase 4 ships coarse taint (relationship latch + turn
+  correlation + derived labels), not full IFC.
 - **Explicit residuals today (Phase 1.5 update):** precheck is not DLP; same-UID
   host/terminal and PTY gates are not an OS sandbox; Linux ACP is sandboxed with strict
   bwrap/seccomp/proxy/relay + per-run systemd user-scope CPU/memory/PID limits and
@@ -1006,7 +1021,12 @@ redacted baseline: [`security/2026-12-29-redteam-alpha3.md`](security/2026-12-29
   best-effort Postbox withdrawal. Phase 3 update: connector vault/worker/typed
   calendar.freebusy.read grants + schema v11/epoch 4 delivered on branch; see PROTOCOL
   §19. Residuals: same-UID separation boundary, public DNS/CA port 443 only, no-refund
-  consumed uses, wall-clock rollback TTL extension, real OAuth connectors M5.**
+  consumed uses, wall-clock rollback TTL extension, real OAuth connectors M5. Phase 4
+  update: taint-aware Rule of Two + schema v12/epoch 5 delivered on branch; see PROTOCOL
+  §20. Residuals: flags remain best-effort EN/ID tripwires (no classifier/full IFC),
+  template selection steering on already-eligible unflagged templates, check-then-network
+  linearization at delivery, same-UID DB/host attacker, legacy raw stub synthetic only,
+  `fuzz/Cargo.lock`/`web/bun.lock` outside `cargo deny` scope, no external audit.**
 
 Theme: move from deterministic baselines to measured, adversarial, independently
 reviewed defenses before any public launch. Ordered tasks (remaining work):
@@ -1057,17 +1077,28 @@ reviewed defenses before any public launch. Ordered tasks (remaining work):
 7. **Fuzz/chaos/property hardening.** Wire/envelope/invite/store parsers; malformed-input
    corpus; disk-full/crash/restart; dependency/supply-chain review.
 
-M4 exit gate (Phase 0 alone does **not** meet it): eval/red-team results published
-(internal/public as appropriate); classifier metrics (ASR + benign FPR + adaptive) +
-additive pipeline tests; taint-aware policy/Rule of Two tests (no
-untrusted-input-to-sensitive-egress path without approval); Phase 1 sandbox/egress
-escape tests as a hard gate before M5; Phase 2 quick-reply/template tests (schema v10,
-six MCP tools with `peergent_list_templates`); Phase 3 connector vault/worker/grant/
-CLI/daemon/SSRF tests (schema v11); external
-audit completed and findings closed/documented; fuzz/chaos suite green; fmt/clippy/tests
-debug + release; docs/threat model synced. Phase 0 delivered on branch satisfies the
-structural authorization/hardening foundation and the deterministic red-team regression
-baseline, not the deferred phases above.
+M4 exit gate (**not met yet**; Phases 0–4 do not by themselves close it):
+- **Met on branch:** deterministic synthetic/red-team evidence and regression baseline
+  (`docs/security/2026-12-30-redteam-m4-exit.md`); taint-aware Rule of Two tests (no
+  untrusted-input/sensitive-read-to-external-egress path without human approval; sticky
+  taint + turn correlation, schema v12/epoch 5, PROTOCOL §20); Phase 1/1.5
+  sandbox/egress/containment escape tests (Linux strict, macOS fail-closed);
+  Phase 2 quick-reply/template tests (six MCP tools); Phase 3 connector vault/worker/
+  grant/CLI/daemon/SSRF tests; Phase 4 transparency canary, fuzz/seeded/chaos evidence,
+  rusqlite advisory closure + `cargo deny` CI; fmt + clippy local/`+1.101.0` + debug and
+  release workspace tests (832 passed / 0 failed / 6 ignored across 117 test binaries
+  each; 0 warnings) + web frozen install/typecheck/vitest 97/97/build/Playwright e2e 1/1
+  + asset fallback/real tests + adapter smoke + `check_links.py` (59 files);
+  docs/threat model/PROTOCOL/README/SECURITY/CHANGELOG synced; two independent
+  adversarial code reviews completed and both delta reviews returned APPROVE.
+- **Still open:** external security audit + bug-bounty preparation (independent
+  findings closed/documented); local/private multilingual classifier + evaluation
+  harness with ASR/benign-FPR/adaptive metrics (deferred by user decision — Phase 0
+  deterministic tripwire only); Phase 1b macOS microVM ACP backend (parked; macOS ACP
+  remains fail-closed); real Google/CalDAV OAuth connectors (M5 scope); native Windows
+  verification (local `cargo check --target x86_64-pc-windows-gnu` blocked by missing
+  `x86_64-w64-mingw32-gcc` in this environment — not claimed verified).
+No M4 tag (`v0.1.0-alpha.4`) or M5 start until those gate items are resolved.
 
 ## M5 — Shared Spaces, connectors, packaging, v0.1 launch (planned)
 
@@ -1149,9 +1180,12 @@ compatibility promise published.
   gate met and tagged; `v0.1.0-alpha.2` was the M2 gate, `v0.1.0-alpha.1` remains at
   `8372284`. **M4 Phase 0 is implemented on branch `m4-security-hardening` (not tagged;
   version stays `v0.1.0-alpha.3` during Phase 0 per spec §13).** Next milestone gate:
-  M4 (`v0.1.0-alpha.4`) after remaining M4 phases (1 sandbox/egress, 2 quick
-  replies/templates schema v10 + `peergent_list_templates`, 3 connector vault/privsep
-  schema v11 — all implemented on branch) and exit criteria are met.
+  M4 (`v0.1.0-alpha.4`) after remaining M4 exit criteria (external audit, classifier/
+  eval deferred by user decision, Phase 1b macOS ACP parked) are met. M4 Phases 0, 1,
+  1.5, 2, 3, and 4 are implemented on branch `m4-security-hardening` (unreleased; no
+  tag): sandbox/egress/containment, quick replies/templates (schema v10, six MCP
+  tools), connector vault/privsep + calendar grants (schema v11), and taint-aware Rule
+  of Two + exit hardening (schema v12/epoch 5).
 - M1 complete; M2 Tasks 1–3 delivered: iroh transport backend (protocol v2, schema v3),
   broker wiring (`peergent ask`, optional auto-draft, consent-aware free/busy stub,
   trust-preset consent), optional ACP runtime adapter (`peergent ask --runtime acp`,
@@ -1228,8 +1262,11 @@ compatibility promise published.
   hygiene; redacted red-team baseline in `docs/security/2026-12-29-redteam-alpha3.md`.
   Binding spec: `2026-12-29-peergent-m4-security-hardening-design.md` REV 3. Phase 1.5
   ACP sandbox/egress + containment is delivered above; Phase 2 quick replies/schema v10/
-  `peergent_list_templates` and Phase 3 calendar connector vault/privsep (schema v11/
-  epoch 4) are delivered on branch (unreleased); real OAuth connectors remain M5.
+  `peergent_list_templates`, Phase 3 calendar connector vault/privsep (schema v11/
+  epoch 4), and Phase 4 taint-aware Rule of Two + exit hardening (schema v12/epoch 5;
+  `2026-12-30-peergent-m4-phase4-taint-exit-hardening-design.md` rev 2) are delivered on
+  branch (unreleased); real OAuth connectors remain M5. M4 exit gate not yet met
+  (external audit, classifier/eval deferred, Phase 1b parked); no tag.
 - M3–M7 as above; competitive research baseline:
   [`research/2026-12-27-muse-network-deep-dive.md`](research/2026-12-27-muse-network-deep-dive.md).
 - CI: `ubuntu-24.04` on push/PR (fmt + clippy `-D warnings` + sandbox setup + workspace tests);

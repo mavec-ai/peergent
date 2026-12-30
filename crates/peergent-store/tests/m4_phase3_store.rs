@@ -73,8 +73,8 @@ fn fresh_schema_v11_and_v10_migration_are_empty_and_downgrade_guarded() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("peergent.sqlite");
     let mut store = Store::open(&path).unwrap();
-    assert_eq!(store.policy_epoch().unwrap(), 4);
-    assert_eq!(schema_version(&dir), 11);
+    assert_eq!(store.policy_epoch().unwrap(), 5);
+    assert_eq!(schema_version(&dir), 12);
     store
         .upsert_relationship(&stored_relationship(
             "rel-1",
@@ -85,7 +85,7 @@ fn fresh_schema_v11_and_v10_migration_are_empty_and_downgrade_guarded() {
     store.append_audit("alice", "init", "{}", 1).unwrap();
     drop(store);
     let ro = Store::open_read_only(&path).unwrap();
-    assert_eq!(ro.policy_epoch().unwrap(), 4);
+    assert_eq!(ro.policy_epoch().unwrap(), 5);
     drop(ro);
 
     // Reverse-shape to v10: drop v11 tables and restore v10 policy_meta.
@@ -94,6 +94,8 @@ fn fresh_schema_v11_and_v10_migration_are_empty_and_downgrade_guarded() {
         conn.execute_batch(
             "DROP TABLE connector_action_uses;
              DROP TABLE connector_action_grants;
+             DROP INDEX idx_quick_reply_uses_turn;
+             ALTER TABLE quick_reply_uses DROP COLUMN turn_message_id;
              UPDATE policy_meta SET value = '3' WHERE key = 'policy_epoch';
              UPDATE policy_meta SET value = 'quick_replies_only' WHERE key = 'description';
              PRAGMA user_version = 10;",
@@ -102,14 +104,14 @@ fn fresh_schema_v11_and_v10_migration_are_empty_and_downgrade_guarded() {
     }
     assert!(Store::open_read_only(&path).is_err());
     let migrated = Store::open(&path).unwrap();
-    assert_eq!(schema_version(&dir), 11);
-    assert_eq!(migrated.policy_epoch().unwrap(), 4);
+    assert_eq!(schema_version(&dir), 12);
+    assert_eq!(migrated.policy_epoch().unwrap(), 5);
     assert!(migrated.list_all_connector_grants().unwrap().is_empty());
     assert_eq!(migrated.verify_audit_chain().unwrap(), 1);
     drop(migrated);
 
     let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.pragma_update(None, "user_version", 12).unwrap();
+    conn.pragma_update(None, "user_version", 13).unwrap();
     drop(conn);
     assert!(matches!(
         Store::open(&path),
@@ -182,6 +184,7 @@ fn create_supersede_caps_validation_and_prune_with_uses() {
             "rel-1",
             &acct,
             CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ,
+            None,
             "act_1",
             "sha256:planned",
             NOW + 30,
@@ -246,6 +249,7 @@ fn consume_is_atomic_no_refund_and_concurrent_last_use_has_one_winner() {
                     "rel-1",
                     &acct,
                     CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ,
+                    None,
                     &format!("act_{i}"),
                     "sha256:planned",
                     NOW + 1,
@@ -313,6 +317,7 @@ fn revoke_idempotent_account_revoke_and_policy_denials() {
                 "rel-1",
                 &acct,
                 CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ,
+                None,
                 "act_x",
                 "sha256:x",
                 NOW + 7
@@ -355,6 +360,7 @@ fn revoke_idempotent_account_revoke_and_policy_denials() {
                 "rel-1",
                 &new_account_handle(),
                 CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ,
+                None,
                 "act_y",
                 "sha256:y",
                 NOW + 14
@@ -369,6 +375,7 @@ fn revoke_idempotent_account_revoke_and_policy_denials() {
                 "rel-1",
                 &acct,
                 CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ,
+                None,
                 "act_y",
                 "sha256:y",
                 NOW + 21 * HOUR
@@ -415,6 +422,7 @@ fn stale_expected_active_grant_and_write_action_consume_are_denied_atomically() 
                 "rel-1",
                 &acct,
                 peergent_core::CONNECTOR_ACTION_CALENDAR_EVENT_CREATE,
+                None,
                 "act_x",
                 "sha256:x",
                 NOW + 6

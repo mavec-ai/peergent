@@ -59,6 +59,8 @@ pub(crate) const STORE_FILE: &str = "peergent.sqlite";
 pub(crate) mod connector_impl;
 #[path = "daemon_quick_reply.rs"]
 pub(crate) mod quick_reply_impl;
+#[path = "daemon_taint.rs"]
+pub(crate) mod taint_impl;
 
 mod authorized {
     use peergent_core::{Approval, AuthorizationBasis, Draft, QuickReplyTemplate, draft_hash};
@@ -1497,6 +1499,7 @@ impl Daemon {
             has_chat_send: peer.relationship.has_capability(Capability::ChatSend),
             parts: &draft.parts,
             inbound_flags: &[],
+            conversation_tainted: false,
             reviewer_configured: self.inner.reviewer.is_some(),
         };
         let decision = match evaluate_pre_review(&input).map_err(map_submission_policy_error)? {
@@ -1516,6 +1519,7 @@ impl Daemon {
             ProposalSource::LocalInteractive,
             "local_interactive",
             None,
+            peergent_store::ApprovalTaintSource::Pinned(None),
             now,
         )
         .await
@@ -1587,6 +1591,7 @@ impl Daemon {
                 &[],
                 Some(&rel_id),
                 false,
+                peergent_store::ApprovalTaintSource::CurrentLatch,
                 now,
             )
             .await;
@@ -1698,6 +1703,7 @@ impl Daemon {
         inbound_flags: &[InboundFlag],
         expected_relationship_id: Option<&str>,
         attempt_reserved: bool,
+        source_turn_message_id: Option<&str>,
         now: u64,
     ) -> Result<SubmitOutcome, DaemonError> {
         if source == ProposalSource::LocalInteractive {
@@ -1714,6 +1720,7 @@ impl Daemon {
             inbound_flags,
             expected_relationship_id,
             attempt_reserved,
+            peergent_store::ApprovalTaintSource::Pinned(source_turn_message_id),
             now,
         )
         .await
@@ -1730,6 +1737,7 @@ impl Daemon {
         inbound_flags: &[InboundFlag],
         expected_relationship_id: Option<&str>,
         attempt_reserved: bool,
+        taint_source: peergent_store::ApprovalTaintSource<'_>,
         now: u64,
     ) -> Result<SubmitOutcome, DaemonError> {
         let mut peer = self.peer(peer_agent_id)?;
@@ -1741,14 +1749,19 @@ impl Daemon {
         let _ = peer_keys_for_v3(&peer)?;
 
         let draft = Draft::chat_send(parts);
+        // Persisted latest flags + durable taint latch are authoritative for every
+        // untrusted source (MCP/broker/ACP); union caller/current assessment flags.
+        let (effective_flags, conversation_tainted) =
+            self.load_conversation_taint(&peer.relationship.id, inbound_flags)?;
         let flag_codes: Vec<&'static str> =
-            inbound_flags.iter().map(|flag| flag.as_str()).collect();
+            effective_flags.iter().map(|flag| flag.as_str()).collect();
         let reviewer_configured = self.inner.reviewer.is_some();
         let policy_input = SubmissionInput {
             source,
             has_chat_send: peer.relationship.has_capability(Capability::ChatSend),
             parts: &draft.parts,
-            inbound_flags,
+            inbound_flags: &effective_flags,
+            conversation_tainted,
             reviewer_configured,
         };
         let pre = evaluate_pre_review(&policy_input).map_err(map_submission_policy_error)?;
@@ -1775,11 +1788,12 @@ impl Daemon {
                     &peer,
                     &draft,
                     decision,
-                    inbound_flags,
+                    &effective_flags,
                     &flag_codes,
                     source,
                     origin_label,
                     None,
+                    taint_source,
                     now,
                 )
                 .await
@@ -1824,11 +1838,19 @@ impl Daemon {
                     Ok(Err(err)) => (ReviewOutcome::Failed, Some(err.code())),
                     Err(_) => (ReviewOutcome::Failed, Some("reviewer_task_failed")),
                 };
+                // Re-load taint facts after reviewer triage so a flag/latch that
+                // arrived mid-triage forces the deterministic hold and a stale
+                // verdict can never bypass it.
+                let (post_flags, post_tainted) =
+                    self.load_conversation_taint(&peer.relationship.id, inbound_flags)?;
+                let post_codes: Vec<&'static str> =
+                    post_flags.iter().map(|flag| flag.as_str()).collect();
                 let post_input = SubmissionInput {
                     source,
                     has_chat_send: peer.relationship.has_capability(Capability::ChatSend),
                     parts: &draft.parts,
-                    inbound_flags,
+                    inbound_flags: &post_flags,
+                    conversation_tainted: post_tainted,
                     reviewer_configured: true,
                 };
                 let decision = evaluate_post_review(&post_input, outcome)
@@ -1837,11 +1859,12 @@ impl Daemon {
                     &peer,
                     &draft,
                     decision,
-                    inbound_flags,
-                    &flag_codes,
+                    &post_flags,
+                    &post_codes,
                     source,
                     origin_label,
                     triage_error,
+                    taint_source,
                     post_now,
                 )
                 .await
@@ -1909,6 +1932,7 @@ impl Daemon {
         origin_label: &'static str,
         triage_error: Option<&'static str>,
         quick_reply: Option<(&str, &str)>,
+        taint_source: peergent_store::ApprovalTaintSource<'_>,
         now: u64,
     ) -> Result<SubmitOutcome, DaemonError> {
         let approval = Approval {
@@ -1925,7 +1949,7 @@ impl Daemon {
         };
         let stored = {
             let mut store = self.lock_store()?;
-            store.hold_approval_atomic(&approval)?
+            store.hold_approval_atomic_for_source(&approval, taint_source)?
         };
         match stored {
             HoldApprovalOutcome::Created(approval) => {
@@ -2044,6 +2068,7 @@ impl Daemon {
         source: ProposalSource,
         origin_label: &'static str,
         triage_error: Option<&'static str>,
+        taint_source: peergent_store::ApprovalTaintSource<'_>,
         now: u64,
     ) -> Result<SubmitOutcome, DaemonError> {
         match decision {
@@ -2071,6 +2096,7 @@ impl Daemon {
                 origin_label,
                 triage_error,
                 None,
+                taint_source,
                 now,
             ),
             SubmissionDecision::Deny {
@@ -2149,7 +2175,8 @@ impl Daemon {
                     | DenyKind::RelationshipInactive
                     | DenyKind::CapabilityMissing
                     | DenyKind::DeliveryFailed
-                    | DenyKind::DeliveryUnknown => {
+                    | DenyKind::DeliveryUnknown
+                    | DenyKind::TurnChanged => {
                         self.audit(
                             "draft_blocked",
                             json!({
@@ -2262,7 +2289,18 @@ impl Daemon {
 
         let expected_latch = {
             let store = self.lock_store()?;
-            store.relationship_flag_latch(&approval.relationship_id)?
+            let taint_link = store.approval_taint_link(&approval.id)?;
+            store
+                .relationship_flag_latch(&approval.relationship_id)?
+                .filter(|latch| {
+                    peergent_core::approval_clears_taint(
+                        &approval.trigger,
+                        approval.created_at_ms,
+                        latch.set_at_ms,
+                        taint_link.as_deref(),
+                        &latch.flagged_message_id,
+                    )
+                })
         };
 
         enum ApprovalDelivery {
@@ -2621,7 +2659,22 @@ impl Daemon {
             return;
         }
         let job_id = eligible_job.map(|job| job.id);
-        if let Some(reason) = auto_draft_suppression_for_turn(assessment) {
+        // Sticky taint: persisted latest flags ∪ assessment flags and the durable
+        // latch (fail closed to suppression if fact loading errors).
+        let (effective_flags, tainted) = self
+            .load_conversation_taint(&stored.relationship.id, assessment.flags())
+            .unwrap_or_else(|_| (assessment.flags().to_vec(), true));
+        let suppression =
+            auto_draft_suppression_for_turn(assessment).or(if !effective_flags.is_empty() {
+                Some("inbound_flags")
+            } else if tainted {
+                Some("tainted_context")
+            } else {
+                None
+            });
+        if let Some(reason) = suppression {
+            let codes: Vec<&'static str> =
+                effective_flags.iter().map(|flag| flag.as_str()).collect();
             if let Some(job_id) = &job_id {
                 let _ = self.audit_ongoing_job_suppressed(
                     job_id,
@@ -2629,7 +2682,7 @@ impl Daemon {
                     &stored.relationship.peer_agent_id,
                     reason,
                     Some(envelope.id.as_str()),
-                    &assessment.codes(),
+                    &codes,
                     now,
                 );
             } else {
@@ -2639,8 +2692,8 @@ impl Daemon {
                     "source": "auto",
                     "reason": reason,
                 });
-                if reason == "inbound_flags" {
-                    detail["flags"] = json!(assessment.codes());
+                if !codes.is_empty() {
+                    detail["flags"] = json!(codes);
                 }
                 let _ = self.audit("broker_suppressed", detail, now);
             }
@@ -3191,6 +3244,12 @@ fn hold_reason_for_code(code: &str) -> &'static str {
     match code {
         "flagged_inbound" => {
             "Inbound message was flagged for prompt injection; human approval required."
+        }
+        "tainted_context" => {
+            "Conversation is tainted until a human resets the flagged-inbound hold; human approval required."
+        }
+        "rule_of_two" => {
+            "A sensitive calendar read occurred in this conversation turn; human approval required before sending."
         }
         "reviewer_ask" => "Reviewer triage requires human approval.",
         "reviewer_error" => "Reviewer triage failed; human approval required.",

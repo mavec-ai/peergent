@@ -268,6 +268,8 @@ fn agent_peer(peer: &StoredRelationship) -> AgentPeer {
 fn closed_trigger(trigger: &str) -> &'static str {
     match trigger {
         "flagged_inbound" => "flagged_inbound",
+        "tainted_context" => "tainted_context",
+        "rule_of_two" => "rule_of_two",
         "human_approval_required" => "human_approval_required",
         "reviewer_ask" => "reviewer_ask",
         "reviewer_error" => "reviewer_error",

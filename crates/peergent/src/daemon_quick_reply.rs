@@ -82,6 +82,7 @@ fn retryable_template_denial(outcome: &SubmitOutcome) -> bool {
                     | "no_inbound_turn"
                     | "relationship_inactive"
                     | "capability_missing"
+                    | "turn_changed"
             )
     )
 }
@@ -132,20 +133,61 @@ impl Daemon {
         peer: &peergent_store::StoredRelationship,
         draft: &Draft,
         inbound_flags: &[InboundFlag],
+        trigger: &'static str,
+        reason: &str,
         origin_label: &'static str,
         choice_id: &str,
         template_hash: &str,
+        source_turn_message_id: Option<&str>,
         now: u64,
     ) -> Result<SubmitOutcome, DaemonError> {
         self.hold_approval(
             peer,
             draft,
-            "flagged_inbound",
-            FLAGGED_HOLD_REASON.to_string(),
+            trigger,
+            reason.to_string(),
             inbound_flags,
             origin_label,
             None,
             Some((choice_id, template_hash)),
+            peergent_store::ApprovalTaintSource::Pinned(source_turn_message_id),
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hold_template_for_trigger(
+        &self,
+        peer: &peergent_store::StoredRelationship,
+        draft: &Draft,
+        inbound_flags: &[InboundFlag],
+        trigger: &'static str,
+        origin_label: &'static str,
+        choice_id: &str,
+        template_hash: &str,
+        source_turn_message_id: Option<&str>,
+        now: u64,
+    ) -> Result<SubmitOutcome, DaemonError> {
+        let reason = match trigger {
+            "flagged_inbound" => FLAGGED_HOLD_REASON,
+            "tainted_context" => {
+                "Conversation is tainted until a human resets the flagged-inbound hold; human approval required."
+            }
+            "rule_of_two" => {
+                "A sensitive calendar read occurred in this conversation turn; human approval required before sending."
+            }
+            _ => "Human approval required before sending.",
+        };
+        self.hold_template_approval(
+            peer,
+            draft,
+            inbound_flags,
+            trigger,
+            reason,
+            origin_label,
+            choice_id,
+            template_hash,
+            source_turn_message_id,
             now,
         )
     }
@@ -278,19 +320,32 @@ impl Daemon {
             QuickReplyDispatchStatus::Denied(kind) => {
                 return self.template_failure_to_denial(&auth, origin_label, kind, now);
             }
-            QuickReplyDispatchStatus::FlaggedHold => {
+            QuickReplyDispatchStatus::FlaggedHold
+            | QuickReplyDispatchStatus::TaintedHold
+            | QuickReplyDispatchStatus::RuleOfTwoHold => {
                 let _ = self.finish_template_use_failed(&auth, now);
-                let flags = self
-                    .lock_store()?
-                    .quick_reply_policy_facts(&current.relationship.id, now, wall_now_for(now))?
-                    .latest_inbound_flags;
-                return self.hold_template_approval(
+                let facts = self.lock_store()?.quick_reply_policy_facts(
+                    &current.relationship.id,
+                    now,
+                    wall_now_for(now),
+                )?;
+                let flags = facts.latest_inbound_flags;
+                let hold_turn = facts.turn_message_id;
+                let trigger = match dispatch {
+                    QuickReplyDispatchStatus::FlaggedHold => "flagged_inbound",
+                    QuickReplyDispatchStatus::TaintedHold => "tainted_context",
+                    QuickReplyDispatchStatus::RuleOfTwoHold => "rule_of_two",
+                    _ => unreachable!("matched hold dispatch"),
+                };
+                return self.hold_template_for_trigger(
                     &current,
                     auth.draft(),
                     &flags,
+                    trigger,
                     origin_label,
                     &choice_id,
                     &template_hash,
+                    hold_turn.as_deref(),
                     now,
                 );
             }
@@ -394,22 +449,31 @@ impl Daemon {
             Err(DaemonError::QuickReplyBlocked(block)) => {
                 let _ = self.finish_template_use_failed(&auth, now);
                 match block {
-                    QuickReplyBlock::FlaggedHold => {
-                        let flags = self
-                            .lock_store()?
-                            .quick_reply_policy_facts(
-                                &current.relationship.id,
-                                now,
-                                wall_now_for(now),
-                            )?
-                            .latest_inbound_flags;
-                        self.hold_template_approval(
+                    QuickReplyBlock::FlaggedHold
+                    | QuickReplyBlock::TaintedHold
+                    | QuickReplyBlock::RuleOfTwoHold => {
+                        let facts = self.lock_store()?.quick_reply_policy_facts(
+                            &current.relationship.id,
+                            now,
+                            wall_now_for(now),
+                        )?;
+                        let flags = facts.latest_inbound_flags;
+                        let hold_turn = facts.turn_message_id;
+                        let trigger = match block {
+                            QuickReplyBlock::FlaggedHold => "flagged_inbound",
+                            QuickReplyBlock::TaintedHold => "tainted_context",
+                            QuickReplyBlock::RuleOfTwoHold => "rule_of_two",
+                            _ => unreachable!("matched hold block"),
+                        };
+                        self.hold_template_for_trigger(
                             &current,
                             auth.draft(),
                             &flags,
+                            trigger,
                             origin_label,
                             &choice_id,
                             &template_hash,
+                            hold_turn.as_deref(),
                             now,
                         )
                     }
@@ -450,6 +514,7 @@ impl Daemon {
         source: peergent_core::ProposalSource,
         origin_label: &'static str,
         expected_relationship_id: Option<&str>,
+        turn_message_id: Option<&str>,
         turn_flags: &[InboundFlag],
         idempotency: Option<&QuickReplyIdempotencyContext>,
         now: u64,
@@ -539,22 +604,28 @@ impl Daemon {
             }
         }
         let combined = InboundAssessment::new(combined);
+        let pinned_turn_current = facts.turn_message_id.as_deref() == turn_message_id;
         let input = TemplateInvocationInput {
             source,
             has_chat_send: peer.relationship.has_capability(Capability::ChatSend),
             parts,
             availability,
-            inbound_flags: combined.flags(),
-            flagged_latched: facts.flag_latch.is_some(),
+            current_turn_flagged: !combined.flags().is_empty(),
+            conversation_tainted: facts.flag_latch.is_some(),
+            pinned_turn_current,
+            sensitive_read_in_turn: facts.sensitive_read_in_turn,
             has_inbound_turn: facts.has_inbound_turn,
             pending_approval: facts.pending_approval,
             last_outbound_automatic: facts.last_outbound_automatic,
             invocation_in_progress: facts.invocation_in_progress,
         };
         let decision = evaluate_template_invocation(&input).map_err(map_submission_policy_error)?;
+        let hold_turn = turn_message_id
+            .or(facts.turn_message_id.as_deref())
+            .map(str::to_string);
 
         match decision {
-            SubmissionDecision::Hold { .. } => {
+            SubmissionDecision::Hold { trigger, reason } => {
                 let draft = draft.ok_or_else(|| {
                     DaemonError::Protocol("template hold without stored template".to_string())
                 })?;
@@ -563,9 +634,12 @@ impl Daemon {
                     &peer,
                     &draft,
                     combined.flags(),
+                    trigger.as_str(),
+                    reason,
                     origin_label,
                     choice_id,
                     &template_hash,
+                    hold_turn.as_deref(),
                     now,
                 )?;
                 Ok(TemplateSubmitResult {
@@ -612,6 +686,7 @@ impl Daemon {
                     peer.relationship.generation,
                     &use_id,
                     &message_id,
+                    turn_message_id,
                     idempotency,
                     now,
                     wall_now,
@@ -634,14 +709,24 @@ impl Daemon {
                             use_consumed: true,
                         })
                     }
-                    ReserveQuickReplyOutcome::HeldFlagged => {
-                        let outcome = self.hold_template_approval(
+                    ReserveQuickReplyOutcome::HeldFlagged
+                    | ReserveQuickReplyOutcome::HeldTainted
+                    | ReserveQuickReplyOutcome::HeldRuleOfTwo => {
+                        let trigger = match reserve {
+                            ReserveQuickReplyOutcome::HeldFlagged => "flagged_inbound",
+                            ReserveQuickReplyOutcome::HeldTainted => "tainted_context",
+                            ReserveQuickReplyOutcome::HeldRuleOfTwo => "rule_of_two",
+                            _ => unreachable!("matched hold outcome"),
+                        };
+                        let outcome = self.hold_template_for_trigger(
                             &peer,
                             &template.draft(),
                             combined.flags(),
+                            trigger,
                             origin_label,
                             &template.choice_id,
                             &template.template_hash,
+                            hold_turn.as_deref(),
                             now,
                         )?;
                         Ok(TemplateSubmitResult {
@@ -847,6 +932,7 @@ impl Daemon {
             }),
             _ => None,
         };
+        let turn_message_id = self.lock_store()?.latest_inbound_message_id(&rel_id)?;
         let result = self
             .submit_template_invocation(
                 peer_agent_id,
@@ -854,6 +940,7 @@ impl Daemon {
                 peergent_core::ProposalSource::HostAgentMcp,
                 "host_agent_mcp",
                 Some(&rel_id),
+                turn_message_id.as_deref(),
                 &[],
                 context.as_ref(),
                 now,
@@ -1124,5 +1211,49 @@ impl Daemon {
             outbound_policy_detail: OutboundPolicyDetail::fixed(),
             quick_replies_active: active,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn denied(code: &str) -> SubmitOutcome {
+        SubmitOutcome::Denied {
+            code: code.to_string(),
+            reason: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn retryable_template_denials_include_turn_changed_and_exclude_final_denials() {
+        assert!(retryable_template_denial(&denied("turn_changed")));
+        for code in [
+            "rate_limited",
+            "approval_limit",
+            "approval_in_progress",
+            "pending_approval",
+            "auto_reply_chain",
+            "quick_reply_in_progress",
+            "no_inbound_turn",
+            "relationship_inactive",
+            "capability_missing",
+        ] {
+            assert!(retryable_template_denial(&denied(code)), "{code}");
+        }
+        for code in [
+            "idempotency_conflict",
+            "template_revoked",
+            "template_integrity_failed",
+            "precheck_failed",
+            "quick_reply_unavailable",
+        ] {
+            assert!(!retryable_template_denial(&denied(code)), "{code}");
+        }
+        assert!(!retryable_template_denial(&SubmitOutcome::Held {
+            approval_id: "appr_x".to_string(),
+            code: "tainted_context".to_string(),
+            reason: "held".to_string(),
+        }));
     }
 }

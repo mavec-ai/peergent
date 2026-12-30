@@ -40,4 +40,4 @@ Available tools: exactly six agent-safe tools (`peergent_status`, `peergent_list
 `peergent_audit_verify`). `peergent_send_draft` takes exactly one of `text` or
 `choice_id`; template text is visible to the agent/provider, and agents cannot
 create/edit/revoke templates or clear flagged holds. Human approval stays in
-`peergent pending` / `peergent web`. Store schema v11 (`policy_epoch=4`).
+`peergent pending` / `peergent web`. Store schema v12 (`policy_epoch=5`).
