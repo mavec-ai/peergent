@@ -13,22 +13,24 @@ use std::{
 };
 
 use peergent_core::{
-    Approval, ApprovalStatus, Capability, CoreError, EndpointDescriptor, LegacyMessageEnvelope,
-    MessageEnvelope, MessageKind, OngoingJob, OngoingJobStatus, Part, Relationship,
-    RelationshipMode, RelationshipState, Rule, RuleProposal, RuleProposalOrigin,
-    RuleProposalStatus, TrustPreset, UserMessage, UserMessageKind,
-    draft_hash as compute_draft_hash, new_device_id, validate_device_id, validate_device_name,
-    validate_endpoint_set,
+    Approval, ApprovalStatus, Capability, CoreError, DenyKind, EndpointDescriptor, InboundFlag,
+    LegacyMessageEnvelope, MessageEnvelope, MessageKind, OngoingJob, OngoingJobStatus, Part,
+    QuickReplyTemplate, QuickReplyValidationError, Relationship, RelationshipMode,
+    RelationshipState, Rule, RuleProposal, RuleProposalOrigin, RuleProposalStatus, TrustPreset,
+    UserMessage, UserMessageKind, assess_inbound_parts, draft_hash as compute_draft_hash,
+    new_device_id, validate_device_id, validate_device_name, validate_endpoint_set,
 };
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, params_from_iter,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 9;
+mod quick_reply_store;
+
+const SCHEMA_VERSION: i64 = 10;
 
 /// Phase 0 approval-queue limits. Exported so the daemon and tests agree on
 /// the exact enforcement constants.
@@ -37,8 +39,10 @@ pub const MAX_PENDING_APPROVALS_GLOBAL: usize = 100;
 pub const UNTRUSTED_SUBMISSION_WINDOW_MS: u64 = 60_000;
 pub const UNTRUSTED_SUBMISSION_MAX_PER_WINDOW: usize = 10;
 pub const IDEMPOTENCY_TTL_MS: u64 = 86_400_000;
-/// Current policy epoch stored in `policy_meta`; v9 refuses other epochs.
-pub const POLICY_EPOCH: u32 = 2;
+/// Current policy epoch stored in `policy_meta`; v10 refuses other epochs.
+pub const POLICY_EPOCH: u32 = 3;
+/// Human-readable policy description stored in `policy_meta`.
+pub const POLICY_DESCRIPTION: &str = "quick_replies_only";
 /// Closed approval trigger codes accepted on write.
 pub const CLOSED_APPROVAL_TRIGGERS: [&str; 4] = [
     "flagged_inbound",
@@ -114,6 +118,200 @@ pub enum HoldApprovalOutcome {
 pub enum SubmissionAttemptOutcome {
     Allowed { count_in_window: usize },
     RateLimited,
+}
+
+/// Durable per-relationship flagged-inbound latch with its compare-and-clear token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelationshipFlagLatch {
+    pub relationship_id: String,
+    pub flagged_message_id: String,
+    pub set_at_ms: u64,
+}
+
+/// Result of compare-and-clear for a flagged-inbound latch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClearLatchOutcome {
+    Cleared(RelationshipFlagLatch),
+    Absent,
+    Mismatch(Option<RelationshipFlagLatch>),
+}
+
+/// Result of inserting/verifying an inbound message id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboundInsertOutcome {
+    Inserted,
+    Duplicate,
+    IdCollision,
+}
+
+/// Why a quick-reply Postbox commit was blocked at commit time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickReplyBlock {
+    FlaggedHold,
+    Denied(DenyKind),
+}
+
+impl QuickReplyBlock {
+    pub const fn code(self) -> &'static str {
+        match self {
+            QuickReplyBlock::FlaggedHold => "flagged_inbound",
+            QuickReplyBlock::Denied(kind) => kind.as_str(),
+        }
+    }
+}
+
+/// Outcome of atomically creating a quick-reply template.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateQuickReplyOutcome {
+    Created(QuickReplyTemplate),
+    Invalid(QuickReplyValidationError),
+    LimitPerRelationship,
+    LimitGlobal,
+    LimitStored,
+    RelationshipNotFound,
+    RelationshipInactive,
+}
+
+/// Result of revoking a quick-reply template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickReplyRevokeResult {
+    pub template: QuickReplyTemplate,
+    pub newly_revoked: bool,
+    pub cancelled_outbox: usize,
+    pub cancelled_message_ids: Vec<String>,
+    pub pending_holds: usize,
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevokeQuickReplyOutcome {
+    Revoked(QuickReplyRevokeResult),
+    NotFound,
+}
+
+/// Closed use-row outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickReplyUseOutcome {
+    Reserved,
+    Sent,
+    Queued,
+    Failed,
+}
+
+impl QuickReplyUseOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            QuickReplyUseOutcome::Reserved => "reserved",
+            QuickReplyUseOutcome::Sent => "sent",
+            QuickReplyUseOutcome::Queued => "queued",
+            QuickReplyUseOutcome::Failed => "failed",
+        }
+    }
+    fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "reserved" => Ok(QuickReplyUseOutcome::Reserved),
+            "sent" => Ok(QuickReplyUseOutcome::Sent),
+            "queued" => Ok(QuickReplyUseOutcome::Queued),
+            "failed" => Ok(QuickReplyUseOutcome::Failed),
+            other => Err(StoreError::Corrupt(format!(
+                "unknown quick-reply use outcome '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Optional MCP idempotency linkage persisted with a quick-reply use row so a
+/// retry after a crash can recover the original outcome without a second use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickReplyIdempotencyContext {
+    pub key_hash: String,
+    pub fingerprint: String,
+}
+
+/// A live quick-reply reservation holding the per-use OS lock guard.
+#[derive(Debug)]
+pub struct QuickReplyUseReservation {
+    pub template: QuickReplyTemplate,
+    pub use_id: String,
+    pub message_id: String,
+    pub claim_id: String,
+    pub generation: u64,
+    pub remaining_uses: u32,
+    _lock: Option<File>,
+}
+
+impl QuickReplyUseReservation {
+    /// True when this reservation owns a file-backed advisory lock.
+    pub fn has_os_lock(&self) -> bool {
+        self._lock.is_some()
+    }
+}
+
+/// Outcome of reserving one quick-reply use.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+pub enum ReserveQuickReplyOutcome {
+    Reserved(QuickReplyUseReservation),
+    HeldFlagged,
+    Denied(DenyKind),
+}
+
+/// Outcome of a pre-transport / queue-commit / drain eligibility check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickReplyDispatchStatus {
+    Allowed,
+    FlaggedHold,
+    Denied(DenyKind),
+}
+
+/// Outcome of atomically committing a direct quick-reply send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitQuickReplyUseOutcome {
+    Committed,
+    ClaimLost,
+    Conflict,
+}
+
+/// Policy facts read in one consistent snapshot for pure template evaluation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QuickReplyPolicyFacts {
+    pub flag_latch: Option<RelationshipFlagLatch>,
+    pub latest_inbound_flags: Vec<InboundFlag>,
+    pub has_inbound_turn: bool,
+    pub pending_approval: bool,
+    pub last_outbound_automatic: bool,
+    pub invocation_in_progress: bool,
+}
+
+/// Content-free provenance for approvals held from a quick-reply invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalQuickReplyProvenance {
+    pub approval_id: String,
+    pub choice_id: String,
+    pub template_hash: String,
+    pub recorded_at_ms: u64,
+}
+
+/// Outcome of recovering a recent quick-reply use for an MCP idempotency key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdempotencyUseLookup {
+    None,
+    Conflict,
+    Live,
+    Finished {
+        outcome: QuickReplyUseOutcome,
+        message_id: String,
+        outbox_expires_at_ms: Option<u64>,
+    },
+}
+
+/// Result of finishing an approval with its outbound message and optional latch clear.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalApprovedCommit {
+    pub finished: bool,
+    pub latch_cleared: Option<RelationshipFlagLatch>,
 }
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -583,14 +781,17 @@ pub enum PostboxCommitRejection {
     QuotaExceeded,
     ApprovalClaimLost,
     ApprovalNotSending,
+    QuickReplyUnavailable(QuickReplyBlock),
 }
 
 /// Result of an atomic queued-postbox commit.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PostboxCommitOutcome {
     Committed {
         row: StoredPostboxOutbox,
         message_inserted: bool,
+        latch_cleared: Option<RelationshipFlagLatch>,
     },
     Rejected(PostboxCommitRejection),
 }
@@ -602,6 +803,7 @@ pub enum PostboxCancelReason {
     GenerationMismatch,
     CapabilityMissing,
     LegacyRelationship,
+    QuickReplyUnavailable,
 }
 
 impl PostboxCancelReason {
@@ -611,6 +813,7 @@ impl PostboxCancelReason {
             Self::GenerationMismatch => "generation_mismatch",
             Self::CapabilityMissing => "capability_missing",
             Self::LegacyRelationship => "legacy_relationship",
+            Self::QuickReplyUnavailable => "quick_reply_unavailable",
         }
     }
 }
@@ -799,8 +1002,8 @@ CREATE TABLE policy_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
-INSERT INTO policy_meta (key, value) VALUES ('policy_epoch', '2');
-INSERT INTO policy_meta (key, value) VALUES ('description', 'human_approval_only');
+INSERT INTO policy_meta (key, value) VALUES ('policy_epoch', '3');
+INSERT INTO policy_meta (key, value) VALUES ('description', 'quick_replies_only');
 
 CREATE TABLE submission_attempts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -822,6 +1025,83 @@ CREATE TABLE idempotency_keys (
     PRIMARY KEY (relationship_id, key)
 );
 CREATE INDEX idx_idempotency_expires ON idempotency_keys(expires_at_ms);
+
+CREATE TABLE quick_reply_templates (
+  choice_id TEXT PRIMARY KEY,
+  relationship_id TEXT NOT NULL REFERENCES relationships(id),
+  peer_agent_id TEXT NOT NULL,
+  label TEXT NOT NULL,
+  text TEXT NOT NULL,
+  template_hash TEXT NOT NULL,
+  draft_hash TEXT NOT NULL,
+  max_uses INTEGER NOT NULL CHECK (max_uses BETWEEN 1 AND 10),
+  uses_count INTEGER NOT NULL DEFAULT 0 CHECK (uses_count >= 0 AND uses_count <= max_uses),
+  created_at_ms INTEGER NOT NULL,
+  expires_at_ms INTEGER NOT NULL,
+  revoked_at_ms INTEGER,
+  revoke_reason TEXT CHECK (revoke_reason IS NULL OR revoke_reason = 'human_revoked'),
+  CHECK ((revoked_at_ms IS NULL) = (revoke_reason IS NULL))
+);
+CREATE INDEX idx_quick_reply_templates_rel
+  ON quick_reply_templates(relationship_id, created_at_ms, choice_id);
+CREATE INDEX idx_quick_reply_templates_live
+  ON quick_reply_templates(revoked_at_ms, expires_at_ms);
+
+CREATE TABLE relationship_flag_latches (
+  relationship_id TEXT PRIMARY KEY REFERENCES relationships(id),
+  flagged_message_id TEXT NOT NULL,
+  set_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE inbound_message_flags (
+  message_id TEXT PRIMARY KEY REFERENCES messages(id),
+  relationship_id TEXT NOT NULL REFERENCES relationships(id),
+  flags_json TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX idx_inbound_message_flags_rel
+  ON inbound_message_flags(relationship_id, message_id);
+
+CREATE TABLE approval_quick_reply_provenance (
+  approval_id TEXT PRIMARY KEY REFERENCES approvals(id),
+  choice_id TEXT NOT NULL,
+  template_hash TEXT NOT NULL,
+  recorded_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE quick_reply_attempts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  relationship_id TEXT NOT NULL REFERENCES relationships(id),
+  source TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX idx_quick_reply_attempts_rel_time
+  ON quick_reply_attempts(relationship_id, created_at_ms);
+
+CREATE TABLE quick_reply_uses (
+  use_id TEXT PRIMARY KEY,
+  choice_id TEXT NOT NULL REFERENCES quick_reply_templates(choice_id),
+  relationship_id TEXT NOT NULL REFERENCES relationships(id),
+  template_hash TEXT NOT NULL,
+  draft_hash TEXT NOT NULL,
+  message_id TEXT NOT NULL UNIQUE,
+  outcome TEXT NOT NULL CHECK (outcome IN ('reserved','sent','queued','failed')),
+  claim_id TEXT NOT NULL,
+  generation INTEGER NOT NULL,
+  reserved_at_ms INTEGER NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  resolved_at_ms INTEGER,
+  idempotency_key_hash TEXT,
+  request_fingerprint TEXT
+);
+CREATE INDEX idx_quick_reply_uses_choice
+  ON quick_reply_uses(choice_id, created_at_ms);
+CREATE INDEX idx_quick_reply_uses_rel
+  ON quick_reply_uses(relationship_id, created_at_ms);
+CREATE INDEX idx_quick_reply_uses_idem
+  ON quick_reply_uses(relationship_id, idempotency_key_hash, created_at_ms);
+CREATE UNIQUE INDEX idx_quick_reply_one_reserved
+  ON quick_reply_uses(relationship_id) WHERE outcome = 'reserved';
 "#;
 
 /// A claimed in-flight approval (`pending -> sending`).
@@ -989,6 +1269,7 @@ impl Store {
                 Self::migrate_v6_to_v7(&tx)?;
                 Self::migrate_v7_to_v8(&tx)?;
                 Self::migrate_v8_to_v9(&tx)?;
+                Self::migrate_v9_to_v10(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -1000,6 +1281,7 @@ impl Store {
                 Self::migrate_v6_to_v7(&tx)?;
                 Self::migrate_v7_to_v8(&tx)?;
                 Self::migrate_v8_to_v9(&tx)?;
+                Self::migrate_v9_to_v10(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -1010,6 +1292,7 @@ impl Store {
                 Self::migrate_v6_to_v7(&tx)?;
                 Self::migrate_v7_to_v8(&tx)?;
                 Self::migrate_v8_to_v9(&tx)?;
+                Self::migrate_v9_to_v10(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -1019,6 +1302,7 @@ impl Store {
                 Self::migrate_v6_to_v7(&tx)?;
                 Self::migrate_v7_to_v8(&tx)?;
                 Self::migrate_v8_to_v9(&tx)?;
+                Self::migrate_v9_to_v10(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -1027,6 +1311,7 @@ impl Store {
                 Self::migrate_v6_to_v7(&tx)?;
                 Self::migrate_v7_to_v8(&tx)?;
                 Self::migrate_v8_to_v9(&tx)?;
+                Self::migrate_v9_to_v10(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -1034,17 +1319,25 @@ impl Store {
                 Self::migrate_v6_to_v7(&tx)?;
                 Self::migrate_v7_to_v8(&tx)?;
                 Self::migrate_v8_to_v9(&tx)?;
+                Self::migrate_v9_to_v10(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
             7 => {
                 Self::migrate_v7_to_v8(&tx)?;
                 Self::migrate_v8_to_v9(&tx)?;
+                Self::migrate_v9_to_v10(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
             8 => {
                 Self::migrate_v8_to_v9(&tx)?;
+                Self::migrate_v9_to_v10(&tx)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.commit()?;
+            }
+            9 => {
+                Self::migrate_v9_to_v10(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -1196,6 +1489,214 @@ impl Store {
              WHERE state = 'deposited'",
             [],
         )?;
+        Ok(())
+    }
+
+    /// v9 -> v10: typed quick replies, persisted inbound flags, flag latch,
+    /// quick-reply attempt/use ledgers, and approval provenance. Creates no
+    /// templates and enables no sends; backfills persisted flag codes and a
+    /// current-turn latch from existing flagged inbound history.
+    fn migrate_v9_to_v10(tx: &Connection) -> Result<(), StoreError> {
+        tx.execute_batch(
+            "CREATE TABLE quick_reply_templates (
+                choice_id TEXT PRIMARY KEY,
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                peer_agent_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                text TEXT NOT NULL,
+                template_hash TEXT NOT NULL,
+                draft_hash TEXT NOT NULL,
+                max_uses INTEGER NOT NULL CHECK (max_uses BETWEEN 1 AND 10),
+                uses_count INTEGER NOT NULL DEFAULT 0 CHECK (uses_count >= 0 AND uses_count <= max_uses),
+                created_at_ms INTEGER NOT NULL,
+                expires_at_ms INTEGER NOT NULL,
+                revoked_at_ms INTEGER,
+                revoke_reason TEXT CHECK (revoke_reason IS NULL OR revoke_reason = 'human_revoked'),
+                CHECK ((revoked_at_ms IS NULL) = (revoke_reason IS NULL))
+             );
+             CREATE INDEX idx_quick_reply_templates_rel
+                ON quick_reply_templates(relationship_id, created_at_ms, choice_id);
+             CREATE INDEX idx_quick_reply_templates_live
+                ON quick_reply_templates(revoked_at_ms, expires_at_ms);
+             CREATE TABLE relationship_flag_latches (
+                relationship_id TEXT PRIMARY KEY REFERENCES relationships(id),
+                flagged_message_id TEXT NOT NULL,
+                set_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE inbound_message_flags (
+                message_id TEXT PRIMARY KEY REFERENCES messages(id),
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                flags_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+             );
+             CREATE INDEX idx_inbound_message_flags_rel
+                ON inbound_message_flags(relationship_id, message_id);
+             CREATE TABLE approval_quick_reply_provenance (
+                approval_id TEXT PRIMARY KEY REFERENCES approvals(id),
+                choice_id TEXT NOT NULL,
+                template_hash TEXT NOT NULL,
+                recorded_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE quick_reply_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                source TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+             );
+             CREATE INDEX idx_quick_reply_attempts_rel_time
+                ON quick_reply_attempts(relationship_id, created_at_ms);
+             CREATE TABLE quick_reply_uses (
+                use_id TEXT PRIMARY KEY,
+                choice_id TEXT NOT NULL REFERENCES quick_reply_templates(choice_id),
+                relationship_id TEXT NOT NULL REFERENCES relationships(id),
+                template_hash TEXT NOT NULL,
+                draft_hash TEXT NOT NULL,
+                message_id TEXT NOT NULL UNIQUE,
+                outcome TEXT NOT NULL CHECK (outcome IN ('reserved','sent','queued','failed')),
+                claim_id TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                reserved_at_ms INTEGER NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                resolved_at_ms INTEGER,
+                idempotency_key_hash TEXT,
+                request_fingerprint TEXT
+             );
+             CREATE INDEX idx_quick_reply_uses_choice
+                ON quick_reply_uses(choice_id, created_at_ms);
+             CREATE INDEX idx_quick_reply_uses_rel
+                ON quick_reply_uses(relationship_id, created_at_ms);
+             CREATE INDEX idx_quick_reply_uses_idem
+                ON quick_reply_uses(relationship_id, idempotency_key_hash, created_at_ms);
+             CREATE UNIQUE INDEX idx_quick_reply_one_reserved
+                ON quick_reply_uses(relationship_id) WHERE outcome = 'reserved';
+             INSERT INTO policy_meta (key, value) VALUES ('policy_epoch', '3')
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+             INSERT INTO policy_meta (key, value) VALUES ('description', 'quick_replies_only')
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        )?;
+
+        // Backfill persisted inbound flags and current-turn flagged latch from
+        // stored history. Unparseable inbound envelopes fail migration closed.
+        struct MsgRow {
+            rowid: i64,
+            relationship_id: String,
+            direction: String,
+            message_id: String,
+            flags: Vec<InboundFlag>,
+            created_at_ms: u64,
+        }
+        let rows: Vec<MsgRow> = {
+            let mut stmt = tx.prepare(
+                "SELECT rowid, relationship_id, direction, id, envelope_json, created_at_ms
+                 FROM messages ORDER BY rowid ASC",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in mapped {
+                let (rowid, relationship_id, direction, message_id, envelope_json, created_at) =
+                    row?;
+                let mut flags = Vec::new();
+                if direction == "inbound" {
+                    let value: Value = serde_json::from_str(&envelope_json).map_err(|e| {
+                        StoreError::Corrupt(format!(
+                            "stored inbound envelope is invalid JSON during v9->v10 migration: {e}"
+                        ))
+                    })?;
+                    let version = value.get("v").and_then(Value::as_u64);
+                    let parts = match version {
+                        Some(3) => {
+                            let env: MessageEnvelope = serde_json::from_value(value).map_err(|e| {
+                                StoreError::Corrupt(format!(
+                                    "stored inbound v3 envelope is invalid during v9->v10 migration: {e}"
+                                ))
+                            })?;
+                            env.parts
+                        }
+                        Some(1) => {
+                            let env: LegacyMessageEnvelope =
+                                serde_json::from_value(value).map_err(|e| {
+                                    StoreError::Corrupt(format!(
+                                        "stored inbound legacy envelope is invalid during v9->v10 migration: {e}"
+                                    ))
+                                })?;
+                            env.parts
+                        }
+                        other => {
+                            return Err(StoreError::Corrupt(format!(
+                                "stored inbound envelope has unsupported version {other:?} during v9->v10 migration"
+                            )));
+                        }
+                    };
+                    flags = assess_inbound_parts(&parts).flags().to_vec();
+                }
+                out.push(MsgRow {
+                    rowid,
+                    relationship_id,
+                    direction,
+                    message_id,
+                    flags,
+                    created_at_ms: created_at.max(0) as u64,
+                });
+            }
+            out
+        };
+        for row in &rows {
+            if row.direction != "inbound" {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO inbound_message_flags
+                    (message_id, relationship_id, flags_json, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    row.message_id,
+                    row.relationship_id,
+                    serde_json::to_string(&row.flags)?,
+                    u64_to_i64(row.created_at_ms)?,
+                ],
+            )?;
+        }
+        let mut last_outbound: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
+        for row in &rows {
+            if row.direction == "outbound" {
+                last_outbound.insert(row.relationship_id.clone(), row.rowid);
+            }
+        }
+        let mut latches: std::collections::HashMap<String, (String, u64)> =
+            std::collections::HashMap::new();
+        for row in &rows {
+            if row.direction != "inbound" || row.flags.is_empty() {
+                continue;
+            }
+            let last = last_outbound
+                .get(&row.relationship_id)
+                .copied()
+                .unwrap_or(0);
+            if row.rowid > last {
+                latches.insert(
+                    row.relationship_id.clone(),
+                    (row.message_id.clone(), row.created_at_ms),
+                );
+            }
+        }
+        for (relationship_id, (message_id, set_at_ms)) in latches {
+            tx.execute(
+                "INSERT INTO relationship_flag_latches
+                    (relationship_id, flagged_message_id, set_at_ms)
+                 VALUES (?1, ?2, ?3)",
+                params![relationship_id, message_id, u64_to_i64(set_at_ms)?],
+            )?;
+        }
         Ok(())
     }
 
@@ -3465,12 +3966,14 @@ impl Store {
         item: &NewPostboxOutbox,
         approval: Option<(&str, &str)>,
         approval_reason: Option<&str>,
+        expected_latch: Option<&RelationshipFlagLatch>,
         now_ms: u64,
     ) -> Result<PostboxCommitOutcome, StoreError> {
         use PostboxCommitOutcome::{Committed, Rejected};
         use PostboxCommitRejection::{
             ApprovalClaimLost, ApprovalNotSending, CapabilityMissing, GenerationMismatch,
-            MessageConflict, QuotaExceeded, RelationshipInactive, RelationshipMismatch,
+            MessageConflict, QuickReplyUnavailable, QuotaExceeded, RelationshipInactive,
+            RelationshipMismatch,
         };
 
         let Some(rel) = Self::get_relationship_conn(tx, &item.relationship_id)? else {
@@ -3531,9 +4034,15 @@ impl Store {
                         if row.relationship_id == item.relationship_id
                             && row.generation == item.generation =>
                     {
+                        let latch_cleared = Self::clear_latch_for_commit_conn(
+                            tx,
+                            &item.relationship_id,
+                            expected_latch,
+                        )?;
                         Ok(Committed {
                             row,
                             message_inserted: false,
+                            latch_cleared,
                         })
                     }
                     Some(_) => Ok(Rejected(MessageConflict)),
@@ -3559,6 +4068,14 @@ impl Store {
             });
         }
 
+        let template_use = match Self::quick_reply_commit_check_conn(tx, item, now_ms)? {
+            Ok(is_template) => is_template,
+            Err(block) => return Ok(Rejected(QuickReplyUnavailable(block))),
+        };
+        if template_use && approval_ctx.is_some() {
+            return Ok(Rejected(RelationshipMismatch));
+        }
+
         if let Some(row) = Self::get_postbox_outbox_conn(tx, &item.message_id)? {
             if row.relationship_id != item.relationship_id || row.generation != item.generation {
                 return Ok(Rejected(MessageConflict));
@@ -3566,9 +4083,15 @@ impl Store {
             if let Some(ctx) = approval_ctx.as_ref() {
                 Self::approval_finish_approved_conn(tx, ctx, now_ms)?;
             }
+            if template_use {
+                let _ = Self::quick_reply_mark_queued_conn(tx, &item.message_id, now_ms)?;
+            }
+            let latch_cleared =
+                Self::clear_latch_for_commit_conn(tx, &item.relationship_id, expected_latch)?;
             return Ok(Committed {
                 row,
                 message_inserted: false,
+                latch_cleared,
             });
         }
 
@@ -3654,6 +4177,13 @@ impl Store {
         if let Some(ctx) = approval_ctx.as_ref() {
             Self::approval_finish_approved_conn(tx, ctx, now_ms)?;
         }
+        if template_use && !Self::quick_reply_mark_queued_conn(tx, &item.message_id, now_ms)? {
+            return Err(StoreError::Corrupt(
+                "quick-reply use was not reserved at queue commit".to_string(),
+            ));
+        }
+        let latch_cleared =
+            Self::clear_latch_for_commit_conn(tx, &item.relationship_id, expected_latch)?;
 
         let row = StoredPostboxOutbox {
             message_id: item.message_id.clone(),
@@ -3673,6 +4203,7 @@ impl Store {
         Ok(Committed {
             row,
             message_inserted,
+            latch_cleared,
         })
     }
 
@@ -3687,10 +4218,21 @@ impl Store {
         item: &NewPostboxOutbox,
         now_ms: u64,
     ) -> Result<PostboxCommitOutcome, StoreError> {
+        self.commit_queued_postbox_with_latch(item, None, now_ms)
+    }
+
+    /// Atomically commit a queued delivery with an optional compare-and-clear
+    /// latch snapshot (used for local human-origin queued sends).
+    pub fn commit_queued_postbox_with_latch(
+        &mut self,
+        item: &NewPostboxOutbox,
+        expected_latch: Option<&RelationshipFlagLatch>,
+        now_ms: u64,
+    ) -> Result<PostboxCommitOutcome, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let outcome = Self::commit_postbox_tx(&tx, item, None, None, now_ms)?;
+        let outcome = Self::commit_postbox_tx(&tx, item, None, None, expected_latch, now_ms)?;
         tx.commit()?;
         Ok(outcome)
     }
@@ -3720,11 +4262,39 @@ impl Store {
         reason: Option<&str>,
         now_ms: u64,
     ) -> Result<PostboxCommitOutcome, StoreError> {
+        self.commit_queued_postbox_approval_with_reason_and_latch(
+            item,
+            approval_id,
+            claim_id,
+            reason,
+            None,
+            now_ms,
+        )
+    }
+
+    /// Same atomic queued-approval commit with an optional human-gesture latch
+    /// snapshot cleared conditionally in the same transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_queued_postbox_approval_with_reason_and_latch(
+        &mut self,
+        item: &NewPostboxOutbox,
+        approval_id: &str,
+        claim_id: &str,
+        reason: Option<&str>,
+        expected_latch: Option<&RelationshipFlagLatch>,
+        now_ms: u64,
+    ) -> Result<PostboxCommitOutcome, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let outcome =
-            Self::commit_postbox_tx(&tx, item, Some((approval_id, claim_id)), reason, now_ms)?;
+        let outcome = Self::commit_postbox_tx(
+            &tx,
+            item,
+            Some((approval_id, claim_id)),
+            reason,
+            expected_latch,
+            now_ms,
+        )?;
         tx.commit()?;
         Ok(outcome)
     }
@@ -3739,26 +4309,59 @@ impl Store {
         message_id: &str,
         delete_message: bool,
     ) -> Result<bool, StoreError> {
+        self.rollback_queued_postbox_with_latch(message_id, delete_message, None)
+    }
+
+    /// Roll back a pending outbox/message commit and, when the commit had
+    /// conditionally cleared a latch, restore that exact latch only if no newer
+    /// latch is present (same transaction).
+    pub fn rollback_queued_postbox_with_latch(
+        &mut self,
+        message_id: &str,
+        delete_message: bool,
+        restore_latch: Option<&RelationshipFlagLatch>,
+    ) -> Result<bool, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = tx.execute(
+        let relationship_id: Option<String> = tx
+            .query_row(
+                "SELECT relationship_id FROM postbox_outbox
+                 WHERE message_id = ?1 AND state = 'pending'",
+                params![message_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(relationship_id) = relationship_id else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        tx.execute(
             "DELETE FROM postbox_outbox WHERE message_id = ?1 AND state = 'pending'",
             params![message_id],
         )?;
-        if changed == 1 {
-            if delete_message {
-                tx.execute(
-                    "DELETE FROM messages WHERE id = ?1 AND direction = 'outbound'",
-                    params![message_id],
-                )?;
-            }
-            tx.commit()?;
-            Ok(true)
-        } else {
-            tx.commit()?;
-            Ok(false)
+        if delete_message {
+            tx.execute(
+                "DELETE FROM messages WHERE id = ?1 AND direction = 'outbound'",
+                params![message_id],
+            )?;
         }
+        if let Some(latch) = restore_latch
+            && latch.relationship_id == relationship_id
+        {
+            tx.execute(
+                "INSERT OR IGNORE INTO relationship_flag_latches
+                    (relationship_id, flagged_message_id, set_at_ms)
+                 VALUES (?1, ?2, ?3)",
+                params![
+                    latch.relationship_id,
+                    latch.flagged_message_id,
+                    u64_to_i64(latch.set_at_ms)?
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Roll back a just-committed pending approval outbox row, optionally
@@ -3772,6 +4375,23 @@ impl Store {
         approval_id: &str,
         message_id: &str,
         delete_message: bool,
+    ) -> Result<bool, StoreError> {
+        self.rollback_queued_postbox_approval_with_latch(
+            approval_id,
+            message_id,
+            delete_message,
+            None,
+        )
+    }
+
+    /// Same as [`Store::rollback_queued_postbox_approval`], restoring a latch
+    /// snapshot cleared by the now-rolled-back commit when no newer latch exists.
+    pub fn rollback_queued_postbox_approval_with_latch(
+        &mut self,
+        approval_id: &str,
+        message_id: &str,
+        delete_message: bool,
+        restore_latch: Option<&RelationshipFlagLatch>,
     ) -> Result<bool, StoreError> {
         let tx = self
             .conn
@@ -3887,6 +4507,20 @@ impl Store {
                 params![message_id],
             )?;
         }
+        if let Some(latch) = restore_latch
+            && latch.relationship_id == row.relationship_id
+        {
+            tx.execute(
+                "INSERT OR IGNORE INTO relationship_flag_latches
+                    (relationship_id, flagged_message_id, set_at_ms)
+                 VALUES (?1, ?2, ?3)",
+                params![
+                    latch.relationship_id,
+                    latch.flagged_message_id,
+                    u64_to_i64(latch.set_at_ms)?
+                ],
+            )?;
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -3963,7 +4597,22 @@ impl Store {
             "SELECT {} FROM postbox_outbox
              WHERE state = 'withdraw_pending' AND next_attempt_at_ms <= ?1
                AND expires_at_ms > ?1
-               AND relationship_id NOT IN (SELECT id FROM relationships WHERE state = 'paused')
+               AND (
+                   relationship_id NOT IN (SELECT id FROM relationships WHERE state = 'paused')
+                   OR EXISTS (
+                       SELECT 1 FROM quick_reply_uses u
+                       LEFT JOIN quick_reply_templates t ON t.choice_id = u.choice_id
+                       WHERE u.message_id = postbox_outbox.message_id
+                         AND (
+                             u.outcome = 'failed'
+                             OR t.choice_id IS NULL
+                             OR t.revoked_at_ms IS NOT NULL
+                             OR t.expires_at_ms <= ?1
+                             OR t.template_hash <> u.template_hash
+                             OR t.draft_hash <> u.draft_hash
+                         )
+                   )
+               )
              ORDER BY next_attempt_at_ms ASC, created_at_ms ASC, message_id ASC
              LIMIT ?2",
             Self::OUTBOX_COLUMNS
@@ -4159,21 +4808,29 @@ impl Store {
         };
         let mut cancels = Vec::new();
         for row in rows {
+            let quick_reply_cancel =
+                Self::quick_reply_outbox_needs_cancel_conn(&tx, &row.message_id, now_ms)?;
             let rel = Self::get_relationship_conn(&tx, &row.relationship_id)?;
-            let reason = match &rel {
-                None => Some(PostboxCancelReason::RelationshipInactive),
-                Some(rel) if rel.is_legacy_v2() => Some(PostboxCancelReason::LegacyRelationship),
-                Some(rel) => {
-                    if rel.relationship.state == RelationshipState::Paused {
-                        None
-                    } else if rel.relationship.state != RelationshipState::Active {
-                        Some(PostboxCancelReason::RelationshipInactive)
-                    } else if rel.relationship.generation != row.generation {
-                        Some(PostboxCancelReason::GenerationMismatch)
-                    } else if !rel.relationship.has_capability(Capability::ChatSend) {
-                        Some(PostboxCancelReason::CapabilityMissing)
-                    } else {
-                        None
+            let reason = if quick_reply_cancel {
+                Some(PostboxCancelReason::QuickReplyUnavailable)
+            } else {
+                match &rel {
+                    None => Some(PostboxCancelReason::RelationshipInactive),
+                    Some(rel) if rel.is_legacy_v2() => {
+                        Some(PostboxCancelReason::LegacyRelationship)
+                    }
+                    Some(rel) => {
+                        if rel.relationship.state == RelationshipState::Paused {
+                            None
+                        } else if rel.relationship.state != RelationshipState::Active {
+                            Some(PostboxCancelReason::RelationshipInactive)
+                        } else if rel.relationship.generation != row.generation {
+                            Some(PostboxCancelReason::GenerationMismatch)
+                        } else if !rel.relationship.has_capability(Capability::ChatSend) {
+                            Some(PostboxCancelReason::CapabilityMissing)
+                        } else {
+                            None
+                        }
                     }
                 }
             };
@@ -4197,6 +4854,14 @@ impl Store {
                     });
                 }
             } else if Self::mark_postbox_withdraw_pending_conn(&tx, &row.message_id, now_ms)? {
+                if reason == PostboxCancelReason::QuickReplyUnavailable {
+                    tx.execute(
+                        "UPDATE quick_reply_uses
+                         SET outcome = 'failed', resolved_at_ms = COALESCE(resolved_at_ms, ?1)
+                         WHERE message_id = ?2 AND outcome = 'queued'",
+                        params![u64_to_i64(now_ms)?, row.message_id],
+                    )?;
+                }
                 cancels.push(PostboxOutboxCancel {
                     message_id: row.message_id,
                     relationship_id: row.relationship_id,

@@ -11,8 +11,9 @@ pub mod error;
 pub mod reviewer;
 
 pub use broker::{
-    BROKER_PROMPT_ID, BROKER_SYSTEM_PROMPT, BrokerAgent, BrokerInput, BrokerOutput,
-    DEFAULT_BROKER_MAX_TOKENS, FreeBusyProvider, FreeBusySlot,
+    BROKER_PROMPT_ID, BROKER_SYSTEM_PROMPT, BrokerAgent, BrokerInput, BrokerOutput, BrokerProposal,
+    BrokerQuickReply, DEFAULT_BROKER_MAX_TOKENS, FreeBusyProvider, FreeBusySlot,
+    MAX_BROKER_QUICK_REPLY_PROMPT_CHARS, render_quick_replies_json,
 };
 pub use client::{
     CHAT_TEMPERATURE, ChatModel, ChatRequest, ChatTimeouts, OpenAiCompatClient,

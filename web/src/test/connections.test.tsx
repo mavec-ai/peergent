@@ -134,7 +134,7 @@ describe("Connections page", () => {
     const summary = within(main).getByText("Pending approvals").parentElement!;
     expect(summary.textContent).toContain("2");
     const policySummary = within(main).getByText("Outbound policy").parentElement!;
-    expect(policySummary.textContent).toContain("Human approval");
+    expect(policySummary.textContent).toContain("Quick replies only");
     const newLink = within(main).getAllByRole("link", { name: /New connection/i })[0];
     expect(newLink).toHaveAttribute("href", "/connect");
     const bobLink = within(main).getByRole("link", { name: /Bob/ });

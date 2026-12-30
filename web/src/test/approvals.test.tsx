@@ -31,6 +31,7 @@ function makeApproval(overrides: Partial<ApprovalView> = {}): ApprovalView {
     resolvedAtMs: null,
     integrityOk: true,
     blockedReason: null,
+    quickReplyProvenance: null,
     ...overrides,
   };
 }
@@ -410,5 +411,29 @@ describe("Approvals center", () => {
     expect(screen.queryByRole("button", { name: "Drop…" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Approve & send/ })).not.toBeInTheDocument();
     expect(screen.getByText(/read-only: no delivery or resolution action/)).toBeInTheDocument();
+  });
+
+  it("shows quick-reply provenance and a warning when the source template is revoked", async () => {
+    installBackend({
+      approvals: [
+        makeApproval({
+          approvalId: "appr_template",
+          trigger: "flagged_inbound",
+          draftHash: "sha256:template",
+          quickReplyProvenance: {
+            choiceId: "tpl_0123456789abcdef0123456789abcdef",
+            templateHash: "sha256:prov",
+            templateStatus: "revoked",
+          },
+        }),
+      ],
+    });
+    renderAppAt("/approvals");
+    expect(await screen.findByText("Quick-reply provenance")).toBeInTheDocument();
+    expect(screen.getByText("tpl_0123456789abcdef0123456789abcdef")).toBeInTheDocument();
+    expect(screen.getByText(/template hash sha256:prov/)).toBeInTheDocument();
+    expect(screen.getByText("Source quick reply is no longer active")).toBeInTheDocument();
+    expect(screen.getByText(/held draft is not dropped/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Approve & send/ })).toBeEnabled();
   });
 });

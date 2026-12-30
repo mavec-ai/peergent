@@ -8,9 +8,15 @@ gate met and tagged. **M4 Phase 0** (structural human-approval-only send authori
 tightening-only reviewer triage, five-tool MCP, schema v9, enrollment `--expect-agent`,
 provider config hygiene, F-06 precision, N-01 non-blocking display output, audit/error
 hygiene) is implemented on branch `m4-security-hardening` and **not yet released**;
-version stays `v0.1.0-alpha.3` until the M4 gate. Phase 1 ACP kernel sandbox, Phase 2
-quick replies/templates (schema v10, `peergent_list_templates`), and Phase 3 connector
-credential vault/privsep are deferred and not shipped.
+version stays `v0.1.0-alpha.3` until the M4 gate. **M4 Phase 1.5** (strict Linux-only
+bubblewrap/seccomp/egress proxy + systemd containment; macOS ACP fail-closed) is also on
+the branch; **M4 Phase 2** is now implemented on the branch: human-authored exact-text
+typed quick replies with deterministic policy, schema **v10** (`SCHEMA_VERSION=10`,
+`POLICY_EPOCH=3`, `description=quick_replies_only`), six MCP tools
+(`peergent_list_templates` plus `choice_id` selection), durable flagged-inbound latch and
+persisted inbound flags, approval provenance, and `outbound_policy:
+"quick_replies_only"`. Phase 3 connector credential vault/privsep remains deferred and
+not shipped. Full Phase 2 contract and residuals: PROTOCOL §18 and THREAT_MODEL.
 We take security reports seriously and welcome responsible disclosure.
 
 ## Reporting a vulnerability
@@ -33,8 +39,8 @@ for a fix before public disclosure.
 
 ## Scope
 
-In scope (M1 + M2 Tasks 1–6 + M3 Tasks 1–5 + M4 Phase 0 on branch; protocol v3, store
-schema v9, envelope v3, five MCP tools in Phase 0):
+In scope (M1 + M2 Tasks 1–6 + M3 Tasks 1–5 + M4 Phase 0/1.5/2 on branch; protocol v3,
+store schema v10 policy epoch 3, envelope v3, six MCP tools):
 - pairing protocol and invite handling (single-use expiring signed multi-endpoint `prg3`
   invites, maximal 32 KiB code cap, hybrid Ed25519 + ML-DSA-65 signatures, atomic consume,
   v2 `prg1`/payload rejection, channel-auth-ordered pairing, SAS v3, pre-SAS replacement
@@ -113,10 +119,11 @@ content outside known patterns can be held and approved); **same-UID host/termin
 PTY gates are not an OS sandbox** (the private `AuthorizedSend` token and TTY checks are
 structural/automation guards, not proof of humanness; in-process embedders and same-UID
 PTY automation are outside the boundary); kernel-level sandboxing/egress mediation for
-ACP harnesses (bwrap/Landlock/seccomp/cgroup, **M4 Phase 1, deferred**) and the
-same-UID/unsandboxed ACP harness residual with inherited provider env (still true today);
-typed quick replies/templates, schema v10, and `peergent_list_templates` (**M4 Phase 2,
-deferred; MCP has five tools in Phase 0**); calendar connector credential vault/privsep
+ACP harnesses is delivered on Linux in **M4 Phase 1.5** (macOS ACP fails closed; microVM
+Phase 1b parked); typed quick replies/templates, schema v10, and
+`peergent_list_templates` (**M4 Phase 2, delivered on branch `m4-security-hardening`,
+unreleased; MCP has six tools**; residuals: selection steering, template text visible to
+agents/providers, no-refund uses, best-effort withdrawal); calendar connector credential vault/privsep
 (**M4 Phase 3, deferred**; real connectors M5); **hybrid PQ sealing for Postbox records**
 (records remain classical X25519/XChaCha20Poly1305 carrying v3 hybrid-signed envelopes);
 no formal/commissioned audit of `clatter`, `ml-kem`, `ml-dsa`, or iroh/noq/rustls;
@@ -271,10 +278,11 @@ rotation are outside the lock protection; compromise of the local OS/account.
   `citationIds`; response `{outcome}` only); drop secondary in CLI help; jobs/setup/rule
   suggestions no mode gating.
 - **Do not overstate:** precheck is not DLP; same-UID host/terminal/PTY gates are not an
-  OS sandbox; ACP remains same-UID/unsandboxed with inherited provider env (Phase 1
-  kernel sandbox deferred); quick replies/schema v10/`peergent_list_templates` are Phase
-  2 (not shipped); calendar connector vault/privsep is Phase 3 (not shipped); MCP has
-  five tools in Phase 0.
+  OS sandbox; Linux ACP is sandboxed/resource-contained in Phase 1.5 (macOS fails closed);
+  Phase 2 quick replies/schema v10/`peergent_list_templates` are delivered on branch
+  `m4-security-hardening` (unreleased; six MCP tools; selection steering/template text
+  visibility/no-refund uses/best-effort withdrawal residuals); calendar connector
+  vault/privsep is Phase 3 (not shipped).
 - Reviewer/broker endpoints must be HTTPS unless loopback; explicit timeouts; non-2xx
   errors fail closed; provider output token budgets configurable (defaults 1024/4096);
   extra headers validated and never logged.
@@ -320,10 +328,11 @@ The reviewer/broker models and external ACP harnesses can be wrong; reviewer tri
 advisory tightening only and never an authorization source; prompt injection is not
 solved; precheck is not DLP; same-UID host/terminal/PTY gates are not an OS sandbox;
 network metadata is visible to observers and relay operators (default iroh uses n0
-relays/DNS-PKARR discovery; `--no-iroh` disables). Phase 0 does not ship Phase 1 ACP
-kernel sandbox/egress mediation, Phase 2 quick replies/templates/schema v10/
-`peergent_list_templates`, or Phase 3 connector vault/privsep; MCP has five tools in
-Phase 0. ACP remains same-UID/unsandboxed with inherited provider env. Relationships are
+relays/DNS-PKARR discovery; `--no-iroh` disables). Phase 1.5 delivers Linux ACP kernel
+sandbox/egress mediation/containment (macOS ACP fails closed; microVM Phase 1b parked);
+Phase 2 delivers quick replies/schema v10/`peergent_list_templates` on branch (six MCP
+tools, unreleased; residuals in PROTOCOL §18); Phase 3 connector vault/privsep is not
+shipped. Relationships are
 1:1 only, drafts are text-only with an 8,000-character cap, Postbox sealing is classical,
 and there is no SSO/SCIM, DLP, SIEM, or MDM integration. Hybrid PQ is
 shipped for transports, channel auth, invitations, pairing transcripts, and envelopes, but
@@ -363,4 +372,4 @@ protect secrets or sensitive personal data in adversarial settings.
   check, no peer content/IDs/blocking fields); Antigravity SessionStart-only single
   nested `systemMessage`; total read-only `doctor` adapter diagnosis with stale warnings;
   adapter smoke + CI incl. Bun plugin runtime tests, PTY confirmation, and live CLI
-  validation. Adapters add no MCP authority (five tools in Phase 0).
+  validation. Adapters add no MCP authority (six tools on branch, Phase 2; five in Phase 0).

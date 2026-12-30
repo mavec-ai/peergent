@@ -18,6 +18,7 @@ pub mod filter;
 pub mod inbound;
 pub mod job;
 pub mod loopguard;
+pub mod quick_reply;
 pub mod relationship;
 pub mod rule;
 pub mod rule_authoring;
@@ -55,6 +56,19 @@ pub use job::{
     ONGOING_JOB_TASK, OngoingJob, OngoingJobKind, OngoingJobStatus, validate_job_creation,
 };
 pub use loopguard::check_rate;
+pub use quick_reply::{
+    DEFAULT_QUICK_REPLY_MAX_USES, DEFAULT_QUICK_REPLY_TTL_HOURS, MAX_QUICK_REPLIES_GLOBAL,
+    MAX_QUICK_REPLIES_PER_RELATIONSHIP, MAX_QUICK_REPLY_LABEL_CHARS, MAX_QUICK_REPLY_MAX_USES,
+    MAX_QUICK_REPLY_TEXT_CHARS, MAX_QUICK_REPLY_TTL_HOURS, MAX_QUICK_REPLY_TTL_MS,
+    MAX_STORED_QUICK_REPLIES_PER_RELATIONSHIP, MIN_QUICK_REPLY_MAX_USES,
+    MIN_QUICK_REPLY_REMAINING_TTL_MS, MIN_QUICK_REPLY_TTL_HOURS, QUICK_REPLY_MAX_PER_WINDOW,
+    QUICK_REPLY_TERMINAL_RETENTION_MS, QUICK_REPLY_USE_LEASE_MS, QUICK_REPLY_WINDOW_MS,
+    QuickReplyPreview, QuickReplyRevokeReason, QuickReplyStatus, QuickReplyTemplate,
+    QuickReplyValidationError, TemplateAvailability, is_valid_choice_id, new_choice_id,
+    normalize_template_label, preview_quick_reply, template_content_hash,
+    template_request_fingerprint, validate_create_expiry, validate_max_uses,
+    validate_template_text,
+};
 pub use relationship::{Relationship, RelationshipMode, RelationshipState, TrustPreset};
 pub use rule::{Rule, RuleConstraints, RuleEffect};
 pub use rule_authoring::{
@@ -74,6 +88,7 @@ pub use setup::{
 pub use submission::{
     AuthorizationBasis, DenyKind, HoldTrigger, PreReview, ProposalSource, ReviewOutcome,
     SubmissionDecision, SubmissionInput, SubmissionKind, SubmissionPolicyError,
-    derive_data_classes, evaluate_post_review, evaluate_pre_review,
+    TemplateInvocationInput, derive_data_classes, evaluate_post_review, evaluate_pre_review,
+    evaluate_template_invocation,
 };
 pub use verdict::{MAX_TRIAGE_REASON_CHARS, ReviewerVerdict, VerdictDecision};

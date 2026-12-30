@@ -8,8 +8,8 @@ use peergent_core::{
     OngoingJobStatus, Part, ProposalSource, RelationshipState, check_rate,
 };
 use peergent_llm::{
-    BrokerAgent, BrokerInput, ChatModel, DEFAULT_BROKER_MAX_TOKENS, FreeBusyProvider, FreeBusySlot,
-    LlmError,
+    BrokerAgent, BrokerInput, BrokerProposal, BrokerQuickReply, ChatModel,
+    DEFAULT_BROKER_MAX_TOKENS, FreeBusyProvider, FreeBusySlot, LlmError,
 };
 use peergent_store::{AuditEntry, MessageDirection, StoredMessage, StoredRelationship};
 use serde_json::json;
@@ -176,6 +176,10 @@ pub struct BrokerDraft {
     pub outcome: BrokerDraftOutcome,
     /// Number of model steps used (0 for `NoReply`).
     pub steps: usize,
+    /// Selected quick-reply choice id, when the broker chose a template.
+    pub choice_id: Option<String>,
+    /// Verified template hash for broker audit, when available.
+    pub template_hash: Option<String>,
 }
 
 impl From<crate::daemon::SubmitOutcome> for BrokerDraftOutcome {
@@ -554,6 +558,8 @@ impl Daemon {
                     reason: "rate limit exceeded".to_string(),
                 },
                 steps: 0,
+                choice_id: None,
+                template_hash: None,
             });
         }
         let context = self.latest_inbound_context(&rel_id)?;
@@ -688,6 +694,12 @@ impl Daemon {
                         ApprovalStatus::Pending | ApprovalStatus::Sending
                     )
             });
+            if store
+                .quick_reply_policy_facts(&rel_id, now, now_ms().max(now))?
+                .last_outbound_automatic
+            {
+                return Ok(Some("auto_reply_chain"));
+            }
             let messages = store.list_messages(&rel_id)?;
             let audits = store.list_audit_by_events(&[
                 "broker_drafted",
@@ -992,6 +1004,22 @@ impl Daemon {
         }
         let rel_id = peer.relationship.id.clone();
         let rules = self.lock_store()?.list_rules(&rel_id)?;
+        let now = now_ms();
+        let quick_replies: Vec<BrokerQuickReply> = if assessment.is_flagged() {
+            Vec::new()
+        } else {
+            self.lock_store()?
+                .list_usable_quick_reply_templates(&rel_id, now)?
+                .into_iter()
+                .map(|template| BrokerQuickReply {
+                    remaining_uses: template.uses_remaining(),
+                    expires_at_ms: template.expires_at_ms,
+                    choice_id: template.choice_id,
+                    label: template.label,
+                    text: template.text,
+                })
+                .collect()
+        };
         // Callers render/truncate peer content; only trim here so the
         // truncation marker is never appended twice.
         let peer_message = peer_message.trim().to_string();
@@ -999,7 +1027,6 @@ impl Daemon {
         let inbound_flags: Vec<&'static str> = assessment.codes();
         let flags_for_broker = inbound_flags.clone();
         let task_owned = task.to_string();
-        let now = now_ms();
         let model = options.model.clone();
         let max_steps = options.max_steps.max(1);
         let max_tokens = options.max_tokens.max(1);
@@ -1019,6 +1046,7 @@ impl Daemon {
                 task: &task_owned,
                 now_ms: now,
                 inbound_flags: &flags_for_broker,
+                quick_replies: &quick_replies,
             })
         })
         .await;
@@ -1039,6 +1067,8 @@ impl Daemon {
                 return Ok(BrokerDraft {
                     outcome: BrokerDraftOutcome::NoReply,
                     steps: 0,
+                    choice_id: None,
+                    template_hash: None,
                 });
             }
             Ok(Err(err)) => return Err(DaemonError::Llm(err)),
@@ -1058,19 +1088,39 @@ impl Daemon {
         // Pass the untrusted peer message and flags to the reviewer, and pin
         // the relationship id so a revoke + re-pair during the blocking broker
         // step cannot submit an old-context draft under a new relationship.
-        let outcome = self
-            .submit_untrusted_draft(
-                peer_agent_id,
-                output.parts,
-                ProposalSource::Broker,
-                origin_label,
-                &peer_message_for_review,
-                assessment.flags(),
-                Some(&rel_id),
-                attempt_reserved,
-                now_after,
-            )
-            .await?;
+        let (outcome, choice_id, template_hash) = match output.proposal {
+            BrokerProposal::FreeText { parts } => {
+                let outcome = self
+                    .submit_untrusted_draft(
+                        peer_agent_id,
+                        parts,
+                        ProposalSource::Broker,
+                        origin_label,
+                        &peer_message_for_review,
+                        assessment.flags(),
+                        Some(&rel_id),
+                        attempt_reserved,
+                        now_after,
+                    )
+                    .await?;
+                (outcome, None, None)
+            }
+            BrokerProposal::QuickReply { choice_id } => {
+                let result = self
+                    .submit_template_invocation(
+                        peer_agent_id,
+                        &choice_id,
+                        ProposalSource::Broker,
+                        origin_label,
+                        Some(&rel_id),
+                        assessment.flags(),
+                        None,
+                        now_after,
+                    )
+                    .await?;
+                (result.outcome, Some(choice_id), result.template_hash)
+            }
+        };
         let outcome = BrokerDraftOutcome::from(outcome);
         let mut detail = json!({
             "rel_id": rel_id,
@@ -1080,6 +1130,12 @@ impl Daemon {
             "outcome": outcome.status(),
             "inbound_flags": inbound_flags,
         });
+        if let Some(choice_id) = &choice_id {
+            detail["choice_id"] = json!(choice_id);
+        }
+        if let Some(template_hash) = &template_hash {
+            detail["template_hash"] = json!(template_hash);
+        }
         if let Some((job_id, trigger_index, max_triggers)) = &job {
             detail["job_id"] = json!(job_id);
             detail["trigger_index"] = json!(trigger_index);
@@ -1101,7 +1157,12 @@ impl Daemon {
         // audit will normally fail the same way on a broken store); callers
         // must treat the pipeline outcome as already committed.
         self.audit("broker_drafted", detail, now_after)?;
-        Ok(BrokerDraft { outcome, steps })
+        Ok(BrokerDraft {
+            outcome,
+            steps,
+            choice_id,
+            template_hash,
+        })
     }
 }
 

@@ -561,7 +561,7 @@ async fn jobs_and_peer_lifecycle_mutations_enforce_bounds_and_confirmation_liter
     assert!(peer_view["peer"].get("mode").is_none());
     assert!(peer_view["peer"].get("lowerSecurityTier").is_none());
     let status_view = get_json(&app, &session, "/api/status").await;
-    assert_eq!(status_view["outboundPolicy"], "human_approval_only");
+    assert_eq!(status_view["outboundPolicy"], "quick_replies_only");
     assert!(status_view.get("directPeers").is_none());
     assert_eq!(status_view["reviewMode"], "strict");
     let doctor = get_json(&app, &session, "/api/doctor").await;

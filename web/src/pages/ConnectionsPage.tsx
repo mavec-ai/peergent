@@ -161,8 +161,8 @@ export function ConnectionsPage() {
         />
         <SummaryCell
           label="Outbound policy"
-          value="Human approval"
-          hint="Every free-text draft waits for you · no auto-send"
+          value="Quick replies only"
+          hint="Free text waits for you · quick replies auto-send only unflagged inbound within limits"
         />
         <SummaryCell
           label="Inbound listeners"

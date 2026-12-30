@@ -212,7 +212,7 @@ async fn read_api_exposes_exact_views_and_never_mutates() {
     assert_eq!(status["displayName"], "Alice");
     assert_eq!(status["protocolVersion"], 3);
     assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(status["outboundPolicy"], "human_approval_only");
+    assert_eq!(status["outboundPolicy"], "quick_replies_only");
     assert_eq!(status["reviewMode"], "strict");
     assert_eq!(status["brokerMode"], "manual");
     assert_eq!(status["acpMode"], "off");

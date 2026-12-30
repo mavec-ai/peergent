@@ -535,3 +535,27 @@ scope bounded by `RuntimeMaxSec`; `TMPDIR` host staging holds 0600 credentials u
 normal cleanup or stale sweep; `mountinfo` still exposes harness/relay/control host paths
 (workspace is tmpfs). Regex/classifier mitigation remains deferred per user decision;
 structural policy remains the boundary.
+
+## 10. M4 Phase 2 addendum — typed quick replies / schema v10 (on branch, unreleased)
+
+Phase 2 adds human-authored immutable exact-text templates and a deterministic
+auto-send path for unflagged inbound replies only; it does not relax the Phase 0
+free-text hold and does not run the reviewer on templates. Test evidence lives in
+`crates/peergent-core/tests/quick_reply_contract.rs`,
+`crates/peergent-store/tests/m4_phase2_store.rs`, `crates/peergent/tests/template_flow.rs`,
+`crates/peergent-mcp/tests/mcp_contract.rs`, `crates/peergent-cli/tests/cli.rs`, and
+`crates/peergent-web/tests/templates.rs`. Deterministic matrix covered: source
+MCP/Broker allowed, ACP/local rejected; lookup-then-precheck order; availability
+revoked/expired/exhausted; no inbound turn; flagged flags/latch hold; pending approval;
+strict automatic chain until human-origin outbound; in-flight reservation; separate
+5/10-min attempts; atomic last-use concurrency; idempotency replay/conflict/crash
+recovery; revoke/expiry/integrity/paused/re-pair/Postbox withdraw fence; message-id
+collision; compare-and-clear latch token and atomic human outbound clear; approval
+provenance; audit no text/label; six MCP tools with no mutation/approve paths.
+
+Residuals added/reaffirmed (see PROTOCOL §18, THREAT_MODEL Phase 2): selection
+steering is not solved (an injected model may choose a fixed affirmative template in a
+wrong context within caps/TTL); template text/label are visible to host agents and
+providers and stored unencrypted in local SQLite; multilingual injection may evade
+heuristic flags; reserved uses are never refunded and Postbox withdrawal is best-effort;
+new-schema downgrade guard is schema v10/epoch 3 (old binaries reject it).

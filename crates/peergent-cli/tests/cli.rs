@@ -101,7 +101,17 @@ fn init_status_audit_doctor_setup_and_errors() {
     assert_eq!(status_json["agent_id"], agent_id);
     assert_eq!(status_json["display_name"], "Alice");
     assert_eq!(status_json["protocol_version"], 3);
-    assert_eq!(status_json["outbound_policy"], "human_approval_only");
+    assert_eq!(status_json["outbound_policy"], "quick_replies_only");
+    assert_eq!(
+        status_json["outbound_policy_detail"],
+        serde_json::json!({
+            "free_text": "hold_for_human_approval",
+            "quick_replies": "auto_send_if_unflagged",
+            "flagged_inbound": "hold_for_human_approval",
+            "acp_quick_replies": "forbidden"
+        })
+    );
+    assert_eq!(status_json["quick_replies_active"], 0);
     assert_eq!(status_json["review_mode"], "strict");
     assert_eq!(status_json["broker_mode"], "off");
     assert_eq!(status_json["acp_mode"], "off");
@@ -147,7 +157,12 @@ fn init_status_audit_doctor_setup_and_errors() {
     assert_eq!(doctor_json["audit_ok"], true);
     assert_eq!(doctor_json["keystore"], true);
     assert!(doctor_json.get("direct_peers").is_none());
-    assert_eq!(doctor_json["outbound_policy"], "human_approval_only");
+    assert_eq!(doctor_json["outbound_policy"], "quick_replies_only");
+    assert_eq!(
+        doctor_json["outbound_policy_detail"]["acp_quick_replies"],
+        "forbidden"
+    );
+    assert_eq!(doctor_json["quick_replies_active"], 0);
     assert_eq!(doctor_json["postbox_mode"], "off");
     assert_eq!(
         doctor_json["postbox_outbox"],
@@ -300,6 +315,22 @@ fn sensitive_commands_require_terminal_and_zero_durations_are_rejected() {
             "--text",
             "hello",
         ],
+        vec![
+            "templates",
+            "create",
+            "--peer",
+            "prg_x",
+            "--label",
+            "Ack",
+            "--text",
+            "Exact reply",
+        ],
+        vec![
+            "templates",
+            "revoke",
+            "tpl_0123456789abcdef0123456789abcdef",
+        ],
+        vec!["flags", "clear", "--peer", "prg_x"],
     ] {
         let output = run(path, PASS, &args);
         assert!(
@@ -1028,7 +1059,7 @@ async fn status_peers_and_doctor_omit_removed_mode_fields() {
     let status = run(dir_a.path(), PASS, &["status"]);
     assert!(status.status.success());
     let status_json = stdout_json(&status);
-    assert_eq!(status_json["outbound_policy"], "human_approval_only");
+    assert_eq!(status_json["outbound_policy"], "quick_replies_only");
     assert!(status_json.get("direct_peers").is_none());
     assert!(status_json["peers"][0].get("mode").is_none());
     assert!(status_json["peers"][0].get("lower_security_tier").is_none());
@@ -1044,7 +1075,7 @@ async fn status_peers_and_doctor_omit_removed_mode_fields() {
     .unwrap();
     let status = run(dir_a.path(), PASS, &["status"]);
     let status_json = stdout_json(&status);
-    assert_eq!(status_json["outbound_policy"], "human_approval_only");
+    assert_eq!(status_json["outbound_policy"], "quick_replies_only");
     assert!(status_json.get("direct_peers").is_none());
     assert!(status_json["peers"][0].get("mode").is_none());
 
@@ -1389,4 +1420,87 @@ fn sandbox_relay_enforces_hard_file_size_limit() {
         size > 0 && size <= 1_048_576,
         "hard file-size limit was not enforced (wrote {size} bytes)"
     );
+}
+
+#[test]
+fn templates_validation_happens_before_tty_and_dry_run_needs_daemon_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    // Range validation happens before any TTY/daemon access.
+    for args in [
+        vec![
+            "templates",
+            "create",
+            "--peer",
+            "prg_x",
+            "--label",
+            "Ack",
+            "--text",
+            "hi",
+            "--expires-in-hours",
+            "0",
+        ],
+        vec![
+            "templates",
+            "create",
+            "--peer",
+            "prg_x",
+            "--label",
+            "Ack",
+            "--text",
+            "hi",
+            "--max-uses",
+            "11",
+        ],
+        vec![
+            "templates",
+            "create",
+            "--peer",
+            "prg_x",
+            "--label",
+            " ",
+            "--text",
+            "hi",
+        ],
+        vec!["templates", "revoke", "not-a-choice"],
+    ] {
+        let output = run(path, PASS, &args);
+        assert!(!output.status.success(), "args {args:?} must fail");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("interactive terminal"),
+            "args {args:?} must validate before TTY: {stderr}"
+        );
+    }
+    // --dry-run --help is available without a TTY or daemon data.
+    let help = run(path, PASS, &["templates", "create", "--help"]);
+    assert!(help.status.success());
+
+    let init = run(path, PASS, &["init", "--name", "Alice"]);
+    assert!(init.status.success());
+    // Empty list JSON works read-only without a TTY.
+    let list = run(path, PASS, &["templates", "list", "--json"]);
+    assert!(list.status.success());
+    assert_eq!(stdout_json(&list), serde_json::json!([]));
+    let list_text = run(path, PASS, &["templates", "list"]);
+    assert!(list_text.status.success());
+    // Dry run needs a real peer, so unknown peer fails cleanly (not TTY).
+    let dry = run(
+        path,
+        PASS,
+        &[
+            "templates",
+            "create",
+            "--peer",
+            "prg_missing",
+            "--label",
+            "Ack",
+            "--text",
+            "Exact reply",
+            "--dry-run",
+        ],
+    );
+    assert!(!dry.status.success());
+    let stderr = String::from_utf8_lossy(&dry.stderr);
+    assert!(stderr.contains("not found"), "stderr: {stderr}");
 }

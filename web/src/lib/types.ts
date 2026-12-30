@@ -62,6 +62,12 @@ export interface PeerView {
 export type ApprovalStatus = "pending" | "sending" | "approved" | "denied" | "dropped";
 export type BlockedReason = "relationship_paused" | "relationship_inactive" | "relationship_superseded";
 
+export interface ApprovalQuickReplyProvenanceView {
+  choiceId: string;
+  templateHash: string;
+  templateStatus: string;
+}
+
 export interface ApprovalView {
   approvalId: string;
   relationshipId: string;
@@ -78,6 +84,7 @@ export interface ApprovalView {
   resolvedAtMs: number | null;
   integrityOk: boolean;
   blockedReason: BlockedReason | null;
+  quickReplyProvenance: ApprovalQuickReplyProvenanceView | null;
 }
 
 export type RuleEffect = "allow" | "deny" | "ask";
@@ -246,6 +253,13 @@ export interface InboundListenerView {
   endpoints: EndpointDto[];
 }
 
+export interface OutboundPolicyDetailView {
+  freeText: string;
+  quickReplies: string;
+  flaggedInbound: string;
+  acpQuickReplies: string;
+}
+
 export interface StatusView {
   agentId: string;
   displayName: string;
@@ -262,6 +276,8 @@ export interface StatusView {
   protocolVersion: number;
   version: string;
   outboundPolicy: string;
+  outboundPolicyDetail: OutboundPolicyDetailView;
+  quickRepliesActive: number;
   reviewMode: "reviewer" | "strict";
   brokerMode: string;
   acpMode: string;
@@ -395,4 +411,73 @@ export interface PairingSessionsResponse {
 }
 export interface PairingSessionResponse {
   session: PairingSessionView;
+}
+
+export type QuickReplyTemplateStatus = "active" | "expired" | "exhausted" | "revoked";
+
+export interface QuickReplyTemplateView {
+  choiceId: string;
+  relationshipId: string;
+  peerAgentId: string;
+  peerDisplayName: string;
+  label: string;
+  text: string;
+  templateHash: string;
+  draftHash: string;
+  capability: string;
+  dataClasses: string[];
+  maxUses: number;
+  usesCount: number;
+  remainingUses: number;
+  createdAtMs: number;
+  expiresAtMs: number;
+  revokedAtMs: number | null;
+  revokeReason: string | null;
+  integrityOk: boolean;
+  status: QuickReplyTemplateStatus;
+  usable: boolean;
+}
+
+export interface FlagLatchView {
+  relationshipId: string;
+  flaggedMessageId: string;
+  setAtMs: number;
+}
+
+export interface TemplatesResponse {
+  templates: QuickReplyTemplateView[];
+  flaggedInbound: FlagLatchView | null;
+}
+
+export interface TemplatePreviewView {
+  label: string;
+  text: string;
+  labelChars: number;
+  textChars: number;
+  dataClasses: string[];
+  maxUses: number;
+  expiresInHours: number;
+  expiresAtMs: number;
+  templateHash: string;
+  draftHash: string;
+}
+
+export interface TemplatePreviewResponse {
+  preview: TemplatePreviewView;
+}
+
+export interface TemplateResponse {
+  template: QuickReplyTemplateView;
+}
+
+export interface TemplateRevokeResponse {
+  template: QuickReplyTemplateView;
+  alreadyRevoked: boolean;
+  cancelledOutbox: number;
+  pendingHolds: number;
+}
+
+export interface FlagsClearResponse {
+  cleared: boolean;
+  latch: FlagLatchView | null;
 }

@@ -50,9 +50,10 @@ describe("Connection Settings — Trust & outbound policy", () => {
     const { requests } = installSettingsBackend();
     renderAppAt("/connections/prg_bob?tab=settings");
     expect(await screen.findByRole("heading", { name: "Trust & outbound policy" })).toBeInTheDocument();
-    expect(screen.getByText("Human approval only")).toBeInTheDocument();
+    expect(screen.getByText("Quick replies only")).toBeInTheDocument();
     expect(screen.getByText(/Every free-text draft is held for your explicit approval/)).toBeInTheDocument();
     expect(screen.getAllByText(/rules never auto-send/).length).toBeGreaterThan(0);
+    expect(screen.getByText(/Human-authored exact quick replies/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Switch to Direct/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Switch to Mediated/ })).not.toBeInTheDocument();
     expect(screen.queryByText(/Direct mode/)).not.toBeInTheDocument();

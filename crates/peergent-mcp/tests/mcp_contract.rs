@@ -127,11 +127,12 @@ async fn initialize_list_and_protocol_errors() {
         vec![
             "peergent_audit_verify",
             "peergent_list_peers",
+            "peergent_list_templates",
             "peergent_pending",
             "peergent_send_draft",
             "peergent_status",
         ],
-        "MCP tool set must be exactly the five Phase 0 tools"
+        "MCP tool set must be exactly the six Phase 2 tools"
     );
     for tool in tool_items {
         assert_eq!(
@@ -148,11 +149,26 @@ async fn initialize_list_and_protocol_errors() {
         .unwrap();
     let mut keys: Vec<&str> = properties.keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, vec!["idempotency_key", "peer", "text"]);
+    assert_eq!(keys, vec!["choice_id", "idempotency_key", "peer", "text"]);
     assert!(properties.get("request").is_none());
+    assert_eq!(properties["choice_id"]["pattern"], "^tpl_[0-9a-f]{32}$");
+    assert_eq!(properties["idempotency_key"]["minLength"], 1);
+    assert_eq!(properties["idempotency_key"]["maxLength"], 128);
+    assert_eq!(send_schema["inputSchema"]["required"], json!(["peer"]));
     assert_eq!(
-        send_schema["inputSchema"]["required"],
-        json!(["peer", "text"])
+        send_schema["inputSchema"]["oneOf"],
+        json!([
+            {"required": ["text"]},
+            {"required": ["choice_id"]}
+        ])
+    );
+    let list_templates_schema = tool_items
+        .iter()
+        .find(|tool| tool["name"] == "peergent_list_templates")
+        .unwrap();
+    assert_eq!(
+        list_templates_schema["inputSchema"]["properties"],
+        json!({})
     );
 
     // The host agent must never be able to approve its own drafts, mutate
@@ -172,6 +188,11 @@ async fn initialize_list_and_protocol_errors() {
         "peergent_drop",
         "peergent_create_job",
         "peergent_cancel_job",
+        "peergent_create_template",
+        "peergent_revoke_template",
+        "peergent_edit_template",
+        "peergent_clear_flags",
+        "peergent_clear_flag_latch",
     ] {
         assert!(
             !names.contains(&forbidden),
@@ -212,7 +233,17 @@ async fn send_draft_is_held_with_metadata_only_and_cannot_be_resolved_via_mcp() 
     assert!(status_body["key_generation"].is_u64());
     assert_eq!(status_body["peers"], 1);
     assert_eq!(status_body["pending_approvals"], 0);
-    assert_eq!(status_body["outbound_policy"], "human_approval_only");
+    assert_eq!(status_body["outbound_policy"], "quick_replies_only");
+    assert_eq!(
+        status_body["outbound_policy_detail"],
+        json!({
+            "free_text": "hold_for_human_approval",
+            "quick_replies": "auto_send_if_unflagged",
+            "flagged_inbound": "hold_for_human_approval",
+            "acp_quick_replies": "forbidden"
+        })
+    );
+    assert_eq!(status_body["quick_replies_active"], 0);
     assert_eq!(status_body["review_mode"], "strict");
     assert_eq!(status_body["broker_mode"], "off");
     assert_eq!(status_body["acp_mode"], "off");
@@ -360,6 +391,30 @@ async fn send_draft_is_held_with_metadata_only_and_cannot_be_resolved_via_mcp() 
     assert_eq!(missing_text["result"]["isError"], true);
     let empty_text = send_draft(&server, json!({"peer": b.agent_id(), "text": "   "})).await;
     assert_eq!(empty_text["result"]["isError"], true);
+    let both_modes = send_draft(
+        &server,
+        json!({
+            "peer": b.agent_id(),
+            "text": "hello",
+            "choice_id": "tpl_0123456789abcdef0123456789abcdef"
+        }),
+    )
+    .await;
+    assert_eq!(both_modes["result"]["isError"], true);
+    assert!(tool_text(&both_modes).contains("mutually exclusive"));
+    let bad_choice = send_draft(
+        &server,
+        json!({"peer": b.agent_id(), "choice_id": "not-a-choice"}),
+    )
+    .await;
+    assert_eq!(bad_choice["result"]["isError"], true);
+    let null_choice = send_draft(&server, json!({"peer": b.agent_id(), "choice_id": null})).await;
+    assert_eq!(null_choice["result"]["isError"], true);
+    let list_templates_unknown =
+        call_tool(&server, "peergent_list_templates", json!({"x": 1})).await;
+    assert_eq!(list_templates_unknown["result"]["isError"], true);
+    let list_templates = call_tool(&server, "peergent_list_templates", json!({})).await;
+    assert_eq!(tool_json(&list_templates)["templates"], json!([]));
     let unknown_peer = send_draft(&server, json!({"peer": "prg_nobody", "text": "hello"})).await;
     assert_eq!(unknown_peer["result"]["isError"], true);
     let empty_key = send_draft(
@@ -413,7 +468,7 @@ async fn stdio_loop_emits_only_jsonrpc_lines() {
     assert_eq!(second["error"]["code"], -32700);
     let third: Value = serde_json::from_str(lines[2]).unwrap();
     assert_eq!(third["id"], 2);
-    assert_eq!(third["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(third["result"]["tools"].as_array().unwrap().len(), 6);
 }
 
 #[tokio::test]
@@ -434,7 +489,7 @@ async fn direct_mode_storage_does_not_send_or_expose_mode_via_mcp() {
 
     let status = call_tool(&server, "peergent_status", json!({})).await;
     let status_body = tool_json(&status);
-    assert_eq!(status_body["outbound_policy"], "human_approval_only");
+    assert_eq!(status_body["outbound_policy"], "quick_replies_only");
     assert_eq!(status_body["review_mode"], "strict");
     assert!(status_body.get("direct_peers").is_none());
     assert!(status_body.get("mode").is_none());
@@ -521,7 +576,7 @@ async fn postbox_status_is_exposed_but_mcp_free_text_never_queues() {
     let body = tool_json(&status);
     assert_eq!(body["postbox_mode"], "on");
     assert_eq!(body["postbox_outbox_pending"], 0);
-    assert_eq!(body["outbound_policy"], "human_approval_only");
+    assert_eq!(body["outbound_policy"], "quick_replies_only");
 
     let sent = send_draft(
         &server,
@@ -722,7 +777,7 @@ async fn list_peers_exposes_key_state_for_v3_legacy_and_corrupt_rows() {
     let status_body = tool_json(&status);
     assert_eq!(status_body["protocol_version"], 3);
     assert_eq!(status_body["peers"], 2);
-    assert_eq!(status_body["outbound_policy"], "human_approval_only");
+    assert_eq!(status_body["outbound_policy"], "quick_replies_only");
     assert_eq!(status_body["review_mode"], "strict");
     assert!(status_body.get("direct_peers").is_none());
     assert!(status_body.get("mode").is_none());
@@ -766,7 +821,7 @@ async fn mcp_status_and_peers_expose_key_generation_without_new_tools() {
     let status_body = tool_json(&status);
     assert_eq!(status_body["key_generation"], 1);
     assert_eq!(status_body["protocol_version"], 3);
-    assert_eq!(status_body["outbound_policy"], "human_approval_only");
+    assert_eq!(status_body["outbound_policy"], "quick_replies_only");
     assert_eq!(status_body["review_mode"], "strict");
     assert!(status_body.get("direct_peers").is_none());
 
@@ -786,9 +841,173 @@ async fn mcp_status_and_peers_expose_key_generation_without_new_tools() {
     )
     .await;
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 6);
     assert!(!tools.iter().any(|tool| {
         let name = tool["name"].as_str().unwrap_or("");
         name.contains("identity") || name.contains("device") || name.contains("rotate")
     }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_templates_and_choice_id_quick_reply_auto_send_via_mcp() {
+    use std::{sync::Arc, time::Duration};
+
+    use peergent::{SubmitOutcome, TransportListener};
+    use peergent_core::{Part, QuickReplyTemplate};
+
+    fn body(text: &str) -> Vec<Part> {
+        vec![Part::Text {
+            text: text.to_string(),
+        }]
+    }
+
+    let (_dir_a, a) = init("Alice");
+    let (_dir_b, b) = init("Bob");
+    let host = PairingHost::start(
+        &a,
+        "127.0.0.1:0",
+        "Alice",
+        60_000,
+        peergent::util::now_ms(),
+        false,
+    )
+    .await
+    .unwrap();
+    let code = host.invite_code().to_string();
+    let b_listener = b.secure_listener("127.0.0.1:0").await.unwrap();
+    let b_addr = b_listener.tcp_local_addr().unwrap().to_string();
+    let (h, j) = tokio::join!(
+        host.wait_for_peer(|_| true),
+        b.join_invite(&code, &b_addr, |_| true)
+    );
+    h.unwrap();
+    j.unwrap();
+    let _keep_host: PairingHost = host;
+    let b_listener: Arc<TransportListener> = Arc::new(b_listener);
+
+    let at = peergent::util::now_ms();
+    let expires_at_ms = at + 3_600_000;
+    let preview = a
+        .preview_quick_reply_template(
+            b.agent_id(),
+            "MCP Ack",
+            "MCP exact ack",
+            2,
+            expires_at_ms,
+            at,
+        )
+        .unwrap();
+    let template: QuickReplyTemplate = a
+        .create_quick_reply_template(
+            b.agent_id(),
+            "MCP Ack",
+            "MCP exact ack",
+            2,
+            expires_at_ms,
+            &preview.template_hash,
+            at,
+        )
+        .unwrap();
+    let server = McpServer::new(AgentHandle::new(a.clone()));
+
+    let listed = tool_json(&call_tool(&server, "peergent_list_templates", json!({})).await);
+    let items = listed["templates"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["choice_id"], template.choice_id);
+    assert_eq!(items[0]["peer"], b.agent_id());
+    assert_eq!(items[0]["label"], "MCP Ack");
+    assert_eq!(items[0]["text"], "MCP exact ack");
+    assert_eq!(items[0]["data_classes"], json!(["message"]));
+    assert_eq!(items[0]["max_uses"], 2);
+    assert_eq!(items[0]["remaining_uses"], 2);
+    assert!(items[0].get("relationship_id").is_some());
+    assert!(items[0].get("expires_at_ms").is_some());
+
+    // Create an inbound turn from B to A (B -> A).
+    let at = peergent::util::now_ms();
+    let (sent, inbound) = tokio::join!(
+        b.submit_local_draft(a.agent_id(), body("Can you acknowledge?"), at),
+        a.accept_inbound(_keep_host.listener(), Duration::from_secs(3))
+    );
+    assert!(matches!(sent.unwrap(), SubmitOutcome::Sent { .. }));
+    inbound.unwrap();
+
+    // MCP selects the exact choice; it auto-sends and reaches B.
+    let accept = tokio::spawn({
+        let b = b.clone();
+        let listener = b_listener.clone();
+        async move { b.accept_inbound(&listener, Duration::from_secs(3)).await }
+    });
+    let sent = send_draft(
+        &server,
+        json!({
+            "peer": b.agent_id(),
+            "choice_id": template.choice_id,
+            "idempotency_key": "mcp-ack-1"
+        }),
+    )
+    .await;
+    let outcome = tool_json(&sent);
+    assert_eq!(outcome["status"], "sent");
+    let message_id = outcome["message_id"].as_str().unwrap().to_string();
+    let received = accept.await.unwrap().unwrap();
+    assert_eq!(received.envelope.parts, body("MCP exact ack"));
+    let inbound_to_b = |daemon: &Daemon| {
+        daemon
+            .messages(a.agent_id())
+            .unwrap()
+            .into_iter()
+            .filter(|message| message.direction == peergent::MessageDirection::Inbound)
+            .collect::<Vec<_>>()
+    };
+    let stored = inbound_to_b(&b);
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].direction, peergent::MessageDirection::Inbound);
+
+    let listed = tool_json(&call_tool(&server, "peergent_list_templates", json!({})).await);
+    assert_eq!(listed["templates"][0]["remaining_uses"], 1);
+    let status = tool_json(&call_tool(&server, "peergent_status", json!({})).await);
+    assert_eq!(status["outbound_policy"], "quick_replies_only");
+    assert_eq!(status["quick_replies_active"], 1);
+
+    // Same key replays the stored sent outcome without consuming another use
+    // or sending a duplicate message.
+    let replay = tool_json(
+        &send_draft(
+            &server,
+            json!({
+                "peer": b.agent_id(),
+                "choice_id": template.choice_id,
+                "idempotency_key": "mcp-ack-1"
+            }),
+        )
+        .await,
+    );
+    assert_eq!(replay["status"], "sent");
+    assert_eq!(replay["message_id"], message_id);
+    let stored = inbound_to_b(&b);
+    assert_eq!(stored.len(), 1);
+
+    // Revoking removes the row from peergent_list_templates (human-only).
+    a.revoke_quick_reply_template(&template.choice_id, peergent::util::now_ms())
+        .await
+        .unwrap();
+    let listed = tool_json(&call_tool(&server, "peergent_list_templates", json!({})).await);
+    assert_eq!(listed["templates"], json!([]));
+    let status = tool_json(&call_tool(&server, "peergent_status", json!({})).await);
+    assert_eq!(status["quick_replies_active"], 0);
+
+    // No MCP path can create templates or clear the flag latch.
+    for forbidden in [
+        "peergent_create_template",
+        "peergent_revoke_template",
+        "peergent_clear_flags",
+    ] {
+        let response = call_tool(&server, forbidden, json!({})).await;
+        assert_eq!(response["error"]["code"], -32602, "{forbidden}: {response}");
+    }
+    for entry in a.audit_events().unwrap() {
+        assert!(!entry.detail_json.contains("MCP exact ack"));
+        assert!(!entry.detail_json.contains("MCP Ack"));
+    }
 }

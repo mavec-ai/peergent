@@ -278,6 +278,16 @@ fn build_router(state: Arc<WebState>) -> Router {
             get(api::peer_user_messages),
         )
         .route("/api/peers/{peer}/jobs", get(api::peer_jobs))
+        .route(
+            "/api/peers/{peer}/templates",
+            get(api::peer_templates).post(mutate::template_create),
+        )
+        .route(
+            "/api/peers/{peer}/templates/preview",
+            post(mutate::template_preview),
+        )
+        .route("/api/peers/{peer}/flags/clear", post(mutate::flags_clear))
+        .route("/api/templates/{id}/revoke", post(mutate::template_revoke))
         .route("/api/approvals", get(api::approvals))
         .route("/api/approvals/{id}", get(api::approval_detail))
         .route("/api/audit", get(api::audit))

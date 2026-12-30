@@ -185,6 +185,40 @@ impl From<DaemonError> for ApiError {
                     safe_detail(&err.to_string(), 300),
                 )
             }
+            DaemonError::QuickReplyValidation(err) => ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                err.code(),
+                safe_detail(&err.to_string(), 300),
+            ),
+            DaemonError::QuickReplyNotFound(_) => ApiError::new(
+                StatusCode::NOT_FOUND,
+                "quick_reply_not_found",
+                "Quick reply not found.",
+            ),
+            DaemonError::QuickReplyLimit(scope) => ApiError::new(
+                StatusCode::CONFLICT,
+                match scope {
+                    "per_relationship" => "quick_reply_limit_per_relationship",
+                    "global" => "quick_reply_limit_global",
+                    _ => "quick_reply_limit_stored",
+                },
+                "Quick reply limit reached.",
+            ),
+            DaemonError::QuickReplyStale => ApiError::new(
+                StatusCode::CONFLICT,
+                "template_stale",
+                "Quick reply preview is stale; refresh and confirm again.",
+            ),
+            DaemonError::FlagLatchChanged => ApiError::new(
+                StatusCode::CONFLICT,
+                "flag_latch_changed",
+                "The flagged-inbound hold changed; review the current flagged message and retry.",
+            ),
+            DaemonError::QuickReplyBlocked(_) => ApiError::new(
+                StatusCode::CONFLICT,
+                "quick_reply_blocked",
+                "Quick reply is blocked by the current outbound policy.",
+            ),
             DaemonError::InvalidRequest(message) => ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_request",

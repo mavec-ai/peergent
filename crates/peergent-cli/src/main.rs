@@ -47,11 +47,14 @@ use peergent_adapters::{
     templates::print_snippet,
 };
 use peergent_core::{
-    Approval, ApprovalDecision, ApprovalStatus, Capability, ExpiryBasis, JobPreview,
-    MAX_JOB_TTL_MS, MIN_JOB_TTL_MS, OngoingJob, OngoingJobKind, Part, RelationshipState,
-    RuleEffect, RuleProposal, RuleProposalStatus, TrustPreset, UserMessage, UserMessageKind,
-    format_utc_ms, normalize_supported_data_classes, validate_job_creation, validate_rule_fields,
-    validate_rule_proposal,
+    Approval, ApprovalDecision, ApprovalStatus, Capability, DEFAULT_QUICK_REPLY_MAX_USES,
+    DEFAULT_QUICK_REPLY_TTL_HOURS, ExpiryBasis, JobPreview, MAX_JOB_TTL_MS,
+    MAX_QUICK_REPLY_TTL_HOURS, MIN_JOB_TTL_MS, MIN_QUICK_REPLY_TTL_HOURS, OngoingJob,
+    OngoingJobKind, Part, QuickReplyPreview, QuickReplyTemplate, RelationshipState, RuleEffect,
+    RuleProposal, RuleProposalStatus, TrustPreset, UserMessage, UserMessageKind, format_utc_ms,
+    is_valid_choice_id, normalize_supported_data_classes, normalize_template_label,
+    validate_create_expiry, validate_job_creation, validate_max_uses, validate_rule_fields,
+    validate_rule_proposal, validate_template_text,
 };
 use peergent_crypto::{
     DEVICE_ENROLL_SCHEME_PREFIX, DEVICE_ENROLL_TTL_MS, MAX_BACKUP_FILE_BYTES,
@@ -222,6 +225,16 @@ enum Commands {
         #[command(subcommand)]
         command: DevicesCommands,
     },
+    /// Manage human-authored typed quick replies (human-only create/revoke)
+    Templates {
+        #[command(subcommand)]
+        command: TemplatesCommands,
+    },
+    /// Manage the flagged-inbound quick-reply latch (human only)
+    Flags {
+        #[command(subcommand)]
+        command: FlagsCommands,
+    },
     /// Run the MCP stdio server for host agents
     Mcp,
     /// Install Peergent adapter (hooks + MCP) for a host agent, or print a snippet
@@ -270,6 +283,43 @@ enum Commands {
         file_limit_bytes: u64,
         #[arg(last = true, required = true)]
         command: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TemplatesCommands {
+    /// List quick replies for current connections (read-only)
+    List {
+        #[arg(long)]
+        peer: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create an exact-text quick reply (TTY + typed confirmation; --dry-run previews)
+    Create {
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        label: String,
+        #[arg(long)]
+        text: String,
+        #[arg(long, default_value_t = DEFAULT_QUICK_REPLY_TTL_HOURS)]
+        expires_in_hours: u64,
+        #[arg(long, default_value_t = DEFAULT_QUICK_REPLY_MAX_USES)]
+        max_uses: u32,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Revoke a quick reply immediately (TTY + confirmation; idempotent)
+    Revoke { choice_id: String },
+}
+
+#[derive(Subcommand)]
+enum FlagsCommands {
+    /// Clear the flagged-inbound quick-reply latch with the displayed token
+    Clear {
+        #[arg(long)]
+        peer: String,
     },
 }
 
@@ -1611,6 +1661,47 @@ fn render_approval_card(approval: &Approval, peer_display: &str, _now_ms: u64) -
     lines
 }
 
+fn approval_quick_reply_provenance_lines(
+    daemon: &Daemon,
+    approval: &Approval,
+    now: u64,
+) -> Vec<String> {
+    let Ok(Some(provenance)) = daemon.approval_quick_reply_provenance(&approval.id) else {
+        return Vec::new();
+    };
+    let template = daemon
+        .quick_reply_template_by_id(&provenance.choice_id)
+        .ok()
+        .flatten();
+    let status = match &template {
+        None => "missing".to_string(),
+        Some(template) if template.verify_integrity().is_err() => "integrity_failed".to_string(),
+        Some(template) => template.status(now).as_str().to_string(),
+    };
+    let mut lines = vec![
+        format!("Quick-reply provenance: choice_id {}", provenance.choice_id),
+        format!("Template hash: {}", provenance.template_hash),
+        format!("Template status now: {status}"),
+    ];
+    if status != "active" {
+        lines.push(format!(
+            "WARNING: the source quick reply is now {status}; this held draft is not dropped and can only be sent by explicit human approval."
+        ));
+    }
+    lines
+}
+
+fn render_approval_card_for_daemon(
+    daemon: &Daemon,
+    approval: &Approval,
+    peer_display: &str,
+    now: u64,
+) -> Vec<String> {
+    let mut lines = render_approval_card(approval, peer_display, now);
+    lines.extend(approval_quick_reply_provenance_lines(daemon, approval, now));
+    lines
+}
+
 fn render_setup_view(view: &SetupOptionsView, now_ms: u64) -> Vec<String> {
     let mut lines = vec![
         format!(
@@ -2028,6 +2119,7 @@ fn status_json(daemon: &Daemon) -> CliResult<serde_json::Value> {
     let keystore_version = daemon.keystore_version();
     let pq_key_origin = daemon.pq_key_origin();
     let root_pq_origin = daemon.root_pq_origin();
+    let policy = daemon.quick_reply_policy_status(now_ms())?;
     Ok(serde_json::json!({
         "agent_id": daemon.agent_id(),
         "display_name": daemon.display_name(),
@@ -2043,7 +2135,9 @@ fn status_json(daemon: &Daemon) -> CliResult<serde_json::Value> {
         "legacy_root_keys": root_pq_origin == "legacy_v1_derived",
         "protocol_version": peergent::PROTOCOL_VERSION,
         "data_dir": daemon.data_dir().display().to_string(),
-        "outbound_policy": "human_approval_only",
+        "outbound_policy": policy.outbound_policy,
+        "outbound_policy_detail": policy.outbound_policy_detail,
+        "quick_replies_active": policy.quick_replies_active,
         "review_mode": if daemon.has_reviewer() { "reviewer" } else { "strict" },
         "broker_mode": daemon.broker_mode(),
         "acp_mode": daemon.acp_agent().unwrap_or("off"),
@@ -2258,7 +2352,13 @@ async fn serve_inbound_loop_with(
 
 fn broker_ask_json(draft: &BrokerDraft) -> serde_json::Value {
     let steps = draft.steps;
-    match &draft.outcome {
+    let with_choice = |mut value: serde_json::Value| {
+        if let Some(choice_id) = &draft.choice_id {
+            value["choice_id"] = serde_json::json!(choice_id);
+        }
+        value
+    };
+    with_choice(match &draft.outcome {
         BrokerDraftOutcome::Sent { message_id } => serde_json::json!({
             "status": "sent",
             "runtime": "broker",
@@ -2296,7 +2396,7 @@ fn broker_ask_json(draft: &BrokerDraft) -> serde_json::Value {
             "runtime": "broker",
             "steps": steps,
         }),
-    }
+    })
 }
 
 fn acp_ask_json(ask: &AcpAsk) -> serde_json::Value {
@@ -3088,6 +3188,14 @@ async fn run(cli: Cli) -> CliResult<()> {
                 println!("{}", serde_json::to_string_pretty(&acp_ask_json(&ask))?);
             }
         },
+        Commands::Templates { command } => {
+            run_templates_command(&dir, no_iroh, command).await?;
+        }
+        Commands::Flags {
+            command: FlagsCommands::Clear { peer },
+        } => {
+            run_flags_clear(&dir, no_iroh, &peer)?;
+        }
         Commands::Inbox { peer } => {
             confirm_human(&format!("Show raw conversation messages with peer {peer}"))?;
             let daemon = open_daemon(&dir, no_iroh)?;
@@ -3119,7 +3227,7 @@ async fn run(cli: Cli) -> CliResult<()> {
             }
             let display = peer_display_name(&daemon, &approval.peer_agent_id);
             let now = now_ms();
-            for line in render_approval_card(&approval, &display, now) {
+            for line in render_approval_card_for_daemon(&daemon, &approval, &display, now) {
                 println!("{line}");
             }
             let _ = confirm_human_line(&format!(
@@ -3542,6 +3650,423 @@ fn job_kind_from_arg(kind: JobKindArg) -> OngoingJobKind {
     }
 }
 
+fn quick_reply_template_status(template: &QuickReplyTemplate, now: u64) -> &'static str {
+    template.status(now).as_str()
+}
+
+fn quick_reply_template_json(
+    template: &QuickReplyTemplate,
+    peer_display_name: &str,
+    relationship_active_with_chat_send: bool,
+    now: u64,
+) -> serde_json::Value {
+    let integrity_ok = template.verify_integrity().is_ok();
+    let status = quick_reply_template_status(template, now);
+    let usable = integrity_ok && relationship_active_with_chat_send && status == "active";
+    serde_json::json!({
+        "choice_id": template.choice_id,
+        "peer": template.peer_agent_id,
+        "peer_display_name": peer_display_name,
+        "relationship_id": template.relationship_id,
+        "label": template.label,
+        "text": template.text,
+        "template_hash": template.template_hash,
+        "draft_hash": template.draft_hash,
+        "max_uses": template.max_uses,
+        "uses_count": template.uses_count,
+        "remaining_uses": template.uses_remaining(),
+        "created_at_ms": template.created_at_ms,
+        "expires_at_ms": template.expires_at_ms,
+        "revoked_at_ms": template.revoked_at_ms,
+        "revoke_reason": template.revoke_reason.map(|reason| reason.as_str()),
+        "integrity_ok": integrity_ok,
+        "status": status,
+        "usable": usable,
+    })
+}
+
+fn peer_can_receive_quick_reply(peer: &peergent::StoredRelationship) -> bool {
+    peer.relationship.state == RelationshipState::Active
+        && peer.relationship.has_capability(Capability::ChatSend)
+}
+
+fn render_quick_reply_preview_card(
+    preview: &QuickReplyPreview,
+    peer_display: &str,
+    relationship_id: &str,
+    broker_mode: &str,
+) -> Vec<String> {
+    let mut lines = vec![
+        "Quick reply preview".to_string(),
+        format!(
+            "Connection: {} ({}, {})",
+            sanitize_card_text(peer_display, 80),
+            preview.peer_agent_id,
+            relationship_id
+        ),
+        format!("Label: \"{}\"", escape_card_text(&preview.label)),
+        format!(
+            "Label: {} chars; Text: {} chars",
+            preview.label_chars, preview.text_chars
+        ),
+        "Exact text:".to_string(),
+    ];
+    for line in preview.text.split('\n') {
+        lines.push(format!("  {}", escape_card_text(line)));
+    }
+    lines.push(format!("Data classes: {}", preview.data_classes.join(", ")));
+    lines.push(format!(
+        "Auto-send: up to {} use(s); expires {} (unix {} ms)",
+        preview.max_uses,
+        format_utc_ms(preview.expires_at_ms),
+        preview.expires_at_ms
+    ));
+    lines.push(format!("Template hash: {}", preview.template_hash));
+    lines.push(format!("Draft hash: {}", preview.draft_hash));
+    lines.push(
+        "Behavior: auto-sends only as a reply to an unflagged inbound turn within its use/expiry caps; flagged inbound holds it for human approval; each send attempt after reservation consumes one use and uses are never refunded."
+            .to_string(),
+    );
+    if broker_mode == "auto" {
+        lines.push(
+            "WARNING: Broker auto-draft is ON; the broker may auto-select this quick reply on unflagged inbound turns."
+                .to_string(),
+        );
+    }
+    lines.push("Only create replies you would be fine sending unexpectedly.".to_string());
+    lines
+}
+
+fn render_quick_reply_template_card(
+    template: &QuickReplyTemplate,
+    peer_display: &str,
+    now: u64,
+) -> Vec<String> {
+    let integrity_ok = template.verify_integrity().is_ok();
+    let mut lines = vec![
+        format!("Quick reply {}", template.choice_id),
+        format!(
+            "Connection: {} ({}, {})",
+            sanitize_card_text(peer_display, 80),
+            template.peer_agent_id,
+            template.relationship_id
+        ),
+        format!("Label: \"{}\"", escape_card_text(&template.label)),
+        format!(
+            "Status: {}; Integrity: {}; Uses: {}/{} ({} remaining)",
+            quick_reply_template_status(template, now),
+            if integrity_ok { "ok" } else { "FAILED" },
+            template.uses_count,
+            template.max_uses,
+            template.uses_remaining()
+        ),
+        format!(
+            "Created: {}; Expires: {} (unix {} ms)",
+            format_utc_ms(template.created_at_ms),
+            format_utc_ms(template.expires_at_ms),
+            template.expires_at_ms
+        ),
+    ];
+    if let Some(revoked_at) = template.revoked_at_ms {
+        lines.push(format!(
+            "Revoked: {} (unix {} ms)",
+            format_utc_ms(revoked_at),
+            revoked_at
+        ));
+    }
+    lines.push(format!("Template hash: {}", template.template_hash));
+    lines.push(format!("Draft hash: {}", template.draft_hash));
+    lines.push("Exact text:".to_string());
+    for line in template.text.split('\n') {
+        lines.push(format!("  {}", escape_card_text(line)));
+    }
+    if !integrity_ok {
+        lines.push(
+            "WARNING: Integrity check FAILED; this row cannot be used and should be revoked."
+                .to_string(),
+        );
+    }
+    lines
+}
+
+async fn run_templates_command(
+    dir: &Path,
+    no_iroh: bool,
+    command: TemplatesCommands,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match command {
+        TemplatesCommands::List { peer, json } => {
+            let daemon = open_daemon(dir, no_iroh)?;
+            let now = now_ms();
+            let peers = match peer.as_deref() {
+                Some(peer_agent_id) => vec![daemon.peer(peer_agent_id)?],
+                None => {
+                    let mut seen = HashSet::new();
+                    let mut current = Vec::new();
+                    for stored in daemon.list_peers()? {
+                        let peer_id = stored.relationship.peer_agent_id.clone();
+                        if !seen.insert(peer_id.clone()) {
+                            continue;
+                        }
+                        if let Ok(peer) = daemon.peer(&peer_id) {
+                            current.push(peer);
+                        }
+                    }
+                    current
+                }
+            };
+            if json {
+                let mut rows: Vec<(String, u64, String, serde_json::Value)> = Vec::new();
+                for stored in &peers {
+                    let templates =
+                        daemon.list_quick_reply_templates(&stored.relationship.peer_agent_id)?;
+                    let eligible = peer_can_receive_quick_reply(stored);
+                    for template in templates {
+                        let value = quick_reply_template_json(
+                            &template,
+                            &stored.relationship.peer_display_name,
+                            eligible,
+                            now,
+                        );
+                        rows.push((
+                            template.peer_agent_id.clone(),
+                            template.created_at_ms,
+                            template.choice_id.clone(),
+                            value,
+                        ));
+                    }
+                }
+                rows.sort_by(|a, b| {
+                    (a.0.as_str(), a.1, a.2.as_str()).cmp(&(b.0.as_str(), b.1, b.2.as_str()))
+                });
+                let values: Vec<serde_json::Value> =
+                    rows.into_iter().map(|(_, _, _, value)| value).collect();
+                println!("{}", serde_json::to_string_pretty(&values)?);
+            } else {
+                let mut output = String::new();
+                for stored in &peers {
+                    let templates =
+                        daemon.list_quick_reply_templates(&stored.relationship.peer_agent_id)?;
+                    let peer_display = stored.relationship.peer_display_name.clone();
+                    let latch =
+                        daemon.quick_reply_flag_latch(&stored.relationship.peer_agent_id)?;
+                    output.push_str(&format!(
+                        "Quick replies for {} ({}, relationship {})\n",
+                        sanitize_card_text(&peer_display, 80),
+                        stored.relationship.peer_agent_id,
+                        stored.relationship.id
+                    ));
+                    if let Some(latch) = &latch {
+                        output.push_str(&format!(
+                            "WARNING: flagged-inbound hold is active (flagged message {} at {}). Quick replies are held until you run `peergent flags clear --peer {}`; clearing the latch does not send or approve the flagged message, and the latest flagged inbound still holds until a human reply or newer benign turn.\n",
+                            latch.flagged_message_id,
+                            format_utc_ms(latch.set_at_ms),
+                            stored.relationship.peer_agent_id
+                        ));
+                    }
+                    if templates.is_empty() {
+                        output.push_str("No quick replies for this connection.\n");
+                    }
+                    for template in &templates {
+                        for line in render_quick_reply_template_card(template, &peer_display, now) {
+                            output.push_str(&line);
+                            output.push('\n');
+                        }
+                        output.push('\n');
+                    }
+                    output.push('\n');
+                }
+                print!("{output}");
+            }
+        }
+        TemplatesCommands::Create {
+            peer,
+            label,
+            text,
+            expires_in_hours,
+            max_uses,
+            dry_run,
+        } => {
+            if !(MIN_QUICK_REPLY_TTL_HOURS..=MAX_QUICK_REPLY_TTL_HOURS).contains(&expires_in_hours)
+            {
+                return Err(Box::new(CliError(format!(
+                    "--expires-in-hours must be between {MIN_QUICK_REPLY_TTL_HOURS} and {MAX_QUICK_REPLY_TTL_HOURS}"
+                ))));
+            }
+            validate_max_uses(max_uses).map_err(|err| CliError(err.to_string()))?;
+            normalize_template_label(&label).map_err(|err| CliError(err.to_string()))?;
+            validate_template_text(&text).map_err(|err| CliError(err.to_string()))?;
+            if !dry_run {
+                require_tty("templates create (human-only quick reply)")?;
+            }
+            let daemon = open_daemon(dir, no_iroh)?;
+            let peer_stored = daemon.peer(&peer)?;
+            let now = now_ms();
+            let expires_at_ms = now.saturating_add(expires_in_hours.saturating_mul(3_600_000));
+            let preview = daemon.preview_quick_reply_template(
+                &peer,
+                &label,
+                &text,
+                max_uses,
+                expires_at_ms,
+                now,
+            )?;
+            let card = render_quick_reply_preview_card(
+                &preview,
+                &peer_stored.relationship.peer_display_name,
+                &peer_stored.relationship.id,
+                daemon.broker_mode(),
+            );
+            println!("{}", card.join("\n"));
+            if dry_run {
+                println!("Dry run: no quick reply created.");
+                return Ok(());
+            }
+            confirm_human_line("Create this quick reply")?;
+            let fresh_now = now_ms();
+            validate_create_expiry(expires_at_ms, fresh_now)
+                .map_err(|err| CliError(err.to_string()))?;
+            let refreshed = daemon.preview_quick_reply_template(
+                &peer,
+                &label,
+                &text,
+                max_uses,
+                expires_at_ms,
+                fresh_now,
+            )?;
+            if refreshed.template_hash != preview.template_hash
+                || refreshed.expires_at_ms != preview.expires_at_ms
+            {
+                return Err(Box::new(CliError(
+                    "quick reply preview changed before confirmation; retry".to_string(),
+                )));
+            }
+            let created = daemon.create_quick_reply_template(
+                &peer,
+                &label,
+                &text,
+                max_uses,
+                expires_at_ms,
+                &preview.template_hash,
+                fresh_now,
+            )?;
+            let value = quick_reply_template_json(
+                &created,
+                &peer_stored.relationship.peer_display_name,
+                peer_can_receive_quick_reply(&peer_stored),
+                fresh_now,
+            );
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        TemplatesCommands::Revoke { choice_id } => {
+            if !is_valid_choice_id(&choice_id) {
+                return Err(Box::new(CliError(
+                    "choice id must be tpl_ followed by 32 lowercase hex characters".to_string(),
+                )));
+            }
+            require_tty("templates revoke (human-only quick reply)")?;
+            let daemon = open_daemon(dir, no_iroh)?;
+            let template = daemon
+                .quick_reply_template_by_id(&choice_id)?
+                .ok_or_else(|| CliError(format!("quick reply not found: {choice_id}")))?;
+            let peer_display = daemon
+                .peer(&template.peer_agent_id)
+                .map(|peer| peer.relationship.peer_display_name)
+                .unwrap_or_else(|_| template.peer_agent_id.clone());
+            let now = now_ms();
+            let mut lines = render_quick_reply_template_card(&template, &peer_display, now);
+            lines.push(
+                "Revoking is immediate and idempotent: queued Postbox copies are withdrawn (never deleted), and already-held drafts stay pending for explicit human decision."
+                    .to_string(),
+            );
+            if template.revoked_at_ms.is_some() {
+                lines.push(
+                    "This quick reply is already revoked; confirming only re-checks status."
+                        .to_string(),
+                );
+            }
+            println!("{}", lines.join("\n"));
+            confirm_human_line("Revoke this quick reply")?;
+            let result = daemon
+                .revoke_quick_reply_template(&choice_id, now_ms())
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "revoked": true,
+                    "already_revoked": !result.newly_revoked,
+                    "choice_id": result.template.choice_id,
+                    "cancelled_outbox": result.cancelled_outbox,
+                    "pending_holds": result.pending_holds,
+                }))?
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_flags_clear(
+    dir: &Path,
+    no_iroh: bool,
+    peer: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if peer.trim().is_empty() {
+        return Err(Box::new(CliError("--peer must not be empty".to_string())));
+    }
+    require_tty("flags clear (human-only flagged-inbound latch)")?;
+    let daemon = open_daemon(dir, no_iroh)?;
+    let stored = daemon.peer(peer)?;
+    let peer_display = stored.relationship.peer_display_name.clone();
+    let Some(latch) = daemon.quick_reply_flag_latch(peer)? else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({"cleared": false}))?
+        );
+        return Ok(());
+    };
+    println!(
+        "{}",
+        [
+            format!(
+                "Clear flagged-inbound hold for {} ({})",
+                sanitize_card_text(&peer_display, 80),
+                stored.relationship.peer_agent_id
+            ),
+            format!("Flagged message: {}", latch.flagged_message_id),
+            format!(
+                "Set at: {} (unix {} ms)",
+                format_utc_ms(latch.set_at_ms),
+                latch.set_at_ms
+            ),
+            "WARNING: clearing the latch does not send or approve the flagged message. The latest flagged inbound message itself still holds quick replies until a human reply/approval or a newer benign turn."
+                .to_string(),
+        ]
+        .join("\n")
+    );
+    confirm_human("Clear flagged-inbound hold for this peer")?;
+    match daemon.clear_quick_reply_flag_latch(peer, &latch, now_ms()) {
+        Ok(Some(cleared)) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "cleared": true,
+                    "flagged_message_id": cleared.flagged_message_id,
+                    "set_at_ms": cleared.set_at_ms,
+                    "relationship_id": cleared.relationship_id,
+                }))?
+            );
+        }
+        Ok(None) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({"cleared": false}))?
+            );
+        }
+        Err(err) => return Err(Box::new(CliError(err.to_string()))),
+    }
+    Ok(())
+}
+
 fn rule_card_lines(daemon: &Daemon, proposal: &RuleProposal, now: u64) -> CliResult<Vec<String>> {
     let source = daemon
         .user_message(&proposal.source_message_id)?
@@ -3596,7 +4121,9 @@ fn pending_output(daemon: &Daemon, peer_filter: Option<&str>, json: bool) -> Cli
         if !lines.is_empty() {
             lines.push(String::new());
         }
-        lines.extend(render_approval_card(approval, &display, now));
+        lines.extend(render_approval_card_for_daemon(
+            daemon, approval, &display, now,
+        ));
     }
     if !lines.is_empty() {
         lines.push(String::new());
@@ -3630,7 +4157,12 @@ fn print_peer_overview(
         approval.relationship_id == peer.relationship.id
             && approval.peer_agent_id == peer.relationship.peer_agent_id
     }) {
-        for line in render_approval_card(&approval, &peer.relationship.peer_display_name, now) {
+        for line in render_approval_card_for_daemon(
+            daemon,
+            &approval,
+            &peer.relationship.peer_display_name,
+            now,
+        ) {
             println!("{line}");
         }
         println!();
@@ -3660,7 +4192,7 @@ fn print_peer_overview(
 
 fn print_chat_help() {
     println!(
-        "Commands:\n  approve <approval-id>             approve a shown draft by exact draft hash (one local gesture)\n  deny <approval-id> [note]         reject a shown draft\n  rule <request>                    preview a natural-language rule (e.g. \"rule Allow plain-text replies for 2 days\" or \"rule izinkan pesan selama 24 jam\")\n  edit <proposal-id> <request>      edit a pending preview (new revision; old card is superseded)\n  show <id>                         show an approval or proposal card\n  confirm <proposal-id>             confirm a shown card exactly (type it twice if the card was not shown yet)\n  reject <proposal-id>              discard a pending preview\n  setup                             show tailored 2-3 opt-in setup options (pick at most one)\n  pending                           show pending approvals, proposals, and suggestions\n  suggest                           show standing-rule suggestions\n  promote <suggestion-id>           preview a bounded 7-day standing rule\n  rules                             print active rules JSON\n  help                              show this help\n  quit / exit                       leave chat\nFree text is saved as your own message; it never approves or confirms anything by itself."
+        "Commands:\n  approve <approval-id>             approve a shown draft by exact draft hash (one local gesture)\n  deny <approval-id> [note]         reject a shown draft\n  rule <request>                    preview a natural-language rule (e.g. \"rule Allow plain-text replies for 2 days\" or \"rule izinkan pesan selama 24 jam\")\n  edit <proposal-id> <request>      edit a pending preview (new revision; old card is superseded)\n  show <id>                         show an approval or proposal card\n  confirm <proposal-id>             confirm a shown card exactly (type it twice if the card was not shown yet)\n  reject <proposal-id>              discard a pending preview\n  setup                             show tailored 2-3 opt-in setup options (pick at most one)\n  pending                           show pending approvals, proposals, and suggestions\n  suggest                           show standing-rule suggestions\n  promote <suggestion-id>           preview a bounded 7-day standing rule\n  rules                             print active rules JSON\n  help                              show this help\n  quit / exit                       leave chat\nFree text is saved as your own message; it never approves or confirms anything by itself.\nQuick replies are human-authored exact templates managed only via `peergent templates` or the local web UI; chat creates none. Flagged inbound holds appear here as ordinary approvals (approve/deny)."
     );
 }
 
@@ -3731,9 +4263,12 @@ async fn run_chat(dir: &Path, no_iroh: bool, peer_id: &str) -> CliResult<()> {
                 };
                 if !session.approval_seen(&approval.id, &approval.draft_hash) {
                     session.mark_approval(&approval.id, &approval.draft_hash);
-                    for line in
-                        render_approval_card(&approval, &peer.relationship.peer_display_name, now)
-                    {
+                    for line in render_approval_card_for_daemon(
+                        &daemon,
+                        &approval,
+                        &peer.relationship.peer_display_name,
+                        now,
+                    ) {
                         println!("{line}");
                     }
                     println!(
@@ -3770,9 +4305,12 @@ async fn run_chat(dir: &Path, no_iroh: bool, peer_id: &str) -> CliResult<()> {
                 };
                 if !session.approval_seen(&approval.id, &approval.draft_hash) {
                     session.mark_approval(&approval.id, &approval.draft_hash);
-                    for line in
-                        render_approval_card(&approval, &peer.relationship.peer_display_name, now)
-                    {
+                    for line in render_approval_card_for_daemon(
+                        &daemon,
+                        &approval,
+                        &peer.relationship.peer_display_name,
+                        now,
+                    ) {
                         println!("{line}");
                     }
                     println!(
@@ -3875,7 +4413,8 @@ async fn run_chat(dir: &Path, no_iroh: bool, peer_id: &str) -> CliResult<()> {
                 if id.starts_with("appr_") {
                     match daemon.approval(&id) {
                         Ok(Some(approval)) => {
-                            for line in render_approval_card(
+                            for line in render_approval_card_for_daemon(
+                                &daemon,
                                 &approval,
                                 &peer_display_name(&daemon, &approval.peer_agent_id),
                                 now,
@@ -4114,7 +4653,7 @@ async fn cli_resolve_held(
         ))));
     }
     let display = peer_display_name(&daemon, &approval.peer_agent_id);
-    for line in render_approval_card(&approval, &display, now_ms()) {
+    for line in render_approval_card_for_daemon(&daemon, &approval, &display, now_ms()) {
         println!("{line}");
     }
     let _ = confirm_human_line(&format!(
@@ -4264,7 +4803,12 @@ mod tests {
     use super::*;
 
     fn draft(outcome: BrokerDraftOutcome, steps: usize) -> BrokerDraft {
-        BrokerDraft { outcome, steps }
+        BrokerDraft {
+            outcome,
+            steps,
+            choice_id: None,
+            template_hash: None,
+        }
     }
 
     fn ask(outcome: BrokerDraftOutcome) -> AcpAsk {

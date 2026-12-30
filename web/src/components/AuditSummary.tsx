@@ -3,6 +3,13 @@ import { displaySafeLine, displaySafeText } from "@/lib/display";
 import type { AuditEntryView } from "@/lib/types";
 
 const EVENT_LABELS: Record<string, string> = {
+  template_created: "Quick reply created",
+  template_revoked: "Quick reply revoked",
+  template_use_lost: "Quick-reply delivery state lost after send",
+  inbound_flag_latch_set: "Flagged-inbound hold set",
+  inbound_flag_latch_cleared: "Flagged-inbound hold cleared",
+  inbound_flag_latch_clear_conflict: "Flagged-inbound hold clear conflict",
+  message_id_collision: "Inbound message id collision",
   draft_held: "Draft held for human approval",
   draft_sent: "Draft sent",
   draft_denied: "Draft denied",
@@ -98,6 +105,10 @@ function detailFacts(entry: AuditEntryView): string[] {
   if (scalar(detail.recovered) !== null) facts.push(`recovered ${scalar(detail.recovered)}`);
   if (scalar(detail.option) !== null) facts.push(`option ${scalar(detail.option)}`);
   if (scalar(detail.max_triggers) !== null) facts.push(`max triggers ${scalar(detail.max_triggers)}`);
+  push("choice", "choice_id", 64);
+  push("use", "use_id", 64);
+  push("kind", "kind", 48);
+  push("via", "via", 32);
   push("job", "job_id", 40);
   push("approval", "approval_id", 40);
   push("rule", "rule_id", 40);

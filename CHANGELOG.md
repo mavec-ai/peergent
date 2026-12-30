@@ -4,6 +4,52 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project follows semantic
 versioning once 1.0 is reached.
 
+## [Unreleased] — M4 Phase 2: typed quick replies (on branch `m4-security-hardening`; not tagged)
+
+Implements `docs/superpowers/specs/2026-12-30-peergent-m4-phase2-typed-quick-replies-design.md`.
+Workspace version stays `0.1.0-alpha.3`; protocol v3/wire unchanged; schema **v10**,
+`POLICY_EPOCH=3`, description `quick_replies_only`.
+
+### Added / Changed
+
+- **Human-authored exact-text quick replies** scoped to one relationship (immutable
+  label/text, `choice_id = tpl_` + 32 lowercase hex, `max_uses` 1–10 default 1, TTL
+  1–168 h default 24 h, caps 10 active/relationship + 50 global, stored 200/relationship
+  with 30-day terminal pruning). Only CLI `peergent templates create/list/revoke` (TTY
+  gestures) and local web `/templates` create/revoke; host agents and broker may only
+  select by `choice_id`.
+- **Deterministic template policy** (no reviewer, ACP excluded): source → lookup →
+  precheck → `chat.send` → availability → inbound turn → persisted flags/latch hold →
+  pending approval → strict automatic chain → in-flight reservation → Send
+  `TypedTemplate`; separate quick-reply attempt window 5/10 min; atomic reservation with
+  claim/generation/OS lock + lease, never refunded (uses 1–10); MCP idempotency `tinv:`
+  with use-row crash recovery.
+- **Flagged inbound safety**: persisted per-message flags + durable latch; flagged turns
+  hold quick replies as ordinary approvals with provenance (`choice_id`/`template_hash`);
+  compare-and-clear human token; human-origin local/approval outbound clears latch
+  atomically only on matching snapshot; template auto-send never clears; message-id
+  collision detection; migration v9→v10 backfills flags/current-turn latch.
+- **MCP six tools**: adds zero-arg `peergent_list_templates` (usable templates on active
+  relationships; text intentionally visible) and `choice_id` on `peergent_send_draft`
+  (exactly one of `text`/`choice_id`; strict validation/idempotency); status adds
+  `outbound_policy: "quick_replies_only"`, closed `outbound_policy_detail`, and
+  `quick_replies_active`; pending remains content-free; no mutation/approve/flag tools.
+- **Broker v2 prompt** (`peergent-broker-v2`), `BrokerProposal::{FreeText,QuickReply}`,
+  `quick_reply` action, 16k choice budget (omit never truncate), strict chain suppression
+  before model work; ACP unchanged/excluded.
+- **Postbox fences**: queued template commits re-check reservation/template/latch/pending/
+  chain/relationship in-transaction; revoke moves pending/deposited copies to
+  `withdraw_pending` (never delete) with best-effort withdrawal including paused rows;
+  drain re-checks fresh policy before deposit and handles revoke/deposit CAS races;
+  permanent rejection rolls back and marks use failed.
+- **CLI/web**: `templates create/list/revoke`, `flags clear`, status/doctor policy
+  detail/count, broker ask `choice_id`; web camelCase APIs GET/POST templates, preview,
+  create, revoke, flags clear, approval provenance, `/templates` "Quick replies" page,
+  latch/clear dialog, preview-confirm create, revoke dialog, corrupt-row warnings, audit
+  labels, docs/adapters/integrations updates. Safety residuals documented (selection
+  steering, template text visible to agents/providers, conservative no-refund uses,
+  best-effort withdrawal).
+
 ## [Unreleased] — M4 Phase 1.5: Linux sandbox availability + resource containment, macOS Phase 1b parked (on branch `m4-security-hardening`; not tagged)
 
 Implements `docs/superpowers/specs/2026-12-30-peergent-m4-phase1.5-linux-operability-design.md`.

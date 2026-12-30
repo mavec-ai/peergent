@@ -21,8 +21,9 @@ use peergent_crypto::{
 use peergent_llm::{ChatModel, ReviewInput, Reviewer};
 use peergent_postbox::PostboxApi;
 use peergent_store::{
-    AuditEntry, HoldApprovalOutcome, IdempotencyClaimOutcome, MessageDirection, ModeUpdateOutcome,
-    Store, StoredIdentity, StoredMessage, StoredRelationship, SubmissionAttemptOutcome,
+    AuditEntry, HoldApprovalOutcome, IdempotencyClaimOutcome, InboundInsertOutcome,
+    ModeUpdateOutcome, Store, StoredIdentity, StoredMessage, StoredRelationship,
+    SubmissionAttemptOutcome,
 };
 use peergent_transport::{
     AuthenticatedPeer, Connection, ExpectedTcpPeer, IrohConfig, IrohTransport, NoiseStaticKeys,
@@ -50,13 +51,15 @@ pub const APPROVAL_CLAIM_LEASE_MS: u64 = 120_000;
 pub(crate) const KEYSTORE_FILE: &str = "identity.json";
 pub(crate) const STORE_FILE: &str = "peergent.sqlite";
 
-/// Private capability token for the only two send authorizations available in
-/// Phase 0: a local human payload or a human approval of an exact stored draft.
-/// No public constructor exists; `TypedTemplate` is reserved for Phase 2 and
-/// has no producer here. The token binds relationship, key generation, exact
-/// draft hash, and (for approvals) the approval id + claim fence.
+/// Private capability token for the three send authorizations: a local human
+/// payload, a human approval of an exact stored draft, or a human-authored typed
+/// quick reply bound to its reserved use/claim/message fence. No public
+/// constructor exists; only daemon code can mint and deliver with it.
+#[path = "daemon_quick_reply.rs"]
+pub(crate) mod quick_reply_impl;
+
 mod authorized {
-    use peergent_core::{Approval, AuthorizationBasis, Draft, draft_hash};
+    use peergent_core::{Approval, AuthorizationBasis, Draft, QuickReplyTemplate, draft_hash};
 
     use crate::error::DaemonError;
 
@@ -70,6 +73,9 @@ mod authorized {
         approval_id: Option<String>,
         claim_id: Option<String>,
         message_id: Option<String>,
+        choice_id: Option<String>,
+        template_hash: Option<String>,
+        use_id: Option<String>,
     }
 
     impl AuthorizedSend {
@@ -84,6 +90,9 @@ mod authorized {
                 approval_id: None,
                 claim_id: None,
                 message_id: None,
+                choice_id: None,
+                template_hash: None,
+                use_id: None,
             }
         }
 
@@ -116,6 +125,47 @@ mod authorized {
                 approval_id: Some(approval.id.clone()),
                 claim_id: Some(claim_id.to_string()),
                 message_id: Some(message_id),
+                choice_id: None,
+                template_hash: None,
+                use_id: None,
+            })
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn typed_template(
+            template: &QuickReplyTemplate,
+            generation: u64,
+            use_id: &str,
+            claim_id: &str,
+            message_id: String,
+        ) -> Result<Self, DaemonError> {
+            template
+                .verify_integrity()
+                .map_err(|e| DaemonError::DraftIntegrity(e.to_string()))?;
+            if use_id.is_empty() || claim_id.is_empty() || message_id.is_empty() {
+                return Err(DaemonError::DraftIntegrity(
+                    "quick-reply use/claim/message ids must not be empty".to_string(),
+                ));
+            }
+            let draft = template.draft();
+            let computed = draft_hash(&template.relationship_id, &draft);
+            if computed != template.draft_hash {
+                return Err(DaemonError::DraftIntegrity(
+                    "quick-reply draft hash mismatch".to_string(),
+                ));
+            }
+            Ok(Self {
+                basis: AuthorizationBasis::TypedTemplate,
+                relationship_id: template.relationship_id.clone(),
+                generation,
+                draft,
+                draft_hash: computed,
+                approval_id: None,
+                claim_id: Some(claim_id.to_string()),
+                message_id: Some(message_id),
+                choice_id: Some(template.choice_id.clone()),
+                template_hash: Some(template.template_hash.clone()),
+                use_id: Some(use_id.to_string()),
             })
         }
 
@@ -148,6 +198,21 @@ mod authorized {
 
         pub(super) fn message_id(&self) -> Option<&str> {
             self.message_id.as_deref()
+        }
+
+        pub(super) fn choice_id(&self) -> Option<&str> {
+            self.choice_id.as_deref()
+        }
+
+        pub(super) fn template_hash(&self) -> Option<&str> {
+            self.template_hash.as_deref()
+        }
+
+        pub(super) fn use_ref(&self) -> Option<(&str, &str)> {
+            match (&self.use_id, &self.claim_id) {
+                (Some(use_id), Some(claim_id)) => Some((use_id.as_str(), claim_id.as_str())),
+                _ => None,
+            }
         }
     }
 }
@@ -322,6 +387,7 @@ pub(crate) enum DeliveryOutcome {
     Queued {
         message_id: String,
         expires_at_ms: u64,
+        latch_cleared: Option<peergent_store::RelationshipFlagLatch>,
     },
 }
 
@@ -1201,23 +1267,38 @@ impl Daemon {
         auth: authorized::AuthorizedSend,
         now: u64,
     ) -> Result<SubmitOutcome, DaemonError> {
+        if auth.basis() != AuthorizationBasis::LocalInteractive {
+            return Err(DaemonError::Protocol(
+                "send_authorized_local requires a local-interactive token".to_string(),
+            ));
+        }
         let current = self.load_authorized_peer(&auth)?;
+        let expected_latch = self
+            .lock_store()?
+            .relationship_flag_latch(&current.relationship.id)?;
         let envelope = self.build_authorized_envelope(&auth, &current, now)?;
         let trigger = auth.basis().as_str();
         match self
-            .deliver_with_postbox(&current, &envelope, now, None, None)
+            .deliver_with_postbox(
+                &current,
+                &envelope,
+                now,
+                crate::postbox::PostboxFence::Local {
+                    expected_latch: expected_latch.as_ref(),
+                },
+            )
             .await
         {
             Ok(DeliveryOutcome::Direct { duplicate }) => {
-                {
+                let cleared = {
                     let mut store = self.lock_store()?;
-                    store.insert_message(
+                    store.insert_outbound_message_clearing_latch(
                         &current.relationship.id,
-                        MessageDirection::Outbound,
                         &envelope,
+                        expected_latch.as_ref(),
                         now,
-                    )?;
-                }
+                    )?
+                };
                 self.audit(
                     "draft_sent",
                     json!({
@@ -1228,6 +1309,18 @@ impl Daemon {
                     }),
                     now,
                 )?;
+                if let Some(latch) = cleared {
+                    self.audit(
+                        "inbound_flag_latch_cleared",
+                        json!({
+                            "rel_id": latch.relationship_id,
+                            "flagged_message_id": latch.flagged_message_id,
+                            "set_at_ms": latch.set_at_ms,
+                            "via": "local_send",
+                        }),
+                        now,
+                    )?;
+                }
                 Ok(SubmitOutcome::Sent {
                     message_id: envelope.id,
                 })
@@ -1235,6 +1328,7 @@ impl Daemon {
             Ok(DeliveryOutcome::Queued {
                 message_id,
                 expires_at_ms,
+                latch_cleared,
             }) => {
                 self.audit(
                     "draft_queued",
@@ -1246,6 +1340,18 @@ impl Daemon {
                     }),
                     now,
                 )?;
+                if let Some(latch) = latch_cleared {
+                    self.audit(
+                        "inbound_flag_latch_cleared",
+                        json!({
+                            "rel_id": latch.relationship_id,
+                            "flagged_message_id": latch.flagged_message_id,
+                            "set_at_ms": latch.set_at_ms,
+                            "via": "local_send",
+                        }),
+                        now,
+                    )?;
+                }
                 Ok(SubmitOutcome::Queued {
                     message_id,
                     expires_at_ms,
@@ -1748,6 +1854,7 @@ impl Daemon {
         inbound_flags: &[InboundFlag],
         origin_label: &'static str,
         triage_error: Option<&'static str>,
+        quick_reply: Option<(&str, &str)>,
         now: u64,
     ) -> Result<SubmitOutcome, DaemonError> {
         let approval = Approval {
@@ -1768,6 +1875,14 @@ impl Daemon {
         };
         match stored {
             HoldApprovalOutcome::Created(approval) => {
+                if let Some((choice_id, template_hash)) = quick_reply {
+                    self.lock_store()?.record_approval_quick_reply_provenance(
+                        &approval.id,
+                        choice_id,
+                        template_hash,
+                        now,
+                    )?;
+                }
                 let mut detail = json!({
                     "approval_id": approval.id,
                     "rel_id": approval.relationship_id,
@@ -1775,6 +1890,10 @@ impl Daemon {
                     "reason": reason,
                     "origin": origin_label,
                 });
+                if let Some((choice_id, template_hash)) = quick_reply {
+                    detail["choice_id"] = json!(choice_id);
+                    detail["template_hash"] = json!(template_hash);
+                }
                 if !inbound_flags.is_empty() {
                     detail["inbound_flags"] = json!(
                         inbound_flags
@@ -1794,20 +1913,29 @@ impl Daemon {
                 })
             }
             HoldApprovalOutcome::Coalesced(approval) => {
+                if let Some((choice_id, template_hash)) = quick_reply {
+                    self.lock_store()?.record_approval_quick_reply_provenance(
+                        &approval.id,
+                        choice_id,
+                        template_hash,
+                        now,
+                    )?;
+                }
                 let code = approval.trigger.clone();
                 // Never return stored approval prose to MCP/coalesced callers;
                 // only the fixed closed reason for the stored trigger code.
                 let reason = hold_reason_for_code(&code).to_string();
-                self.audit(
-                    "draft_coalesced",
-                    json!({
-                        "approval_id": approval.id,
-                        "rel_id": approval.relationship_id,
-                        "trigger": code,
-                        "origin": origin_label,
-                    }),
-                    now,
-                )?;
+                let mut detail = json!({
+                    "approval_id": approval.id,
+                    "rel_id": approval.relationship_id,
+                    "trigger": code,
+                    "origin": origin_label,
+                });
+                if let Some((choice_id, template_hash)) = quick_reply {
+                    detail["choice_id"] = json!(choice_id);
+                    detail["template_hash"] = json!(template_hash);
+                }
+                self.audit("draft_coalesced", detail, now)?;
                 Ok(SubmitOutcome::Held {
                     approval_id: approval.id,
                     code,
@@ -1815,32 +1943,34 @@ impl Daemon {
                 })
             }
             HoldApprovalOutcome::InFlight => {
-                self.audit(
-                    "draft_blocked",
-                    json!({
-                        "rel_id": peer.relationship.id,
-                        "kind": "approval_in_progress",
-                        "reason": "approval already in progress",
-                        "origin": origin_label,
-                    }),
-                    now,
-                )?;
+                let mut detail = json!({
+                    "rel_id": peer.relationship.id,
+                    "kind": "approval_in_progress",
+                    "reason": "approval already in progress",
+                    "origin": origin_label,
+                });
+                if let Some((choice_id, template_hash)) = quick_reply {
+                    detail["choice_id"] = json!(choice_id);
+                    detail["template_hash"] = json!(template_hash);
+                }
+                self.audit("draft_blocked", detail, now)?;
                 Ok(SubmitOutcome::Denied {
                     code: "approval_in_progress".to_string(),
                     reason: "approval already in progress".to_string(),
                 })
             }
             HoldApprovalOutcome::LimitPerPeer | HoldApprovalOutcome::LimitGlobal => {
-                self.audit(
-                    "draft_blocked",
-                    json!({
-                        "rel_id": peer.relationship.id,
-                        "kind": "approval_limit",
-                        "reason": "pending approval limit reached",
-                        "origin": origin_label,
-                    }),
-                    now,
-                )?;
+                let mut detail = json!({
+                    "rel_id": peer.relationship.id,
+                    "kind": "approval_limit",
+                    "reason": "pending approval limit reached",
+                    "origin": origin_label,
+                });
+                if let Some((choice_id, template_hash)) = quick_reply {
+                    detail["choice_id"] = json!(choice_id);
+                    detail["template_hash"] = json!(template_hash);
+                }
+                self.audit("draft_blocked", detail, now)?;
                 Ok(SubmitOutcome::Denied {
                     code: "approval_limit".to_string(),
                     reason: "pending approval limit reached".to_string(),
@@ -1886,6 +2016,7 @@ impl Daemon {
                 inbound_flags,
                 origin_label,
                 triage_error,
+                None,
                 now,
             ),
             SubmissionDecision::Deny {
@@ -1944,6 +2075,32 @@ impl Daemon {
                             json!({
                                 "rel_id": peer.relationship.id,
                                 "kind": "approval_limit",
+                                "reason": reason,
+                                "origin": origin_label,
+                            }),
+                            now,
+                        )?;
+                        reason.to_string()
+                    }
+                    DenyKind::TemplateNotFound
+                    | DenyKind::TemplateRevoked
+                    | DenyKind::TemplateExpired
+                    | DenyKind::TemplateExhausted
+                    | DenyKind::TemplateIntegrityFailed
+                    | DenyKind::NoInboundTurn
+                    | DenyKind::PendingApproval
+                    | DenyKind::AutoReplyChain
+                    | DenyKind::QuickReplyInProgress
+                    | DenyKind::QueuedReplySuperseded
+                    | DenyKind::RelationshipInactive
+                    | DenyKind::CapabilityMissing
+                    | DenyKind::DeliveryFailed
+                    | DenyKind::DeliveryUnknown => {
+                        self.audit(
+                            "draft_blocked",
+                            json!({
+                                "rel_id": peer.relationship.id,
+                                "kind": code,
                                 "reason": reason,
                                 "origin": origin_label,
                             }),
@@ -2049,6 +2206,11 @@ impl Daemon {
             .ok_or_else(|| DaemonError::ApprovalAlreadyResolved(approval_id.to_string()))?;
         let claim_id = claim.claim_id().to_string();
 
+        let expected_latch = {
+            let store = self.lock_store()?;
+            store.relationship_flag_latch(&approval.relationship_id)?
+        };
+
         enum ApprovalDelivery {
             Direct {
                 envelope: Box<MessageEnvelope>,
@@ -2057,6 +2219,7 @@ impl Daemon {
             Queued {
                 message_id: String,
                 expires_at_ms: u64,
+                latch_cleared: Option<peergent_store::RelationshipFlagLatch>,
             },
         }
 
@@ -2102,8 +2265,12 @@ impl Daemon {
                     &peer,
                     &envelope,
                     now,
-                    Some((approval_ref, claim_ref)),
-                    reason,
+                    crate::postbox::PostboxFence::Approval {
+                        approval_id: approval_ref,
+                        claim_id: claim_ref,
+                        reason,
+                        expected_latch: expected_latch.as_ref(),
+                    },
                 )
                 .await?
             {
@@ -2114,9 +2281,11 @@ impl Daemon {
                 DeliveryOutcome::Queued {
                     message_id,
                     expires_at_ms,
+                    latch_cleared,
                 } => Ok(ApprovalDelivery::Queued {
                     message_id,
                     expires_at_ms,
+                    latch_cleared,
                 }),
             }
         }
@@ -2126,6 +2295,7 @@ impl Daemon {
             Ok(ApprovalDelivery::Queued {
                 message_id,
                 expires_at_ms,
+                latch_cleared,
             }) => {
                 // The atomic commit already finished the approval and inserted
                 // the outbound message + outbox row; no second finish/insert.
@@ -2149,6 +2319,18 @@ impl Daemon {
                     }),
                     now,
                 )?;
+                if let Some(latch) = latch_cleared {
+                    self.audit(
+                        "inbound_flag_latch_cleared",
+                        json!({
+                            "rel_id": latch.relationship_id,
+                            "flagged_message_id": latch.flagged_message_id,
+                            "set_at_ms": latch.set_at_ms,
+                            "via": "human_approval",
+                        }),
+                        now,
+                    )?;
+                }
                 return Ok(ResolveOutcome::Queued {
                     message_id,
                     expires_at_ms,
@@ -2210,26 +2392,19 @@ impl Daemon {
             }
         };
 
-        let finished = {
+        let commit = {
             let mut store = self.lock_store()?;
-            let finished = store.finish_approval(
+            store.finish_approval_approved_with_message(
                 approval_id,
                 &claim_id,
-                ApprovalStatus::Approved,
+                &approval.relationship_id,
+                &envelope,
+                expected_latch.as_ref(),
                 reason,
                 now,
-            )?;
-            if finished {
-                store.insert_message(
-                    &approval.relationship_id,
-                    MessageDirection::Outbound,
-                    &envelope,
-                    now,
-                )?;
-            }
-            finished
+            )?
         };
-        if !finished {
+        if !commit.finished {
             self.audit(
                 "approval_claim_lost",
                 json!({"approval_id": approval.id, "op": "finish"}),
@@ -2257,6 +2432,18 @@ impl Daemon {
             }),
             now,
         )?;
+        if let Some(latch) = commit.latch_cleared {
+            self.audit(
+                "inbound_flag_latch_cleared",
+                json!({
+                    "rel_id": latch.relationship_id,
+                    "flagged_message_id": latch.flagged_message_id,
+                    "set_at_ms": latch.set_at_ms,
+                    "via": "human_approval",
+                }),
+                now,
+            )?;
+        }
         Ok(ResolveOutcome::Sent {
             message_id: envelope.id,
         })
@@ -2270,39 +2457,91 @@ impl Daemon {
         stored: &StoredRelationship,
         envelope: &MessageEnvelope,
         now: u64,
-    ) -> Result<(bool, InboundAssessment), DaemonError> {
+    ) -> Result<(InboundInsertOutcome, InboundAssessment), DaemonError> {
         let assessment = self.assess_inbound(&envelope.parts);
-        let inserted = self.lock_store()?.insert_message(
+        let outcome = self.lock_store()?.insert_inbound_message_with_flags(
             &stored.relationship.id,
-            MessageDirection::Inbound,
             envelope,
+            assessment.flags(),
             now,
         )?;
-        self.audit(
-            if inserted {
-                "message_received"
-            } else {
-                "message_duplicate"
-            },
-            json!({
-                "rel_id": stored.relationship.id,
-                "message_id": envelope.id,
-                "from": envelope.from,
-            }),
-            now,
-        )?;
-        if inserted && assessment.is_flagged() {
-            self.audit(
-                "inbound_flagged",
-                json!({
-                    "rel_id": stored.relationship.id,
-                    "message_id": envelope.id,
-                    "flags": assessment.codes(),
-                }),
-                now,
-            )?;
+        match outcome {
+            InboundInsertOutcome::Inserted => {
+                self.audit(
+                    "message_received",
+                    json!({
+                        "rel_id": stored.relationship.id,
+                        "message_id": envelope.id,
+                        "from": envelope.from,
+                    }),
+                    now,
+                )?;
+                if assessment.is_flagged() {
+                    self.audit(
+                        "inbound_flagged",
+                        json!({
+                            "rel_id": stored.relationship.id,
+                            "message_id": envelope.id,
+                            "flags": assessment.codes(),
+                        }),
+                        now,
+                    )?;
+                    self.audit(
+                        "inbound_flag_latch_set",
+                        json!({
+                            "rel_id": stored.relationship.id,
+                            "message_id": envelope.id,
+                            "flags": assessment.codes(),
+                        }),
+                        now,
+                    )?;
+                }
+            }
+            InboundInsertOutcome::Duplicate => {
+                self.audit(
+                    "message_duplicate",
+                    json!({
+                        "rel_id": stored.relationship.id,
+                        "message_id": envelope.id,
+                        "from": envelope.from,
+                    }),
+                    now,
+                )?;
+            }
+            InboundInsertOutcome::IdCollision => {
+                self.audit(
+                    "message_id_collision",
+                    json!({
+                        "rel_id": stored.relationship.id,
+                        "message_id": envelope.id,
+                        "from": envelope.from,
+                        "flagged": assessment.is_flagged(),
+                    }),
+                    now,
+                )?;
+                if assessment.is_flagged() {
+                    self.audit(
+                        "inbound_flagged",
+                        json!({
+                            "rel_id": stored.relationship.id,
+                            "message_id": envelope.id,
+                            "flags": assessment.codes(),
+                        }),
+                        now,
+                    )?;
+                    self.audit(
+                        "inbound_flag_latch_set",
+                        json!({
+                            "rel_id": stored.relationship.id,
+                            "message_id": envelope.id,
+                            "flags": assessment.codes(),
+                        }),
+                        now,
+                    )?;
+                }
+            }
         }
-        Ok((inserted, assessment))
+        Ok((outcome, assessment))
     }
 
     /// Trigger an automatic broker draft after a newly inserted inbound
@@ -2426,8 +2665,21 @@ impl Daemon {
                     );
                     return Err(err);
                 }
-                let (inserted, assessment) =
-                    self.ingest_verified_inbound(&stored, &envelope, now)?;
+                let (ingest, assessment) = self.ingest_verified_inbound(&stored, &envelope, now)?;
+                if ingest == InboundInsertOutcome::IdCollision {
+                    let err = DaemonError::Protocol(
+                        "inbound message id collides with an existing message".to_string(),
+                    );
+                    best_effort_send(
+                        &mut conn,
+                        WireMessage::Error {
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                    return Err(err);
+                }
+                let inserted = ingest == InboundInsertOutcome::Inserted;
                 send_wire(
                     &mut conn,
                     &WireMessage::Ack {
@@ -2904,7 +3156,10 @@ fn validate_idempotency_key(key: &str) -> Result<(), DaemonError> {
 
 fn map_submission_policy_error(err: SubmissionPolicyError) -> DaemonError {
     match err {
-        SubmissionPolicyError::MissingChatSend => DaemonError::InvalidRequest(err.to_string()),
+        SubmissionPolicyError::MissingChatSend
+        | SubmissionPolicyError::TemplateNotAllowedForSource => {
+            DaemonError::InvalidRequest(err.to_string())
+        }
     }
 }
 

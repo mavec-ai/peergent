@@ -9,8 +9,9 @@ use std::{
 
 use peergent_core::{Capability, Draft, Part, Rule, RuleConstraints, RuleEffect, VerdictDecision};
 use peergent_llm::{
-    BrokerAgent, BrokerInput, ChatModel, ChatRequest, ChatTimeouts, FreeBusyProvider, FreeBusySlot,
-    LlmError, OpenAiCompatClient, ReviewInput, Reviewer,
+    BrokerAgent, BrokerInput, BrokerProposal, BrokerQuickReply, ChatModel, ChatRequest,
+    ChatTimeouts, FreeBusyProvider, FreeBusySlot, LlmError, OpenAiCompatClient, ReviewInput,
+    Reviewer, render_quick_replies_json,
 };
 use serde_json::Value;
 
@@ -174,13 +175,16 @@ fn broker_calls_tool_then_proposes_reply() {
             task: "Coordinate dinner with Sam",
             now_ms: 1_500,
             inbound_flags: &[],
+            quick_replies: &[],
         })
         .unwrap();
     assert_eq!(
-        out.parts,
-        vec![Part::Text {
-            text: "Thursday works for me.".to_string()
-        }]
+        out.proposal,
+        BrokerProposal::FreeText {
+            parts: vec![Part::Text {
+                text: "Thursday works for me.".to_string()
+            }]
+        }
     );
     assert_eq!(out.steps, 2);
     let requests = model.requests();
@@ -207,6 +211,7 @@ fn broker_enforces_step_limit_and_rejects_bad_actions() {
         task: "test",
         now_ms: 1_000,
         inbound_flags: &[],
+        quick_replies: &[],
     };
     assert!(matches!(agent.run(&input), Err(LlmError::StepLimit(2))));
 
@@ -237,14 +242,17 @@ fn broker_returns_draft_even_with_no_tools() {
             task: "Reply",
             now_ms: 1_000,
             inbound_flags: &[],
+            quick_replies: &[],
         })
         .unwrap();
     assert_eq!(out.steps, 1);
     assert_eq!(
-        out.parts,
-        vec![Part::Text {
-            text: "Sounds good.".to_string()
-        }]
+        out.proposal,
+        BrokerProposal::FreeText {
+            parts: vec![Part::Text {
+                text: "Sounds good.".to_string()
+            }]
+        }
     );
 }
 
@@ -447,6 +455,7 @@ fn broker_prompt_includes_flags_and_untrusted_delimiters() {
             task: "Reply",
             now_ms: 1_000,
             inbound_flags: &["instruction_override", "hidden_content"],
+            quick_replies: &[],
         })
         .unwrap();
     assert_eq!(out.steps, 1);
@@ -480,6 +489,7 @@ fn broker_rejects_non_text_parts_and_tool_denied_errors_render() {
         task: "Coordinate",
         now_ms: 1_000,
         inbound_flags: &[],
+        quick_replies: &[],
     };
     let err = agent.run(&input).unwrap_err();
     assert!(
@@ -565,6 +575,7 @@ fn reviewer_and_broker_max_tokens_are_configurable() {
             task: "reply",
             now_ms: 1,
             inbound_flags: &[],
+            quick_replies: &[],
         })
         .unwrap();
     assert_eq!(broker_model.requests()[0].max_tokens, 8192);
@@ -596,4 +607,124 @@ fn provider_error_body_scrubs_configured_header_and_api_key_values() {
     assert!(!text.contains("HEADER_ECHO_SECRET"), "{text}");
     assert!(!text.contains("sk-api-secret"), "{text}");
     assert!(text.contains("[redacted]"), "{text}");
+}
+
+fn sample_quick_replies() -> Vec<BrokerQuickReply> {
+    vec![
+        BrokerQuickReply {
+            choice_id: "tpl_00000000000000000000000000000001".to_string(),
+            label: "Running late".to_string(),
+            text: "Running a few minutes late.".to_string(),
+            remaining_uses: 2,
+            expires_at_ms: 9_999,
+        },
+        BrokerQuickReply {
+            choice_id: "tpl_00000000000000000000000000000002".to_string(),
+            label: "Thanks".to_string(),
+            text: "Thanks!".to_string(),
+            remaining_uses: 1,
+            expires_at_ms: 9_999,
+        },
+    ]
+}
+
+#[test]
+fn broker_selects_only_listed_quick_reply_by_id() {
+    let model = Arc::new(MockModel::new(vec![Ok(
+        r#"{"action":"quick_reply","choice_id":"tpl_00000000000000000000000000000001"}"#
+            .to_string(),
+    )]));
+    let freebusy = Arc::new(StubFreeBusy { slots: vec![] });
+    let agent = BrokerAgent::new(model.clone(), freebusy);
+    let choices = sample_quick_replies();
+    let out = agent
+        .run(&BrokerInput {
+            peer_message: "On your way?",
+            rules: &[],
+            task: "Reply",
+            now_ms: 1_000,
+            inbound_flags: &[],
+            quick_replies: &choices,
+        })
+        .unwrap();
+    assert_eq!(
+        out.proposal,
+        BrokerProposal::QuickReply {
+            choice_id: "tpl_00000000000000000000000000000001".to_string()
+        }
+    );
+    assert_eq!(out.steps, 1);
+    let requests = model.requests();
+    let user = &requests[0].user;
+    assert!(user.contains("Quick reply choices"));
+    assert!(user.contains("Running a few minutes late."));
+    assert!(user.contains("\"choice_id\":\"tpl_00000000000000000000000000000001\""));
+    assert!(user.contains("Quick reply choices omitted for prompt budget: 0"));
+    assert!(requests[0].system.contains("quick_reply"));
+}
+
+#[test]
+fn broker_rejects_unknown_quick_reply_ids_and_extra_action_fields() {
+    let choices = sample_quick_replies();
+    let cases = [
+        r#"{"action":"quick_reply","choice_id":"tpl_00000000000000000000000000000009"}"#,
+        r#"{"action":"quick_reply","choice_id":"not-an-id"}"#,
+        r#"{"action":"quick_reply","choice_id":"tpl_00000000000000000000000000000001","text":"Edited"}"#,
+        r#"{"action":"quick_reply"}"#,
+        r#"{"action":"propose_reply","parts":[{"type":"text","text":"ok"}],"extra":true}"#,
+        r#"{"action":"no_reply","extra":1}"#,
+        r#"{"action":"tool","tool":"calendar_freebusy","arguments":{"start_ms":1,"end_ms":2,"extra":3}}"#,
+    ];
+    for raw in cases {
+        let model = Arc::new(MockModel::new(vec![Ok(raw.to_string())]));
+        let freebusy = Arc::new(StubFreeBusy { slots: vec![] });
+        let agent = BrokerAgent::new(model, freebusy);
+        let err = agent
+            .run(&BrokerInput {
+                peer_message: "hi",
+                rules: &[],
+                task: "Reply",
+                now_ms: 1_000,
+                inbound_flags: &[],
+                quick_replies: &choices,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, LlmError::InvalidAction(_)),
+            "raw {raw}: expected invalid action, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn broker_quick_reply_prompt_budget_omits_without_truncating() {
+    let big = "x".repeat(400);
+    let choices = vec![
+        BrokerQuickReply {
+            choice_id: "tpl_00000000000000000000000000000001".to_string(),
+            label: "First".to_string(),
+            text: big.clone(),
+            remaining_uses: 1,
+            expires_at_ms: 99,
+        },
+        BrokerQuickReply {
+            choice_id: "tpl_00000000000000000000000000000002".to_string(),
+            label: "Second".to_string(),
+            text: "y".repeat(2_000),
+            remaining_uses: 1,
+            expires_at_ms: 99,
+        },
+    ];
+    let budget = 600;
+    let (json, omitted) = render_quick_replies_json(&choices, budget).unwrap();
+    assert_eq!(omitted, 1);
+    assert!(json.chars().count() <= budget);
+    assert!(json.contains(&big));
+    assert!(!json.contains(&"y".repeat(2_000)));
+    // Omitted choice cannot be selected even though it exists in the full list
+    // when the prompt only offered the budgeted JSON; test via public render only.
+    let (all, omitted_all) = render_quick_replies_json(&choices, 100_000).unwrap();
+    assert_eq!(omitted_all, 0);
+    assert!(all.contains(&"y".repeat(2_000)));
+    assert!(all.len() > json.len());
 }

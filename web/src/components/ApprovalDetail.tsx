@@ -245,6 +245,28 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
               </dd>
             </>
           ) : null}
+          {approval.quickReplyProvenance ? (
+            <>
+              <dt className="text-muted">Quick-reply provenance</dt>
+              <dd className="min-w-0 space-y-1 text-[12px] text-ink">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge tone={approval.quickReplyProvenance.templateStatus === "active" ? "success" : "warning"}>
+                    {displaySafeLine(approval.quickReplyProvenance.templateStatus, 40)}
+                  </Badge>
+                  <span className="font-mono text-[11px] break-all">
+                    {displaySafeLine(approval.quickReplyProvenance.choiceId, 80)}
+                  </span>
+                  <CopyButton
+                    value={approval.quickReplyProvenance.choiceId}
+                    label="Copy quick-reply choice ID"
+                  />
+                </div>
+                <div className="font-mono text-[11px] break-all text-muted">
+                  template hash {displaySafeLine(approval.quickReplyProvenance.templateHash, 200)}
+                </div>
+              </dd>
+            </>
+          ) : null}
         </dl>
         {blockedNotice ? (
           <div className="px-4 pb-4 sm:px-5">
@@ -257,6 +279,15 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
           <div className="px-4 pb-4 sm:px-5">
             <Notice tone="danger" title="Draft integrity check failed">
               The stored draft no longer matches its draft hash. Delivery is blocked.
+            </Notice>
+          </div>
+        ) : null}
+        {approval.quickReplyProvenance && approval.quickReplyProvenance.templateStatus !== "active" ? (
+          <div className="px-4 pb-4 sm:px-5">
+            <Notice tone="warning" title="Source quick reply is no longer active">
+              The quick-reply template used for this hold is now{" "}
+              <span className="font-mono">{displaySafeLine(approval.quickReplyProvenance.templateStatus, 40)}</span>. The
+              held draft is not dropped; it can still only be sent by explicit human approval of the exact text above.
             </Notice>
           </div>
         ) : null}

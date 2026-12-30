@@ -20,13 +20,14 @@ pub mod util;
 pub mod wire;
 
 pub use acp::AcpAsk;
-pub use agent::AgentHandle;
+pub use agent::{AgentHandle, AgentTemplate};
 pub use broker::{
     AUTO_DRAFT_MAX_ATTEMPTS_PER_WINDOW, AUTO_DRAFT_MAX_PER_WINDOW, AUTO_DRAFT_TASK,
     AUTO_DRAFT_WINDOW_MS, BrokerDraft, BrokerDraftOutcome, BrokerOptions,
     MAX_BROKER_PEER_MESSAGE_CHARS, MAX_BROKER_TASK_CHARS, MAX_FREEBUSY_SLOTS, MAX_FREEBUSY_SPAN_MS,
     StubFreeBusyProvider,
 };
+pub use daemon::quick_reply_impl::{OutboundPolicyDetail, QuickReplyPolicyStatus};
 pub use daemon::{
     APPROVAL_CLAIM_LEASE_MS, Daemon, DaemonOptions, InboundMessage, ResolveOutcome, RuleExpiry,
     SubmitOutcome, TransportOptions, approval_message_id, relationship_key_state,
@@ -67,8 +68,9 @@ pub use peergent_postbox::{
     open_record, record_hash, routing_window, seal_envelope,
 };
 pub use peergent_store::{
-    AuditEntry, DeviceStatus, MessageDirection, PostboxOutboxCounts, StoredDevice, StoredEnvelope,
-    StoredIdentity, StoredMessage, StoredRelationship,
+    ApprovalQuickReplyProvenance, AuditEntry, DeviceStatus, MessageDirection, PostboxOutboxCounts,
+    QuickReplyRevokeResult, RelationshipFlagLatch, StoredDevice, StoredEnvelope, StoredIdentity,
+    StoredMessage, StoredRelationship,
 };
 pub use peergent_transport::{
     AuthenticatedPeer, Connection, IrohConfig, IrohRelayMode, IrohTransport, TransportError,

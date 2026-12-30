@@ -109,6 +109,15 @@ pub struct ApprovalView {
     pub resolved_at_ms: Option<u64>,
     pub integrity_ok: bool,
     pub blocked_reason: Option<String>,
+    pub quick_reply_provenance: Option<ApprovalQuickReplyProvenanceView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalQuickReplyProvenanceView {
+    pub choice_id: String,
+    pub template_hash: String,
+    pub template_status: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -349,6 +358,15 @@ pub struct InboundListenerView {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OutboundPolicyDetailView {
+    pub free_text: String,
+    pub quick_replies: String,
+    pub flagged_inbound: String,
+    pub acp_quick_replies: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StatusView {
     pub agent_id: String,
     pub display_name: String,
@@ -365,6 +383,8 @@ pub struct StatusView {
     pub protocol_version: u32,
     pub version: String,
     pub outbound_policy: String,
+    pub outbound_policy_detail: OutboundPolicyDetailView,
+    pub quick_replies_active: usize,
     pub review_mode: String,
     pub broker_mode: String,
     pub acp_mode: String,
@@ -405,6 +425,89 @@ pub struct DoctorView {
     pub keystore_exists: bool,
     pub checks: Vec<DoctorCheck>,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickReplyTemplateView {
+    pub choice_id: String,
+    pub relationship_id: String,
+    pub peer_agent_id: String,
+    pub peer_display_name: String,
+    pub label: String,
+    pub text: String,
+    pub template_hash: String,
+    pub draft_hash: String,
+    pub capability: String,
+    pub data_classes: Vec<String>,
+    pub max_uses: u32,
+    pub uses_count: u32,
+    pub remaining_uses: u32,
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub revoked_at_ms: Option<u64>,
+    pub revoke_reason: Option<String>,
+    pub integrity_ok: bool,
+    pub status: String,
+    pub usable: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlagLatchView {
+    pub relationship_id: String,
+    pub flagged_message_id: String,
+    pub set_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplatesResponse {
+    pub templates: Vec<QuickReplyTemplateView>,
+    pub flagged_inbound: Option<FlagLatchView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplatePreviewView {
+    pub label: String,
+    pub text: String,
+    pub label_chars: usize,
+    pub text_chars: usize,
+    pub data_classes: Vec<String>,
+    pub max_uses: u32,
+    pub expires_in_hours: u64,
+    pub expires_at_ms: u64,
+    pub template_hash: String,
+    pub draft_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplatePreviewResponse {
+    pub preview: TemplatePreviewView,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateResponse {
+    pub template: QuickReplyTemplateView,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateRevokeResponse {
+    pub template: QuickReplyTemplateView,
+    pub already_revoked: bool,
+    pub cancelled_outbox: usize,
+    pub pending_holds: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlagsClearResponse {
+    pub cleared: bool,
+    pub latch: Option<FlagLatchView>,
 }
 
 // ---- pairing DTOs (manager populated in Task 4) ----

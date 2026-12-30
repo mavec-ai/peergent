@@ -394,6 +394,15 @@ test("pair, confirm a rule, approve a held draft, verify transcript/audit, scree
     await expect(firstRow.getByText("Detail JSON")).toBeVisible();
     await expect(firstRow.getByText("Prev hash")).toBeVisible();
 
+    // Quick replies page renders, lists connections, and is accessible.
+    await bobApprovalsPage.goto(`${bobWeb.origin}/templates`);
+    await expect(bobApprovalsPage.getByRole("heading", { name: "Quick replies", exact: true })).toBeVisible();
+    await expect(bobApprovalsPage.getByText("How quick replies work")).toBeVisible();
+    await expect(bobApprovalsPage.getByRole("heading", { name: "Alice", exact: true }).first()).toBeVisible({
+      timeout: 15_000,
+    });
+    await assertAxeClean(bobApprovalsPage, "Quick replies light");
+
     // 6. Connections overview light/dark/mobile + a11y.
     await alicePage.goto(`${aliceWeb.origin}/`);
     await expect(alicePage.getByRole("heading", { name: "Connections", exact: true })).toBeVisible();

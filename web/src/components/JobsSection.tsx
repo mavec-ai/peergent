@@ -80,7 +80,7 @@ export function JobsSection({ peer }: { peer: PeerView }) {
       }),
     onSuccess: () => {
       setCreateTarget(null);
-      setNotice("Reply-watch job created. Every trigger flows through precheck and reviewer triage, and every draft waits for your human approval.");
+      setNotice("Reply-watch job created. Every trigger flows through precheck, reviewer triage for free text, and human approval for free-text drafts; quick replies may auto-send only on unflagged inbound turns within their limits.");
       invalidate();
     },
     onError: (error) => {
@@ -131,8 +131,9 @@ export function JobsSection({ peer }: { peer: PeerView }) {
         </h2>
         <p className="mt-0.5 text-[12px] leading-5 text-muted">
           The only supported job is a bounded Reply-watch: on a new inbound message from this peer, ask the broker to
-          draft a reply, at most 1–10 times and for at most 7 days. It uses a fixed task and trigger, never sends
-          without your approval, and every trigger/suppression/cancellation is audited.
+          draft a reply, at most 1–10 times and for at most 7 days. It uses a fixed task and trigger; free-text drafts
+          never send without your approval, while human-authored quick replies may auto-send only on unflagged inbound
+          turns within their use/expiry limits. Every trigger/suppression/cancellation is audited.
         </p>
       </div>
       <div className="space-y-4 px-4 py-4 sm:px-5">
@@ -273,8 +274,8 @@ export function JobsSection({ peer }: { peer: PeerView }) {
             <DialogTitle>Create Reply-watch job?</DialogTitle>
             <DialogDescription>
               Each new inbound message from {displaySafeLine(peer.displayName, 80)} triggers one broker draft attempt
-              (as long as budget remains). The draft still flows through precheck and reviewer triage, then waits for
-              your human approval; nothing is sent without it.
+              (as long as budget remains). Free-text drafts flow through precheck and reviewer triage, then wait for
+              your human approval; quick replies may auto-send only on unflagged inbound turns within their limits.
             </DialogDescription>
           </DialogHeader>
           {createTarget ? (

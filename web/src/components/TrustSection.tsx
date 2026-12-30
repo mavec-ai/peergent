@@ -64,9 +64,10 @@ export function TrustSection({ peer }: { peer: PeerView }) {
       <div className="border-b border-border px-4 py-3 sm:px-5">
         <h2 className="text-[14px] font-medium text-ink">Trust &amp; outbound policy</h2>
         <p className="mt-0.5 text-[12px] leading-5 text-muted">
-          Presets grant capabilities to this peer. Outbound policy is human approval only: every free-text draft waits
-          for your explicit approval, and no model or rule can send on its own. Preset changes are human-only actions
-          and are audited.
+          Presets grant capabilities to this peer. Outbound policy is quick replies only: every free-text draft waits
+          for your explicit approval, and no model or rule can auto-send free text. Human-authored exact quick replies
+          may auto-send only as a reply to an unflagged inbound turn within their use/expiry limits; flagged inbound
+          turns hold them for approval and ACP agents cannot use them. Preset changes are human-only and audited.
         </p>
       </div>
       <div className="grid gap-4 px-4 py-4 sm:px-5 lg:grid-cols-2">
@@ -104,13 +105,14 @@ export function TrustSection({ peer }: { peer: PeerView }) {
             <div className="font-mono text-[10px] tracking-[0.1em] text-muted uppercase">Outbound policy</div>
             <Badge tone="info">
               <ShieldCheck className="h-3 w-3" />
-              Human approval only
+              Quick replies only
             </Badge>
           </div>
           <p className="mt-2 text-[12px] leading-5 text-text">
             Every free-text draft is held for your explicit approval before delivery. The exact draft and its hash are
             shown on each approval card. Reviewer triage, when configured, can only tighten by denying or holding
-            drafts; rules never auto-send.
+            free-text drafts; rules never auto-send. Quick replies are human-authored exact text (manage them on Quick
+            replies); flagged inbound turns always hold them for approval.
           </p>
           <p className="mt-2 text-[11px] leading-4 text-muted">
             Precheck, envelope signing, pinned keys, revocation, and audit remain enforced on every send.

@@ -301,13 +301,15 @@ account is out of scope.
 its own draft / alter rules / read peer messages.
 
 **Mitigations:**
-- MCP exposes **exactly five** tools in Phase 0: `peergent_status`,
-  `peergent_list_peers`, `peergent_send_draft`, `peergent_pending`, and
-  `peergent_audit_verify` (no `peergent_list_rules`, no `request` argument; Phase 2 adds
-  `peergent_list_templates`, returning to six — not shipped). The server receives a
-  restricted `AgentHandle` facade, not a raw `Daemon`; zero-argument tools reject unknown
-  arguments and `send_draft` validates its exact keys (`peer`, `text`, optional
-  `idempotency_key` 1–128 chars).
+- MCP exposes **exactly six** tools (Phase 2): `peergent_status`,
+  `peergent_list_peers`, `peergent_list_templates`, `peergent_send_draft`,
+  `peergent_pending`, and `peergent_audit_verify` (no `peergent_list_rules`, no mutation/
+  approve/flag tools). The server receives a restricted `AgentHandle` facade, not a raw
+  `Daemon`; zero-argument tools reject unknown arguments and `send_draft` requires exactly
+  one of `text` or `choice_id` (from `peergent_list_templates`, human-authored immutable
+  exact text; may auto-send only on unflagged inbound turns within caps; ACP excluded) plus
+  optional `idempotency_key` 1–128 chars. Template text is visible to the agent/provider
+  by design (non-secret); selection steering is a documented residual.
 - Every MCP draft goes through `submit_host_agent_draft` (`HostAgentMcp`): precheck →
   optional tightening triage → hold or deny. It **never** sends or queues free text.
   Untrusted submissions are rate-limited to 10 per 60 s per relationship, pending holds
@@ -603,12 +605,15 @@ limited card does show the exact draft and hash; optional human notes remain use
 **Invariant:** a send happens only via `LocalInteractive` (exact payload passed by a
 human on a local TTY `peergent send`; precheck only, no reviewer/rules and no peer
 context) or `HumanApproval` (the exact stored draft hash resolved by one local human
-gesture: `peergent approve`, `peergent chat` approve, or loopback web approve). The
-`AuthorizationBasis::TypedTemplate` variant is reserved for Phase 2 quick replies and has
-no producer in Phase 0. `AuthorizedSend` is a daemon-private capability token with
-private fields binding basis, relationship id/generation, exact draft/hash (plus
-approval id/claim id/deterministic message id for approvals); only
-`send_authorized_local` and `resolve_approval` call transport delivery in production.
+gesture: `peergent approve`, `peergent chat` approve, or loopback web approve), or
+`TypedTemplate` (Phase 2: human-authored immutable exact-text template selected by the
+host agent/broker via `choice_id`, guarded by deterministic policy/latch/reservation and
+`send_authorized_template`; see Phase 2 section and PROTOCOL §18). `AuthorizedSend` is a
+daemon-private capability token with private fields binding basis, relationship
+id/generation, exact draft/hash (plus use/claim/message ids for templates, approval
+id/claim id/deterministic message id for approvals); only
+`send_authorized_local`, `resolve_approval`, and `send_authorized_template` call
+transport delivery in production.
 The delivery helper itself remains crate-internal because Rust sibling-module visibility
 cannot restrict it without moving it; the boundary is the private token + single
 daemon-module call sites + review/tests, not a type-enforced sandbox.
@@ -650,10 +655,11 @@ re-checks active/id/generation/`chat.send`/hash; local sends audit trigger
   behavior. F-03 reviewer `allow` on flagged inbound was observed in alpha.3 and is
   structurally impossible in Phase 0 (no `allow`; deterministic `flagged_inbound` hold).
 - **Phase 1.5 shipped Linux ACP sandbox/egress mediation + per-run containment +
-  AppArmor availability**; **deferred/parked:** macOS microVM ACP backend (macOS fails
-  closed; Phase 1b parked with entry criteria), Phase 2 typed quick replies/templates +
-  schema v10 + `peergent_list_templates` (MCP back to six; only model-selectable
-  auto-send path, still human-authored exact reply), Phase 3 calendar connector
+  AppArmor availability**; **Phase 2 delivers typed quick replies/templates + schema v10 +
+  `peergent_list_templates` (MCP six tools; only model-selectable auto-send path, still
+  human-authored exact reply with deterministic policy/latch/provenance; see Phase 2
+  section)** on the branch (unreleased); **deferred/parked:** macOS microVM ACP backend
+  (macOS fails closed; Phase 1b parked with entry criteria), Phase 3 calendar connector
   vault/privsep, regex/ML classifier mitigation (user decision, deferred). M4 also still
   lacks SSO/SCIM/DLP/SIEM/MDM, hybrid PQ Postbox sealing, default-iroh relay
   independence (default uses n0 relays), multi-device sync, and an external audit.
@@ -1082,9 +1088,10 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   is M6; the ML prompt-injection classifier is deferred per user decision (2026-12-30),
   kernel-level sandbox isolation + per-run resource containment for Linux ACP harnesses
   is shipped in M4 Phase 1.5 (macOS fail-closed, microVM parked), quick
-  replies/templates (M4 Phase 2, schema v10, `peergent_list_templates`, deferred),
-  calendar connector vault/privsep (M4 Phase 3, deferred), and stored-connection pooling
-  are not implemented yet. Without
+  replies/templates (M4 Phase 2, schema v10, `peergent_list_templates`) are delivered on
+  branch `m4-security-hardening` (unreleased; deterministic policy + explicit residuals),
+  while calendar connector vault/privsep (M4 Phase 3, deferred) and stored-connection
+  pooling are not implemented yet. Without
   a reachable iroh relay/direct path or a configured Postbox relay, a peer still needs a
   reachable TCP listen address (LAN, Tailscale, port-forward, or public host).
 - **M3 Tasks 1–5 hybrid PQ, identity lifecycle, rule/approval UX, local web control
@@ -1101,10 +1108,10 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   or remote wipe, web UI identity/key/device management, and multi-frame QR for device
   enrollment (CLI/TTY only). Default iroh uses the public **n0 relay** and DNS/PKARR
   discovery; use `--no-iroh` for TCP-only/offline. Postbox sealing remains classical.
-  MCP has **exactly five tools in Phase 0** (returns to six with
-  `peergent_list_templates` in Phase 2, not shipped). No SSO/SCIM, DLP, SIEM, or MDM
-  integration; relationships are 1:1 only; draft text is capped at 8,000 chars and
-  text-only.
+  MCP has **exactly six tools** (Phase 2 adds zero-arg `peergent_list_templates`;
+  template text is visible to the agent/provider and selection steering remains a
+  residual). No SSO/SCIM, DLP, SIEM, or MDM integration; relationships are 1:1 only;
+  draft text is capped at 8,000 chars and text-only.
 - **Strict Linux ACP sandbox + per-run containment shipped in Phase 1.5; macOS
   fail-closed.** The built-in broker remains a bounded model agent with only
   `calendar_freebusy` stub/tool and per-query consent wrapper; real calendar connectors
@@ -1143,10 +1150,11 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   staging + AppArmor bwrap profile/installer + per-run systemd user-scope CPU/memory/PID
   containment + size-capped tmpfs workspace/RLIMIT_FSIZE + doctor `acp_sandbox`
   (containment/AppArmor profile state/limits); macOS/unsupported harnesses fail closed
-  (macOS microVM Phase 1b parked). **Not shipped:** Phase 2 quick replies/templates schema
-  v10 + `peergent_list_templates`, Phase 3 connector vault/privsep, containers/gVisor,
-  CPU/memory limits outside per-run scope (no global aggregate cap), macOS microVM, full
-  CaMeL interpreter, DLP, TLS MITM/SOCKS proxy, or external security audit.
+  (macOS microVM Phase 1b parked). **Phase 2 (delivered on branch, unreleased)** adds
+  quick replies/templates schema v10 + `peergent_list_templates`; **not shipped:** Phase 3
+  connector vault/privsep, containers/gVisor, CPU/memory limits outside per-run scope (no
+  global aggregate cap), macOS microVM, full CaMeL interpreter, DLP, TLS MITM/SOCKS proxy,
+  or external security audit.
 
 
 ## Rule, approval, citation, and bounded-job UX (M3 Task 3; approvals updated by M4 Phase 0)
@@ -1318,12 +1326,13 @@ authority store and no new MCP/agent tools.
   freshness checks, and active relationship; preset/revoke/detach require modal
   confirmation literals/booleans in addition to daemon checks. The outbound-mode route
   (`/api/peers/{peer}/mode`) and mode UI are removed; status reports
-  `outboundPolicy: "human_approval_only"` and `reviewMode` (`reviewer` = tightening-only
-  triage configured). Approvals are delivered by a server-owned detached `tokio::spawn`
+  `outboundPolicy: "quick_replies_only"`, closed `outboundPolicyDetail`,
+  `quickRepliesActive`, and `reviewMode` (free-text tightening-only triage).
+  Approvals are delivered by a server-owned detached `tokio::spawn`
   task so a dropped client socket cannot cancel or wedge delivery; stale claims are
   recovered before approve attempts and by 60 s housekeeping. Web policy/route ownership
-  stays human-only: no identity/key/backup/device/outbound-compose/agent-ask mutation is
-  exposed; five MCP tools are exposed in Phase 0.
+  stays human-only: no identity/key/backup/device/outbound-compose/agent-ask/template/
+  flag mutation is exposed; six MCP tools are exposed (Phase 2).
 - **Detach/pause semantics fail closed.** Pausing blocks inbound/outbound delivery,
   approving held drafts, and rule authoring/edit/setup/promotion/confirmation; active jobs
   are atomically cancelled and audited (`ongoing_job_cancelled` reason
@@ -1440,8 +1449,8 @@ authority store and no new MCP/agent tools.
   never opens the daemon/keystore/network, and accepts only CLI args + data dir.
 - **Counts-only, read-only hook output (no peer content into agent context).**
   `peergent hook` opens `<data_dir>/peergent.sqlite` with `Store::open_read_only`
-  (`SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`, exact schema v9 +
-  `policy_epoch=2` check; no
+  (`SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only = ON`, exact schema v10 +
+  `policy_epoch=3` check; no
   migration/pragma writes/lock dirs/backups). It counts pending approvals/proposals only
   for the newest relationship per peer in `Active`/`Paused` state (same scope as web),
   excludes expired proposals (`expires_at == now` expired), and returns counts + static
@@ -1517,3 +1526,57 @@ authority store and no new MCP/agent tools.
   untouched; duplicate server names follow harness precedence. Crash-leftover
   `.peergent-stage-*` hidden files in target parents are harmless and user-cleanable when
   no setup is running.
+
+## M4 Phase 2 — typed quick replies (branch `m4-security-hardening`, unreleased)
+
+Phase 2 supersedes the Phase 0 rows above that say schema v9, five MCP tools, or
+`outbound_policy: "human_approval_only"`; full contract is PROTOCOL §18.
+
+**Assets and authority.** Template exact text, labels, hashes, choice ids, use counts,
+expiry, revocation, flagged-inbound latch/flags, and approval provenance. Only local
+humans (CLI TTY gestures or web session with CSRF/Host/Origin) create/revoke templates or
+clear the latch. `AuthorizedSend::typed_template` is a private daemon token; host agents
+and broker can only select an existing `choice_id`; ACP/local/reviewer/rule/preset/mode
+paths cannot supply or alter template text. The reviewer is not called on the template
+path. Deterministic policy re-checks source, relationship generation/active/`chat.send`,
+availability, inbound turn, persisted latest flags/latch, pending approval, strict
+automatic chain, and in-flight reservation before a bounded reservation/send. Template
+text is intentionally exposed to host agents/providers via `peergent_list_templates`, so
+templates are not secrets and precheck is not DLP.
+
+**Controls vs. Phase 2 threats.**
+- *Model-authored exfiltration/commitment*: removed for template sends because payload
+  and recipient are fixed by the human; residual **selection steering** remains (an
+  injected model can choose a fixed affirmative template in a wrong context within
+  use/TTL/chain/pending/rate caps; multilingual injection may evade deterministic flags).
+- *Replay/double-send/crash*: reservation atomically increments uses and records a use row
+  with claim id, generation, message id, OS lock + 120 s lease fallback; at most one
+  reserved use per relationship; delivery/queue commit is fenced and atomic; MCP
+  idempotency fingerprint is relationship+choice with crash recovery through the use row.
+  Reserved uses are never refunded; delivery failure/queue rejection/expiry/crash/latch
+  race may consume a use without delivery; `delivery_unknown`/`delivery_failed` are
+  cached for the key and require a fresh key/use.
+- *Stale prompt injection / approval chain*: inbound flag codes persist per newly inserted
+  inbound message and set a durable latch; explicit clear is compare-and-clear with the
+  displayed token; clearing still leaves the latest flagged inbound held; a later benign
+  inbound turn or human-origin outbound (atomic compare-clear with message/outbox commit)
+  is required. Quick-reply auto-sends never clear the latch. Flagged quick replies hold as
+  ordinary approvals with provenance; approving them sends under `HumanApproval`; revoking
+  keeps holds pending and cards warn.
+- *Revocation race*: revoke is immediate/idempotent, cancels pending/deposited Postbox
+  copies to `withdraw_pending` (never deletes), best-effort withdraws including paused
+  rows; an invocation past pre-transport check may still deliver one message; drain
+  re-checks fresh policy and CAS deposit results.
+- *Downgrade/rollback*: schema v10 (`SCHEMA_VERSION=10`, `POLICY_EPOCH=3`,
+  `description=quick_replies_only`) is a downgrade guard; v9→v10 backfills flags/current-
+  turn latch fail-closed; old binaries reject v10; read-only hook open requires exact
+  v10+epoch 3; migration creates no templates/uses.
+- *Content leakage in logs/MCP errors*: audit closed fields only (`choice_id`,
+  `template_hash`, `use_id`, closed deny codes, origin); never text/label; pending
+  metadata stays content-free; web errors use safe closed messages. Held-approval
+  provenance exposes only choice id/hash/status.
+- *Unchanged residuals*: template text/label are unencrypted in local SQLite (existing
+  DB-at-rest residual); same-UID/PTY/web-session theft, local clock/DB tamper/audit
+  truncation, Postbox classical sealing/n0 defaults, macOS ACP fail-closed/Phase 1b
+  parked, Phase 0/1.5 residuals remain as documented above. Note: read-only hook opens
+  require schema v10; corrupt or non-v10 stores silently disable reminders.

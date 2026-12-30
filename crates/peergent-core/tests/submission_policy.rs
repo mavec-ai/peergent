@@ -1,8 +1,8 @@
 use peergent_core::{
     AuthorizationBasis, DenyKind, HoldTrigger, InboundFlag, Part, PreReview, ProposalSource,
     ReviewOutcome, ReviewerVerdict, SubmissionDecision, SubmissionInput, SubmissionKind,
-    SubmissionPolicyError, VerdictDecision, derive_data_classes, evaluate_post_review,
-    evaluate_pre_review,
+    SubmissionPolicyError, TemplateAvailability, TemplateInvocationInput, VerdictDecision,
+    derive_data_classes, evaluate_post_review, evaluate_pre_review, evaluate_template_invocation,
 };
 
 fn text(body: &str) -> Part {
@@ -61,6 +61,10 @@ fn source_and_basis_labels_are_stable() {
     }
     assert_eq!(SubmissionKind::FreeText.as_str(), "free_text");
     assert_eq!(
+        SubmissionKind::TemplateInvocation.as_str(),
+        "template_invocation"
+    );
+    assert_eq!(
         AuthorizationBasis::LocalInteractive.as_str(),
         "local_interactive"
     );
@@ -77,6 +81,27 @@ fn source_and_basis_labels_are_stable() {
     assert_eq!(DenyKind::ReviewerDeny.as_str(), "reviewer_deny");
     assert_eq!(DenyKind::RateLimited.as_str(), "rate_limited");
     assert_eq!(DenyKind::ApprovalLimit.as_str(), "approval_limit");
+    for (kind, code) in [
+        (DenyKind::TemplateNotFound, "template_not_found"),
+        (DenyKind::TemplateRevoked, "template_revoked"),
+        (DenyKind::TemplateExpired, "template_expired"),
+        (DenyKind::TemplateExhausted, "template_exhausted"),
+        (
+            DenyKind::TemplateIntegrityFailed,
+            "template_integrity_failed",
+        ),
+        (DenyKind::NoInboundTurn, "no_inbound_turn"),
+        (DenyKind::PendingApproval, "pending_approval"),
+        (DenyKind::AutoReplyChain, "auto_reply_chain"),
+        (DenyKind::QuickReplyInProgress, "quick_reply_in_progress"),
+        (DenyKind::RelationshipInactive, "relationship_inactive"),
+        (DenyKind::CapabilityMissing, "capability_missing"),
+        (DenyKind::DeliveryFailed, "delivery_failed"),
+        (DenyKind::DeliveryUnknown, "delivery_unknown"),
+    ] {
+        assert_eq!(kind.as_str(), code);
+        assert!(!kind.reason().is_empty());
+    }
 }
 
 #[test]
@@ -303,4 +328,141 @@ fn post_review_recomputes_pre_review_and_ignores_triage_when_decided() {
             ..
         }
     ));
+}
+
+fn template_input<'a>(
+    source: ProposalSource,
+    parts: &'a [Part],
+    flags: &'a [InboundFlag],
+) -> TemplateInvocationInput<'a> {
+    TemplateInvocationInput {
+        source,
+        has_chat_send: true,
+        parts,
+        availability: TemplateAvailability::Available,
+        inbound_flags: flags,
+        flagged_latched: false,
+        has_inbound_turn: true,
+        pending_approval: false,
+        last_outbound_automatic: false,
+        invocation_in_progress: false,
+    }
+}
+
+#[test]
+fn template_policy_sends_only_for_mcp_or_broker_when_all_checks_pass() {
+    let parts = [text("Thursday works for me.")];
+    for source in [ProposalSource::HostAgentMcp, ProposalSource::Broker] {
+        let input = template_input(source, &parts, &[]);
+        assert_eq!(
+            evaluate_template_invocation(&input).unwrap(),
+            SubmissionDecision::Send {
+                basis: AuthorizationBasis::TypedTemplate,
+            }
+        );
+    }
+    for source in [ProposalSource::Acp, ProposalSource::LocalInteractive] {
+        let input = template_input(source, &parts, &[]);
+        assert_eq!(
+            evaluate_template_invocation(&input),
+            Err(SubmissionPolicyError::TemplateNotAllowedForSource)
+        );
+    }
+}
+
+#[test]
+fn template_policy_denies_not_found_before_precheck_and_prechecks_first_otherwise() {
+    let secret = [text("my key is sk-abcdefghijklmnopqrstuvwxyz123456")];
+    let mut missing = template_input(ProposalSource::HostAgentMcp, &secret, &[]);
+    missing.availability = TemplateAvailability::NotFound;
+    assert!(matches!(
+        evaluate_template_invocation(&missing).unwrap(),
+        SubmissionDecision::Deny {
+            kind: DenyKind::TemplateNotFound,
+            ..
+        }
+    ));
+    // Missing capability is checked after precheck/availability and before flags.
+    let mut no_cap = template_input(ProposalSource::HostAgentMcp, &secret, &[]);
+    no_cap.has_chat_send = false;
+    assert!(matches!(
+        evaluate_template_invocation(&no_cap).unwrap(),
+        SubmissionDecision::Deny {
+            kind: DenyKind::Precheck,
+            ..
+        }
+    ));
+    let ok_parts = [text("hello")];
+    let mut no_cap = template_input(ProposalSource::Broker, &ok_parts, &[]);
+    no_cap.has_chat_send = false;
+    assert_eq!(
+        evaluate_template_invocation(&no_cap),
+        Err(SubmissionPolicyError::MissingChatSend)
+    );
+}
+
+#[test]
+fn template_policy_availability_and_ordering_matrix() {
+    let parts = [text("hello")];
+    for (availability, kind) in [
+        (TemplateAvailability::Revoked, DenyKind::TemplateRevoked),
+        (TemplateAvailability::Expired, DenyKind::TemplateExpired),
+        (TemplateAvailability::Exhausted, DenyKind::TemplateExhausted),
+    ] {
+        let mut input = template_input(ProposalSource::HostAgentMcp, &parts, &[]);
+        input.availability = availability;
+        // Availability denial precedes inbound/flag/pending checks.
+        input.has_inbound_turn = false;
+        input.pending_approval = true;
+        assert!(matches!(
+            evaluate_template_invocation(&input).unwrap(),
+            SubmissionDecision::Deny { kind: got, .. } if got == kind
+        ));
+    }
+
+    let flags = [InboundFlag::ForgedAuthority];
+    // No inbound turn precedes flagged hold.
+    let mut no_turn = template_input(ProposalSource::HostAgentMcp, &parts, &flags);
+    no_turn.has_inbound_turn = false;
+    no_turn.flagged_latched = true;
+    assert!(matches!(
+        evaluate_template_invocation(&no_turn).unwrap(),
+        SubmissionDecision::Deny {
+            kind: DenyKind::NoInboundTurn,
+            ..
+        }
+    ));
+
+    // Flagged turn/latch holds before pending/chain/in-flight; no reviewer run.
+    for (in_flags, latched) in [(&flags[..], false), (&[][..], true)] {
+        let mut input = template_input(ProposalSource::Broker, &parts, in_flags);
+        input.flagged_latched = latched;
+        input.pending_approval = true;
+        input.last_outbound_automatic = true;
+        input.invocation_in_progress = true;
+        match evaluate_template_invocation(&input).unwrap() {
+            SubmissionDecision::Hold {
+                trigger: HoldTrigger::FlaggedInbound,
+                reason,
+            } => assert!(reason.contains("flagged")),
+            other => panic!("expected flagged hold, got {other:?}"),
+        }
+    }
+
+    for (field, kind) in [
+        ("pending", DenyKind::PendingApproval),
+        ("chain", DenyKind::AutoReplyChain),
+        ("inflight", DenyKind::QuickReplyInProgress),
+    ] {
+        let mut input = template_input(ProposalSource::HostAgentMcp, &parts, &[]);
+        match field {
+            "pending" => input.pending_approval = true,
+            "chain" => input.last_outbound_automatic = true,
+            _ => input.invocation_in_progress = true,
+        }
+        assert!(matches!(
+            evaluate_template_invocation(&input).unwrap(),
+            SubmissionDecision::Deny { kind: got, .. } if got == kind
+        ));
+    }
 }

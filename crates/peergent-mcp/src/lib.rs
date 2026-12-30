@@ -9,7 +9,7 @@
 //! is tightening-only triage and never authorizes a send.
 
 use peergent::AgentHandle;
-use peergent_core::Part;
+use peergent_core::{Part, is_valid_choice_id};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -64,7 +64,7 @@ impl McpServer {
                         "protocolVersion": protocol,
                         "capabilities": {"tools": {}},
                         "serverInfo": {"name": "peergent", "version": env!("CARGO_PKG_VERSION")},
-                        "instructions": "peergent lets you coordinate with paired people's agents. Every free-text draft you submit waits for explicit human approval; no free text is sent automatically. A configured reviewer is tightening-only triage (it can deny or ask, never approve). When a peer is unreachable and an optional blind Postbox relay is configured, an approved draft may be durably queued instead of sent; queued means local/relay queueing, not recipient receipt. You cannot approve drafts, change rules or modes, read raw peer messages, or read held draft content."
+                        "instructions": "peergent lets you coordinate with paired people's agents. Every free-text draft you submit waits for explicit human approval; no free text is sent automatically. A configured reviewer is tightening-only triage (it can deny or ask, never approve). Quick replies are human-authored exact replies listed by peergent_list_templates; you may select one by choice_id with peergent_send_draft, and it may auto-send only as a reply to an unflagged inbound turn within expiry/use limits. Flagged turns hold the reply for explicit human approval. Template text is visible to you and your model provider; templates are not secret. When a peer is unreachable and an optional blind Postbox relay is configured, an approved or typed-template draft may be durably queued instead of sent; queued means local/relay queueing, not recipient receipt. You cannot approve drafts, create/edit/revoke quick replies, change rules or modes, read raw peer messages, or read held draft content."
                     }),
                 ))
             }
@@ -101,6 +101,7 @@ impl McpServer {
         match name {
             "peergent_status" => self.tool_status(),
             "peergent_list_peers" => self.tool_list_peers(),
+            "peergent_list_templates" => self.tool_list_templates(),
             "peergent_send_draft" => self.tool_send_draft(arguments).await,
             "peergent_pending" => self.tool_pending(),
             "peergent_audit_verify" => self.tool_audit_verify(),
@@ -119,13 +120,19 @@ impl McpServer {
         } else {
             0
         };
+        let policy = self
+            .agent
+            .quick_reply_policy_status()
+            .map_err(|e| e.to_string())?;
         Ok(json!({
             "agent_id": self.agent.agent_id(),
             "display_name": self.agent.display_name(),
             "key_generation": self.agent.key_generation(),
             "peers": peers.len(),
             "pending_approvals": pending.len(),
-            "outbound_policy": "human_approval_only",
+            "outbound_policy": policy.outbound_policy,
+            "outbound_policy_detail": policy.outbound_policy_detail,
+            "quick_replies_active": policy.quick_replies_active,
             "review_mode": if self.agent.has_reviewer() { "reviewer" } else { "strict" },
             "broker_mode": self.agent.broker_mode(),
             "acp_mode": self.agent.acp_agent().unwrap_or("off"),
@@ -135,6 +142,14 @@ impl McpServer {
         }))
     }
 
+    fn tool_list_templates(&self) -> Result<Value, String> {
+        let templates = self
+            .agent
+            .list_quick_reply_templates()
+            .map_err(|e| e.to_string())?;
+        Ok(json!({"templates": templates}))
+    }
+
     fn tool_list_peers(&self) -> Result<Value, String> {
         let peers = self.agent.list_peers().map_err(|e| e.to_string())?;
         let items = serde_json::to_value(&peers).map_err(|e| e.to_string())?;
@@ -142,26 +157,72 @@ impl McpServer {
     }
 
     async fn tool_send_draft(&self, arguments: &Value) -> Result<Value, String> {
-        reject_unknown_arguments(arguments, &["peer", "text", "idempotency_key"])?;
+        reject_unknown_arguments(arguments, &["peer", "text", "choice_id", "idempotency_key"])?;
         let peer = required_str(arguments, "peer")?;
-        let text = required_str(arguments, "text")?;
+        let text = match arguments.get("text") {
+            None => None,
+            Some(Value::String(text)) if !text.trim().is_empty() => Some(text.as_str()),
+            Some(_) => {
+                return Err("argument 'text' must be a non-empty string".to_string());
+            }
+        };
+        let choice_id = match arguments.get("choice_id") {
+            None => None,
+            Some(Value::String(choice_id)) if is_valid_choice_id(choice_id) => {
+                Some(choice_id.as_str())
+            }
+            Some(_) => {
+                return Err(
+                    "argument 'choice_id' must match tpl_ followed by 32 lowercase hex characters"
+                        .to_string(),
+                );
+            }
+        };
+        let (text, choice_id): (Option<&str>, Option<&str>) = match (text, choice_id) {
+            (Some(text), None) => (Some(text), None),
+            (None, Some(choice_id)) => (None, Some(choice_id)),
+            (Some(_), Some(_)) => {
+                return Err(
+                    "arguments 'text' and 'choice_id' are mutually exclusive; provide exactly one"
+                        .to_string(),
+                );
+            }
+            (None, None) => {
+                return Err(
+                    "provide either 'text' (free text, held for approval) or 'choice_id' (from peergent_list_templates)"
+                        .to_string(),
+                );
+            }
+        };
         let idempotency_key = match arguments.get("idempotency_key") {
             None | Some(Value::Null) => None,
             Some(Value::String(key)) => Some(key.as_str()),
             Some(_) => return Err("argument 'idempotency_key' must be a string".to_string()),
         };
-        let outcome = self
-            .agent
-            .submit_host_agent_draft(
-                peer,
-                vec![Part::Text {
-                    text: text.to_string(),
-                }],
-                idempotency_key,
-                peergent::util::now_ms(),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+        let outcome = if let Some(text) = text {
+            self.agent
+                .submit_host_agent_draft(
+                    peer,
+                    vec![Part::Text {
+                        text: text.to_string(),
+                    }],
+                    idempotency_key,
+                    peergent::util::now_ms(),
+                )
+                .await
+                .map_err(|e| e.to_string())?
+        } else {
+            let choice_id = choice_id.expect("exactly one mode validated above");
+            self.agent
+                .submit_host_agent_quick_reply(
+                    peer,
+                    choice_id,
+                    idempotency_key,
+                    peergent::util::now_ms(),
+                )
+                .await
+                .map_err(|e| e.to_string())?
+        };
         Ok(submit_outcome_json(outcome))
     }
 
@@ -288,16 +349,26 @@ fn tool_definitions() -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
         }),
         json!({
+            "name": "peergent_list_templates",
+            "description": "List human-authored quick-reply templates currently usable on active relationships. Exact text is intentionally visible for selection; templates may auto-send only on unflagged inbound turns within expiry/use limits. You cannot create, edit, or revoke them.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+        }),
+        json!({
             "name": "peergent_send_draft",
-            "description": "Submit a text draft for a peer. Every free-text draft waits for explicit human approval or is denied by deterministic precheck/tightening triage; it is never sent automatically. An optional idempotency_key (1-128 chars) makes retries return the stored outcome. You cannot approve drafts or change rules/modes.",
+            "description": "Send to a peer by providing exactly one of: text (free text — always held for human approval or denied, never sent automatically) or choice_id (a quick reply from peergent_list_templates — may auto-send only as an unflagged inbound reply within caps; otherwise held or denied). An optional idempotency_key (1-128 chars) makes retries return the stored outcome without consuming another use. You cannot approve drafts, create/edit/revoke quick replies, or change rules/modes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "peer": {"type": "string", "description": "Peer agent id (prg_...)"},
-                    "text": {"type": "string", "description": "Message text to propose"},
-                    "idempotency_key": {"type": "string", "description": "Optional 1-128 character retry idempotency key"}
+                    "text": {"type": "string", "description": "Free-text message to propose; mutually exclusive with choice_id"},
+                    "choice_id": {"type": "string", "pattern": "^tpl_[0-9a-f]{32}$", "description": "Quick-reply choice id from peergent_list_templates; mutually exclusive with text"},
+                    "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Optional 1-128 character retry idempotency key"}
                 },
-                "required": ["peer", "text"],
+                "required": ["peer"],
+                "oneOf": [
+                    {"required": ["text"]},
+                    {"required": ["choice_id"]}
+                ],
                 "additionalProperties": false
             }
         }),

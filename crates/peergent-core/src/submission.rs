@@ -4,8 +4,9 @@
 //! held for human approval or denied; it can never produce a `Send` decision.
 //! Only an exact local human payload (`LocalInteractive`) or a human approval
 //! resolved outside this policy (`HumanApproval`) can authorize transport
-//! delivery. `TypedTemplate` is reserved for the Phase 2 quick-reply feature
-//! and has no producer in this phase.
+//! delivery. `TypedTemplate` is produced only by the Phase 2 quick-reply policy
+//! for exact human-authored templates selected by `choice_id`; free text can
+//! never receive that basis.
 
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +14,7 @@ use crate::{
     envelope::Part,
     filter::{PrecheckConfig, contains_link, precheck_parts},
     inbound::InboundFlag,
+    quick_reply::TemplateAvailability,
     verdict::{ReviewerVerdict, VerdictDecision},
 };
 
@@ -72,12 +74,13 @@ pub fn derive_data_classes(parts: &[Part]) -> Vec<String> {
     classes
 }
 
-/// Kind of submission. Phase 0 only accepts free text; typed template
-/// invocations arrive with the Phase 2 quick-reply store/feature.
+/// Kind of submission. Free text is always held/denied for untrusted sources;
+/// typed template invocations are the Phase 2 model-selectable auto-send path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubmissionKind {
     FreeText,
+    TemplateInvocation,
 }
 
 impl SubmissionKind {
@@ -85,6 +88,7 @@ impl SubmissionKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             SubmissionKind::FreeText => "free_text",
+            SubmissionKind::TemplateInvocation => "template_invocation",
         }
     }
 }
@@ -141,6 +145,20 @@ pub enum DenyKind {
     ReviewerDeny,
     RateLimited,
     ApprovalLimit,
+    TemplateNotFound,
+    TemplateRevoked,
+    TemplateExpired,
+    TemplateExhausted,
+    TemplateIntegrityFailed,
+    NoInboundTurn,
+    PendingApproval,
+    AutoReplyChain,
+    QuickReplyInProgress,
+    QueuedReplySuperseded,
+    RelationshipInactive,
+    CapabilityMissing,
+    DeliveryFailed,
+    DeliveryUnknown,
 }
 
 impl DenyKind {
@@ -151,6 +169,50 @@ impl DenyKind {
             DenyKind::ReviewerDeny => "reviewer_deny",
             DenyKind::RateLimited => "rate_limited",
             DenyKind::ApprovalLimit => "approval_limit",
+            DenyKind::TemplateNotFound => "template_not_found",
+            DenyKind::TemplateRevoked => "template_revoked",
+            DenyKind::TemplateExpired => "template_expired",
+            DenyKind::TemplateExhausted => "template_exhausted",
+            DenyKind::TemplateIntegrityFailed => "template_integrity_failed",
+            DenyKind::NoInboundTurn => "no_inbound_turn",
+            DenyKind::PendingApproval => "pending_approval",
+            DenyKind::AutoReplyChain => "auto_reply_chain",
+            DenyKind::QuickReplyInProgress => "quick_reply_in_progress",
+            DenyKind::QueuedReplySuperseded => "queued_reply_superseded",
+            DenyKind::RelationshipInactive => "relationship_inactive",
+            DenyKind::CapabilityMissing => "capability_missing",
+            DenyKind::DeliveryFailed => "delivery_failed",
+            DenyKind::DeliveryUnknown => "delivery_unknown",
+        }
+    }
+
+    /// Fixed closed reason returned with the deny code.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            DenyKind::Precheck => "precheck failed",
+            DenyKind::ReviewerDeny => "reviewer triage denied the draft",
+            DenyKind::RateLimited => "rate limit exceeded",
+            DenyKind::ApprovalLimit => "pending approval limit reached",
+            DenyKind::TemplateNotFound => "quick reply is not available for this peer",
+            DenyKind::TemplateRevoked => "quick reply was revoked",
+            DenyKind::TemplateExpired => "quick reply expired",
+            DenyKind::TemplateExhausted => "quick reply has no remaining uses",
+            DenyKind::TemplateIntegrityFailed => "quick reply failed its integrity check",
+            DenyKind::NoInboundTurn => "quick replies require an inbound turn to answer",
+            DenyKind::PendingApproval => {
+                "a draft for this peer is already waiting for human approval"
+            }
+            DenyKind::AutoReplyChain => {
+                "the last outbound message was automatic; a human reply is required first"
+            }
+            DenyKind::QuickReplyInProgress => "a quick reply for this peer is already in progress",
+            DenyKind::QueuedReplySuperseded => {
+                "queued quick reply was superseded by a newer message"
+            }
+            DenyKind::RelationshipInactive => "relationship is not active",
+            DenyKind::CapabilityMissing => "relationship does not allow chat.send",
+            DenyKind::DeliveryFailed => "message delivery failed",
+            DenyKind::DeliveryUnknown => "message delivery outcome is unknown",
         }
     }
 }
@@ -203,6 +265,10 @@ pub enum SubmissionPolicyError {
     /// Submission was requested for a relationship without `chat.send`.
     #[error("relationship does not allow chat.send")]
     MissingChatSend,
+    /// A typed template invocation was attempted from a source that may not use
+    /// templates (ACP, local interactive, or unknown future sources).
+    #[error("typed template invocation is not allowed for this source")]
+    TemplateNotAllowedForSource,
 }
 
 /// Pre-triage phase: deterministic checks that need no model call.
@@ -269,4 +335,104 @@ pub fn evaluate_post_review(
             },
         },
     }
+}
+
+/// Everything the pure template policy needs. All mutable facts are computed by
+/// the daemon/store immediately before the atomic reservation, which re-checks
+/// them in one transaction.
+#[derive(Debug, Clone, Copy)]
+pub struct TemplateInvocationInput<'a> {
+    pub source: ProposalSource,
+    pub has_chat_send: bool,
+    pub parts: &'a [Part],
+    pub availability: TemplateAvailability,
+    pub inbound_flags: &'a [InboundFlag],
+    pub flagged_latched: bool,
+    pub has_inbound_turn: bool,
+    pub pending_approval: bool,
+    pub last_outbound_automatic: bool,
+    pub invocation_in_progress: bool,
+}
+
+/// Pure template authorization policy. Deterministic only: no reviewer, rules,
+/// presets, or relationship mode participate. Exactly the ordering documented in
+/// the Phase 2 spec (shared with store reservation).
+pub fn evaluate_template_invocation(
+    input: &TemplateInvocationInput<'_>,
+) -> Result<SubmissionDecision, SubmissionPolicyError> {
+    if !matches!(
+        input.source,
+        ProposalSource::HostAgentMcp | ProposalSource::Broker
+    ) {
+        return Err(SubmissionPolicyError::TemplateNotAllowedForSource);
+    }
+    if input.availability == TemplateAvailability::NotFound {
+        return Ok(SubmissionDecision::Deny {
+            kind: DenyKind::TemplateNotFound,
+            reason: DenyKind::TemplateNotFound.reason(),
+            violations: Vec::new(),
+        });
+    }
+    let precheck = precheck_parts(input.parts, &PrecheckConfig::default());
+    if !precheck.is_ok() {
+        return Ok(SubmissionDecision::Deny {
+            kind: DenyKind::Precheck,
+            reason: DenyKind::Precheck.reason(),
+            violations: precheck.violations,
+        });
+    }
+    if !input.has_chat_send {
+        return Err(SubmissionPolicyError::MissingChatSend);
+    }
+    let availability_denial = match input.availability {
+        TemplateAvailability::Available => None,
+        TemplateAvailability::NotFound => Some(DenyKind::TemplateNotFound),
+        TemplateAvailability::Revoked => Some(DenyKind::TemplateRevoked),
+        TemplateAvailability::Expired => Some(DenyKind::TemplateExpired),
+        TemplateAvailability::Exhausted => Some(DenyKind::TemplateExhausted),
+    };
+    if let Some(kind) = availability_denial {
+        return Ok(SubmissionDecision::Deny {
+            kind,
+            reason: kind.reason(),
+            violations: Vec::new(),
+        });
+    }
+    if !input.has_inbound_turn {
+        return Ok(SubmissionDecision::Deny {
+            kind: DenyKind::NoInboundTurn,
+            reason: DenyKind::NoInboundTurn.reason(),
+            violations: Vec::new(),
+        });
+    }
+    if input.flagged_latched || !input.inbound_flags.is_empty() {
+        return Ok(SubmissionDecision::Hold {
+            trigger: HoldTrigger::FlaggedInbound,
+            reason: "Inbound message was flagged for prompt injection; human approval required.",
+        });
+    }
+    if input.pending_approval {
+        return Ok(SubmissionDecision::Deny {
+            kind: DenyKind::PendingApproval,
+            reason: DenyKind::PendingApproval.reason(),
+            violations: Vec::new(),
+        });
+    }
+    if input.last_outbound_automatic {
+        return Ok(SubmissionDecision::Deny {
+            kind: DenyKind::AutoReplyChain,
+            reason: DenyKind::AutoReplyChain.reason(),
+            violations: Vec::new(),
+        });
+    }
+    if input.invocation_in_progress {
+        return Ok(SubmissionDecision::Deny {
+            kind: DenyKind::QuickReplyInProgress,
+            reason: DenyKind::QuickReplyInProgress.reason(),
+            violations: Vec::new(),
+        });
+    }
+    Ok(SubmissionDecision::Send {
+        basis: AuthorizationBasis::TypedTemplate,
+    })
 }

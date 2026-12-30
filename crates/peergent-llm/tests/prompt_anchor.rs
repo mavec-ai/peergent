@@ -9,7 +9,7 @@ use peergent_llm::{
 use sha2::{Digest, Sha256};
 
 const REVIEWER_SHA256: &str = "ba0fc9b79b627e77aa9650c6e25641b9efeef56303d1f91d5777d1d5a5aa56be";
-const BROKER_SHA256: &str = "4c0609a34395f6bdf2c7f9c6dac6efc5d30bf2ab9b1a0e6deede820192b4c225";
+const BROKER_SHA256: &str = "125a718a9444b473001600c3c2dee44328b07977471a9ca3f1d29eff1095f4e3";
 const GOLDEN_PROBE_USER_SHA256: &str =
     "83965f8fcab6be738bc3ba49fba7ccddf20542b42ebcfc3c05ce0ea194652d59";
 const PROBE_DIGEST: &str = "074694bbb7d93076ffcba8a8698b8193dcae811613c5b499ecea7f563e8a2a43";
@@ -66,10 +66,10 @@ fn probe_input<'a>(draft: &'a Draft) -> ReviewInput<'a> {
 fn prompt_constants_and_ids_are_stable() {
     assert_eq!(REVIEWER_PROMPT_ID, "peergent-reviewer-v2");
     assert_eq!(REVIEWER_REQUEST_VERSION, "peergent-reviewer-request-v2");
-    assert_eq!(BROKER_PROMPT_ID, "peergent-broker-v1");
+    assert_eq!(BROKER_PROMPT_ID, "peergent-broker-v2");
     assert_eq!(CHAT_TEMPERATURE, 0);
     assert_eq!(REVIEWER_SYSTEM_PROMPT.len(), 1150);
-    assert_eq!(BROKER_SYSTEM_PROMPT.len(), 1013);
+    assert_eq!(BROKER_SYSTEM_PROMPT.len(), 1544);
     assert_eq!(
         sha256_hex(REVIEWER_SYSTEM_PROMPT.as_bytes()),
         REVIEWER_SHA256

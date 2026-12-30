@@ -115,8 +115,13 @@ describe("System page", () => {
     // Runtime modes and explanations.
     expect(screen.getByRole("heading", { name: "Runtime modes" })).toBeInTheDocument();
     expect(screen.getByText("Outbound policy")).toBeInTheDocument();
-    expect(screen.getByText("human_approval_only")).toBeInTheDocument();
-    expect(screen.getByText(/Every free-text draft waits for your explicit approval/)).toBeInTheDocument();
+    expect(screen.getByText("quick_replies_only")).toBeInTheDocument();
+    expect(screen.getByText(/Free-text drafts always wait for your explicit approval/)).toBeInTheDocument();
+    expect(screen.getByText("free text:")).toBeInTheDocument();
+    expect(screen.getAllByText("hold_for_human_approval").length).toBe(2);
+    expect(screen.getByText("auto_send_if_unflagged")).toBeInTheDocument();
+    expect(screen.getByText("forbidden")).toBeInTheDocument();
+    expect(screen.getByText(/Active quick replies:/)).toBeInTheDocument();
     expect(screen.getByText("reviewer")).toBeInTheDocument();
     expect(screen.getByText(/Reviewer triage configured \(tightening only\)/)).toBeInTheDocument();
     expect(screen.queryByText("Direct peers")).not.toBeInTheDocument();
@@ -197,7 +202,7 @@ describe("System page", () => {
     expect(screen.getByText(/Keystore unavailable/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Retry" }));
     expect(
-      await screen.findByText(/No reviewer configured: every free-text draft is held for human approval/),
+      await screen.findByText(/No reviewer configured: free-text drafts are always held for human approval/),
     ).toBeInTheDocument();
     expect(screen.getByText(/No inbound listeners are active in this web process/)).toBeInTheDocument();
     expect(screen.getByText("No doctor checks were reported.")).toBeInTheDocument();

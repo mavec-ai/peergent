@@ -79,7 +79,7 @@ Peergent's principles:
 | **M1** | Core + safety foundation | **Delivered** (`v0.1.0-alpha.1`) | Met |
 | **M2** | Reachability + mediated runtime | **Delivered** (`v0.1.0-alpha.2`; Tasks 1–3 in `v0.1.0-alpha.1`) | Met |
 | **M3** | Crypto v3 (hybrid PQ), identity & trust lifecycle, adapters & UX | **Delivered** (`v0.1.0-alpha.3`; Tasks 1–5) | Met |
-| **M4** | Reviewer/classifier, sandbox, connector security, audit & hardening | **Phase 0 delivered on branch** (`m4-security-hardening`, unreleased); Phases 1–3 planned | Phase 0 foundation done; eval + sandbox/egress tests + audit findings closed remain open |
+| **M4** | Reviewer/classifier, sandbox, connector security, audit & hardening | **Phases 0, 1.5, 2 delivered on branch** (`m4-security-hardening`, unreleased; Phase 1b macOS microVM parked, Phase 3 connector vault/privsep planned) | Phase 0/1.5/2 implemented with tests; classifier/eval + Phase 3 + audit findings closure remain open |
 | **M5** | Shared Spaces, real connectors, packaging, v0.1 launch | Planned | Security tests + audit + release checklist |
 | **M6** | Ecosystem (adapters, A2A/business agents, Concierge/relay, groups/MLS) | Planned | Interop tests + MLS design/review |
 | **M7** | Stabilization gate → v1.0 | Planned | Protocol/schema freeze, soak/RC, audit closure |
@@ -994,7 +994,12 @@ redacted baseline: [`security/2026-12-29-redteam-alpha3.md`](security/2026-12-29
   bounded by `RuntimeMaxSec`; macOS ACP fails closed (`opencode_loopback_incompatible`,
   Phase 1b parked); OAuth/metadata credentials unsupported; Postbox sealing stays
   classical; default iroh uses n0 relay; 1:1 only; text-only 8,000 char cap; no
-  SSO/DLP/SIEM/MDM; `peergent_list_templates` is Phase 2, not shipped.
+  SSO/DLP/SIEM/MDM. **Phase 2 update: typed quick replies,
+  `peergent_list_templates` (six MCP tools), schema v10, deterministic quick-reply
+  policy, flagged-inbound latch, and `/templates` web UI are delivered on branch
+  `m4-security-hardening` (unreleased); see PROTOCOL §18. Remaining residuals: selection
+  steering, template text visible to agents/providers, no-refund reserved uses,
+  best-effort Postbox withdrawal.**
 
 Theme: move from deterministic baselines to measured, adversarial, independently
 reviewed defenses before any public launch. Ordered tasks (remaining work):

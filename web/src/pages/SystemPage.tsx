@@ -44,14 +44,14 @@ function CheckIcon({ status }: { status: DoctorCheck["status"] }) {
 
 function reviewModeMeaning(mode: string): string {
   if (mode === "reviewer") {
-    return "Reviewer triage configured (tightening only): the reviewer can deny or hold drafts, but every free-text draft still waits for human approval. Reviewer triage never auto-sends.";
+    return "Reviewer triage configured (tightening only) for free-text drafts: it can deny or hold drafts, but every free-text draft still waits for human approval. Reviewer triage never auto-sends and never influences quick replies.";
   }
-  return "No reviewer configured: every free-text draft is held for human approval. Nothing auto-sends.";
+  return "No reviewer configured: free-text drafts are always held for human approval. Quick-reply policy is deterministic and never uses a reviewer.";
 }
 
 function outboundPolicyMeaning(value: string): string {
-  if (value === "human_approval_only") {
-    return "Every free-text draft waits for your explicit approval on the exact displayed draft and hash. Only a local interactive send or human approval can deliver a message; reviewer triage and rules never send.";
+  if (value === "quick_replies_only") {
+    return "Free-text drafts always wait for your explicit approval on the exact displayed draft and hash. Human-authored quick replies may auto-send only as a reply to an unflagged inbound turn within their use and expiry limits; flagged inbound turns hold quick replies for human approval. ACP agents cannot use quick replies.";
   }
   return "Outbound policy reported by the daemon; no automatic sending is permitted in this build.";
 }
@@ -189,6 +189,31 @@ export function SystemPage() {
                   <Badge tone="info">{displaySafeLine(status.outboundPolicy, 48)}</Badge>
                   <p className="mt-1.5 text-[12px] leading-5 text-muted">
                     {outboundPolicyMeaning(status.outboundPolicy)}
+                  </p>
+                  <ul className="mt-2 space-y-1 font-mono text-[11px] leading-5 text-muted">
+                    <li>
+                      free text: <span className="text-ink">{displaySafeLine(status.outboundPolicyDetail.freeText, 64)}</span>
+                    </li>
+                    <li>
+                      quick replies:{" "}
+                      <span className="text-ink">{displaySafeLine(status.outboundPolicyDetail.quickReplies, 64)}</span>
+                    </li>
+                    <li>
+                      flagged inbound:{" "}
+                      <span className="text-ink">
+                        {displaySafeLine(status.outboundPolicyDetail.flaggedInbound, 64)}
+                      </span>
+                    </li>
+                    <li>
+                      ACP quick replies:{" "}
+                      <span className="text-ink">
+                        {displaySafeLine(status.outboundPolicyDetail.acpQuickReplies, 64)}
+                      </span>
+                    </li>
+                  </ul>
+                  <p className="mt-2 text-[12px] leading-5 text-muted">
+                    Active quick replies: <span className="font-mono text-ink">{status.quickRepliesActive}</span>. Manage
+                    them on the Quick replies page (human-only create, revoke, and flagged-hold clear).
                   </p>
                 </dd>
                 <dt className="text-muted">Review mode</dt>

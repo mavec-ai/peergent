@@ -113,6 +113,23 @@ describe("Untrusted peer-controlled names and endpoints are display-escaped", ()
     expect(endpointLine.textContent).toContain("relay=https://relay.example/\\u{202E}evil");
     expect(system.container.textContent).not.toContain(`relay.example/${RLO}`);
   });
+
+  it("escapes peer display names in Quick replies cards and accessible names", async () => {
+    installSettingsBackend({
+      peer: UNTRUSTED_PEER,
+      onRequest: (method, path) => {
+        if (method === "GET" && path === "/api/peers/prg_bob/templates") {
+          return jsonResponse(200, { templates: [], flaggedInbound: null });
+        }
+        return null;
+      },
+    });
+    renderAppAt("/templates");
+    expect(await screen.findByRole("heading", { name: "Quick replies" })).toBeInTheDocument();
+    await waitFor(() => expect(screen.getAllByText(SAFE_NAME).length).toBeGreaterThan(0));
+    expect(screen.getByRole("region", { name: `Quick replies for ${SAFE_NAME}` })).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain(RAW_NAME);
+  });
 });
 
 function doc(peer: PeerView) {
@@ -131,7 +148,14 @@ function doc(peer: PeerView) {
     legacyRootKeys: false,
     protocolVersion: 3,
     version: "0.1.0-alpha.2",
-    outboundPolicy: "human_approval_only",
+    outboundPolicy: "quick_replies_only",
+  outboundPolicyDetail: {
+    freeText: "hold_for_human_approval",
+    quickReplies: "auto_send_if_unflagged",
+    flaggedInbound: "hold_for_human_approval",
+    acpQuickReplies: "forbidden",
+  },
+  quickRepliesActive: 0,
     reviewMode: "strict",
     brokerMode: "off",
     acpMode: "off",

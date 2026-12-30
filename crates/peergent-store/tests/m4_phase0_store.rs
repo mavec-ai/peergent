@@ -94,6 +94,12 @@ fn legacy_v8_ready_store() -> (tempfile::TempDir, std::path::PathBuf, Approval) 
         "DROP TABLE submission_attempts;
          DROP TABLE idempotency_keys;
          DROP TABLE policy_meta;
+         DROP TABLE quick_reply_uses;
+         DROP TABLE quick_reply_attempts;
+         DROP TABLE approval_quick_reply_provenance;
+         DROP TABLE inbound_message_flags;
+         DROP TABLE relationship_flag_latches;
+         DROP TABLE quick_reply_templates;
          DROP INDEX idx_approvals_pending_draft;
          ALTER TABLE approvals DROP COLUMN draft_hash;
          PRAGMA user_version = 8;",
@@ -109,15 +115,15 @@ fn legacy_v8_ready_store() -> (tempfile::TempDir, std::path::PathBuf, Approval) 
 }
 
 #[test]
-fn fresh_schema_is_v9_with_policy_epoch_and_read_only_accepts() {
+fn fresh_schema_is_v10_with_policy_epoch_and_read_only_accepts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("peergent.sqlite");
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.policy_epoch().unwrap(), 2);
+    assert_eq!(store.policy_epoch().unwrap(), 3);
     drop(store);
-    assert_eq!(schema_version(&path), 9);
+    assert_eq!(schema_version(&path), 10);
     let ro = Store::open_read_only(&path).unwrap();
-    assert_eq!(ro.policy_epoch().unwrap(), 2);
+    assert_eq!(ro.policy_epoch().unwrap(), 3);
 }
 
 #[test]
@@ -161,8 +167,8 @@ fn v8_to_v9_migration_preserves_data_and_rewrites_legacy_pending_approval() {
         }
     }
     let store = Store::open(&path).unwrap();
-    assert_eq!(schema_version(&path), 9);
-    assert_eq!(store.policy_epoch().unwrap(), 2);
+    assert_eq!(schema_version(&path), 10);
+    assert_eq!(store.policy_epoch().unwrap(), 3);
     assert_eq!(
         store
             .get_relationship("rel-1")
@@ -197,7 +203,7 @@ fn v8_to_v9_migration_preserves_data_and_rewrites_legacy_pending_approval() {
     // Migration is idempotent on reopen.
     drop(store);
     let reopened = Store::open(&path).unwrap();
-    assert_eq!(schema_version(&path), 9);
+    assert_eq!(schema_version(&path), 10);
     assert_eq!(
         reopened
             .get_approval("appr-legacy")
@@ -217,11 +223,11 @@ fn v8_read_only_is_rejected_and_future_schema_fails_closed() {
     );
 
     let conn = raw_conn(&path);
-    conn.pragma_update(None, "user_version", 10).unwrap();
+    conn.pragma_update(None, "user_version", 11).unwrap();
     drop(conn);
     let err = Store::open(&path).err().unwrap();
     assert!(
-        matches!(err, StoreError::Corrupt(ref m) if m.contains("unsupported schema version 10"))
+        matches!(err, StoreError::Corrupt(ref m) if m.contains("unsupported schema version 11"))
     );
 }
 
@@ -662,7 +668,7 @@ fn epoch_mismatch_and_invalid_approval_writes_fail_closed() {
     {
         let conn = raw_conn(&path);
         conn.execute(
-            "UPDATE policy_meta SET value = '3' WHERE key = 'policy_epoch'",
+            "UPDATE policy_meta SET value = '4' WHERE key = 'policy_epoch'",
             [],
         )
         .unwrap();

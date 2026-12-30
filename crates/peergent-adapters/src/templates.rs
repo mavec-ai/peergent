@@ -452,7 +452,9 @@ pub fn print_snippet(agent: Agent) -> String {
 }
 
 # Then restart OpenCode. The agent can call peergent_status, peergent_list_peers,
-# peergent_send_draft, peergent_pending, peergent_audit_verify.
+# peergent_list_templates, peergent_send_draft (exactly one of text/choice_id),
+# peergent_pending, peergent_audit_verify. Templates are human-authored exact text,
+# visible to the agent/provider for selection; agents cannot create/edit/revoke them.
 # Approvals, rule changes and raw inbox stay with the human via `peergent` CLI.
 "#
         .to_string(),
@@ -519,8 +521,9 @@ peergent setup antigravity
   }
 }
 
-# Tools: peergent_status, peergent_list_peers, peergent_send_draft,
-#        peergent_pending, peergent_audit_verify
+# Tools (six): peergent_status, peergent_list_peers, peergent_list_templates,
+#        peergent_send_draft (exactly one of text/choice_id), peergent_pending,
+#        peergent_audit_verify
 "#
         .to_string(),
     }

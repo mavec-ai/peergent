@@ -1,10 +1,11 @@
 use peergent_core::{
-    CitationError, CoreError, JobValidationError, RuleAuthoringError, RuleValidationError,
+    CitationError, CoreError, JobValidationError, QuickReplyValidationError, RuleAuthoringError,
+    RuleValidationError,
 };
 use peergent_crypto::CryptoError;
 use peergent_llm::LlmError;
 use peergent_postbox::PostboxError;
-use peergent_store::StoreError;
+use peergent_store::{QuickReplyBlock, StoreError};
 use peergent_transport::TransportError;
 use thiserror::Error;
 
@@ -105,6 +106,18 @@ pub enum DaemonError {
     ActiveOngoingJobExists(String),
     #[error("ongoing job validation error: {0}")]
     JobValidation(#[from] JobValidationError),
+    #[error("quick reply validation error: {0}")]
+    QuickReplyValidation(#[from] QuickReplyValidationError),
+    #[error("quick reply not found: {0}")]
+    QuickReplyNotFound(String),
+    #[error("quick reply limit reached: {0}")]
+    QuickReplyLimit(&'static str),
+    #[error("quick reply preview is stale; refresh and confirm again")]
+    QuickReplyStale,
+    #[error("flagged-inbound latch changed; review the current flagged message and retry")]
+    FlagLatchChanged,
+    #[error("quick reply is blocked: {0:?}")]
+    QuickReplyBlocked(QuickReplyBlock),
     #[error("daemon lock poisoned")]
     LockPoisoned,
 }

@@ -5,6 +5,7 @@ import {
   Clock3,
   GitBranch,
   Menu,
+  MessageSquare,
   Monitor,
   Moon,
   ShieldCheck,
@@ -36,6 +37,7 @@ export const NAV_ITEMS = [
   { to: "/", label: "Connections", icon: Waypoints, key: "c", end: true },
   { to: "/approvals", label: "Approvals", icon: ShieldCheck, key: "a", end: false },
   { to: "/rules", label: "Rules", icon: GitBranch, key: "r", end: false },
+  { to: "/templates", label: "Quick replies", icon: MessageSquare, key: "q", end: false },
   { to: "/audit", label: "Activity", icon: Activity, key: "l", end: false },
   { to: "/system", label: "System", icon: Monitor, key: "s", end: false },
 ] as const;
@@ -44,6 +46,7 @@ export const SHORTCUTS = [
   { keys: "g c", label: "Go to Connections" },
   { keys: "g a", label: "Go to Approvals" },
   { keys: "g r", label: "Go to Rules" },
+  { keys: "g q", label: "Go to Quick replies" },
   { keys: "g l", label: "Go to Activity" },
   { keys: "g s", label: "Go to System" },
   { keys: "?", label: "Show keyboard shortcuts" },

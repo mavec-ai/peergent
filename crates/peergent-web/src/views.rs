@@ -1,17 +1,23 @@
 use std::collections::{BTreeSet, HashMap};
 
-use peergent::{AuditEntry, Daemon, MessageDirection, StoredMessage, StoredRelationship};
+use peergent::{
+    ApprovalQuickReplyProvenance, AuditEntry, Daemon, MessageDirection, RelationshipFlagLatch,
+    StoredMessage, StoredRelationship,
+};
 use peergent_core::{
-    Approval, ApprovalStatus, EndpointDescriptor, MessageKind, OngoingJob, Part, Rule,
-    RuleProposal, RuleProposalOrigin, RuleProposalStatus, StandingRuleSuggestion, UserMessage,
+    Approval, ApprovalStatus, EndpointDescriptor, MessageKind, OngoingJob, Part, QuickReplyPreview,
+    QuickReplyTemplate, RelationshipState, Rule, RuleProposal, RuleProposalOrigin,
+    RuleProposalStatus, StandingRuleSuggestion, UserMessage, derive_data_classes,
     existing_rule_covers,
 };
 
 use crate::dto::{
-    ApprovalView, AuditEntryView, ConstraintsDto, DoctorAuditView, DoctorCheck, DoctorView,
-    EndpointDto, InboundListenerView, JobView, JobsResponse, MessageView, MessagesResponse,
-    PartDto, PeerView, PostboxOutboxDto, ProposalOriginDto, ProposalScopeLimitDto, ProposalView,
-    RuleView, RulesResponse, SetupSummaryView, StatusView, SuggestionView, UserMessageView,
+    ApprovalQuickReplyProvenanceView, ApprovalView, AuditEntryView, ConstraintsDto,
+    DoctorAuditView, DoctorCheck, DoctorView, EndpointDto, FlagLatchView, InboundListenerView,
+    JobView, JobsResponse, MessageView, MessagesResponse, OutboundPolicyDetailView, PartDto,
+    PeerView, PostboxOutboxDto, ProposalOriginDto, ProposalScopeLimitDto, ProposalView,
+    QuickReplyTemplateView, RuleView, RulesResponse, SetupSummaryView, StatusView, SuggestionView,
+    TemplatePreviewView, UserMessageView,
 };
 
 pub fn part_to_dto(part: &Part) -> PartDto {
@@ -305,7 +311,97 @@ pub fn approval_view(
         resolved_at_ms: approval.resolved_at_ms,
         integrity_ok: approval.verify_integrity().is_ok(),
         blocked_reason: approval_blocked_reason(approval, current),
+        quick_reply_provenance: None,
     }
+}
+
+pub fn quick_reply_template_view(
+    template: &QuickReplyTemplate,
+    peer: Option<&StoredRelationship>,
+    peer_display_name: &str,
+    now: u64,
+) -> QuickReplyTemplateView {
+    let integrity_ok = template.verify_integrity().is_ok();
+    let status = template.status(now).as_str();
+    let relationship_can_chat = peer.is_some_and(|peer| {
+        peer.relationship.state == RelationshipState::Active
+            && peer
+                .relationship
+                .has_capability(peergent_core::Capability::ChatSend)
+    });
+    QuickReplyTemplateView {
+        choice_id: template.choice_id.clone(),
+        relationship_id: template.relationship_id.clone(),
+        peer_agent_id: template.peer_agent_id.clone(),
+        peer_display_name: peer_display_name.to_string(),
+        label: template.label.clone(),
+        text: template.text.clone(),
+        template_hash: template.template_hash.clone(),
+        draft_hash: template.draft_hash.clone(),
+        capability: template.capability().as_str().to_string(),
+        data_classes: derive_data_classes(&template.draft().parts),
+        max_uses: template.max_uses,
+        uses_count: template.uses_count,
+        remaining_uses: template.uses_remaining(),
+        created_at_ms: template.created_at_ms,
+        expires_at_ms: template.expires_at_ms,
+        revoked_at_ms: template.revoked_at_ms,
+        revoke_reason: template
+            .revoke_reason
+            .map(|reason| reason.as_str().to_string()),
+        integrity_ok,
+        status: status.to_string(),
+        usable: integrity_ok && relationship_can_chat && status == "active",
+    }
+}
+
+pub fn flag_latch_view(latch: &RelationshipFlagLatch) -> FlagLatchView {
+    FlagLatchView {
+        relationship_id: latch.relationship_id.clone(),
+        flagged_message_id: latch.flagged_message_id.clone(),
+        set_at_ms: latch.set_at_ms,
+    }
+}
+
+pub fn quick_reply_preview_view(
+    preview: &QuickReplyPreview,
+    expires_in_hours: u64,
+) -> TemplatePreviewView {
+    TemplatePreviewView {
+        label: preview.label.clone(),
+        text: preview.text.clone(),
+        label_chars: preview.label_chars,
+        text_chars: preview.text_chars,
+        data_classes: preview.data_classes.clone(),
+        max_uses: preview.max_uses,
+        expires_in_hours,
+        expires_at_ms: preview.expires_at_ms,
+        template_hash: preview.template_hash.clone(),
+        draft_hash: preview.draft_hash.clone(),
+    }
+}
+
+pub fn approval_quick_reply_provenance_view(
+    daemon: &Daemon,
+    approval_id: &str,
+    now: u64,
+) -> Option<ApprovalQuickReplyProvenanceView> {
+    let provenance: ApprovalQuickReplyProvenance =
+        daemon.approval_quick_reply_provenance(approval_id).ok()??;
+    let template = daemon
+        .quick_reply_template_by_id(&provenance.choice_id)
+        .ok()
+        .flatten();
+    let template_status = match template {
+        None => "missing".to_string(),
+        Some(template) if template.verify_integrity().is_err() => "integrity_failed".to_string(),
+        Some(template) => template.status(now).as_str().to_string(),
+    };
+    Some(ApprovalQuickReplyProvenanceView {
+        choice_id: provenance.choice_id,
+        template_hash: provenance.template_hash,
+        template_status,
+    })
 }
 
 pub fn approval_view_for(
@@ -317,7 +413,10 @@ pub fn approval_view_for(
         .as_ref()
         .map(|peer| peer.relationship.peer_display_name.clone())
         .unwrap_or_else(|| approval.peer_agent_id.clone());
-    Ok(approval_view(approval, current.as_ref(), &display))
+    let mut view = approval_view(approval, current.as_ref(), &display);
+    view.quick_reply_provenance =
+        approval_quick_reply_provenance_view(daemon, &approval.id, peergent::util::now_ms());
+    Ok(view)
 }
 
 #[allow(dead_code)]
@@ -600,6 +699,7 @@ pub fn status_view(
             .count();
     }
     let keystore_version = daemon.keystore_version();
+    let policy = daemon.quick_reply_policy_status(now)?;
     Ok(StatusView {
         agent_id: daemon.agent_id().to_string(),
         display_name: daemon.display_name().to_string(),
@@ -615,7 +715,14 @@ pub fn status_view(
         legacy_root_keys: daemon.root_pq_origin() == "legacy_v1_derived",
         protocol_version: peergent::PROTOCOL_VERSION,
         version: env!("CARGO_PKG_VERSION").to_string(),
-        outbound_policy: "human_approval_only".to_string(),
+        outbound_policy: policy.outbound_policy.to_string(),
+        outbound_policy_detail: OutboundPolicyDetailView {
+            free_text: policy.outbound_policy_detail.free_text.to_string(),
+            quick_replies: policy.outbound_policy_detail.quick_replies.to_string(),
+            flagged_inbound: policy.outbound_policy_detail.flagged_inbound.to_string(),
+            acp_quick_replies: policy.outbound_policy_detail.acp_quick_replies.to_string(),
+        },
+        quick_replies_active: policy.quick_replies_active,
         review_mode: if daemon.has_reviewer() {
             "reviewer"
         } else {

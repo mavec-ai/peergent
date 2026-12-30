@@ -10,7 +10,7 @@
 //! the daemon's address space (the OS-level same-UID boundary remains a
 //! documented residual).
 
-use peergent_core::{EndpointDescriptor, Part, RelationshipState};
+use peergent_core::{Capability, EndpointDescriptor, Part, RelationshipState};
 use peergent_store::{PostboxOutboxCounts, StoredRelationship};
 use serde::Serialize;
 
@@ -47,6 +47,21 @@ pub struct AgentPendingApproval {
     pub created_at_ms: u64,
     pub capability: String,
     pub data_classes: Vec<String>,
+}
+
+/// MCP-safe usable quick-reply template metadata. Text is deliberately exposed
+/// (human-authored outbound content) so the model can select an exact choice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AgentTemplate {
+    pub choice_id: String,
+    pub peer: String,
+    pub relationship_id: String,
+    pub label: String,
+    pub text: String,
+    pub data_classes: Vec<String>,
+    pub max_uses: u32,
+    pub remaining_uses: u32,
+    pub expires_at_ms: u64,
 }
 
 /// Cloneable restricted handle for the MCP surface.
@@ -113,6 +128,13 @@ impl AgentHandle {
             .collect())
     }
 
+    /// Exact outbound policy status shared with CLI/web/MCP.
+    pub fn quick_reply_policy_status(
+        &self,
+    ) -> Result<crate::daemon::quick_reply_impl::QuickReplyPolicyStatus, DaemonError> {
+        self.daemon.quick_reply_policy_status(crate::util::now_ms())
+    }
+
     /// Whether Postbox queueing/fetching is configured.
     pub fn postbox_enabled(&self) -> bool {
         self.daemon.postbox_enabled()
@@ -136,6 +158,61 @@ impl AgentHandle {
     /// Configured ACP agent label, if any.
     pub fn acp_agent(&self) -> Option<&str> {
         self.daemon.acp_agent()
+    }
+
+    /// Usable human-authored quick-reply templates on active relationships.
+    pub fn list_quick_reply_templates(&self) -> Result<Vec<AgentTemplate>, DaemonError> {
+        let now = crate::util::now_ms();
+        let peers = self.daemon.list_peers()?;
+        let mut rows: Vec<(String, u64, String, AgentTemplate)> = Vec::new();
+        for peer in peers {
+            if peer.relationship.state != RelationshipState::Active
+                || !peer.relationship.has_capability(Capability::ChatSend)
+            {
+                continue;
+            }
+            let templates = self
+                .daemon
+                .list_usable_quick_reply_templates(&peer.relationship.id, now)?;
+            for template in templates {
+                let data_classes = peergent_core::derive_data_classes(&template.draft().parts);
+                let remaining_uses = template.uses_remaining();
+                rows.push((
+                    peer.relationship.id.clone(),
+                    template.created_at_ms,
+                    template.choice_id.clone(),
+                    AgentTemplate {
+                        choice_id: template.choice_id,
+                        peer: peer.relationship.peer_agent_id.clone(),
+                        relationship_id: peer.relationship.id.clone(),
+                        label: template.label,
+                        text: template.text,
+                        data_classes,
+                        max_uses: template.max_uses,
+                        remaining_uses,
+                        expires_at_ms: template.expires_at_ms,
+                    },
+                ));
+            }
+        }
+        rows.sort_by(|a, b| {
+            (a.0.as_str(), a.1, a.2.as_str()).cmp(&(b.0.as_str(), b.1, b.2.as_str()))
+        });
+        Ok(rows.into_iter().map(|(_, _, _, item)| item).collect())
+    }
+
+    /// Submit a host-agent quick-reply choice. Deterministic policy may send,
+    /// hold for flagged inbound, or deny; never falls back to free text.
+    pub async fn submit_host_agent_quick_reply(
+        &self,
+        peer_agent_id: &str,
+        choice_id: &str,
+        idempotency_key: Option<&str>,
+        now: u64,
+    ) -> Result<SubmitOutcome, DaemonError> {
+        self.daemon
+            .submit_host_agent_quick_reply(peer_agent_id, choice_id, idempotency_key, now)
+            .await
     }
 
     /// Submit a host-agent draft. Always holds or denies free text; never sends.

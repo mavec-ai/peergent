@@ -268,7 +268,7 @@ fn fresh_schema_is_v8_and_v7_migration_preserves_data() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 9);
+        assert_eq!(version, 10);
         for table in ["user_messages", "rule_proposals", "ongoing_jobs"] {
             let count: i64 = conn
                 .query_row(
@@ -287,6 +287,12 @@ fn fresh_schema_is_v8_and_v7_migration_preserves_data() {
              DROP TABLE submission_attempts;
              DROP TABLE idempotency_keys;
              DROP TABLE policy_meta;
+             DROP TABLE quick_reply_uses;
+             DROP TABLE quick_reply_attempts;
+             DROP TABLE approval_quick_reply_provenance;
+             DROP TABLE inbound_message_flags;
+             DROP TABLE relationship_flag_latches;
+             DROP TABLE quick_reply_templates;
              PRAGMA user_version = 7;",
         )
         .unwrap();
@@ -307,7 +313,7 @@ fn fresh_schema_is_v8_and_v7_migration_preserves_data() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
 }
 
 #[test]
