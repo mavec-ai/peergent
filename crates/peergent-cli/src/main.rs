@@ -5694,7 +5694,10 @@ mod tests {
                 assert!(matches!(outcome, SubmitOutcome::Sent { .. }), "{outcome:?}");
             }
         };
-        tokio::time::timeout(Duration::from_secs(120), async {
+        // Full-stack debug delivery of 300 messages took 122s on a slow CI runner
+        // (and ~20s locally); keep the bound generous enough not to flake on runner
+        // variance while still failing if the protocol loop stalls.
+        tokio::time::timeout(Duration::from_secs(300), async {
             tokio::join!(server, sender);
         })
         .await
