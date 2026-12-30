@@ -182,12 +182,18 @@ fn worker_plan_execute_auth_replay_and_refusals() {
     let handle = std::thread::spawn(move || {
         run_worker_with_backend_until(config, Arc::new(FakeBackend), stop_thread)
     });
-    for _ in 0..200 {
+    // Worker startup unlocks the Argon2id vault before binding the socket; under a
+    // loaded CI runner that can take well over 2s. Wait up to 60s and fail clearly
+    // instead of racing into a connect() ENOENT.
+    let mut ready = false;
+    for _ in 0..6000 {
         if socket.exists() {
+            ready = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(ready, "worker socket did not become ready within 60s");
     assert!(!token_file.exists(), "worker unlinks token after read");
 
     // Wrong token rejected; ping works.
