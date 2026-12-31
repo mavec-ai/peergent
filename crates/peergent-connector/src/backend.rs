@@ -10,13 +10,14 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use crate::{
+    caldav::CalDavCalendarBackend,
     egress::{EndpointTarget, validate_endpoint_url},
     error::{ConnectorError, ConnectorErrorCode, ConnectorResult},
     http::{
         check_identity_encoding, classify_transport_error, is_json_content_type, map_status,
         prepare_http, read_bounded_body,
     },
-    vault::VaultAccount,
+    vault::{CALENDAR_CALDAV_KIND, CALENDAR_HTTP_KIND, VaultAccount},
 };
 
 pub const MAX_RESPONSE_BYTES: usize = 256 * 1024;
@@ -36,6 +37,56 @@ pub trait CalendarBackend: Send + Sync {
 
 #[derive(Debug, Default)]
 pub struct HttpCalendarBackend;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackendChoice {
+    Http,
+    CalDav,
+}
+
+/// Default worker backend routed by vault-validated account kind.
+#[derive(Debug, Default)]
+pub struct CalendarBackendRouter {
+    http: HttpCalendarBackend,
+    caldav: CalDavCalendarBackend,
+}
+
+impl CalendarBackendRouter {
+    pub(crate) fn choice(&self, kind: &str) -> ConnectorResult<BackendChoice> {
+        match kind {
+            CALENDAR_HTTP_KIND => Ok(BackendChoice::Http),
+            CALENDAR_CALDAV_KIND => Ok(BackendChoice::CalDav),
+            _ => Err(ConnectorError::new(ConnectorErrorCode::ActionUnavailable)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn execute_loopback(
+        &self,
+        kind: &str,
+        target: &EndpointTarget,
+        secret: &str,
+        action: &ConnectorAction,
+    ) -> ConnectorResult<Vec<FreeBusySlot>> {
+        match self.choice(kind)? {
+            BackendChoice::Http => self.http.execute(target, secret, action),
+            BackendChoice::CalDav => self.caldav.execute(target, secret, action),
+        }
+    }
+}
+
+impl CalendarBackend for CalendarBackendRouter {
+    fn query_freebusy(
+        &self,
+        account: &VaultAccount,
+        action: &ConnectorAction,
+    ) -> ConnectorResult<Vec<FreeBusySlot>> {
+        match self.choice(&account.kind)? {
+            BackendChoice::Http => self.http.query_freebusy(account, action),
+            BackendChoice::CalDav => self.caldav.query_freebusy(account, action),
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,7 +155,7 @@ fn target_for_account(account: &VaultAccount) -> ConnectorResult<EndpointTarget>
 }
 
 impl HttpCalendarBackend {
-    fn execute(
+    pub(crate) fn execute(
         &self,
         target: &EndpointTarget,
         secret: &str,
@@ -155,6 +206,9 @@ impl CalendarBackend for HttpCalendarBackend {
         account: &VaultAccount,
         action: &ConnectorAction,
     ) -> ConnectorResult<Vec<FreeBusySlot>> {
+        if account.kind != CALENDAR_HTTP_KIND {
+            return Err(ConnectorError::new(ConnectorErrorCode::ActionUnavailable));
+        }
         let target = target_for_account(account)?;
         self.execute(&target, &account.secret, action)
     }

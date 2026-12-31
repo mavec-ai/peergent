@@ -13,9 +13,10 @@ pub mod protocol;
 pub mod vault;
 pub mod worker;
 
-pub use backend::{CalendarBackend, HttpCalendarBackend};
+pub use backend::{CalendarBackend, CalendarBackendRouter, HttpCalendarBackend};
 pub use caldav::{
-    MAX_CALDAV_RESPONSE_BYTES, build_caldav_freebusy_query, parse_caldav_freebusy_body,
+    CalDavCalendarBackend, MAX_CALDAV_RESPONSE_BYTES, build_caldav_freebusy_query,
+    parse_caldav_freebusy_body,
 };
 pub use client::{
     ConnectorActionClient, DEFAULT_CLIENT_TIMEOUT, MAX_CLIENT_TIMEOUT_SECS,

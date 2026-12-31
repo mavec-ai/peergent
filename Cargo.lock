@@ -3041,6 +3041,7 @@ dependencies = [
 name = "peergent-connector"
 version = "0.1.0-alpha.4"
 dependencies = [
+ "base64 0.22.1",
  "hex",
  "peergent-core",
  "peergent-crypto",

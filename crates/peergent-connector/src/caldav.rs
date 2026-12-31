@@ -1,8 +1,20 @@
 //! CalDAV free-busy request builder and strict VFREEBUSY response parser.
 
+use base64::Engine as _;
+use peergent_core::ConnectorAction;
 use peergent_llm::FreeBusySlot;
+use zeroize::Zeroizing;
 
-use crate::error::{ConnectorError, ConnectorErrorCode, ConnectorResult};
+use crate::{
+    backend::CalendarBackend,
+    egress::{EndpointTarget, validate_endpoint_url},
+    error::{ConnectorError, ConnectorErrorCode, ConnectorResult},
+    http::{
+        check_identity_encoding, classify_transport_error, map_status, prepare_http,
+        read_bounded_body,
+    },
+    vault::{CALENDAR_CALDAV_KIND, VaultAccount, split_basic_credential},
+};
 
 pub const MAX_CALDAV_RESPONSE_BYTES: usize = 262_144;
 
@@ -765,9 +777,232 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+fn bad_response() -> ConnectorError {
+    ConnectorError::new(ConnectorErrorCode::ProviderBadResponse)
+}
+
+/// CalDAV-only strict MIME Content-Type validation. Missing charset defaults
+/// to UTF-8; optional `utf-8`/`us-ascii` (token or quoted) and syntactically
+/// valid unknown parameters are accepted. Malformed/duplicate parameters and
+/// other charsets fail closed.
+pub(crate) fn validate_caldav_content_type(header: Option<&str>) -> ConnectorResult<()> {
+    let Some(header) = header else {
+        return Err(bad_response());
+    };
+    let (media, rest) = match header.split_once(';') {
+        Some((media, rest)) => (media, Some(rest)),
+        None => (header, None),
+    };
+    if !media
+        .trim_matches(|c| c == ' ' || c == '\t')
+        .eq_ignore_ascii_case("text/calendar")
+    {
+        return Err(bad_response());
+    }
+    let Some(rest) = rest else {
+        return Ok(());
+    };
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    let mut charset_seen = false;
+    loop {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return Err(bad_response());
+        }
+        let name_start = i;
+        while i < bytes.len() && is_mime_tchar(bytes[i]) {
+            i += 1;
+        }
+        if i == name_start || bytes.get(i) != Some(&b'=') {
+            return Err(bad_response());
+        }
+        let name = &rest[name_start..i];
+        i += 1;
+        let value;
+        if bytes.get(i) == Some(&b'"') {
+            i += 1;
+            let value_start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                let b = bytes[i];
+                if b < 0x20 || b == 0x7F {
+                    return Err(bad_response());
+                }
+                i += 1;
+            }
+            if i >= bytes.len() || i == value_start {
+                return Err(bad_response());
+            }
+            value = &rest[value_start..i];
+            i += 1;
+        } else {
+            let value_start = i;
+            while i < bytes.len() && is_mime_value_char(bytes[i]) {
+                i += 1;
+            }
+            if i == value_start {
+                return Err(bad_response());
+            }
+            value = &rest[value_start..i];
+        }
+        if name.eq_ignore_ascii_case("charset") {
+            if charset_seen
+                || (!value.eq_ignore_ascii_case("utf-8") && !value.eq_ignore_ascii_case("us-ascii"))
+            {
+                return Err(bad_response());
+            }
+            charset_seen = true;
+        }
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        if i == bytes.len() {
+            break;
+        }
+        if bytes[i] != b';' {
+            return Err(bad_response());
+        }
+        i += 1;
+        if i >= bytes.len() {
+            return Err(bad_response());
+        }
+    }
+    Ok(())
+}
+
+fn is_mime_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_mime_value_char(b: u8) -> bool {
+    (0x21..=0x7E).contains(&b) && !matches!(b, b';' | b':' | b',' | b'"' | b'=')
+}
+
+/// Worker-internal CalDAV free-busy backend. Credentials and target come only
+/// from the unlocked vault; response content is never logged or surfaced.
+#[derive(Debug, Default)]
+pub struct CalDavCalendarBackend;
+
+impl CalDavCalendarBackend {
+    /// Test-only loopback seam mirroring `HttpCalendarBackend::execute`.
+    #[cfg(test)]
+    pub(crate) fn execute(
+        &self,
+        target: &EndpointTarget,
+        secret: &str,
+        action: &ConnectorAction,
+    ) -> ConnectorResult<Vec<FreeBusySlot>> {
+        let ConnectorAction::CalendarFreebusyRead { start_ms, end_ms } = action else {
+            return Err(ConnectorError::new(ConnectorErrorCode::ActionNotAllowed));
+        };
+        action
+            .validate()
+            .map_err(|_| ConnectorError::new(ConnectorErrorCode::InvalidAction))?;
+        let (username, password) = split_basic_credential(secret)?;
+        let body = build_caldav_freebusy_query(*start_ms, *end_ms)?;
+        self.execute_prepared(target, username, password, &body, *start_ms, *end_ms)
+    }
+
+    fn execute_prepared(
+        &self,
+        target: &EndpointTarget,
+        username: &str,
+        password: &str,
+        body: &str,
+        start_ms: u64,
+        end_ms: u64,
+    ) -> ConnectorResult<Vec<FreeBusySlot>> {
+        let prepared = prepare_http(target)?;
+        let raw = Zeroizing::new(format!("{username}:{password}"));
+        let mut authorization = Zeroizing::new(String::from("Basic "));
+        base64::engine::general_purpose::STANDARD.encode_string(raw.as_bytes(), &mut authorization);
+        let response = match prepared
+            .agent
+            .request("REPORT", &target.canonical_url)
+            .set("Depth", "1")
+            .set("Content-Type", "application/xml; charset=utf-8")
+            .set("Accept", "text/calendar")
+            .set("User-Agent", "peergent-connector/1")
+            .set("Authorization", authorization.as_str())
+            .send_bytes(body.as_bytes())
+        {
+            Ok(response) => response,
+            Err(ureq::Error::Status(status, _)) => return Err(map_status(status)),
+            Err(ureq::Error::Transport(transport)) => {
+                return Err(classify_transport_error(&prepared, transport));
+            }
+        };
+        let status = response.status();
+        if status != 200 {
+            return Err(map_status(status));
+        }
+        validate_caldav_content_type(response.header("content-type"))?;
+        check_identity_encoding(&response)?;
+        let bytes = read_bounded_body(response, MAX_CALDAV_RESPONSE_BYTES)?;
+        parse_caldav_freebusy_body(&bytes, start_ms, end_ms)
+    }
+}
+
+impl CalendarBackend for CalDavCalendarBackend {
+    fn query_freebusy(
+        &self,
+        account: &VaultAccount,
+        action: &ConnectorAction,
+    ) -> ConnectorResult<Vec<FreeBusySlot>> {
+        if account.kind != CALENDAR_CALDAV_KIND {
+            return Err(ConnectorError::new(ConnectorErrorCode::ActionUnavailable));
+        }
+        let ConnectorAction::CalendarFreebusyRead { start_ms, end_ms } = action else {
+            return Err(ConnectorError::new(ConnectorErrorCode::ActionNotAllowed));
+        };
+        let (username, password) = split_basic_credential(&account.secret)?;
+        action
+            .validate()
+            .map_err(|_| ConnectorError::new(ConnectorErrorCode::InvalidAction))?;
+        let target = validate_endpoint_url(&account.endpoint_url)?;
+        let body = build_caldav_freebusy_query(*start_ms, *end_ms)?;
+        self.execute_prepared(&target, username, password, &body, *start_ms, *end_ms)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{Read as _, Write as _},
+        net::TcpListener,
+        process::Command,
+        thread,
+        time::Duration,
+    };
+
+    use peergent_core::ConnectorAction;
+
     use super::*;
+    use crate::{
+        backend::{BackendChoice, CalendarBackend, CalendarBackendRouter, HttpCalendarBackend},
+        egress::test_loopback_target,
+        vault::{CALENDAR_CALDAV_KIND, CALENDAR_HTTP_KIND, VaultAccount},
+        worker,
+    };
 
     const QUERY_OPEN: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <C:free-busy-query xmlns:C="urn:ietf:params:xml:ns:caldav"><C:time-range start=""#;
@@ -1957,5 +2192,737 @@ mod tests {
             let end = rng.next();
             let _ = build_caldav_freebusy_query(start, end);
         }
+    }
+
+    fn caldav_account(kind: &str, endpoint: &str, secret: &str) -> VaultAccount {
+        VaultAccount {
+            account_handle: peergent_core::new_account_handle(),
+            kind: kind.to_string(),
+            label: "Test".to_string(),
+            endpoint_url: endpoint.to_string(),
+            secret: secret.to_string(),
+            scopes: vec!["calendar.freebusy.read".to_string()],
+            created_at_ms: 1,
+            revision: 1,
+        }
+    }
+
+    fn canary_listener() -> (TcpListener, u16) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
+    }
+
+    fn assert_no_connection(listener: &TcpListener) {
+        match listener.accept() {
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok(_) => panic!("unexpected canary connection"),
+            Err(err) => panic!("canary accept failed: {err}"),
+        }
+        // A second check catches a duplicate queued connection too.
+        match listener.accept() {
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok(_) => panic!("unexpected canary connection"),
+            Err(err) => panic!("canary accept failed: {err}"),
+        }
+    }
+
+    fn spawn_stub(response: Vec<u8>) -> (u16, thread::JoinHandle<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = [0u8; 8192];
+            let mut request = Vec::new();
+            let mut header_end: Option<usize> = None;
+            let mut content_length = 0usize;
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let text = String::from_utf8_lossy(&request[..pos]).to_ascii_lowercase();
+                    for line in text.split("\r\n") {
+                        if let Some(value) = line.strip_prefix("content-length:") {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && request.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+            stream.write_all(&response).unwrap();
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            request
+        });
+        (port, handle)
+    }
+
+    fn http_response(
+        status: &str,
+        content_type: Option<&str>,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut raw = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        if let Some(content_type) = content_type {
+            raw.push_str(&format!("Content-Type: {content_type}\r\n"));
+        }
+        for (name, value) in headers {
+            raw.push_str(&format!("{name}: {value}\r\n"));
+        }
+        raw.push_str("\r\n");
+        let mut bytes = raw.into_bytes();
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    fn parse_http_request(raw: &[u8]) -> (String, Vec<(String, String)>, Vec<u8>) {
+        let pos = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("request has headers");
+        let text = std::str::from_utf8(&raw[..pos]).unwrap();
+        let mut lines = text.split("\r\n");
+        let request_line = lines.next().unwrap().to_string();
+        let mut headers = Vec::new();
+        for line in lines {
+            let (name, value) = line.split_once(':').expect("header line");
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+        }
+        (request_line, headers, raw[pos + 4..].to_vec())
+    }
+
+    fn header_values<'a>(headers: &'a [(String, String)], name: &str) -> Vec<&'a str> {
+        headers
+            .iter()
+            .filter(|(header, _)| header == name)
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+
+    fn call_caldav_execute(
+        response: Vec<u8>,
+        secret: &str,
+        action: ConnectorAction,
+    ) -> (ConnectorResult<Vec<FreeBusySlot>>, Vec<u8>) {
+        let (port, handle) = spawn_stub(response);
+        let target = test_loopback_target(port, "/calendars/work/");
+        let result = CalDavCalendarBackend.execute(&target, secret, &action);
+        let request = handle.join().unwrap();
+        (result, request)
+    }
+
+    fn valid_caldav_body() -> Vec<u8> {
+        wrap("FREEBUSY:19700101T000000Z/PT1S,19700101T000002Z/PT1S\r\n").into_bytes()
+    }
+
+    #[test]
+    fn caldav_content_type_validator_accepts_and_rejects_exact_headers() {
+        for accepted in [
+            "text/calendar",
+            "text/calendar; charset=utf-8",
+            "text/calendar; charset=\"utf-8\"",
+            "text/calendar; charset=us-ascii",
+            "text/calendar; charset=\"US-ASCII\"",
+            "Text/Calendar; Charset=UTF-8",
+            " text/calendar ; charset=utf-8 ",
+            "text/calendar; component=vevent; method=REQUEST",
+            "text/calendar; charset=utf-8; optinfo=\"a b;c=d\"",
+            "text/calendar; X-LIST=\"one;two=three\"; X-LIST=\"again\"",
+        ] {
+            assert!(
+                validate_caldav_content_type(Some(accepted)).is_ok(),
+                "must accept {accepted:?}"
+            );
+        }
+        for rejected in [
+            "application/json",
+            "text/plain",
+            "text/calendar2",
+            "",
+            " text/calendar;",
+            "text/calendar; ; charset=utf-8",
+            "text/calendar;;charset=utf-8",
+            "text/calendar; charset",
+            "text/calendar; charset=",
+            "text/calendar; charset=utf8",
+            "text/calendar; charset=iso-8859-1",
+            "text/calendar; charset=utf-16",
+            "text/calendar; charset=utf-8; charset=us-ascii",
+            "text/calendar; charset=utf-8; charset=utf-8",
+            "text/calendar; charset = utf-8",
+            "text/calendar; charset= utf-8",
+            "text/calendar; charset=utf-8;",
+            "text/calendar; charset=\"utf-8",
+            "text/calendar; charset=\"\"",
+            "text/calendar; charset=\"utf-8\"x",
+            "text/calendar; charset=utf-8x",
+            "text/calendar; charset=utf-8; foo",
+            "text/calendar; charset=utf-8; foo=",
+            "text/calendar; charset=utf-8; foo==bar",
+            "text/calendar; charset=utf-8; foo=a=b",
+            "text/calendar; bad name=x",
+            "text/calendar; foo=bar baz",
+            "text/calendar; foo=\"a\tb\"",
+            "text/calendar; foo=\"a\nb\"",
+            "text/calendar; foo=\"a\"b",
+            "text/calendar\n; charset=utf-8",
+        ] {
+            let err = validate_caldav_content_type(Some(rejected)).unwrap_err();
+            assert_eq!(
+                err.code(),
+                ConnectorErrorCode::ProviderBadResponse,
+                "{rejected:?}"
+            );
+        }
+        let err = validate_caldav_content_type(None).unwrap_err();
+        assert_eq!(err.code(), ConnectorErrorCode::ProviderBadResponse);
+    }
+
+    #[test]
+    fn caldav_execute_sends_exact_report_basic_request_and_parses_slots() {
+        let (port, handle) = spawn_stub(http_response(
+            "200 OK",
+            Some("text/calendar"),
+            &[],
+            &valid_caldav_body(),
+        ));
+        let target = test_loopback_target(port, "/calendars/work/");
+        let backend = CalDavCalendarBackend;
+        let slots = backend
+            .execute(&target, "alice:app-pass", &ConnectorAction::read(0, 10_000))
+            .unwrap();
+        assert_eq!(
+            slots,
+            vec![
+                FreeBusySlot {
+                    start_ms: 0,
+                    end_ms: 1000,
+                    busy: true
+                },
+                FreeBusySlot {
+                    start_ms: 2000,
+                    end_ms: 3000,
+                    busy: true
+                },
+            ]
+        );
+        let request = handle.join().unwrap();
+        let (line, headers, body) = parse_http_request(&request);
+        assert_eq!(line, "REPORT /calendars/work/ HTTP/1.1");
+        assert_eq!(header_values(&headers, "depth"), vec!["1"]);
+        assert_eq!(
+            header_values(&headers, "content-type"),
+            vec!["application/xml; charset=utf-8"]
+        );
+        assert_eq!(header_values(&headers, "accept"), vec!["text/calendar"]);
+        assert_eq!(
+            header_values(&headers, "user-agent"),
+            vec!["peergent-connector/1"]
+        );
+        assert_eq!(
+            header_values(&headers, "authorization"),
+            vec!["Basic YWxpY2U6YXBwLXBhc3M="]
+        );
+        assert_eq!(
+            body,
+            build_caldav_freebusy_query(0, 10_000).unwrap().into_bytes()
+        );
+        let text = String::from_utf8_lossy(&request);
+        assert!(!text.contains("app-pass"));
+        assert!(!format!("{backend:?}").contains("app-pass"));
+    }
+
+    #[test]
+    fn caldav_execute_builds_basic_header_for_special_secrets_without_leaks() {
+        for (secret, expected) in [
+            ("alice:app-pass", "Basic YWxpY2U6YXBwLXBhc3M="),
+            ("alice:p:a:s:s", "Basic YWxpY2U6cDphOnM6cw=="),
+            (
+                "a+b@example.com:p+a/s=s@word",
+                "Basic YStiQGV4YW1wbGUuY29tOnArYS9zPXNAd29yZA==",
+            ),
+        ] {
+            let response =
+                http_response("200 OK", Some("text/calendar"), &[], &valid_caldav_body());
+            let (result, request) =
+                call_caldav_execute(response, secret, ConnectorAction::read(0, 10_000));
+            assert!(result.is_ok(), "{secret}");
+            let (_, headers, _) = parse_http_request(&request);
+            assert_eq!(header_values(&headers, "authorization"), vec![expected]);
+            assert_eq!(
+                headers.iter().filter(|(n, _)| n == "authorization").count(),
+                1
+            );
+        }
+
+        let secret = "alice:supersecret-canary-pass-42";
+        for status in ["401 Unauthorized", "500 Internal Server Error"] {
+            let response = http_response(status, None, &[], b"");
+            let (result, _) =
+                call_caldav_execute(response, secret, ConnectorAction::read(0, 10_000));
+            let err = result.unwrap_err();
+            let rendered = format!("{err} {err:?}");
+            assert!(!rendered.contains("supersecret-canary-pass-42"));
+            assert!(!rendered.contains("alice:"));
+            assert!(!rendered.contains("Basic "));
+            assert!(!rendered.contains("YWxpY2U6c3VwZXJzZWNyZXQ="));
+        }
+    }
+
+    #[test]
+    fn caldav_guard_order_rejects_before_network_through_backend_and_router() {
+        let (canary, canary_port) = canary_listener();
+        let endpoint = format!("http://127.0.0.1:{canary_port}/cal");
+        let backend = CalDavCalendarBackend;
+        let router = CalendarBackendRouter::default();
+
+        // Wrong kinds fail closed in both directions before endpoint/DNS.
+        let http_account = caldav_account(CALENDAR_CALDAV_KIND, &endpoint, "secret-token");
+        let err = HttpCalendarBackend
+            .query_freebusy(&http_account, &ConnectorAction::read(0, 1000))
+            .unwrap_err();
+        assert_eq!(err.code(), ConnectorErrorCode::ActionUnavailable);
+        let caldav_wrong_kind = caldav_account(CALENDAR_HTTP_KIND, &endpoint, "alice:app-pass");
+        let err = backend
+            .query_freebusy(&caldav_wrong_kind, &ConnectorAction::read(0, 1000))
+            .unwrap_err();
+        assert_eq!(err.code(), ConnectorErrorCode::ActionUnavailable);
+
+        let caldav_account_valid =
+            caldav_account(CALENDAR_CALDAV_KIND, &endpoint, "alice:app-pass");
+        // Write actions are rejected before secret/endpoint validation.
+        for write in [
+            ConnectorAction::CalendarEventCreate,
+            ConnectorAction::CalendarEventDelete,
+        ] {
+            for result in [
+                backend.query_freebusy(&caldav_account_valid, &write),
+                router.query_freebusy(&caldav_account_valid, &write),
+            ] {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    ConnectorErrorCode::ActionNotAllowed
+                );
+            }
+        }
+        // Malformed CalDAV secret.
+        let bad_secret = caldav_account(CALENDAR_CALDAV_KIND, &endpoint, "no-colon-canary");
+        for result in [
+            backend.query_freebusy(&bad_secret, &ConnectorAction::read(0, 1000)),
+            router.query_freebusy(&bad_secret, &ConnectorAction::read(0, 1000)),
+        ] {
+            assert_eq!(
+                result.unwrap_err().code(),
+                ConnectorErrorCode::InvalidAction
+            );
+        }
+        // Invalid read window/span.
+        for bad_action in [
+            ConnectorAction::read(10, 5),
+            ConnectorAction::read(0, u64::MAX),
+        ] {
+            for result in [
+                backend.query_freebusy(&caldav_account_valid, &bad_action),
+                router.query_freebusy(&caldav_account_valid, &bad_action),
+            ] {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    ConnectorErrorCode::InvalidAction
+                );
+            }
+        }
+        // Invalid endpoint (validation happens before any DNS/connection).
+        let bad_endpoint = caldav_account(
+            CALENDAR_CALDAV_KIND,
+            "http://calendar.example.com/cal",
+            "alice:app-pass",
+        );
+        for result in [
+            backend.query_freebusy(&bad_endpoint, &ConnectorAction::read(0, 1000)),
+            router.query_freebusy(&bad_endpoint, &ConnectorAction::read(0, 1000)),
+        ] {
+            assert_eq!(
+                result.unwrap_err().code(),
+                ConnectorErrorCode::EgressBlocked
+            );
+        }
+        // Out-of-year window fails builder before prepare_http.
+        let public_account = caldav_account(
+            CALENDAR_CALDAV_KIND,
+            "https://calendar.example.com/cal",
+            "alice:app-pass",
+        );
+        let out_of_year = ConnectorAction::read(253_402_300_799_000, 253_402_300_799_000 + 1000);
+        for result in [
+            backend.query_freebusy(&public_account, &out_of_year),
+            router.query_freebusy(&public_account, &out_of_year),
+        ] {
+            assert_eq!(
+                result.unwrap_err().code(),
+                ConnectorErrorCode::InvalidWindow
+            );
+        }
+        // Router unknown kind direct/choice/loopback fail closed.
+        assert_eq!(
+            router.choice("calendar_unknown").unwrap_err().code(),
+            ConnectorErrorCode::ActionUnavailable
+        );
+        let unknown = caldav_account("calendar_unknown", &endpoint, "alice:app-pass");
+        assert_eq!(
+            router
+                .query_freebusy(&unknown, &ConnectorAction::read(0, 1000))
+                .unwrap_err()
+                .code(),
+            ConnectorErrorCode::ActionUnavailable
+        );
+        assert_eq!(
+            router
+                .execute_loopback(
+                    "calendar_unknown",
+                    &test_loopback_target(canary_port, "/cal"),
+                    "alice:app-pass",
+                    &ConnectorAction::read(0, 1000)
+                )
+                .unwrap_err()
+                .code(),
+            ConnectorErrorCode::ActionUnavailable
+        );
+        assert_no_connection(&canary);
+    }
+
+    #[test]
+    fn caldav_execute_validates_content_type_status_encoding_and_body_caps() {
+        let empty_body = wrap("").into_bytes();
+        for content_type in [
+            "text/calendar",
+            "text/calendar; charset=utf-8",
+            "text/calendar; charset=\"utf-8\"",
+            "text/calendar; charset=us-ascii",
+            "text/calendar; charset=\"US-ASCII\"",
+            "Text/Calendar; Charset=UTF-8",
+            "text/calendar; component=vevent",
+            "text/calendar; charset=utf-8; method=REQUEST; optinfo=\"a b;c=d\"",
+            "text/calendar; X-REPEAT=1; X-REPEAT=2",
+        ] {
+            let response = http_response("200 OK", Some(content_type), &[], &empty_body);
+            let (result, _) =
+                call_caldav_execute(response, "alice:app-pass", ConnectorAction::read(0, 1000));
+            assert!(
+                result.is_ok(),
+                "accepted Content-Type failed: {content_type}: {:?}",
+                result.err()
+            );
+        }
+        for content_type in [
+            None,
+            Some("application/json"),
+            Some("text/plain"),
+            Some("text/calendar2"),
+            Some("text/calendar; charset=iso-8859-1"),
+            Some("text/calendar; charset=utf-16"),
+            Some("text/calendar; charset=utf8"),
+            Some("text/calendar; charset=utf-8; charset=us-ascii"),
+            Some("text/calendar; charset"),
+            Some("text/calendar; charset="),
+            Some("text/calendar; charset=\"\""),
+            Some("text/calendar; charset = utf-8"),
+            Some("text/calendar; charset= utf-8"),
+            Some("text/calendar; charset=\"utf-8"),
+            Some("text/calendar; charset=\"utf-8\"x"),
+            Some("text/calendar; charset=utf-8;"),
+            Some("text/calendar; bad name=x"),
+            Some("text/calendar; foo=a=b"),
+            Some("text/calendar; foo=\"a\"b"),
+            Some("text/calendar;; charset=utf-8"),
+            Some("text/calendar; component"),
+        ] {
+            let response = http_response("200 OK", content_type, &[], &empty_body);
+            let (result, _) =
+                call_caldav_execute(response, "alice:app-pass", ConnectorAction::read(0, 1000));
+            let err = result.unwrap_err();
+            assert_eq!(
+                err.code(),
+                ConnectorErrorCode::ProviderBadResponse,
+                "rejected Content-Type {content_type:?}"
+            );
+        }
+
+        for (status, expected) in [
+            ("204 No Content", ConnectorErrorCode::ProviderRejected),
+            ("207 Multi-Status", ConnectorErrorCode::ProviderRejected),
+            ("201 Created", ConnectorErrorCode::ProviderRejected),
+            ("202 Accepted", ConnectorErrorCode::ProviderRejected),
+            ("401 Unauthorized", ConnectorErrorCode::ProviderAuthFailed),
+            ("403 Forbidden", ConnectorErrorCode::ProviderAuthFailed),
+            (
+                "429 Too Many Requests",
+                ConnectorErrorCode::ProviderRateLimited,
+            ),
+            ("404 Not Found", ConnectorErrorCode::ProviderRejected),
+            ("400 Bad Request", ConnectorErrorCode::ProviderRejected),
+            ("409 Conflict", ConnectorErrorCode::ProviderRejected),
+            (
+                "412 Precondition Failed",
+                ConnectorErrorCode::ProviderRejected,
+            ),
+            (
+                "500 Internal Server Error",
+                ConnectorErrorCode::ProviderRejected,
+            ),
+            ("501 Not Implemented", ConnectorErrorCode::ProviderRejected),
+            (
+                "503 Service Unavailable",
+                ConnectorErrorCode::ProviderRejected,
+            ),
+            (
+                "507 Insufficient Storage",
+                ConnectorErrorCode::ProviderRejected,
+            ),
+        ] {
+            let response = http_response(status, Some("text/calendar"), &[], &[][..]);
+            let (result, _) =
+                call_caldav_execute(response, "alice:app-pass", ConnectorAction::read(0, 1000));
+            assert_eq!(result.unwrap_err().code(), expected, "status {status}");
+        }
+
+        for encoding in ["gzip", "br", "deflate"] {
+            let response = http_response(
+                "200 OK",
+                Some("text/calendar"),
+                &[("Content-Encoding", encoding)],
+                &empty_body,
+            );
+            let (result, _) =
+                call_caldav_execute(response, "alice:app-pass", ConnectorAction::read(0, 1000));
+            assert_eq!(
+                result.unwrap_err().code(),
+                ConnectorErrorCode::ProviderBadResponse
+            );
+        }
+        for encoding in ["identity", "Identity"] {
+            let response = http_response(
+                "200 OK",
+                Some("text/calendar"),
+                &[("Content-Encoding", encoding)],
+                &empty_body,
+            );
+            let (result, _) =
+                call_caldav_execute(response, "alice:app-pass", ConnectorAction::read(0, 1000));
+            assert!(result.is_ok(), "encoding {encoding}");
+        }
+
+        let cap_body = body_with_exact_size(MAX_CALDAV_RESPONSE_BYTES);
+        let response = http_response("200 OK", Some("text/calendar"), &[], cap_body.as_bytes());
+        let (result, _) =
+            call_caldav_execute(response, "alice:app-pass", ConnectorAction::read(0, 1000));
+        assert_eq!(result.unwrap(), Vec::<FreeBusySlot>::new());
+        let over_body = body_with_exact_size(MAX_CALDAV_RESPONSE_BYTES + 1);
+        let response = http_response("200 OK", Some("text/calendar"), &[], over_body.as_bytes());
+        let (result, _) =
+            call_caldav_execute(response, "alice:app-pass", ConnectorAction::read(0, 1000));
+        assert_eq!(
+            result.unwrap_err().code(),
+            ConnectorErrorCode::ResponseTooLarge
+        );
+
+        let canary = "CALDAV-HTTP-CANARY-TITLE-7f3a9b2c";
+        for body in [
+            format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nSUMMARY:{canary}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            ),
+            format!(
+                "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\">{canary}</D:multistatus>"
+            ),
+            format!("{{\"slots\":[],\"canary\":\"{canary}\"}}"),
+            wrap(&format!("SUMMARY:{canary}\r\n")),
+        ] {
+            let response = http_response("200 OK", Some("text/calendar"), &[], body.as_bytes());
+            let (result, _) =
+                call_caldav_execute(response, "alice:app-pass", ConnectorAction::read(0, 1000));
+            let err = result.unwrap_err();
+            assert_eq!(err.code(), ConnectorErrorCode::ProviderBadResponse);
+            let rendered = format!("{err} {err:?}");
+            assert!(!rendered.contains(canary));
+        }
+    }
+
+    #[test]
+    fn caldav_redirect_statuses_never_follow_and_never_contact_location() {
+        for status in [
+            "301 Moved Permanently",
+            "302 Found",
+            "303 See Other",
+            "307 Temporary Redirect",
+            "308 Permanent Redirect",
+        ] {
+            let (canary, canary_port) = canary_listener();
+            let location = format!("http://127.0.0.1:{canary_port}/redirect-target");
+            let response = http_response(status, None, &[("Location", &location)], &[]);
+            let (result, request) =
+                call_caldav_execute(response, "alice:app-pass", ConnectorAction::read(0, 1000));
+            assert_eq!(
+                result.unwrap_err().code(),
+                ConnectorErrorCode::EgressBlocked,
+                "{status}"
+            );
+            let (line, _, _) = parse_http_request(&request);
+            assert!(line.starts_with("REPORT /calendars/work/ HTTP/1.1"));
+            assert_no_connection(&canary);
+        }
+    }
+
+    #[test]
+    fn proxy_environment_is_ignored_for_caldav_requests() {
+        if std::env::var_os("PEERGENT_CALDAV_PROXY_CHILD").is_some() {
+            let response =
+                http_response("200 OK", Some("text/calendar"), &[], &valid_caldav_body());
+            let (port, handle) = spawn_stub(response);
+            let target = test_loopback_target(port, "/calendars/work/");
+            let slots = CalDavCalendarBackend
+                .execute(&target, "alice:app-pass", &ConnectorAction::read(0, 10_000))
+                .unwrap();
+            assert_eq!(slots.len(), 2);
+            let _ = handle.join();
+            return;
+        }
+        let (canary, canary_port) = canary_listener();
+        let proxy = format!("http://127.0.0.1:{canary_port}");
+        let exe = std::env::current_exe().unwrap();
+        let output = Command::new(exe)
+            .arg("--exact")
+            .arg("caldav::tests::proxy_environment_is_ignored_for_caldav_requests")
+            .arg("--nocapture")
+            .env("PEERGENT_CALDAV_PROXY_CHILD", "1")
+            .env("HTTP_PROXY", &proxy)
+            .env("HTTPS_PROXY", &proxy)
+            .env("http_proxy", &proxy)
+            .env("https_proxy", &proxy)
+            .env("ALL_PROXY", &proxy)
+            .env("all_proxy", &proxy)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "proxy child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_no_connection(&canary);
+    }
+
+    #[test]
+    fn default_worker_backend_routes_selected_caldav_and_http_loopback_backends() {
+        let backend = worker::default_backend();
+        assert_eq!(
+            backend.choice(CALENDAR_CALDAV_KIND).unwrap(),
+            BackendChoice::CalDav
+        );
+        assert_eq!(
+            backend.choice(CALENDAR_HTTP_KIND).unwrap(),
+            BackendChoice::Http
+        );
+
+        let (port, handle) = spawn_stub(http_response(
+            "200 OK",
+            Some("text/calendar"),
+            &[],
+            &valid_caldav_body(),
+        ));
+        let target = test_loopback_target(port, "/calendars/work/");
+        let slots = backend
+            .execute_loopback(
+                CALENDAR_CALDAV_KIND,
+                &target,
+                "alice:app-pass",
+                &ConnectorAction::read(0, 10_000),
+            )
+            .unwrap();
+        assert_eq!(slots.len(), 2);
+        let request = handle.join().unwrap();
+        let (line, headers, body) = parse_http_request(&request);
+        assert_eq!(line, "REPORT /calendars/work/ HTTP/1.1");
+        assert_eq!(
+            header_values(&headers, "authorization"),
+            vec!["Basic YWxpY2U6YXBwLXBhc3M="]
+        );
+        assert_eq!(
+            body,
+            build_caldav_freebusy_query(0, 10_000).unwrap().into_bytes()
+        );
+
+        let json_body = br#"{"slots":[{"start_ms":0,"end_ms":1000,"busy":true}]}"#;
+        let (port, handle) = spawn_stub(http_response(
+            "200 OK",
+            Some("application/json"),
+            &[],
+            json_body,
+        ));
+        let target = test_loopback_target(port, "/freebusy");
+        let slots = backend
+            .execute_loopback(
+                CALENDAR_HTTP_KIND,
+                &target,
+                "http-secret-token",
+                &ConnectorAction::read(0, 10_000),
+            )
+            .unwrap();
+        assert_eq!(
+            slots,
+            vec![FreeBusySlot {
+                start_ms: 0,
+                end_ms: 1000,
+                busy: true
+            }]
+        );
+        let request = handle.join().unwrap();
+        let (line, headers, _) = parse_http_request(&request);
+        assert_eq!(line, "POST /freebusy HTTP/1.1");
+        assert_eq!(
+            header_values(&headers, "authorization"),
+            vec!["Bearer http-secret-token"]
+        );
+        assert_eq!(
+            header_values(&headers, "content-type"),
+            vec!["application/json"]
+        );
+
+        let (canary, canary_port) = canary_listener();
+        let unknown = caldav_account(
+            "calendar_unknown",
+            &format!("http://127.0.0.1:{canary_port}/cal"),
+            "alice:app-pass",
+        );
+        assert_eq!(
+            backend
+                .query_freebusy(&unknown, &ConnectorAction::read(0, 1000))
+                .unwrap_err()
+                .code(),
+            ConnectorErrorCode::ActionUnavailable
+        );
+        assert_eq!(
+            backend.choice("calendar_unknown").unwrap_err().code(),
+            ConnectorErrorCode::ActionUnavailable
+        );
+        assert_no_connection(&canary);
     }
 }
