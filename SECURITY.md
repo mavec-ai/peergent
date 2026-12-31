@@ -1,46 +1,26 @@
 # Security Policy
 
-Peergent is an alpha-stage security project: the latest release is `v0.1.0-alpha.3`
-(M1 + M2 Tasks 1–6 + M3 Tasks 1–5 — protocol v3 hybrid post-quantum cryptography,
-identity/trust lifecycle, rule & approval UX with deterministic core, loopback-only
-local web human control plane, and local harness adapters/hooks/onboarding). M3 exit
-gate met and tagged. **M4 Phase 0** (structural human-approval-only free-text send
-authorization, tightening-only reviewer triage, five-tool MCP, schema v9, enrollment
-`--expect-agent`, provider config hygiene, F-06 precision, N-01 non-blocking display
-output, audit/error hygiene; Phase 2 later adds deterministic human-authored
-`TypedTemplate` auto-send/queue) is implemented on branch `m4-security-hardening` and
-**not yet released**;
-version stays `v0.1.0-alpha.3` until the M4 gate. **M4 Phase 1.5** (strict Linux-only
-bubblewrap/seccomp/egress proxy + systemd containment; macOS ACP fail-closed) is also on
-the branch; **M4 Phase 2** is now implemented on the branch: human-authored exact-text
-typed quick replies with deterministic policy, schema **v10** (`SCHEMA_VERSION=10`,
-`POLICY_EPOCH=3`, `description=quick_replies_only`), six MCP tools
-(`peergent_list_templates` plus `choice_id` selection), durable flagged-inbound latch and
-persisted inbound flags, approval provenance, and `outbound_policy:
-"quick_replies_only"`. **M4 Phase 3** is also implemented on the branch: encrypted
-connector credential vault (`<data_dir>/connectors/vault.v1`, Argon2id v0x13 +
-XChaCha20-Poly1305, separate 0600 passphrase file), privilege-separated
-`peergent connector-worker` over an authenticated Unix socket, typed
-`calendar.freebusy.read` action with bounded human-issued grants, schema **v11**
-(`SCHEMA_VERSION=11`, `POLICY_EPOCH=4`, `description=quick_replies_and_connectors`),
-and a strict SSRF-safe reference `calendar_http` adapter. Real Google/CalDAV OAuth
-connectors remain M5. **M4 Phase 4** is also implemented on the branch: taint-aware
-Rule of Two with sticky conversation taint, persisted-flag authority, turn-correlated
-sensitive-read/template-egress fences, schema **v12** (`SCHEMA_VERSION=12`,
-`POLICY_EPOCH=5`, `description=taint_aware_rule_of_two`), transparency/metadata-leak
-audit, fuzz/seeded/chaos evidence, patched bundled SQLite via rusqlite 0.44
-(`libsqlite3-sys 0.41`, SQLite 3.55.0, fixes RUSTSEC-2026-0459), and `cargo deny`
-supply-chain CI. Full Phase 4 contract and residuals: PROTOCOL §20 and THREAT_MODEL
-Phase 4; Phase 3/2 details remain in PROTOCOL §19/§18. **M4 exit-closure hardening** is also
-on the branch: non-classifier defense research memo/decision (ML classifier explicitly
-deferred/out of current scope), audit-readiness binder
-(`docs/security/2026-12-30-m4-audit-readiness.md`), sanitized untrusted model-bound peer
-rendering, and per-run random nonce broker delimiters (PROTOCOL §21); offline
-deterministic eval/adaptive red-team harness (`crates/peergent-eval`,
-`docs/security/2026-12-30-m4-adaptive-eval-evidence.md`); draft bug-bounty preparation
-(`docs/security/2026-12-30-m4-bug-bounty-prep.md`, not live). Windows is an explicitly
-unsupported target. M4 exit gate remains open (external audit + live bug-bounty
-program; Phase 1b parked).
+Peergent is an alpha-stage security project: the latest release is `v0.1.0-alpha.4`
+(M4 engineering hardening preview; M1–M4 delivered; schema **v12**/`POLICY_EPOCH=5`;
+protocol v3 wire and six MCP tools). M4 includes structural human-approval-only free-text
+send authorization, human-authored typed quick replies with deterministic policy, Linux
+ACP strict bubblewrap/seccomp/egress/containment (macOS fail-closed, Phase 1b parked),
+connector credential vault/privilege-separated worker/typed calendar grants, taint-aware
+Rule of Two, transparency/metadata-leak audit, fuzz/seeded/chaos evidence, patched
+bundled SQLite via rusqlite 0.44 (`libsqlite3-sys 0.41`, fixes RUSTSEC-2026-0459),
+`cargo deny` CI, the non-classifier defense decision/audit-readiness binder, offline
+deterministic eval/adaptive harness, and internal binary red-team/Linux ACP sandbox
+verification.
+
+**Assurance status:** this is an engineering preview, **not independently audited**; no
+live bug-bounty program is running. External independent security audit + live bug bounty
+remain open pre-public-launch items
+(`docs/security/2026-12-30-m4-audit-readiness.md`,
+`docs/security/2026-12-30-m4-bug-bounty-prep.md`); internal evidence/non-claims are in
+`docs/security/2026-12-30-redteam-m4-exit.md` and
+`docs/security/2026-12-31-m4-acp-sandbox-verification.md`. The ML classifier is
+explicitly deferred; Windows is unsupported. Historical per-phase sections below retain
+their pre-release wording and are shipped in `v0.1.0-alpha.4`.
 We take security reports seriously and welcome responsible disclosure.
 
 ## Reporting a vulnerability

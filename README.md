@@ -10,10 +10,20 @@ stored draft hash can send free text; human-authored typed templates can auto-se
 through deterministic template policy (flags/taint/turn/read holds). No model, reviewer,
 rule, mode, MCP caller, or harness can authorize a free-text send.
 
-> **Status: `v0.1.0-alpha.3` released (M1 + M2 + M3 Tasks 1–5) with M4 Phase 0
-> (structural send authorization and hardening) implemented on branch
-> `m4-security-hardening` and not yet tagged; version stays `v0.1.0-alpha.3` until the
-> M4 gate.**
+> **Status: `v0.1.0-alpha.4` — M4 engineering hardening preview (M1–M4 delivered;
+> schema v12/epoch 5; protocol v3 wire and six MCP tools).** **Not independently audited;
+> no live bug-bounty program is running.** External independent audit + live bug bounty
+> remain open pre-public-launch items
+> ([audit binder](docs/security/2026-12-30-m4-audit-readiness.md),
+> [bug-bounty prep draft](docs/security/2026-12-30-m4-bug-bounty-prep.md)). M4 includes
+> structural free-text send authorization, Linux ACP sandbox/egress/containment, typed
+> quick replies, connector vault/privilege-separated worker/typed calendar grants,
+> taint-aware Rule of Two, transparency/metadata-leak audit, fuzz/chaos/supply-chain
+> evidence, offline deterministic eval/adaptive harness, prompt-boundary hardening,
+> internal binary red-team rounds, and independent Linux ACP sandbox verification.
+> Phase 1b macOS ACP microVM parked (macOS fail-closed); ML classifier deferred; Windows
+> unsupported. Historical per-phase notes below may still say "on branch/unreleased";
+> those features are shipped in `v0.1.0-alpha.4`.
 > Core pairing, encrypted messaging, human-approval-only free-text outbound policy (Phase 2 typed templates follow deterministic policy), inbound
 > verification, MCP server, CLI, the iroh QUIC transport backend (NAT traversal, relay
 > fallback, multi-endpoint invites), broker wiring (`peergent ask`, optional auto-draft,

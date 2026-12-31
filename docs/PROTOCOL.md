@@ -24,46 +24,32 @@ six-tool MCP set.
 
 # Peergent Protocol v3 (hybrid post-quantum; M1 + M2 + M3 Tasks 1–5 + M4 Phase 0/1.5/2/3)
 
-Status: **implemented by Peergent `v0.1.0-alpha.3`** (M1 + M2 + M3 Tasks 1–5; schema v8
-in the tagged release) **plus M4 Phase 0/1.5/2/3 on branch `m4-security-hardening`
-(unreleased): Phase 0 structural human-approval-only send authorization for free text,
-tightening-only reviewer triage, enrollment `--expect-agent`, provider config hygiene,
-F-06 precision, N-01 non-blocking display output, audit/error hygiene; Phase 1.5 strict
-Linux bubblewrap/seccomp ACP sandbox + per-run CONNECT egress proxy/relay + OpenCode v2
-SQLite read-only credential staging + AppArmor profile/installer + per-run systemd
-user-scope CPU/memory/PID containment + size-capped tmpfs workspace/RLIMIT_FSIZE +
-doctor `acp_sandbox`/containment, macOS fail-closed (`opencode_loopback_incompatible`);
-Phase 2 human-authored immutable exact-text typed quick replies, deterministic template
-policy (no reviewer; ACP excluded), flagged-inbound latch/persisted flags, approval
-provenance, schema v10 (`POLICY_EPOCH=3`, `description=quick_replies_only`); Phase 3
-connector credential vault + privilege-separated `connector-worker` + typed
-`calendar.freebusy.read` grants, schema v11 (`POLICY_EPOCH=4`,
-`description=quick_replies_and_connectors`); Phase 4 taint-aware Rule of Two + exit
-hardening, schema **v12** (`POLICY_EPOCH=5`, `description=taint_aware_rule_of_two`), and
-exactly six MCP tools
-(`peergent_list_templates`).** Protocol v3 wire format is unchanged by Phase 0/1.5/2/3;
-local policy/API/CLI/web/MCP changes are specified in §17, §18, and §19 (binding where
-earlier sections describe Direct/Mediated modes, reviewer allow/citations, five MCP
-tools, or schema v8/v9/v10/v11; ACP behavior is in the Phase 1.5 ACP section; Phase 4
-supersedes schema/epoch pins in §20).
-**Deferred:** macOS microVM backend (Phase 1b parked with entry criteria in the Phase 1.5
-spec); real Google/CalDAV OAuth connectors, multi-device connector sync, web grant
-management, and MCP connector tools (M5). This document describes the
-wire, storage-migration, and CLI/MCP behavior implemented in the workspace. The binding
-design rationale for Phase 0 is
-[docs/superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md](superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md)
-REV 3; earlier rationale lives in
-[docs/superpowers/specs/2026-12-27-peergent-design.md](superpowers/specs/2026-12-27-peergent-design.md),
-[docs/superpowers/specs/2026-12-28-peergent-m3-crypto-v3-design.md](superpowers/specs/2026-12-28-peergent-m3-crypto-v3-design.md),
-the identity lifecycle spec
-[docs/superpowers/specs/2026-12-28-peergent-m3-identity-lifecycle-design.md](superpowers/specs/2026-12-28-peergent-m3-identity-lifecycle-design.md)
-(§13 below summarizes its wire/storage contract), and the M2 specs
-([iroh](superpowers/specs/2026-12-27-peergent-m2-iroh-design.md),
-[broker](superpowers/specs/2026-12-27-peergent-m2-broker-design.md),
-[ACP](superpowers/specs/2026-12-27-peergent-m2-acp-design.md),
-[Direct](superpowers/specs/2026-12-27-peergent-m2-direct-design.md),
-[inbound defenses](superpowers/specs/2026-12-27-peergent-m2-inbound-defense-design.md),
-[Postbox](superpowers/specs/2026-12-28-peergent-m2-postbox-design.md)).
+Status: **implemented by Peergent `v0.1.0-alpha.4`** (M1–M4 engineering hardening
+preview; protocol v3 wire format unchanged; schema **v12**/`POLICY_EPOCH=5`; exactly six
+MCP tools). M4 includes Phase 0 structural human-approval-only free-text send
+authorization, tightening-only reviewer triage, enrollment `--expect-agent`, provider
+config hygiene, F-06 precision, N-01 non-blocking display output, audit/error hygiene;
+Phase 1.5 strict Linux bubblewrap/seccomp ACP sandbox + per-run CONNECT egress
+proxy/relay + OpenCode v2 SQLite read-only credential staging + AppArmor
+profile/installer + per-run systemd user-scope CPU/memory/PID containment + size-capped
+tmpfs workspace/RLIMIT_FSIZE + doctor `acp_sandbox`/containment, macOS fail-closed
+(`opencode_loopback_incompatible`); Phase 2 human-authored immutable exact-text typed
+quick replies, deterministic template policy (no reviewer; ACP excluded),
+flagged-inbound latch/persisted flags, approval provenance, schema v10
+(`POLICY_EPOCH=3`, `description=quick_replies_only`); Phase 3 connector credential vault
++ privilege-separated `connector-worker` + typed `calendar.freebusy.read` grants, schema
+v11 (`POLICY_EPOCH=4`, `description=quick_replies_and_connectors`); Phase 4 taint-aware
+Rule of Two + exit hardening, schema **v12** (`POLICY_EPOCH=5`,
+`description=taint_aware_rule_of_two`), and exactly six MCP tools
+(`peergent_list_templates`). **Assurance status:** engineering preview, **not
+independently audited**; external audit + live bug bounty remain open pre-public-launch
+items. Protocol v3 wire format is unchanged by Phase 0/1.5/2/3; local policy/API/CLI/web/
+MCP changes are specified in §17, §18, §19, §20, and §21 (binding where earlier sections
+describe Direct/Mediated modes, reviewer allow/citations, five MCP tools, or schema
+v8/v9/v10/v11; ACP behavior is in the Phase 1.5 ACP section; Phase 4/exit-closure
+supersede schema/epoch pins in §20/§21). Per-phase sections below were written during
+the unreleased `m4-security-hardening` development line and retain historical
+"branch/unreleased" wording; they are shipped in `v0.1.0-alpha.4`.
 
 Protocol v3 is a deliberate, pre-1.0 breaking protocol change: hybrid key exchange
 (X25519 + ML-KEM-768) and hybrid signatures (Ed25519 + ML-DSA-65, **both required**), new

@@ -1,20 +1,20 @@
-# Peergent Threat Model (M1 + M2 + M3 Tasks 1–5 + M4 Phase 0)
+# Peergent Threat Model (M1–M4)
 
-This document describes what Peergent (`v0.1.0-alpha.3` release: M1, M2 Tasks 1–6 — iroh
-transport, broker wiring, ACP runtime, deterministic inbound prompt-injection defenses,
-Postbox; M3 Tasks 1–5 — protocol v3 hybrid post-quantum cryptography, identity/trust
-lifecycle, rule/approval UX with a deterministic core, loopback-only local web human
-control plane, and harness adapters/hooks/onboarding; plus **M4 Phase 0 on branch
-`m4-security-hardening` (unreleased)** — structural human-approval-only free-text send
-authorization (Phase 2 typed templates follow deterministic policy), tightening-only
-reviewer triage, five-tool MCP, schema v9, enrollment
-`--expect-agent`, provider config hygiene, F-06 precision, N-01 non-blocking display
-output, audit/error hygiene) defends against, how, and what it does **not** defend
-against. It is meant to be read alongside [docs/PROTOCOL.md](PROTOCOL.md) and
-[SECURITY.md](../SECURITY.md). M3 exit gate met and tagged `v0.1.0-alpha.3`; M4 Phase 0
-is on branch and not yet released. Historical M2 Direct mode is **superseded** (see the
-"Outbound policy inversion" section below); M2/M3 sections are retained as history with
-current-state notes.
+This document describes what Peergent (`v0.1.0-alpha.4` engineering hardening preview:
+M1–M4 — protocol v3 hybrid post-quantum cryptography, identity/trust lifecycle,
+rule/approval UX with deterministic core, loopback-only local web human control plane,
+harness adapters/hooks/onboarding, structural human-approval-only free-text send
+authorization, Linux ACP sandbox/egress/containment, typed quick replies, connector
+credential vault/privilege-separated worker/typed calendar grants, taint-aware Rule of
+Two, prompt-boundary hardening, and eval/red-team/sandbox verification) defends against,
+how, and what it does **not** defend against. It is meant to be read alongside
+[docs/PROTOCOL.md](PROTOCOL.md) and [SECURITY.md](../SECURITY.md). M1–M4 engineering exits
+are delivered; **this release is not independently audited** and external independent
+security audit + live bug bounty remain open pre-public-launch items. Historical M2
+Direct mode is **superseded** (see the "Outbound policy inversion" section below); M2/M3
+sections are retained as history with current-state notes. Per-phase sections below that
+say "on branch/unreleased" describe pre-release development and are shipped in
+`v0.1.0-alpha.4`.
 
 ## Assets
 

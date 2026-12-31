@@ -80,7 +80,7 @@ Peergent's principles:
 | **M1** | Core + safety foundation | **Delivered** (`v0.1.0-alpha.1`) | Met |
 | **M2** | Reachability + mediated runtime | **Delivered** (`v0.1.0-alpha.2`; Tasks 1–3 in `v0.1.0-alpha.1`) | Met |
 | **M3** | Crypto v3 (hybrid PQ), identity & trust lifecycle, adapters & UX | **Delivered** (`v0.1.0-alpha.3`; Tasks 1–5) | Met |
-| **M4** | Policy/taint, sandbox, connector security, audit & hardening (classifier explicitly deferred) | **Phases 0, 1, 1.5, 2, 3, 4 + exit-closure hardening delivered on branch** (`m4-security-hardening`, unreleased; Phase 1b macOS microVM parked) | Policy/taint/sandbox/connector/transparency/fuzz/audit-readiness + offline eval harness implemented with tests; independent external audit + live bug-bounty program remain open; classifier deferred by 2026 research decision; Windows unsupported |
+| **M4** | Policy/taint, sandbox, connector security, audit & hardening (classifier explicitly deferred) | **Delivered in `v0.1.0-alpha.4`** (engineering hardening preview; Phases 0, 1, 1.5, 2, 3, 4 + exit-closure + internal red-team/Linux ACP sandbox verification; Phase 1b macOS microVM parked) | Engineering exit + internal evidence complete/tagged; **not independently audited** — external independent audit + live bug-bounty program remain open pre-public-launch items; classifier deferred; Windows unsupported |
 | **M5** | Shared Spaces, real connectors, packaging, v0.1 launch | Planned | Security tests + audit + release checklist |
 | **M6** | Ecosystem (adapters, A2A/business agents, Concierge/relay, groups/MLS) | Planned | Interop tests + MLS design/review |
 | **M7** | Stabilization gate → v1.0 | Planned | Protocol/schema freeze, soak/RC, audit closure |
@@ -98,7 +98,9 @@ Peergent's principles:
   fmt/clippy/tests (debug + release), updated docs, and closed review findings. Version
   bumps happen at milestone gates, not per task; milestone tags stay on the
   `0.1.0-alpha.N` → `0.1.0-beta.N` train until M5 ships `v0.1.0` (`v0.1.0-alpha.2` was
-  the M2 gate; `v0.1.0-alpha.3` is the M3 gate; the M4 gate will be `v0.1.0-alpha.4`).
+  the M2 gate; `v0.1.0-alpha.3` is the M3 gate; `v0.1.0-alpha.4` is the M4 engineering
+  hardening preview — not independently audited; external audit/live bug bounty remain
+  open pre-public-launch items, not release-version blockers).
 - **v0.1.0 public release (M5):** first public early release (beta-quality 0.x, still
   not 1.0); from here on avoid silent breaking changes; schema/protocol changes require
   migrations/rollback notes.
@@ -905,12 +907,17 @@ M3 exit gate **(met; tagged `v0.1.0-alpha.3`)**: crypto v3 review + vectors + mi
 tests; identity lifecycle e2e; rule/approval citation tests; web UI security/e2e smoke;
 adapter smoke; fmt/clippy/tests debug + release; docs synced; independent reviews closed.
 
-## M4 — Reviewer, policy/taint, sandbox, audit & hardening (Phases 0, 1, 1.5, 2, 3, 4 + exit-closure hardening delivered on branch; classifier explicitly deferred; external audit remains open)
+## M4 — Reviewer, policy/taint, sandbox, audit & hardening (Phases 0, 1, 1.5, 2, 3, 4 + exit-closure hardening delivered in `v0.1.0-alpha.4`; classifier deferred; external audit open pre-public-launch)
 
-**Phases 0, 1, 1.5, 2, 3, 4 and exit-closure hardening are implemented on branch
-`m4-security-hardening` (unreleased; version stays `v0.1.0-alpha.3` until a future M4
-tag; no tag is created). The inbound ML classifier is explicitly deferred/out of current
-M4 scope by the 2026 non-classifier defense decision
+**Shipped in `v0.1.0-alpha.4` (M4 engineering hardening preview, tagged 2026-12-31):
+Phases 0, 1, 1.5, 2, 3, 4, exit-closure hardening, internal red-team rounds, and
+independent Linux ACP sandbox verification. This release is not independently audited;
+external independent security audit and live bug bounty remain open pre-public-launch
+items (tracked in `docs/security/2026-12-30-m4-audit-readiness.md` /
+`docs/security/2026-12-30-m4-bug-bounty-prep.md`). Per-phase bullets below retain
+development-time "on branch/unreleased" wording and are shipped in `v0.1.0-alpha.4`.
+The inbound ML classifier is explicitly deferred/out of current M4 scope by the 2026
+non-classifier defense decision
 ([`research/2026-12-30-prompt-injection-non-classifier-defenses.md`](research/2026-12-30-prompt-injection-non-classifier-defenses.md)).**
 Binding design: [`superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md`](superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md)
 REV 3; plan: [`superpowers/plans/2026-12-29-peergent-m4-security-hardening.md`](superpowers/plans/2026-12-29-peergent-m4-security-hardening.md);
@@ -1089,7 +1096,8 @@ reviewed defenses before any public launch. Ordered tasks (remaining work):
 7. **Fuzz/chaos/property hardening.** Wire/envelope/invite/store parsers; malformed-input
    corpus; disk-full/crash/restart; dependency/supply-chain review.
 
-M4 exit gate (**not met yet**; Phases 0–4 do not by themselves close it):
+M4 engineering exit (**met and tagged `v0.1.0-alpha.4`** as an engineering preview) and
+external assurance (**open pre-public-launch** — audit + live bug bounty not yet done):
 - **Met on branch:** deterministic synthetic/red-team evidence and regression baseline
   (`docs/security/2026-12-30-redteam-m4-exit.md`); taint-aware Rule of Two tests (no
   untrusted-input/sensitive-read-to-external-egress path without human approval; sticky
@@ -1120,16 +1128,18 @@ M4 exit gate (**not met yet**; Phases 0–4 do not by themselves close it):
   harness (not the offline `peergent-eval` harness) — see the 2026-12-30 research
   memo/decision (deterministic tripwires + architectural controls retained; revisit only
   under the memo's eval-first, opt-in criteria).
-- **Still open:** external independent security audit (findings closed/documented) +
-  **bug-bounty program approval/launch** (draft prep in
-  `docs/security/2026-12-30-m4-bug-bounty-prep.md`, not live; maintainer/legal/budget
+- **Still open (pre-public-launch, not blocking M5 development):** external independent
+  security audit (findings closed/documented) + **live bug-bounty program** (draft prep
+  in `docs/security/2026-12-30-m4-bug-bounty-prep.md`, not live; maintainer/legal/budget
   owner actions); Phase 1b macOS microVM ACP backend (parked; macOS ACP remains
   fail-closed); real Google/CalDAV OAuth connectors (M5 scope).
 - **Unsupported platform / not a gate item:** Windows native support is explicitly out
   of scope (repo docs already say unsupported; a local cross-check after installing
   `mingw-w64` fails in the Unix-only connector worker/client as expected — no Windows
   claim).
-No M4 tag (`v0.1.0-alpha.4`) or M5 start until those gate items are resolved.
+`v0.1.0-alpha.4` is the M4 engineering preview tag (explicit non-audit release note);
+M5 development starts from `main` after it. `v0.1.0` public launch and `v1.0` still
+require external audit/live bug bounty closure per M5/M7 exit gates.
 
 ## M5 — Shared Spaces, connectors, packaging, v0.1 launch (planned)
 
@@ -1207,19 +1217,15 @@ compatibility promise published.
 
 ## Current state
 
-- Version: **`v0.1.0-alpha.3`** (bundles M1 + M2 Tasks 1–6 + M3 Tasks 1–5). M3 exit
-  gate met and tagged; `v0.1.0-alpha.2` was the M2 gate, `v0.1.0-alpha.1` remains at
-  `8372284`. **M4 Phase 0 is implemented on branch `m4-security-hardening` (not tagged;
-  version stays `v0.1.0-alpha.3` during Phase 0 per spec §13).** Next milestone gate:
-  M4 (`v0.1.0-alpha.4`) after remaining M4 exit criteria (external audit + live
-  bug-bounty program, Phase 1b parked) are met; the classifier is explicitly
-  deferred/out of current M4 scope by the 2026-12-30 research decision and Windows is an
-  unsupported target. M4
-  Phases 0, 1, 1.5, 2, 3, 4 + exit-closure hardening are implemented on branch
-  `m4-security-hardening` (unreleased; no tag): sandbox/egress/containment, quick
-  replies/templates (schema v10, six MCP tools), connector vault/privsep + calendar
-  grants (schema v11), taint-aware Rule of Two + exit hardening (schema v12/epoch 5),
-  audit-readiness mapping, and prompt-boundary hardening.
+- Version: **`v0.1.0-alpha.4`** (M4 engineering hardening preview; bundles M1 + M2 + M3
+  + M4; schema v12/epoch 5, protocol v3 wire and six MCP tools; **not independently
+  audited**, external audit + live bug bounty open pre-public-launch; Phase 1b parked,
+  classifier deferred, Windows unsupported). `v0.1.0-alpha.3` was the M3 gate;
+  `v0.1.0-alpha.2` the M2 gate; `v0.1.0-alpha.1` remains at `8372284`. M4 Phases 0, 1,
+  1.5, 2, 3, 4 + exit-closure hardening, internal binary red-team rounds, and
+  independent Linux ACP sandbox verification are delivered/tagged in
+  `v0.1.0-alpha.4`. Next: M5 development from `main` (planning starts separately);
+  external audit/live bug bounty remain open pre-public-launch items.
 - M1 complete; M2 Tasks 1–3 delivered: iroh transport backend (protocol v2, schema v3),
   broker wiring (`peergent ask`, optional auto-draft, consent-aware free/busy stub,
   trust-preset consent), optional ACP runtime adapter (`peergent ask --runtime acp`,
@@ -1304,8 +1310,10 @@ compatibility promise published.
   (`docs/security/2026-12-30-m4-audit-readiness.md`), and prompt-boundary hardening
   (sanitized model-bound peer rendering + per-run nonce broker delimiters; PROTOCOL
   §21), offline eval/adaptive harness (`crates/peergent-eval`), and draft bug-bounty
-  preparation (not live). M4 exit gate not yet met (external audit open, bug-bounty not
-  live, Phase 1b parked); classifier explicitly deferred; Windows unsupported; no tag.
+  preparation (not live). M4 engineering exit delivered and tagged `v0.1.0-alpha.4`
+  (2026-12-31; not independently audited, external audit/live bug bounty open
+  pre-public-launch, Phase 1b parked); classifier explicitly deferred; Windows
+  unsupported.
 - M3–M7 as above; competitive research baseline:
   [`research/2026-12-27-muse-network-deep-dive.md`](research/2026-12-27-muse-network-deep-dive.md).
 - CI: `ubuntu-24.04` on push/PR (fmt + clippy `-D warnings` + sandbox setup + workspace tests);

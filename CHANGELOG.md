@@ -4,7 +4,32 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project follows semantic
 versioning once 1.0 is reached.
 
-## [Unreleased] — M4 internal binary red-team rounds 1 + addendum triage fixes (on branch `m4-security-hardening`; not tagged)
+## [0.1.0-alpha.4] — 2026-12-31
+
+M4 engineering hardening preview for **Peergent** (Peer + Agent). This release
+consolidates M4 Phases 0, 1, 1.5, 2, 3, 4 plus exit-closure engineering: structural
+human-approval-only free-text send authorization, Linux ACP sandbox/egress/containment,
+typed quick replies (six MCP tools), connector credential vault/privilege-separated
+worker/typed calendar grants, taint-aware Rule of Two (schema v12/epoch 5),
+transparency/metadata-leak audit, fuzz/seeded/chaos/supply-chain evidence, offline
+deterministic eval/adaptive harness, non-classifier decision + prompt-boundary
+hardening, internal binary red-team rounds + independent Linux ACP sandbox verification,
+and audit-readiness/bug-bounty preparation.
+
+**Assurance status (non-claim):** this is an engineering preview, **not independently
+audited**; no live bug-bounty program is running. External independent security audit and
+live bug bounty remain **open pre-public-launch items** (see
+[`docs/security/2026-12-30-m4-audit-readiness.md`](docs/security/2026-12-30-m4-audit-readiness.md)
+and [`docs/security/2026-12-30-m4-bug-bounty-prep.md`](docs/security/2026-12-30-m4-bug-bounty-prep.md)).
+The inbound ML classifier is explicitly deferred/out of current scope; Phase 1b macOS
+ACP microVM is parked (macOS ACP fail-closed); Windows is unsupported. Protocol v3 wire
+format and the six MCP tools are unchanged; schema v12/`POLICY_EPOCH=5`. Alpha software:
+do not use it to protect sensitive data in adversarial settings; see `docs/THREAT_MODEL.md`
+and each entry's residuals. Entries below were written during pre-release development
+and retain their original branch/unreleased/no-tag wording; all are included in this
+release.
+
+### M4 internal binary red-team rounds 1 + addendum triage fixes (included in v0.1.0-alpha.4)
 
 Internal adversarial binary red-team round 1 (3 independent subagents + 2 independent
 verifiers) plus a separate four-track addendum (RT-01..RT-09, frozen `81a3190`),
@@ -97,7 +122,7 @@ deferred; Windows unsupported). Workspace version stays `0.1.0-alpha.3`.
   two-device enrollment remain untested in this round; external audit/bug bounty remain
   open; eval/red-team evidence is internal synthetic only.
 
-## [Unreleased] — M4 exit-gate closure: offline eval/adaptive harness, bug-bounty prep, Windows position (on branch `m4-security-hardening`; not tagged)
+### M4 exit-gate closure: offline eval/adaptive harness, bug-bounty prep, Windows position (included in v0.1.0-alpha.4)
 
 Adds the engineering-owned M4 exit-gate closure artifacts. Workspace version stays
 `0.1.0-alpha.3`; **no schema/wire/MCP/runtime behavior change**; no tag; M4 exit gate
@@ -162,7 +187,7 @@ classifier deferred; Phase 1b parked; Windows unsupported; deterministic flags m
 indirect/adaptive attacks and show benign over-defense in the synthetic corpus; existing
 same-UID/linearization/template-steering/Postbox/n0/fuzz-bun-lock residuals unchanged.
 
-## [Unreleased] — M4 exit closure: non-classifier defense decision, audit readiness, and prompt-boundary hardening (on branch `m4-security-hardening`; not tagged)
+### M4 exit closure: non-classifier defense decision, audit readiness, and prompt-boundary hardening (included in v0.1.0-alpha.4)
 
 Records the 2026-12-30 non-classifier defense research/decision and closes the
 engineering-owned prompt-boundary/audit-readiness work. Workspace version stays
@@ -224,7 +249,7 @@ coarse relationship/turn taint, not per-value IFC/CaMeL; same-UID/linearization/
 template-steering/Postbox/n0/fuzz-bun-lock-scope residuals unchanged; prompt
 sanitization/nonces are defense-in-depth at the model layer, not a security boundary.
 
-## [Unreleased] — M4 Phase 4: taint-aware Rule of Two + M4 exit hardening (on branch `m4-security-hardening`; not tagged)
+### M4 Phase 4: taint-aware Rule of Two + M4 exit hardening (included in v0.1.0-alpha.4)
 
 Implements `docs/superpowers/specs/2026-12-30-peergent-m4-phase4-taint-exit-hardening-design.md`
 (rev 2, with hostile design review resolutions). Workspace version stays
@@ -344,7 +369,7 @@ non-sensitive only; Postbox sealing remains classical; default iroh uses n0 rela
 discovery; `fuzz/Cargo.lock` and `web/bun.lock` are outside `cargo deny` workspace
 scope; macOS ACP remains fail-closed (Phase 1b parked); no external security audit.
 
-## [Unreleased] — M4 Phase 3: connector credential vault, privilege-separated worker, typed calendar free/busy action (on branch `m4-security-hardening`; not tagged)
+### M4 Phase 3: connector credential vault, privilege-separated worker, typed calendar free/busy action (included in v0.1.0-alpha.4)
 
 Implements `docs/superpowers/specs/2026-12-30-peergent-m4-phase3-connector-vault-design.md`.
 Workspace version stays `0.1.0-alpha.3`; protocol v3/wire and six MCP tools unchanged;
@@ -401,7 +426,7 @@ schema **v11**, `POLICY_EPOCH=4`, description `quick_replies_and_connectors`.
   `PEERGENT_CONNECTOR_PASSPHRASE_FILE`; docs (`PROTOCOL` §19, `THREAT_MODEL` Phase 3,
   `SECURITY`, `README`, `ADAPTERS`, integrations, red-team addendum, changelog).
 
-## [Unreleased] — M4 Phase 2: typed quick replies (on branch `m4-security-hardening`; not tagged)
+### M4 Phase 2: typed quick replies (included in v0.1.0-alpha.4)
 
 Implements `docs/superpowers/specs/2026-12-30-peergent-m4-phase2-typed-quick-replies-design.md`.
 Workspace version stays `0.1.0-alpha.3`; protocol v3/wire unchanged; schema **v10**,
@@ -447,7 +472,7 @@ Workspace version stays `0.1.0-alpha.3`; protocol v3/wire unchanged; schema **v1
   steering, template text visible to agents/providers, conservative no-refund uses,
   best-effort withdrawal).
 
-## [Unreleased] — M4 Phase 1.5: Linux sandbox availability + resource containment, macOS Phase 1b parked (on branch `m4-security-hardening`; not tagged)
+### M4 Phase 1.5: Linux sandbox availability + resource containment, macOS Phase 1b parked (included in v0.1.0-alpha.4)
 
 Implements `docs/superpowers/specs/2026-12-30-peergent-m4-phase1.5-linux-operability-design.md`.
 Workspace version stays `0.1.0-alpha.3`; protocol v3/wire, store schema v9, MCP five tools,
@@ -520,7 +545,7 @@ Containerization microVM is explicitly parked as Phase 1b for M4 with entry crit
   tree free of `test-support`; `peergent-sandbox`/`peergent-acp` Windows-target check
   clean.
 
-## [Unreleased] — M4 Phase 1: strict Linux ACP sandbox, egress mediation, and doctor (on branch `m4-security-hardening`; not tagged; Linux availability/containment residuals closed by Phase 1.5 above)
+### M4 Phase 1: strict Linux ACP sandbox, egress mediation, and doctor (included in v0.1.0-alpha.4)
 
 Implements `docs/superpowers/specs/2026-12-29-peergent-m4-phase1-acp-sandbox-design.md`
 rev 2 (including adversarial review C1–C5/I1–I8). Workspace version stays
@@ -622,7 +647,7 @@ Phase 1b. Linux is strictly supported; Windows/other platforms are unsupported
   staged provider key capability; same-UID host compromise; Linux userns/AppArmor host
   policy.
 
-## [Unreleased] — M4 Phase 0: structural send authorization and hardening (on branch `m4-security-hardening`; not tagged)
+### M4 Phase 0: structural send authorization and hardening (included in v0.1.0-alpha.4)
 
 M4 Phase 0 (0A enrollment hotfix + 0B policy inversion and hardening) implementing
 `docs/superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md` REV 3.

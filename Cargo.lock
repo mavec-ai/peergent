@@ -2928,7 +2928,7 @@ dependencies = [
 
 [[package]]
 name = "peergent"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "argon2",
  "async-trait",
@@ -2959,7 +2959,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-acp"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "agent-client-protocol",
  "peergent-sandbox",
@@ -2977,7 +2977,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-acp-mock"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "agent-client-protocol",
  "base64 0.22.1",
@@ -2996,7 +2996,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-adapters"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "peergent-core",
  "peergent-store",
@@ -3010,7 +3010,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-cli"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "argon2",
  "async-trait",
@@ -3039,7 +3039,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-connector"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "hex",
  "peergent-core",
@@ -3060,7 +3060,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-core"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -3076,7 +3076,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-crypto"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -3098,7 +3098,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-eval"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "base64 0.22.1",
  "peergent-core",
@@ -3109,7 +3109,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-llm"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "hex",
  "peergent-core",
@@ -3124,7 +3124,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-mcp"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "peergent",
  "peergent-core",
@@ -3138,7 +3138,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-postbox"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "async-trait",
  "hex",
@@ -3154,7 +3154,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-sandbox"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -3169,7 +3169,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-store"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "hex",
  "peergent-core",
@@ -3184,7 +3184,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-transport"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "base64 0.22.1",
  "clatter",
@@ -3207,7 +3207,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-web"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "async-trait",
  "axum",

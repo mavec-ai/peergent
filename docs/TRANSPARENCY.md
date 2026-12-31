@@ -1,6 +1,7 @@
 # Peergent Transparency & Metadata-Leak Audit (M4 Phase 4)
 
-**Status:** branch `m4-security-hardening`, unreleased, version `0.1.0-alpha.3`.
+**Status:** shipped in `v0.1.0-alpha.4` (M4 engineering preview; **not independently
+audited**, external audit/bug bounty remain open pre-public-launch; M4 Phase 4 baseline).
 **Scope:** every surface in the current codebase that can see message content,
 credentials, prompts, or metadata. This page is an evidence map, not a marketing claim:
 same-UID host/terminal attackers, keyloggers, a compromised OS, and external security
