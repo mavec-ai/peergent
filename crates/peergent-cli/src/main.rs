@@ -1050,6 +1050,7 @@ fn build_daemon_options(dir: &Path, no_iroh: bool) -> CliResult<DaemonOptions> {
         extra_inbound_detector: None,
         postbox,
         connector: None,
+        connector_presence: None,
     };
     options = options.with_connector(connector);
     Ok(options)
@@ -1059,6 +1060,42 @@ fn open_daemon(dir: &Path, no_iroh: bool) -> CliResult<Daemon> {
     let pass = passphrase()?;
     let options = build_daemon_options(dir, no_iroh)?;
     Ok(Daemon::open_with_options(dir, &pass, options)?)
+}
+
+/// Host-only daemon open for emergency stop / revoke paths: only host
+/// `PEERGENT_PASSPHRASE`, identity keystore KDF, and SQLite; no connector,
+/// broker, reviewer, ACP, or Postbox env parsing or connector worker runtime.
+pub(crate) fn open_host_daemon(dir: &Path, no_iroh: bool) -> CliResult<Daemon> {
+    let pass = passphrase()?;
+    let options = host_daemon_options(no_iroh, None);
+    Ok(Daemon::open_with_options(dir, &pass, options)?)
+}
+
+pub(crate) fn open_host_daemon_with_presence(
+    dir: &Path,
+    no_iroh: bool,
+    presence: Option<peergent::ConnectorPresence>,
+) -> CliResult<Daemon> {
+    let pass = passphrase()?;
+    let options = host_daemon_options(no_iroh, presence);
+    Ok(Daemon::open_with_options(dir, &pass, options)?)
+}
+
+fn host_daemon_options(
+    no_iroh: bool,
+    presence: Option<peergent::ConnectorPresence>,
+) -> DaemonOptions {
+    DaemonOptions {
+        reviewer: None,
+        reviewer_max_tokens: None,
+        transport: cli_transport_options(no_iroh),
+        broker: None,
+        connector: None,
+        connector_presence: presence,
+        acp: None,
+        extra_inbound_detector: None,
+        postbox: None,
+    }
 }
 
 fn backup_secret() -> CliResult<Zeroizing<String>> {
@@ -1306,6 +1343,23 @@ fn doctor_warnings(status: &serde_json::Value) -> Vec<String> {
             .get("mode")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("off");
+        let switch_state = connectors
+            .get("switch_state")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("uninitialized");
+        if switch_state == "disabled" {
+            warnings.push(
+                "warning: connector emergency stop is engaged (switch disabled); connector actions are blocked until `peergent connectors enable`".to_string(),
+            );
+        } else if switch_state == "corrupt" {
+            warnings.push(
+                "warning: connector switch state/lock is corrupt; connector actions are blocked until `peergent connectors disable` or `enable` repairs it".to_string(),
+            );
+        } else if switch_state == "uninitialized" && configured {
+            warnings.push(
+                "warning: connector switch is uninitialized while connector config exists; connector actions are blocked until `peergent connectors enable`".to_string(),
+            );
+        }
         if mode == "vault_worker" && !vault_present && !pass_present {
             warnings.push(
                 "warning: connector mode is vault_worker (configured by env override) but neither the vault nor passphrase file exists; connector actions fail closed until configured".to_string(),
@@ -2203,6 +2257,7 @@ fn status_json(daemon: &Daemon) -> CliResult<serde_json::Value> {
     let pq_key_origin = daemon.pq_key_origin();
     let root_pq_origin = daemon.root_pq_origin();
     let policy = daemon.quick_reply_policy_status(now_ms())?;
+    let connector_diag = daemon.connector_diagnostics();
     Ok(serde_json::json!({
         "agent_id": daemon.agent_id(),
         "display_name": daemon.display_name(),
@@ -2223,8 +2278,10 @@ fn status_json(daemon: &Daemon) -> CliResult<serde_json::Value> {
         "quick_replies_active": policy.quick_replies_active,
         "review_mode": if daemon.has_reviewer() { "reviewer" } else { "strict" },
         "broker_mode": daemon.broker_mode(),
-        "connector_mode": daemon.connector_mode(),
-        "connector_grants_active": daemon.connector_grants_active(now_ms())?,
+        "connector_mode": connector_diag.mode,
+        "connector_enabled": connector_diag.connector_enabled,
+        "connector_switch_state": connector_diag.switch_state,
+        "connector_grants_active": connector_diag.grants_active,
         "acp_mode": daemon.acp_agent().unwrap_or("off"),
         "postbox_mode": if daemon.postbox_enabled() { "on" } else { "off" },
         "postbox_outbox": postbox_outbox,

@@ -209,6 +209,7 @@ fn build_daemon(
             iroh: tokio::sync::Mutex::new(None),
             broker: options.broker,
             connector: options.connector,
+            connector_presence: options.connector_presence,
             auto_draft_inflight: Mutex::new(std::collections::HashSet::new()),
             acp: options.acp,
             extra_inbound_detector: options.extra_inbound_detector,

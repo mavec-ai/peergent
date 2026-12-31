@@ -32,9 +32,9 @@ pub use daemon::connector_impl::{
 };
 pub use daemon::quick_reply_impl::{OutboundPolicyDetail, QuickReplyPolicyStatus};
 pub use daemon::{
-    APPROVAL_CLAIM_LEASE_MS, ConnectorRuntime, Daemon, DaemonOptions, InboundMessage,
-    ResolveOutcome, RuleExpiry, SubmitOutcome, TransportOptions, approval_message_id,
-    relationship_key_state, verify_inbound_envelope,
+    APPROVAL_CLAIM_LEASE_MS, ConnectorPresence, ConnectorRuntime, Daemon, DaemonOptions,
+    InboundMessage, ResolveOutcome, RuleExpiry, SubmitOutcome, TransportOptions,
+    approval_message_id, relationship_key_state, verify_inbound_envelope,
 };
 pub use enrollment::{
     DeviceEnrollPrompt, DeviceEnrollmentOutcome, DeviceJoinHost, DeviceJoinOptions,

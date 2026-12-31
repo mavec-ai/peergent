@@ -216,6 +216,12 @@ impl Daemon {
                 runtime.passphrase_file.clone(),
                 runtime.force_configured,
             )
+        } else if let Some(presence) = &self.inner.connector_presence {
+            (
+                presence.vault_path.clone(),
+                presence.passphrase_file.clone(),
+                presence.force_configured,
+            )
         } else {
             (
                 peergent_connector::vault_path(&self.inner.data_dir),
