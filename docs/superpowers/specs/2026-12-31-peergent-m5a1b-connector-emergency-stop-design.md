@@ -88,6 +88,15 @@ implemented here).
   writable; state/lock regular owner-only no-follow; atomic writes/fsync; strict
   versioned JSON ≤512 bytes; nonce never logged/audited/status; state path not exposed.
 
+### 2.1 State-mechanism alternatives (recorded before implementation)
+
+| Option | Pros | Cons | Verdict |
+|---|---|---|---|
+| **State file beside vault + DB grant revocation (chosen)** | Worker can check before passphrase/vault/DB without protocol change; nonce/generation invalidates pending; atomic rename/lock; no schema/epoch bump; DB grant revocation gives old daemons a durable stop and permanent grant removal | Old binaries ignore the file; file+DB not one atomic transaction (partial steps explicit/nonzero/retryable); same-UID can edit files | **Chosen** |
+| SQLite `policy_meta`/table only | Same DB as grants/audit; could gate consume in transaction | Worker cannot read DB without protocol/config/daemon; no bump leaves unofficial v12 shape drift; schema v13/epoch 6 migration + old-binary downgrade churn; two sources if worker also needs file | Rejected |
+| Marker-only file (presence=disabled, absence=enabled) | Smallest | Deletion fails open; no nonce/generation to invalidate pending; no shared/exclusive transition lock | Rejected |
+| Remove/rename vault/passphrase | No new state; destructive | Loses accounts/grants/re-enable; both removed flips mode off → stub; breaks revoke/audit | Rejected |
+
 ## 3. State model, locking, and semantics
 
 ### 3.1 File format and readers
@@ -104,10 +113,15 @@ implemented here).
   fields; raw ≤512 bytes; UTF-8 strict.
 - Lock file `<connector_dir>/stop.lock`: regular file, owner euid, `mode & 0o077 == 0`
   (0600 expected; 0400 acceptable for shared opens); created 0600 by transitions.
-- Reader (`read_switch_state(vault_path) -> ConnectorSwitchState` where enum is
-  `Enabled { generation, nonce } | Disabled { generation, nonce } | Uninitialized |
-  Corrupt`, manual/debug redacting nonce; also `read_switch`/`ConnectorSwitch` wrapper
-  with custom Debug omitting nonce) validates:
+- Reader returns the single authoritative payload enum (no wrapper):
+  `#[derive(Clone, PartialEq, Eq)] pub enum ConnectorSwitchState { Enabled { generation:
+  u64, nonce: String }, Disabled { generation: u64, nonce: String }, Uninitialized,
+  Corrupt }` with manual `Debug` redacting nonce, `as_str()`, `is_enabled()`,
+  `is_blocked(configured: bool)`, `generation() -> Option<u64>`, `nonce() -> Option<&str>`;
+  `read_switch_state(vault_path) -> ConnectorSwitchState`; public
+  `parse_switch_state_bytes(bytes) -> Result<ParsedSwitchState, ()>` where
+  `ParsedSwitchState { enabled: bool, generation: u64, nonce: String, changed_at_ms: u64 }`
+  has redacted Debug. No `Copy`, no `ConnectorSwitch`/`read_switch` wrapper. Reader validates:
   - Immediate parent (`connectors`) missing + no state → `Uninitialized` (reader never
     creates). Existing parent must be real dir (not symlink), owner euid, `mode & 0o022
     == 0`; existing data_dir ancestor, if present, must be real dir owner euid and not
@@ -115,8 +129,10 @@ implemented here).
   - State file open with `O_NOFOLLOW|O_NONBLOCK`; NotFound → `Uninitialized`; fstat
     regular/owner/`mode & 0o077 == 0`/size ≤512; parse/validate; any failure → `Corrupt`.
   - If state is `Enabled` or `Disabled`, `stop.lock` must exist as a safe regular owner
-    file (`mode & 0o077 == 0`); missing/unsafe lock → `Corrupt` (blocked truthfully).
-    (Lock file existence/shape is part of effective state; no state-only "enabled".)
+    file readable by owner (`mode & 0o400 != 0` and `mode & 0o077 == 0`; 0600/0400
+    accepted); missing/unreadable/unsafe lock → `Corrupt` (blocked truthfully). Writers
+    repair 0000/0200/0400/unsafe owner lock to 0600. Lock file existence/shape is part
+    of effective state; no state-only "enabled".
   - Non-Unix: read → `Corrupt`; write/gate → error; tests Unix-gated where needed.
 - Atomic write/repair (`StopExclusive::write_state`): owner dir may be 0755; writer
   tightens owner-owned 0755 dir to 0700 (safe repair) before writing; group/world
@@ -147,24 +163,36 @@ implemented here).
     path object exists via no-follow `symlink_metadata`, where NotFound is absent and any
     other result errors/blocks). Passphrase-file presence and env override do NOT enter
     this predicate (fresh CLI link always has passphrase file/env force).
-  - `link_account` validation order: validate args → `read_switch_state`; if
-    Disabled/Corrupt or (`Uninitialized` and vault path exists via symlink_metadata) →
-    `ActionUnavailable` before acquiring vault lock/decrypt/no files created → acquire
-    `connectors.lock` → recheck vault presence no-follow → acquire `StopExclusive` →
-    re-read state under exclusive lock: `Enabled` proceed; `Uninitialized` + vault absent
-    proceed (fresh, to be initialized); `Uninitialized` + vault exists, `Disabled`,
-    `Corrupt` → `ActionUnavailable`; then push account, seal/write vault, write catalog,
-    then if fresh initialized write `Enabled` state (generation 1, fresh nonce) via
-    already-locked writer; if state write fails after vault/catalog, return error leaving
-    `Uninitialized`+vault (fail closed; human enable required, retry link returns
-    ActionUnavailable). Lock order invariant: `connectors.lock → stop.lock`; no path may
-    acquire `connectors.lock` while holding a shared stop gate.
+  - `link_account` validation order (no KDF/network under any stop lock): validate args →
+    `read_switch_state`; if `Disabled`/`Corrupt` or (`Uninitialized` and vault path exists
+    via no-follow symlink_metadata) → `ActionUnavailable` before vault lock/decrypt/no
+    files created → acquire `connectors.lock` → recheck vault presence no-follow. Fresh
+    path (`Uninitialized` + vault absent): create account/vault, **seal vault bytes
+    (Argon2id KDF) and compute catalog bytes in memory under `connectors.lock` only**;
+    acquire `StopExclusive`; re-read state under lock (must be Uninitialized + vault
+    absent, else ActionUnavailable); write pre-sealed vault, catalog, then `Enabled`
+    state (generation 1, fresh nonce) via raw atomic writes while holding StopExclusive
+    (no KDF/network); release. If state write fails after vault/catalog, return error
+    leaving `Uninitialized`+vault fail-closed (human enable required; retry link blocked).
+    Existing `Enabled` path: decrypt vault and seal updated vault bytes + compute catalog
+    bytes **under `connectors.lock` only**; acquire shared `StopGate`; re-read state
+    under gate (must be Enabled + lock healthy); write pre-sealed vault/catalog bytes
+    (no KDF) while holding shared gate; release. Disable exclusive waits for shared
+    link write; fresh link exclusive blocks disable/readers until file writes finish.
+    Vault operations (`connectors.lock`/`write_private_atomic`) still require 0700
+    connectors dir; 0755→0700 repair applies to stop disable/enable transition guard
+    only (link on 0755 fails until human disable/enable or chmod; documented). Lock order
+    invariant: `connectors.lock → stop.lock`; no path acquires `connectors.lock` while
+    holding a shared stop gate.
   - CLI `run_link` uses `link_blocked` after existing kind/label/endpoint/secret
     validation and before env/passphrase/TTY; fresh link with existing passphrase/env
     override works; pre-existing vault without state requires `enable`.
-- State mutations only in human CLI transitions (`StopExclusive`), never daemon/worker.
-  Corrupt state repairs only via human TTY disable/enable after confirmation; enable
-  removes invalid regular/symlink state/lock, refuses directory/unsafe parent.
+- State mutations only in human CLI transitions (`StopExclusive`) plus fresh-link
+  auto-init under `connectors.lock`; daemon/worker never write state. Corrupt state
+  repairs only via human TTY disable/enable after confirmation; enable/disable replace
+  invalid regular/symlink state/lock (after confirmation), but refuse directory/special
+  destinations/unsafe parent and report manual-removal-required copy rather than claiming
+  replacement.
 
 ### 3.2 Locking and gates
 
@@ -172,29 +200,40 @@ implemented here).
   `stop.lock` no-follow, verify safe regular owner mode, `try_lock_shared`
   nonblocking; any failure/busy/unsafe/missing → `ActionUnavailable`. Drop releases
   lock/close; `Send + Sync`, not Clone.
-- `StopExclusive::lock_for_transition(vault_path) -> ConnectorResult<StopExclusive>`:
-  ensure safe owner dir (0755→0700 repair), create/repair safe owner lock 0600, retry
-  `try_lock` exclusive with 25 ms sleep and 5 s deadline (timeout → error with fallback
-  copy at CLI). Methods held under exclusive lock: `read_state(vault_path)`,
-  `write_state(vault_path, enabled, now_ms)`, `init_enabled_if_uninitialized(...)`.
-  Public convenience `write_switch_state(vault_path, enabled, now_ms)` acquires
-  StopExclusive then writes (tests/initialization); never call while already holding
-  StopExclusive.
-- Lock order: `stop.lock → SQLite store mutex` for daemon/CLI operations;
-  `connectors.lock → stop.lock` in link/revoke vault mutation. No path acquires
-  `connectors.lock` while holding a shared stop gate. Link/`link_account`: validate args
-  → precheck state/vault presence (no lock/decrypt) → acquire `connectors.lock` →
-  no-follow vault-presence recheck → if fresh init (`Uninitialized` + vault absent),
-  acquire `StopExclusive`, recheck under it, hold it across writing vault+catalog+Enabled
-  state (no KDF/network in this path) → if existing Enabled vault, load/decrypt under
-  `connectors.lock` (no stop lock held), then acquire shared `StopGate`, recheck
-  Enabled/lock healthy, hold shared gate across vault/catalog write. A concurrent
-  disable either waits for the shared gate or runs before the fresh-init recheck and
-  blocks it; disable cannot be silently overwritten by link. Disable/enable hold
-  `StopExclusive` across daemon grant revocation + switch audit while touching SQLite
-  (lock order stop→store); broker/grant create hold shared gate then briefly store
-  (same order), so no deadlock; network/Argon2 never run under stop lock except no-KDF
-  fresh link file writes.
+- `StopExclusive::lock_for_transition(vault_path) -> ConnectorResult<(StopExclusive,
+  LockRepair)>` where `LockRepair { pub dir_tightened: bool, pub lock_repaired: bool,
+  pub lock_created: bool }`: ensure safe owner dir (0755→0700 repair), create/repair safe
+  owner lock 0600 (repairs 0000/0200/0400/symlink/unsafe owner; refuses dir/wrong owner/
+  unsafe parent), retry `try_lock` exclusive with 25 ms sleep and 5 s deadline (timeout
+  → error with fallback copy at CLI). Methods held under exclusive lock: `read_state`,
+  `write_state(vault_path, enabled, now_ms)` (unconditionally writes requested state
+  with new gen/nonce; state policy owned by caller), `init_enabled_if_uninitialized`
+  (Uninitialized→write Enabled generation 1; Enabled→unchanged; Disabled/Corrupt→
+  ActionUnavailable). CLI captures `prior_state = read_switch_state` before locking for
+  repair reporting: `repaired_corrupt_state = prior_state == Corrupt || repair.
+  dir_tightened || repair.lock_repaired`. Public convenience `write_switch_state`
+  acquires StopExclusive then writes (tests/init use; never call while holding guard).
+- Gate inode stability: `StopGate`/`StopExclusive` store lock fd metadata `(dev, ino)`;
+  before any final commit decision (broker final gate, worker post-backend) call
+  `StopGate::verify_path(vault_path) -> ConnectorResult<()>`: open `stop.lock` no-follow
+  and fstat compare dev/ino; mismatch/unsafe/missing → fail closed `ActionUnavailable`.
+  Tests replace/delete lock while shared gate held → final commit fails.
+- Lock order: `stop.lock → SQLite store mutex`; `connectors.lock → stop.lock`; no path
+  acquires `connectors.lock` while holding a shared stop gate. Link/`link_account`:
+  precheck state/vault presence → `connectors.lock` → no-follow vault recheck →
+  build+seal vault and compute catalog bytes **under `connectors.lock` only** (KDF, no
+  stop lock) → fresh: acquire `StopExclusive`, recheck Uninitialized+vault absent,
+  write pre-sealed vault/catalog bytes + Enabled state via raw atomic writes (no
+  KDF/network), release; existing Enabled: acquire shared `StopGate`, recheck
+  Enabled/lock, write pre-sealed vault/catalog bytes (no KDF), release. Disable/enable:
+  open host-only daemon first (host keystore KDF before any stop lock), then acquire
+  `StopExclusive` and hold only across state read/write + daemon audited revocation +
+  switch audit (no KDF/network); if disable host daemon open fails, still acquire guard
+  and write Disabled state then return partial. Broker/grant create hold shared gate
+  then briefly store (stop→store order); no path holds store then acquires stop lock.
+  Worker startup/entry drops gate before vault KDF and reacquires+rechecks before
+  bind/egress. Therefore no Argon2id/network runs under any stop lock. Vault ops still
+  require 0700 connectors dir; 0755 repair applies only to stop disable/enable guard.
 
 ### 3.3 CLI commands and authority
 
@@ -205,15 +244,20 @@ implemented here).
   grant rows permanently (re-grant required after enable); accounts/vault/catalog stay;
   revoke/accounts/grants/sync/disable/enable remain; corrupt state/lock replaced;
   local-only (provider credentials not revoked); old-binary residual.
-  - Flow: TTY → card/confirm → acquire `StopExclusive` (bounded); read state under lock;
-    if not already `Disabled`, write `Disabled` (new gen/nonce; if Corrupt repaired
-    flag true, already_disabled false; if already Disabled keep existing state/no
-    rewrite); **hold exclusive guard across** opening daemon, revoking all grant rows
-    with `revoked_at_ms IS NULL` atomically with per-grant audits, switch audit, then
-    release (so grant create cannot commit concurrently; any create pending on shared
-    gate waits/fails). If already Disabled: still revoke residual active grants (all
-    non-revoked rows) and audit switch with `already_disabled=true`; generation
-    unchanged.
+  - Flow: TTY → card/confirm → capture `prior_state = read_switch_state`; **open
+    host-only daemon first** (new `open_host_daemon` helper: `DaemonOptions::tcp_only()`
+    + tcp transport, host `PEERGENT_PASSPHRASE` only; does not parse broker/reviewer/
+    ACP/Postbox/connector env; host keystore KDF happens here **before** any stop lock) →
+    acquire `StopExclusive` (bounded; repairs lock/dir; returns LockRepair); read state
+    under lock; compute `repaired_corrupt_state` from prior/repair; if not already
+    `Disabled`, write `Disabled` (new gen/nonce; already_disabled=false; if prior
+    Disabled keep state/generation unchanged → already_disabled=true); hold exclusive
+    guard across daemon revoke-all (all `revoked_at_ms IS NULL` rows atomic with
+    per-grant audits) + switch audit; release. If host daemon open failed: still acquire
+    guard and write Disabled state (unless already Disabled), release, return partial
+    nonzero with old-binary/remove-passphrase/kill-process fallback; no DB/audit claimed.
+    If already Disabled: still revoke residual active grants and audit switch with
+    already_disabled=true; generation unchanged; repaired flag accurate.
   - Outcomes/exit:
     * state write fails → error nonzero, no DB/audit mutation, exact fallback copy
       instructing remove/rename passphrase and kill worker/daemon processes.
@@ -230,28 +274,32 @@ implemented here).
       success → nonzero retryable error (rerun disable emits audit with
       already_disabled true; grants atomic/revoked), no success JSON; state stays
       disabled. Per-grant DB revocation+audit is one SQLite tx (all-or-nothing).
-  - Disable works without connector passphrase/connector env; only daemon host env
-    (`PEERGENT_PASSPHRASE`) needed for audit/DB; if daemon can't open, state remains
-    disabled + partial error with fallback.
+  - Disable/enable/revoke-account/revoke-grant use `open_host_daemon` (host passphrase +
+    identity/SQLite only; invalid connector/broker/reviewer/ACP/Postbox env does not
+    block DB/audit/revocation); disable works without connector passphrase/connector
+    env; if host daemon can't open, disable state remains disabled + partial fallback.
 - **Enable** (`connectors enable` / alias `resume`): human TTY + card + typed `yes`
   **always** (including already-enabled; confirmation card explains no-op when already
   enabled; does not revoke grants). Card states grants are NOT restored; residual active
-  grants will be revoked; pending plans invalidated by new nonce; corrupt state/lock
-  repaired.
-  - Flow: TTY → confirm → acquire `StopExclusive` (repairs safe lock); read state under
-    lock:
-    * `Enabled`: no-op; do not revoke grants, do not change generation/nonce; audit
-      `connector_switch_enabled {generation, grants_revoked:0, already_enabled:true,
-      repaired_corrupt_state:false}`; if audit fails return nonzero retryable error
+  grants will be revoked; pending plans invalidated; replaceable corrupt state/lock
+  repaired (directory/special requires manual removal). Flow: TTY/confirm → capture
+  `prior_state` → **open host-only daemon first** (if open fails return error, state
+  unchanged, no lock held) → acquire `StopExclusive` (repair lock/dir) → read state under
+  lock; compute `repaired_corrupt_state = prior_state == Corrupt || repair.dir_tightened
+  || repair.lock_repaired`:
+    * `Enabled` under repaired lock: no-op; do not revoke grants, do not change
+      generation/nonce; audit `connector_switch_enabled {generation, grants_revoked:0,
+      already_enabled:true, repaired_corrupt_state}` (true if lock/dir was repaired or
+      prior effective state Corrupt); if audit fails return nonzero retryable error
       (rerun emits audit again without revoking new grants); success JSON
       `{"enabled":true,"already_enabled":true,"emergency_stop":"none","generation":N,
-      "grants_revoked":0,"repaired_corrupt_state":false}`.
+      "grants_revoked":0,"repaired_corrupt_state":bool}`.
     * `Disabled`/`Corrupt`/`Uninitialized` (not enabled): **hold exclusive guard**,
-      open daemon, revoke every row `revoked_at_ms IS NULL` atomically with per-grant
-      audits; if daemon/DB/audit fails → abort without enabling (state remains
-      disabled/corrupt/uninitialized; nonzero error); then write `Enabled` (new
-      gen/nonce; repaired_corrupt true if prior states Corrupt or lock/dir unsafe;
-      for Uninitialized with fresh/no vault, generation 1); audit switch
+      revoke every row `revoked_at_ms IS NULL` atomically with per-grant audits using the
+      already-open host daemon; if DB/audit fails → abort without enabling (state remains
+      blocked; nonzero error); then write `Enabled` (new gen/nonce; all Uninitialized
+      transitions use generation 1; repaired_corrupt true iff prior effective Corrupt/
+      repair flag); audit switch
       `connector_switch_enabled {generation, grants_revoked, already_enabled:false,
       repaired_corrupt_state}`; if audit fails after state write → nonzero retryable
       error (rerun already-enabled branch emits audit; no rollback); release guard;
@@ -265,14 +313,18 @@ implemented here).
   repaired_corrupt_state}`. Per-grant revocations use existing `connector_grant_revoked`
   keys (`grant_id, rel_id, action_id, newly_revoked:true, reason:"human_revoked"`),
   stored in same SQLite tx as grant update. No paths/nonces/secrets in audit/status.
-- **Check (`connectors check`)**: read effective switch state first. If `!state.
-  is_enabled()` (covers Disabled, Corrupt, Uninitialized fresh/configured, lock unsafe,
-  Enabled-but-no-config) → **do not spawn worker**, JSON existing keys plus:
+- **Check (`connectors check`)**: compute effective `connector_enabled` (`mode ==
+  "vault_worker" && state == Enabled`, so configured + Enabled + lock healthy). If
+  `!connector_enabled` (covers Disabled, Corrupt, lock unsafe, Uninitialized
+  fresh/configured, Enabled-but-no-config) → **do not spawn worker**, JSON existing
+  keys plus:
   `ok:false, worker_ready:false, vault_unlocked:false, accounts:0,
-  error_code:"action_unavailable", enabled:false, switch_state:<state>`; human output
-  includes Mode/Switch/Enabled lines; return nonzero `CliError("action_unavailable")`.
-  If enabled → existing worker ping/check flow; JSON adds `enabled:true,
-  switch_state:"enabled"`; catalog error precedence unchanged for enabled.
+  `error_code:"action_unavailable", enabled:false, switch_state:<raw state>` (for
+  Enabled-no-config: enabled false, switch_state "enabled"); human output includes
+  Mode/Switch/Enabled lines; return nonzero `CliError("action_unavailable")`. If
+  effectively enabled → existing worker ping/check flow; Enabled+missing passphrase
+  still spawns and returns vault_key_unavailable/vault_locked as existing; JSON adds
+  `enabled:true, switch_state:"enabled"`; catalog error precedence unchanged.
 - **Link**: allowed only per link-specific policy; link card existing + warning if
   pre-existing blocked/upgrade; JSON keys unchanged. Auto-init fresh link enabled as
   §3.1.
@@ -296,24 +348,25 @@ implemented here).
 **Shared `stop.rs` API (public in `peergent-connector`, exported from lib.rs):**
 - `STOP_STATE_FILE_NAME="state.v1"`, `STOP_LOCK_FILE_NAME="stop.lock"`,
   `MAX_STOP_STATE_BYTES=512`, `STOP_LOCK_DEADLINE=5s`, `STOP_POLL_INTERVAL=250ms`.
-- `#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum ConnectorSwitchState {
-  Enabled, Disabled, Uninitialized, Corrupt }` + `as_str()`, `is_enabled()`,
-  `is_blocked(configured: bool)`; `pub struct ConnectorSwitch { state, generation:
-  Option<u64>, nonce: Option<Zeroizing<String>> }` with custom Debug redacting nonce
-  and `read_switch_state(vault_path) -> ConnectorSwitchState` /
-  `read_switch(vault_path) -> ConnectorSwitch`; `parse_switch_state_bytes(bytes) ->
-  Result<SwitchData, ()>` public for seeded malformed tests; path helpers
-  `switch_state_path(vault_path)`, `lock_path_for_vault(vault_path)`,
-  `connector_dir_for_vault(vault_path)`.
-- `StopGate::try_shared(vault_path) -> ConnectorResult<StopGate>`; `StopExclusive::
-  lock_for_transition(vault_path) -> ConnectorResult<StopExclusive>` with
-  `read_state`, `write_state(enabled, now_ms)`, `init_enabled_if_uninitialized` (or
-  equivalent); `write_switch_state(vault_path, enabled, now_ms)` convenience acquiring
-  exclusive; `connector_presence_configured(vault_path, passphrase_file, force) -> bool`
-  shared by daemon/CLI (symlink_metadata != NotFound semantics matching existing daemon
-  helper); `link_blocked` predicate helper. All errors closed; no raw path/secret in
-  Display/Debug (ActionUnavailable/Timeout/VaultCorrupt/Internal as appropriate); tests
-  can hold gates to test WouldBlock.
+- Single authoritative payload enum (same as §3.1, no wrapper/Copy):
+  `#[derive(Clone, PartialEq, Eq)] pub enum ConnectorSwitchState { Enabled { generation:
+  u64, nonce: String }, Disabled { generation: u64, nonce: String }, Uninitialized,
+  Corrupt }` with manual `Debug` redacting nonce, `as_str()`, `is_enabled()`,
+  `is_blocked(configured: bool)`, `generation()`, `nonce()`;
+  `read_switch_state(vault_path) -> ConnectorSwitchState`; public
+  `ParsedSwitchState { enabled, generation, nonce, changed_at_ms }` + redacted Debug;
+  `parse_switch_state_bytes(bytes) -> Result<ParsedSwitchState, ()>`; path helpers
+  `switch_state_path`, `lock_path_for_vault`, `connector_dir_for_vault`; presence/policy
+  helpers `connector_path_present`, `connector_presence_configured(vault_path,
+  passphrase_file, force)`, `link_blocked(vault_path, state)`.
+- `StopGate { file, dev, ino }`: `try_shared(vault_path)`, `verify_path(&self,
+  vault_path)`; `LockRepair { dir_tightened, lock_repaired, lock_created }`;
+  `StopExclusive { file, dev, ino }`: `lock_for_transition(vault_path) -> (StopExclusive,
+  LockRepair)`, `verify_path`, `read_state`, `write_state(vault_path, enabled, now_ms)`,
+  `init_enabled_if_uninitialized`; convenience `write_switch_state(vault_path, enabled,
+  now_ms)` (never called under held guard). All errors closed; no raw path/secret/nonce
+  in Display/Debug (ActionUnavailable/Timeout/VaultCorrupt/Internal); tests hold gates
+  to assert WouldBlock/deadline/inode replacement.
 
 **Daemon (`daemon_connector.rs`, `broker.rs`, `agent.rs`)**
 - `connector_configured()` unchanged formula using shared presence helper; fresh read
@@ -321,8 +374,9 @@ implemented here).
   = state.is_blocked(configured)`; `connector_mode()` as §3.1; `connector_enabled()` =
   mode=="vault_worker" && state Enabled.
 - `ConnectorDiagnostics` adds `connector_enabled: bool`, `switch_state: String`;
-  compute configured/state/blocked/mode/enabled from one read; `grants_active` 0 when
-  !connector_enabled.
+  compute configured/state/blocked/mode/enabled from one read; pass that captured
+  `connector_enabled` flag into grant-list/count so `grants_active` is 0 whenever the
+  reported `connector_enabled` is false (no second state read/transient mismatch).
 - `ConnectorGrantView::new` adds `connector_enabled: bool`; `usable = integrity &&
   relationship_active && capability && status Active && connector_enabled`; lists pass
   effective enabled; `connector_grants_active` counts usable (0 blocked/off).
@@ -337,7 +391,14 @@ implemented here).
   exists or switch not enabled, atomically revoke that newly created grant (audited via
   single-grant audited store method) and return ActionUnavailable (closes create vs
   revoke-account race; revoke-account also runs a second audited account revoke pass
-  after vault/catalog removal).
+  after vault/catalog removal). `connector_grant_created`/`superseded` audits are emitted
+  only after post-commit revalidation succeeds; on revalidation failure no created/
+  superseded audit is emitted, the audited single-grant revoke emits the revoked audit
+  (if disable already revoked it, newly_revoked:false), and the call returns
+  ActionUnavailable. If that rollback revoke itself fails (DB/audit), return nonzero
+  error with retry copy (`rerun connectors disable/revoke-account`); residual active grant
+  is unusable while switch disabled or account removed (worker account_not_found) and
+  retried revoke cleans it
 - `connector_worker_ping` blocked (or not enabled) → ActionUnavailable before touching
   client/spawn. Lists/revoke allowed blocked.
 - Broker `ConsentAwareFreeBusy::query`: first policy:
@@ -386,7 +447,10 @@ implemented here).
     downgraded/expired/exhausted/integrity-failed rows); rollback all on error.
   * `revoke_connector_grant_audited(&mut self, actor, grant_id, now, audit_now) ->
     Result<Option<(ConnectorActionGrant,bool)>, StoreError>`: update+audit same tx
-    (`human_revoked`, newly_revoked flag; no audit if already revoked/not found).
+    (`human_revoked`, newly_revoked flag). If grant exists and is already revoked, still
+    append existing-style `connector_grant_revoked {newly_revoked:false, reason:null}`
+    inside tx (preserves prior daemon idempotent audit semantics); not found → None/no
+    audit. Audit failure rolls back any update.
   * Existing `revoke_connector_grants_for_account` stays for existing store tests
     (delegates non-audited) or wraps; no schema change.
 - Daemon account revoke audits `connector_account_revoked {account_handle,
@@ -394,9 +458,14 @@ implemented here).
 
 **Worker (`worker.rs`)**
 - Startup after validate_run_dir/read_token_file (token removed) and **before passphrase/
-  vault reads**: `read_switch_state` + shared StopGate locked check must be Enabled;
-  else Err(ActionUnavailable), no socket bound. (Startup acquires shared gate and state
-  under it; missing/unsafe lock Corrupt -> ActionUnavailable.)
+  vault reads**: acquire shared StopGate, read state under it, drop gate; must be
+  Enabled else Err(ActionUnavailable), no socket bound. Then read/decrypt vault
+  (Argon2id KDF with **no stop lock held**). After decrypt, reacquire shared StopGate,
+  re-read state + verify lock path/inode, and bind socket **while holding that shared
+  gate**; if blocked/lock changed → drop gate, cleanup run dir, return ActionUnavailable
+  (no socket left); release gate after successful bind. Startup KDF never holds stop
+  lock; a disable racing during KDF either lands before recheck (startup aborts) or
+  waits for the short bind gate then wins; worker per-request checks stop thereafter.
 - `handle_request`: token auth first, then stop check; blocked clears vault cache +
   pending (`expired`/`tombstones` retained) and returns ActionUnavailable for Ping/Plan/
   Execute. `ensure_enabled()` acquires nonblocking shared StopGate, reads state under
@@ -426,13 +495,13 @@ implemented here).
 **Revocation hardening CLI/daemon**
 - `revoke-account`: validate handle → `require_tty` → best-effort metadata card (if
   vault/passphrase unreadable show metadata unavailable; no failure yet) → confirm →
-  open daemon; if open fails attempt vault removal if vault exists/passphrase readable;
-  return partial error (existing-style) explaining secret removed/not, grants not
-  revoked, rerun; if daemon opens: revoke grants for account first (audited atomic) →
-  attempt vault removal if vault exists (passphrase read lazily; if missing/fails return
-  partial error grants revoked/secret not removed, rerun after fixing); if grants step
-  errors still attempt vault removal; after vault removal/absent always run a second
-  audited `revoke_connector_grants_for_account` pass to catch any grant committed before
+  open host-only daemon; if open fails attempt vault removal if vault exists/passphrase
+  readable; return partial error (existing-style) explaining secret removed/not, grants
+  not revoked, rerun; if daemon opens: revoke grants for account first (audited atomic) →
+  attempt vault removal if vault exists (passphrase read lazily; if missing/fails record
+  partial); if grants step errors still attempt vault removal; **whether vault removal
+  succeeded or failed**, always run a second audited `revoke_connector_grants_for_account`
+  pass after the vault-removal attempt to catch any grant committed before/around
   vault/catalog removal (total = first successful + second counts; each row audited once
   atomically). If vault removal failed or either revoke pass remains failed, return
   partial nonzero error (grants may be revoked/secret may remain; rerun is idempotent).
@@ -441,9 +510,10 @@ implemented here).
   audits 0); success print existing 4-key JSON `{revoked, already_revoked,
   account_handle, grants_revoked}`. Revoke allowed while blocked.
 - `revoke-grant`: store single-grant update+audit is one immediate transaction (audit
-  failure rolls back revocation; no partial audit); daemon uses audited method; CLI
-  post-confirm daemon errors (non-not-found) append concrete retry copy; success JSON
-  existing `{revoked:true, already_revoked:bool, grant_id}`. Retry revokes/audits once.
+  failure rolls back update; no partial audit); daemon uses audited method (existing
+  idempotent rerun emits `newly_revoked:false, reason:null`); CLI post-confirm daemon
+  errors (non-not-found) append concrete retry copy; success JSON existing
+  `{revoked:true, already_revoked:bool, grant_id}`. Retry revokes/audits once.
 - Worker cache invalidation digest already; tests plan→revoke account→execute
   AccountNotFound/no backend/ping count drops.
 
@@ -482,6 +552,9 @@ implemented here).
   removal/process kill. Never mix binaries after engaging stop.
 - In-flight new-binary egress already on wire when disable lands may reach provider
   (bounded timeouts); result discarded, use failed/no refund, no used audit.
+- `connector_account_revoked` retry after audit failure emits `grants_revoked:0` while
+  per-grant revocation audits already exist atomically; account event count is not a
+  cumulative historical total on retry (documented residual).
 - Local disable/revoke does not revoke provider-side credentials; remote provider
   revocation deferred to Google OAuth slice with local-first contract (revoke grants +
   vault first, remote best-effort closed outcome, fixed host/form body, warning
