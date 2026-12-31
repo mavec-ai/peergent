@@ -528,6 +528,12 @@ impl StopGate {
             Ok(())
         }
     }
+
+    /// Lock file identity `(dev, ino)` held by this shared gate; lets callers
+    /// detect replacement across a short unlocked backend/network step.
+    pub fn identity(&self) -> (u64, u64) {
+        (self.dev, self.ino)
+    }
 }
 
 impl fmt::Debug for StopGate {

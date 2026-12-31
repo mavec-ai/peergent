@@ -3,12 +3,14 @@
 
 use std::sync::Arc;
 
-use peergent_connector::ConnectorActionClient;
+use peergent_connector::{
+    ConnectorActionClient, ConnectorSwitchState, StopGate, read_switch_state,
+};
 use peergent_core::{
-    ApprovalStatus, Capability, ConnectorAction, ConnectorActionDecision,
-    ConnectorActionPolicyInput, InboundAssessment, InboundFlag, MessageEnvelope, ONGOING_JOB_TASK,
-    OngoingJobStatus, Part, ProposalSource, RelationshipState, check_rate,
-    evaluate_connector_action,
+    ApprovalStatus, CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ, Capability, ConnectorAction,
+    ConnectorActionDecision, ConnectorActionPolicyInput, InboundAssessment, InboundFlag,
+    MessageEnvelope, ONGOING_JOB_TASK, OngoingJobStatus, Part, ProposalSource, RelationshipState,
+    check_rate, evaluate_connector_action,
 };
 use peergent_llm::{
     BrokerAgent, BrokerInput, BrokerProposal, BrokerQuickReply, ChatModel,
@@ -43,6 +45,35 @@ Use the calendar_freebusy tool only when it helps coordinate availability. \
 If no useful reply is possible, choose no_reply.";
 
 const DEFAULT_BROKER_MAX_STEPS: usize = 6;
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BrokerTestPhase {
+    AfterConsume,
+}
+
+#[cfg(test)]
+type BrokerTestHook = Box<dyn Fn(BrokerTestPhase)>;
+
+#[cfg(test)]
+thread_local! {
+    static BROKER_TEST_HOOK: std::cell::RefCell<Option<BrokerTestHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn call_broker_test_hook(phase: BrokerTestPhase) {
+    BROKER_TEST_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow().as_ref() {
+            hook(phase);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn set_broker_test_hook(hook: Option<BrokerTestHook>) {
+    BROKER_TEST_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
 
 /// Runtime broker configuration for a daemon.
 #[derive(Clone)]
@@ -415,6 +446,34 @@ struct ConsentAwareFreeBusy {
 }
 
 impl ConsentAwareFreeBusy {
+    fn acquire_stop_gate(&self) -> Option<StopGate> {
+        let (vault, _, _) = self.daemon.connector_paths();
+        let gate = StopGate::try_shared(&vault).ok()?;
+        if gate.verify_path(&vault).is_err() {
+            return None;
+        }
+        if !matches!(
+            read_switch_state(&vault),
+            ConnectorSwitchState::Enabled { .. }
+        ) {
+            return None;
+        }
+        Some(gate)
+    }
+
+    fn stop_checkpoint(&self) -> bool {
+        self.acquire_stop_gate().is_some()
+    }
+
+    fn deny_stopped(&self) -> Result<Vec<FreeBusySlot>, LlmError> {
+        self.deny_connector(
+            CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ,
+            None,
+            "action_unavailable",
+            "action_unavailable",
+        )
+    }
+
     fn load_taint(&self) -> Result<crate::daemon::taint_impl::TurnTaintSnapshot, LlmError> {
         self.daemon
             .load_turn_taint(
@@ -516,6 +575,10 @@ impl ConsentAwareFreeBusy {
         let action = ConnectorAction::read(start_ms, end_ms);
         let action_id = action.id();
         let now = now_ms();
+        // Checkpoint 1: short check-and-drop before taint/store work.
+        if !self.stop_checkpoint() {
+            return self.deny_stopped();
+        }
         let taint = self.load_taint()?;
         if !taint.turn_current {
             return self.deny_connector(action_id, None, "turn_changed", "turn_changed");
@@ -592,6 +655,15 @@ impl ConsentAwareFreeBusy {
                     );
                 };
                 let account_handle = grant.account_handle.clone();
+                // Checkpoint 2: check-and-drop before client.plan.
+                if !self.stop_checkpoint() {
+                    return self.deny_connector(
+                        action_id,
+                        Some(&grant_id),
+                        "action_unavailable",
+                        "action_unavailable",
+                    );
+                }
                 let planned = match client.plan(&account_handle, &action) {
                     Ok(planned) => planned,
                     Err(err) => {
@@ -600,6 +672,15 @@ impl ConsentAwareFreeBusy {
                         return self.deny_connector(action_id, Some(&grant_id), code, code);
                     }
                 };
+                // Checkpoint 3: check-and-drop after plan before consume.
+                if !self.stop_checkpoint() {
+                    return self.deny_connector(
+                        action_id,
+                        Some(&grant_id),
+                        "action_unavailable",
+                        "action_unavailable",
+                    );
+                }
                 let consumed = self
                     .daemon
                     .lock_store()
@@ -622,7 +703,61 @@ impl ConsentAwareFreeBusy {
                         return self.deny_connector(action_id, Some(&grant_id), reason, reason);
                     }
                 };
-                let slots = match client.execute(&account_handle, &planned) {
+                #[cfg(test)]
+                call_broker_test_hook(BrokerTestPhase::AfterConsume);
+                // Checkpoint 4: check-and-drop after consume before execute;
+                // retain the lock inode identity to detect replacement across
+                // the unlocked execute step.
+                let pre_execute_lock = self.acquire_stop_gate().map(|gate| gate.identity());
+                if pre_execute_lock.is_none() {
+                    let _ = self.daemon.lock_store().and_then(|mut store| {
+                        store.finish_connector_action_use(
+                            &use_row.use_id,
+                            ConnectorUseOutcome::Failed,
+                            now_ms(),
+                        )?;
+                        Ok(())
+                    });
+                    self.audit_connector_failed(
+                        action_id,
+                        &grant_id,
+                        Some(&use_row.use_id),
+                        "action_unavailable",
+                    );
+                    return self.deny_connector(
+                        action_id,
+                        Some(&grant_id),
+                        "action_unavailable",
+                        "action_unavailable",
+                    );
+                }
+                let backend_result = client.execute(&account_handle, &planned);
+                let post_gate = self
+                    .acquire_stop_gate()
+                    .filter(|gate| Some(gate.identity()) == pre_execute_lock);
+                let Some(post_gate) = post_gate else {
+                    let _ = self.daemon.lock_store().and_then(|mut store| {
+                        store.finish_connector_action_use(
+                            &use_row.use_id,
+                            ConnectorUseOutcome::Failed,
+                            now_ms(),
+                        )?;
+                        Ok(())
+                    });
+                    self.audit_connector_failed(
+                        action_id,
+                        &grant_id,
+                        Some(&use_row.use_id),
+                        "action_unavailable",
+                    );
+                    return self.deny_connector(
+                        action_id,
+                        Some(&grant_id),
+                        "action_unavailable",
+                        "action_unavailable",
+                    );
+                };
+                let slots = match backend_result {
                     Ok(slots) => slots,
                     Err(err) => {
                         let code = err.code_str();
@@ -640,12 +775,12 @@ impl ConsentAwareFreeBusy {
                             Some(&use_row.use_id),
                             code,
                         );
+                        drop(post_gate);
                         return self.deny_connector(action_id, Some(&grant_id), code, code);
                     }
                 };
-                // Post-execute re-check with a fresh clock: discard the result if
-                // taint/turn changed mid-call or the relationship/capability/grant
-                // was revoked or expired.
+                // Checkpoint 5: gate held across post-execute rechecks,
+                // Completed transition, used audits, and slot decision.
                 let post_now = now_ms();
                 let post_taint = match self.load_taint() {
                     Ok(taint) => taint,
@@ -658,6 +793,7 @@ impl ConsentAwareFreeBusy {
                             )?;
                             Ok(())
                         });
+                        drop(post_gate);
                         return self.deny_connector(
                             action_id,
                             Some(&grant_id),
@@ -677,6 +813,7 @@ impl ConsentAwareFreeBusy {
                         )?;
                         Ok(())
                     });
+                    drop(post_gate);
                     return self.deny_connector_with_flags(
                         action_id,
                         Some(&grant_id),
@@ -738,6 +875,7 @@ impl ConsentAwareFreeBusy {
                             )?;
                             Ok(())
                         });
+                        drop(post_gate);
                         return self.deny_connector_with_flags(
                             action_id,
                             Some(&grant_id),
@@ -777,6 +915,7 @@ impl ConsentAwareFreeBusy {
                             Some(&use_row.use_id),
                             "connector_unavailable",
                         );
+                        drop(post_gate);
                         return self.deny_connector_with_flags(
                             action_id,
                             Some(&grant_id),
@@ -821,6 +960,7 @@ impl ConsentAwareFreeBusy {
                     }),
                     post_now,
                 );
+                drop(post_gate);
                 Ok(slots)
             }
         }
@@ -832,7 +972,14 @@ impl FreeBusyProvider for ConsentAwareFreeBusy {
         // Connector mode is chosen per query from current filesystem/config
         // state so a long-lived daemon flips on as soon as vault/passphrase
         // files appear (or fails closed when they become broken/unreadable).
-        if self.daemon.connector_configured() {
+        let policy = self.daemon.connector_policy();
+        if policy.blocked {
+            return self.deny_stopped();
+        }
+        if policy.configured {
+            if !self.stop_checkpoint() {
+                return self.deny_stopped();
+            }
             return self.query_connector(start_ms, end_ms);
         }
         let taint = self.load_taint()?;
@@ -893,6 +1040,11 @@ impl FreeBusyProvider for ConsentAwareFreeBusy {
             return Err(LlmError::ToolDenied(reason));
         }
         let mut slots = self.connector.query(start_ms, end_ms)?;
+        // Re-read stop state immediately before stub result/audit: explicit
+        // Disabled/Corrupt always denies the legacy stub fallback.
+        if self.daemon.connector_policy().blocked {
+            return self.deny_stopped();
+        }
         if slots.len() > MAX_FREEBUSY_SLOTS {
             slots.truncate(MAX_FREEBUSY_SLOTS);
         }
@@ -2382,5 +2534,497 @@ mod tests {
         ) -> Result<String, peergent_llm::LlmError> {
             Err(peergent_llm::LlmError::NoDraft)
         }
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+    use crate::{ConnectorRuntime, DaemonOptions, daemon::Daemon};
+    use peergent_connector::{
+        CALENDAR_HTTP_KIND, ConnectorActionClient, ConnectorError, ConnectorErrorCode,
+        ConnectorResult, PlannedConnectorAction, WorkerPing, link_account, write_switch_state,
+    };
+    use peergent_core::{Relationship, TrustPreset};
+    use peergent_store::StoredRelationship;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::thread;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    const PASS: &str = "connector vault passphrase 123";
+    const DAEMON_PASS: &str = "daemon-test-passphrase-123";
+
+    struct MockClient {
+        plan_calls: AtomicUsize,
+        execute_calls: AtomicUsize,
+        plan_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        execute_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        execute_result: Mutex<Option<ConnectorResult<Vec<FreeBusySlot>>>>,
+    }
+
+    impl MockClient {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                plan_calls: AtomicUsize::new(0),
+                execute_calls: AtomicUsize::new(0),
+                plan_hook: Mutex::new(None),
+                execute_hook: Mutex::new(None),
+                execute_result: Mutex::new(None),
+            })
+        }
+        fn set_plan_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+            *self.plan_hook.lock().unwrap() = Some(hook);
+        }
+        fn set_execute_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+            *self.execute_hook.lock().unwrap() = Some(hook);
+        }
+        fn set_execute_result(&self, result: ConnectorResult<Vec<FreeBusySlot>>) {
+            *self.execute_result.lock().unwrap() = Some(result);
+        }
+        fn plan_calls(&self) -> usize {
+            self.plan_calls.load(Ordering::SeqCst)
+        }
+        fn execute_calls(&self) -> usize {
+            self.execute_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl ConnectorActionClient for MockClient {
+        fn ping(&self) -> ConnectorResult<WorkerPing> {
+            Ok(WorkerPing {
+                version: 1,
+                accounts: 1,
+            })
+        }
+        fn plan(
+            &self,
+            _account_handle: &str,
+            _action: &ConnectorAction,
+        ) -> ConnectorResult<PlannedConnectorAction> {
+            self.plan_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(hook) = self.plan_hook.lock().unwrap().take() {
+                hook();
+            }
+            Ok(PlannedConnectorAction {
+                worker_action_id: format!("act_{}", "0".repeat(32)),
+                planned_hash: format!("sha256:{}", "a".repeat(64)),
+                expires_at_ms: now_ms().saturating_add(30_000),
+            })
+        }
+        fn execute(
+            &self,
+            _account_handle: &str,
+            _planned: &PlannedConnectorAction,
+        ) -> ConnectorResult<Vec<FreeBusySlot>> {
+            self.execute_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(hook) = self.execute_hook.lock().unwrap().take() {
+                hook();
+            }
+            self.execute_result
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| {
+                    Ok(vec![FreeBusySlot {
+                        start_ms: 1_500,
+                        end_ms: 2_500,
+                        busy: true,
+                    }])
+                })
+        }
+    }
+
+    struct PanicStub;
+
+    impl FreeBusyProvider for PanicStub {
+        fn query(&self, _start_ms: u64, _end_ms: u64) -> Result<Vec<FreeBusySlot>, LlmError> {
+            panic!("legacy stub must not be called");
+        }
+    }
+
+    struct RecordingStub {
+        calls: AtomicUsize,
+        hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl RecordingStub {
+        fn new(hook: Option<Box<dyn FnOnce() + Send>>) -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                hook: Mutex::new(hook),
+            })
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl FreeBusyProvider for RecordingStub {
+        fn query(&self, _start_ms: u64, _end_ms: u64) -> Result<Vec<FreeBusySlot>, LlmError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(hook) = self.hook.lock().unwrap().take() {
+                hook();
+            }
+            Ok(vec![FreeBusySlot {
+                start_ms: 1_500,
+                end_ms: 2_500,
+                busy: true,
+            }])
+        }
+    }
+
+    struct Fixture {
+        _dir: TempDir,
+        daemon: Daemon,
+        vault: PathBuf,
+        _account: String,
+        mock: Arc<MockClient>,
+    }
+
+    fn stored_rel() -> StoredRelationship {
+        let mut relationship =
+            Relationship::new("rel-1", "prg_peer", "Peer", TrustPreset::Collaborator, 100);
+        relationship.state = RelationshipState::Active;
+        StoredRelationship {
+            relationship,
+            peer_ed25519_pub: "peer-ed".to_string(),
+            peer_x25519_pub: "peer-x".to_string(),
+            peer_ml_dsa_pub: "peer-dsa".to_string(),
+            peer_ml_kem_pub: "peer-kem".to_string(),
+            peer_endpoints: vec![],
+            peer_key_generation: 0,
+            peer_root_ed25519_pub: "peer-ed".to_string(),
+            peer_root_x25519_pub: "peer-x".to_string(),
+            peer_root_ml_dsa_pub: "peer-dsa".to_string(),
+        }
+    }
+
+    impl Fixture {
+        fn new(configured: bool, force: bool) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let connectors = dir.path().join("connectors");
+            std::fs::create_dir(&connectors).unwrap();
+            std::fs::set_permissions(
+                &connectors,
+                std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            )
+            .unwrap();
+            let vault = peergent_connector::vault_path(dir.path());
+            let passphrase_file = connectors.join("passphrase");
+            let account = if configured {
+                std::fs::write(&passphrase_file, format!("{PASS}\n")).unwrap();
+                std::fs::set_permissions(
+                    &passphrase_file,
+                    std::os::unix::fs::PermissionsExt::from_mode(0o600),
+                )
+                .unwrap();
+                link_account(
+                    &vault,
+                    PASS,
+                    CALENDAR_HTTP_KIND,
+                    "Work",
+                    "https://calendar.example.com/freebusy",
+                    "secret-token-123",
+                    100,
+                )
+                .unwrap()
+                .account_handle
+            } else {
+                String::new()
+            };
+            let mock = MockClient::new();
+            let mut runtime = ConnectorRuntime::new(mock.clone(), vault.clone(), passphrase_file);
+            if force {
+                runtime = runtime.with_force_configured(true);
+            }
+            let daemon = Daemon::init_with_options(
+                dir.path(),
+                "Alice",
+                DAEMON_PASS,
+                DaemonOptions::tcp_only().with_connector(Arc::new(runtime)),
+            )
+            .unwrap();
+            daemon
+                .lock_store()
+                .unwrap()
+                .upsert_relationship(&stored_rel())
+                .unwrap();
+            if configured {
+                let now = now_ms();
+                let preview = daemon
+                    .preview_connector_grant(
+                        "prg_peer",
+                        &account,
+                        CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ,
+                        3_600_000,
+                        2,
+                        now.saturating_add(3_600_000),
+                        now,
+                    )
+                    .unwrap();
+                daemon
+                    .create_connector_grant(
+                        "prg_peer",
+                        &preview.grant_id,
+                        &account,
+                        &preview.action_id,
+                        preview.max_window_ms,
+                        preview.max_uses,
+                        preview.created_at_ms,
+                        preview.expires_at_ms,
+                        &preview.grant_hash,
+                        None,
+                        now,
+                    )
+                    .unwrap();
+            }
+            Self {
+                _dir: dir,
+                daemon,
+                vault,
+                _account: account,
+                mock,
+            }
+        }
+
+        fn provider(&self, stub: Arc<dyn FreeBusyProvider>) -> ConsentAwareFreeBusy {
+            ConsentAwareFreeBusy {
+                daemon: self.daemon.clone(),
+                relationship_id: "rel-1".to_string(),
+                peer_agent_id: "prg_peer".to_string(),
+                connector: stub,
+                connector_action: Some(self.mock.clone()),
+                turn_message_id: None,
+                turn_flags: vec![],
+                inbound: InboundAssessment::default(),
+            }
+        }
+
+        fn audits(&self, event: &str) -> Vec<AuditEntry> {
+            self.daemon
+                .audit_events()
+                .unwrap()
+                .into_iter()
+                .filter(|entry| entry.event == event)
+                .collect()
+        }
+    }
+
+    fn expect_action_unavailable(result: Result<Vec<FreeBusySlot>, LlmError>) {
+        match result {
+            Err(LlmError::ToolDenied(reason)) => assert_eq!(reason, "action_unavailable"),
+            other => panic!("expected ToolDenied(action_unavailable), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn entry_blocked_denies_without_stub_or_worker_and_stub_policy() {
+        let fixture = Fixture::new(true, false);
+        write_switch_state(&fixture.vault, false, now_ms()).unwrap();
+        let provider = fixture.provider(Arc::new(PanicStub));
+        expect_action_unavailable(provider.query(1_000, 7_000));
+        assert_eq!(fixture.mock.plan_calls(), 0);
+        assert_eq!(fixture.mock.execute_calls(), 0);
+        let denied = fixture.audits("connector_action_denied");
+        assert_eq!(denied.len(), 1);
+        let detail: serde_json::Value = serde_json::from_str(&denied[0].detail_json).unwrap();
+        assert_eq!(detail["reason"], serde_json::json!("action_unavailable"));
+        assert!(detail["grant_id"].is_null());
+        let tool_denied = fixture.audits("broker_tool_denied");
+        assert_eq!(tool_denied.len(), 1);
+        let tool_detail: serde_json::Value =
+            serde_json::from_str(&tool_denied[0].detail_json).unwrap();
+        assert_eq!(
+            tool_detail["reason"],
+            serde_json::json!("action_unavailable")
+        );
+
+        // Explicit Disabled with no vault still denies the legacy stub.
+        let no_vault = Fixture::new(false, false);
+        write_switch_state(&no_vault.vault, false, now_ms()).unwrap();
+        let provider = no_vault.provider(Arc::new(PanicStub));
+        expect_action_unavailable(provider.query(1_000, 7_000));
+
+        // Fresh unconfigured off state keeps the legacy stub working.
+        let fresh = Fixture::new(false, false);
+        let stub = RecordingStub::new(None);
+        let provider = fresh.provider(stub.clone());
+        assert_eq!(provider.query(1_000, 7_000).unwrap().len(), 1);
+        assert_eq!(stub.calls(), 1);
+        assert_eq!(fresh.audits("broker_tool_used").len(), 1);
+
+        // Env force_configured + Uninitialized is blocked fail-closed.
+        let forced = Fixture::new(false, true);
+        let provider = forced.provider(Arc::new(PanicStub));
+        expect_action_unavailable(provider.query(1_000, 7_000));
+
+        // Stub final re-read blocks when disabled during stub query.
+        let fresh2 = Fixture::new(false, false);
+        let vault_for_hook = fresh2.vault.clone();
+        let stub = RecordingStub::new(Some(Box::new(move || {
+            write_switch_state(&vault_for_hook, false, now_ms()).unwrap();
+        })));
+        let provider = fresh2.provider(stub.clone());
+        expect_action_unavailable(provider.query(1_000, 7_000));
+        assert_eq!(stub.calls(), 1);
+        assert!(fresh2.audits("broker_tool_used").is_empty());
+    }
+
+    #[test]
+    fn plan_writes_disabled_blocks_before_consume() {
+        let fixture = Fixture::new(true, false);
+        let vault = fixture.vault.clone();
+        fixture.mock.set_plan_hook(Box::new(move || {
+            write_switch_state(&vault, false, now_ms()).unwrap();
+        }));
+        let provider = fixture.provider(Arc::new(PanicStub));
+        expect_action_unavailable(provider.query(1_000, 7_000));
+        assert_eq!(fixture.mock.plan_calls(), 1);
+        assert_eq!(fixture.mock.execute_calls(), 0);
+        let grants = fixture
+            .daemon
+            .lock_store()
+            .unwrap()
+            .list_all_connector_grants()
+            .unwrap();
+        assert_eq!(grants[0].uses_count, 0);
+        assert!(fixture.audits("connector_action_used").is_empty());
+        let denied = fixture.audits("connector_action_denied");
+        assert_eq!(denied.len(), 1);
+        let detail: serde_json::Value = serde_json::from_str(&denied[0].detail_json).unwrap();
+        assert_eq!(detail["reason"], serde_json::json!("action_unavailable"));
+    }
+
+    #[test]
+    fn consume_boundary_hook_disable_marks_use_failed_no_execute() {
+        let fixture = Fixture::new(true, false);
+        let vault = fixture.vault.clone();
+        set_broker_test_hook(Some(Box::new(move |phase| {
+            if phase == BrokerTestPhase::AfterConsume {
+                write_switch_state(&vault, false, now_ms()).unwrap();
+            }
+        })));
+        let provider = fixture.provider(Arc::new(PanicStub));
+        let result = provider.query(1_000, 7_000);
+        set_broker_test_hook(None);
+        expect_action_unavailable(result);
+        assert_eq!(fixture.mock.plan_calls(), 1);
+        assert_eq!(fixture.mock.execute_calls(), 0);
+        let grants = fixture
+            .daemon
+            .lock_store()
+            .unwrap()
+            .list_all_connector_grants()
+            .unwrap();
+        assert_eq!(grants[0].uses_count, 1);
+        let failed = fixture.audits("connector_action_failed");
+        assert_eq!(failed.len(), 1);
+        let detail: serde_json::Value = serde_json::from_str(&failed[0].detail_json).unwrap();
+        assert_eq!(
+            detail["error_code"],
+            serde_json::json!("action_unavailable")
+        );
+        assert!(fixture.audits("connector_action_used").is_empty());
+    }
+
+    #[test]
+    fn execute_ok_and_err_post_stop_discard_slots_and_mark_failed() {
+        for err_case in [false, true] {
+            let fixture = Fixture::new(true, false);
+            if err_case {
+                fixture.mock.set_execute_result(Err(ConnectorError::new(
+                    ConnectorErrorCode::ProviderUnreachable,
+                )));
+            }
+            let vault = fixture.vault.clone();
+            fixture.mock.set_execute_hook(Box::new(move || {
+                write_switch_state(&vault, false, now_ms()).unwrap();
+            }));
+            let provider = fixture.provider(Arc::new(PanicStub));
+            expect_action_unavailable(provider.query(1_000, 7_000));
+            assert_eq!(fixture.mock.execute_calls(), 1);
+            let grants = fixture
+                .daemon
+                .lock_store()
+                .unwrap()
+                .list_all_connector_grants()
+                .unwrap();
+            assert_eq!(grants[0].uses_count, 1, "no refund");
+            let failed = fixture.audits("connector_action_failed");
+            assert_eq!(failed.len(), 1);
+            let detail: serde_json::Value = serde_json::from_str(&failed[0].detail_json).unwrap();
+            assert_eq!(
+                detail["error_code"],
+                serde_json::json!("action_unavailable")
+            );
+            assert!(fixture.audits("connector_action_used").is_empty());
+        }
+    }
+
+    #[test]
+    fn slow_plan_and_execute_do_not_hold_stop_gate() {
+        for phase in ["plan", "execute"] {
+            let fixture = Fixture::new(true, false);
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            if phase == "plan" {
+                fixture.mock.set_plan_hook(hook);
+            } else {
+                fixture.mock.set_execute_hook(hook);
+            }
+            let provider = Arc::new(fixture.provider(Arc::new(PanicStub)));
+            let provider_thread = Arc::clone(&provider);
+            let query_thread = thread::spawn(move || provider_thread.query(1_000, 7_000));
+            entered_rx.recv().unwrap();
+            let vault = fixture.vault.clone();
+            let (excl_tx, excl_rx) = mpsc::channel();
+            let excl_thread = thread::spawn(move || {
+                let result = peergent_connector::StopExclusive::lock_for_transition(&vault);
+                excl_tx.send(result.map(|(guard, _)| guard)).unwrap();
+            });
+            let exclusive = excl_rx
+                .recv_timeout(Duration::from_millis(800))
+                .expect("exclusive transition must not wait on broker plan/execute")
+                .unwrap();
+            drop(exclusive);
+            excl_thread.join().unwrap();
+            release_tx.send(()).unwrap();
+            assert_eq!(query_thread.join().unwrap().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn execute_replacing_lock_inode_fails_post_gate() {
+        let fixture = Fixture::new(true, false);
+        let vault = fixture.vault.clone();
+        fixture.mock.set_execute_hook(Box::new(move || {
+            let lock_path = peergent_connector::lock_path_for_vault(&vault);
+            let tmp = lock_path.with_file_name("replacement-stop.lock");
+            std::fs::write(&tmp, b"").unwrap();
+            std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+            std::fs::rename(&tmp, &lock_path).unwrap();
+        }));
+        let provider = fixture.provider(Arc::new(PanicStub));
+        expect_action_unavailable(provider.query(1_000, 7_000));
+        assert_eq!(fixture.mock.execute_calls(), 1);
+        let failed = fixture.audits("connector_action_failed");
+        assert_eq!(failed.len(), 1);
+        let detail: serde_json::Value = serde_json::from_str(&failed[0].detail_json).unwrap();
+        assert_eq!(
+            detail["error_code"],
+            serde_json::json!("action_unavailable")
+        );
+        assert!(fixture.audits("connector_action_used").is_empty());
     }
 }
