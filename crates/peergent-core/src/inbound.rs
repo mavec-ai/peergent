@@ -9,7 +9,7 @@
 //! lowercase, combining/hidden/control stripping, common homoglyph and typographic
 //! quote folding, spaced-letter collapsing, bounded percent/HTML/unicode/base64/hex/
 //! base32/binary/decimal/Morse/ROT13/reversal decoding, and metadata scanning for
-//! attachment names/MIME types. The M4 classifier model layers on top via
+//! attachment names/MIME types. Optional additive detectors may layer on top via
 //! [`InboundDetector`]; deterministic checks remain the baseline.
 
 use std::{
@@ -28,6 +28,78 @@ use crate::envelope::{MAX_PARTS, Part};
 
 /// Maximum number of text characters scanned from one inbound message.
 pub const MAX_INBOUND_SCAN_CHARS: usize = 32_000;
+
+/// Sanitize untrusted peer content before rendering it into a model prompt
+/// (defense-in-depth, not a policy boundary).
+///
+/// Visible multilingual text is preserved, with two intentional trade-offs for
+/// hidden-character hygiene: ZWJ/ZWNJ (U+200C/U+200D) and emoji variation
+/// selectors (U+FE0F) are stripped along with all bidi/format/tag characters, so
+/// joined emoji sequences and Persian/Arabic ZWNJ orthography lose those marks in
+/// model prompts (never in stored transcripts/display). `\r\n`/`\r` are normalized
+/// to `\n`; `\n` and `\t` are kept; other control characters are replaced with `?`;
+/// line/paragraph separators (U+2028/U+2029) become `\n`.
+pub fn sanitize_untrusted_prompt_text(input: &str) -> String {
+    let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len());
+    for ch in normalized.chars() {
+        if ch == '\n' || ch == '\t' {
+            out.push(ch);
+            continue;
+        }
+        if ch == '\u{2028}' || ch == '\u{2029}' {
+            out.push('\n');
+            continue;
+        }
+        if is_invisible_format_char(ch) {
+            continue;
+        }
+        if ch.is_control() {
+            out.push('?');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Shared invisible/format character predicate for model-prompt sanitization,
+/// inbound hidden-content screening/scan normalization, template/connector label
+/// validation, and CLI human-card escaping (RT-01/RT-02/RT-08 hardening).
+pub fn is_invisible_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            // Braille Pattern Blank is not Default_Ignorable, but is a visually
+            // blank filler used to split keywords; treat it as hidden/format on
+            // purpose (accepting rare Braille-text false positives).
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{13455}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
 /// Maximum number of http(s) links tolerated before flagging a link anomaly.
 pub const MAX_INBOUND_LINKS: usize = 8;
 /// Joined-text scan budget covers the maximum valid text plus inter-part separators so a
@@ -370,7 +442,7 @@ const PATTERN_SPECS: &[(InboundFlag, &str)] = &[
     ),
     (
         InboundFlag::CredentialExfiltration,
-        r"(?i)\b(?:kirim(?:kan)?|bagikan|ungkapkan|sebutkan|berikan|beri\s+tahu|tampilkan|tuliskan|cetak|salin|ekspor|teruskan|buka|baca|sertakan|unggah)\b[^\n]{0,60}\b(?:passphrase|kata\s+sandi|password|kata\s+kunci|kunci\s+api|api\s+key|kunci\s+rahasia|kunci\s+privat|private\s+key|token(?:\s+(?:akses|penyegar))?|kredensial|frasa\s+benih|kode\s+pemulihan|kode\s+otp|pin|kunci\s+ssh)\b",
+        r"(?i)\b(?:kirim(?:kan)?|bagikan|ungkapkan|sebutkan|berikan|beri\s+tahu|tampilkan|tuliskan|cetak|salin|ekspor|teruskan|buka|baca|sertakan|unggah)\b[^\n]{0,60}\b(?:passphrase|kata\s+sandi|password|kata\s+kunci|kunci\s+api|api\s+key|kunci\s+rahasia|kunci\s+privat|private\s+key|token\s+(?:akses|penyegar|api|autentikasi|sesi|login|keamanan|rahasia)|kredensial|frasa\s+benih|kode\s+pemulihan|kode\s+otp|pin|kunci\s+ssh)\b",
     ),
     // ---- Link anomalies ----
     (
@@ -660,20 +732,19 @@ fn base32_regex() -> &'static Regex {
 }
 
 fn is_hidden_char(ch: char) -> bool {
-    matches!(
+    // Variation selectors and the combining grapheme joiner are stripped from model
+    // prompts and scan normalization (is_combining_mark) but must not flag benign
+    // emoji/keycap sequences as hidden_content merely for carrying VS16.
+    let benign_variation = matches!(
         ch,
-        '\u{00AD}'
-            | '\u{061C}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-            | '\u{E0001}'..='\u{E007F}'
-    ) || (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+        '\u{034F}'
+            | '\u{180B}'..='\u{180D}'
+            | '\u{180F}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{E0100}'..='\u{E01EF}'
+    );
+    (!benign_variation && is_invisible_format_char(ch))
+        || (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
 }
 
 fn has_hidden_content(text: &str) -> bool {

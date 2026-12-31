@@ -5,8 +5,8 @@ use peergent_crypto::{
     DEVICE_ENROLL_DIAL_TIMEOUT, Identity, Sas, SignatureDomain, b64url_decode, b64url_encode,
     create_device_enrollment_code, decode_device_enrollment_code, derive_sas,
     device_enroll_complete_signing_bytes, device_enroll_confirm_signing_bytes,
-    device_enroll_open_signing_bytes, encrypt_keystore, ml_dsa_fingerprint, secret_hash_hex,
-    verify_hybrid_signature,
+    device_enroll_open_signing_bytes, encrypt_keystore, is_valid_agent_id, ml_dsa_fingerprint,
+    secret_hash_hex, verify_hybrid_signature,
 };
 use peergent_store::{DeviceStatus, StoredDevice};
 use peergent_transport::{AuthenticatedPeer, NoiseStaticKeys, TransportError, TransportListener};
@@ -37,7 +37,10 @@ pub struct DeviceJoinOptions {
     pub advertise: Option<String>,
     pub ttl_ms: u64,
     pub now_ms: u64,
-    pub expected_agent_id: Option<String>,
+    /// Existing agent identity this new device is pinned to. Required: a
+    /// bearer enrollment code alone must never let an unrelated identity
+    /// install itself on the new device.
+    pub expected_agent_id: String,
 }
 
 impl fmt::Debug for DeviceJoinOptions {
@@ -132,7 +135,7 @@ pub struct DeviceJoinHost {
     expires_at_ms: u64,
     endpoints: Vec<EndpointDescriptor>,
     listener: TransportListener,
-    expected_agent_id: Option<String>,
+    expected_agent_id: String,
     timeouts: EnrollmentTimeouts,
 }
 
@@ -162,6 +165,18 @@ impl DeviceJoinHost {
     ) -> Result<Self, DaemonError> {
         let device_name =
             validate_device_name(&options.device_name).map_err(DaemonError::InvalidRequest)?;
+        let expected_agent_id = options.expected_agent_id.trim().to_string();
+        if expected_agent_id.is_empty() {
+            return Err(DaemonError::InvalidRequest(
+                "devices join requires --expect-agent <existing agent_id>".to_string(),
+            ));
+        }
+        if !is_valid_agent_id(&expected_agent_id) {
+            return Err(DaemonError::InvalidRequest(
+                "--expect-agent must be a canonical prg_ agent id (prg_ + 26 lowercase base32 characters)"
+                    .to_string(),
+            ));
+        }
         let device_id = match options.device_id {
             Some(id) => {
                 validate_device_id(&id).map_err(DaemonError::InvalidRequest)?;
@@ -206,7 +221,7 @@ impl DeviceJoinHost {
             expires_at_ms,
             endpoints,
             listener,
-            expected_agent_id: options.expected_agent_id,
+            expected_agent_id,
             timeouts,
         })
     }
@@ -311,12 +326,6 @@ impl DeviceJoinHost {
                 conn.close();
                 continue;
             }
-            if let Some(expected) = &self.expected_agent_id
-                && &identity.agent_id != expected
-            {
-                conn.close();
-                continue;
-            }
             if validate_device_id(&device_id).is_err()
                 || device_id == self.device_id
                 || validate_device_name(&device_name).ok().as_deref() != Some(device_name.as_str())
@@ -370,6 +379,18 @@ impl DeviceJoinHost {
             )
             .is_err()
             {
+                conn.close();
+                continue;
+            }
+            if identity.agent_id != self.expected_agent_id {
+                best_effort_send(
+                    &mut conn,
+                    WireMessage::Error {
+                        message: "existing agent identity does not match the expected agent_id"
+                            .to_string(),
+                    },
+                )
+                .await;
                 conn.close();
                 continue;
             }
@@ -610,7 +631,7 @@ impl Daemon {
         let own_public = self.public_identity();
         let secret_hash = secret_hash_hex(&secret);
 
-        let mut conn = self
+        let mut conn = match self
             .dial_endpoints(
                 &payload.endpoints,
                 &temp_ed,
@@ -619,7 +640,19 @@ impl Daemon {
                 &temp_dsa,
                 timeouts.dial,
             )
-            .await?;
+            .await
+        {
+            Ok(conn) => conn,
+            Err(DaemonError::Transport(TransportError::Io(_)))
+            | Err(DaemonError::Transport(TransportError::Timeout))
+            | Err(DaemonError::Transport(TransportError::Closed))
+            | Err(DaemonError::Transport(TransportError::Iroh(_)))
+            | Err(DaemonError::Timeout)
+            | Err(DaemonError::TransportDisabled) => {
+                return Err(DaemonError::DeviceEnrollmentUnavailable);
+            }
+            Err(err) => return Err(err),
+        };
         let binding = conn.channel_binding();
         let open_bytes = device_enroll_open_signing_bytes(
             &binding,
@@ -808,7 +841,7 @@ mod tests {
         }
     }
 
-    fn options_for(dir: &std::path::Path) -> DeviceJoinOptions {
+    fn options_for(dir: &std::path::Path, expected_agent_id: &str) -> DeviceJoinOptions {
         DeviceJoinOptions {
             data_dir: dir.to_path_buf(),
             passphrase: LOCAL_PASS.to_string(),
@@ -818,7 +851,7 @@ mod tests {
             advertise: None,
             ttl_ms: 60_000,
             now_ms: now_ms(),
-            expected_agent_id: None,
+            expected_agent_id: expected_agent_id.to_string(),
         }
     }
 
@@ -984,12 +1017,6 @@ mod tests {
         let existing_dir = tempfile::tempdir().unwrap();
         let new_dir = tempfile::tempdir().unwrap();
         let timeouts = fast_timeouts();
-        let mut options = options_for(new_dir.path());
-        options.ttl_ms = 60_000;
-        let host = DeviceJoinHost::start_with_timeouts(options, timeouts)
-            .await
-            .unwrap();
-        let code = host.enrollment_code().to_string();
         let existing = Daemon::init_with_device_name(
             existing_dir.path(),
             "Alice",
@@ -997,6 +1024,13 @@ mod tests {
             "existing-enroll-pass",
         )
         .unwrap();
+        let host = DeviceJoinHost::start_with_timeouts(
+            options_for(new_dir.path(), existing.agent_id()),
+            timeouts,
+        )
+        .await
+        .unwrap();
+        let code = host.enrollment_code().to_string();
         let fake = Identity::generate();
         let fake_id = new_device_id();
         let mut host_prompt_agent = None;
@@ -1039,8 +1073,7 @@ mod tests {
         let wrong =
             Daemon::init_with_device_name(wrong_dir.path(), "Mallory", "Wrong", "wrong-pass")
                 .unwrap();
-        let mut options = options_for(new_dir.path());
-        options.expected_agent_id = Some(correct.agent_id().to_string());
+        let options = options_for(new_dir.path(), correct.agent_id());
         let host = DeviceJoinHost::start_with_timeouts(options, timeouts)
             .await
             .unwrap();
@@ -1061,7 +1094,15 @@ mod tests {
             let wrong_result = wrong
                 .enroll_device_with_timeouts(&code, |_| panic!("wrong SAS"), short)
                 .await;
-            assert!(wrong_result.is_err());
+            match wrong_result {
+                Err(DaemonError::DeviceEnrollmentRejected(message)) => {
+                    assert!(
+                        message.contains("does not match"),
+                        "unexpected rejection message: {message}"
+                    );
+                }
+                other => panic!("expected typed identity-mismatch rejection, got {other:?}"),
+            }
             assert_eq!(wrong.list_devices().unwrap().len(), 1);
             correct
                 .enroll_device_with_timeouts(&code, |_| true, timeouts)
@@ -1075,6 +1116,49 @@ mod tests {
         assert_eq!(enroll_outcome.new_device_id, host_outcome.device_id);
         assert_eq!(correct.list_devices().unwrap().len(), 2);
         assert_eq!(wrong.list_devices().unwrap().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn empty_expected_agent_rejected_and_closed_join_maps_to_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let timeouts = fast_timeouts();
+        let mut options = options_for(dir.path(), "  ");
+        options.ttl_ms = 60_000;
+        let err = DeviceJoinHost::start_with_timeouts(options, timeouts)
+            .await
+            .expect_err("empty expected agent must fail");
+        assert!(
+            matches!(err, DaemonError::InvalidRequest(ref message) if message.contains("expect-agent")),
+            "unexpected empty expected-agent error: {err:?}"
+        );
+        assert!(!dir.path().join("identity.json").exists());
+
+        let existing_dir = tempfile::tempdir().unwrap();
+        let existing = Daemon::init_with_device_name(
+            existing_dir.path(),
+            "Alice",
+            "Existing",
+            "existing-unavailable-pass",
+        )
+        .unwrap();
+        let join_dir = tempfile::tempdir().unwrap();
+        let host = DeviceJoinHost::start_with_timeouts(
+            options_for(join_dir.path(), existing.agent_id()),
+            timeouts,
+        )
+        .await
+        .unwrap();
+        let code = host.enrollment_code().to_string();
+        drop(host);
+        let err = existing
+            .enroll_device_with_timeouts(&code, |_| panic!("must not prompt"), timeouts)
+            .await
+            .expect_err("closed join must fail");
+        assert!(
+            matches!(err, DaemonError::DeviceEnrollmentUnavailable),
+            "expected typed unavailable error, got {err:?}"
+        );
+        assert_eq!(existing.list_devices().unwrap().len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1096,7 +1180,7 @@ mod tests {
             accept: Duration::from_secs(3),
             dial: Duration::from_secs(6),
         };
-        let mut options = options_for(new_dir.path());
+        let mut options = options_for(new_dir.path(), existing.agent_id());
         options.ttl_ms = 4_000;
         options.now_ms = now_ms();
         let host = DeviceJoinHost::start_with_timeouts(options, timeouts)
@@ -1131,12 +1215,6 @@ mod tests {
             accept: Duration::from_secs(2),
             dial: Duration::from_secs(5),
         };
-        let mut options = options_for(new_dir.path());
-        options.ttl_ms = 60_000;
-        let host = DeviceJoinHost::start_with_timeouts(options, host_timeouts)
-            .await
-            .unwrap();
-        let code = host.enrollment_code().to_string();
         let existing = Daemon::init_with_device_name(
             existing_dir.path(),
             "Alice",
@@ -1144,6 +1222,12 @@ mod tests {
             "existing-timeout-pass",
         )
         .unwrap();
+        let mut options = options_for(new_dir.path(), existing.agent_id());
+        options.ttl_ms = 60_000;
+        let host = DeviceJoinHost::start_with_timeouts(options, host_timeouts)
+            .await
+            .unwrap();
+        let code = host.enrollment_code().to_string();
         let existing_timeouts = EnrollmentTimeouts {
             human: Duration::from_secs(2),
             io: Duration::from_millis(500),
@@ -1197,7 +1281,7 @@ mod tests {
             advertise: None,
             ttl_ms: 600_000,
             now_ms: 1,
-            expected_agent_id: None,
+            expected_agent_id: "prg_aaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
         };
         let debug = format!("{options:?}");
         assert!(!debug.contains("super-secret-local-pass"));
@@ -1215,9 +1299,12 @@ mod tests {
             accept: Duration::from_secs(2),
             dial: Duration::from_secs(5),
         };
-        let host = DeviceJoinHost::start_with_timeouts(options_for(new_dir.path()), timeouts)
-            .await
-            .unwrap();
+        let host = DeviceJoinHost::start_with_timeouts(
+            options_for(new_dir.path(), identity.agent_id()),
+            timeouts,
+        )
+        .await
+        .unwrap();
         let code = host.enrollment_code().to_string();
         let host_task = host.wait_for_existing_device(|_| true);
         let raw_task = raw_existing_enroll_without_ack(

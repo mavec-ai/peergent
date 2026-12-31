@@ -19,8 +19,6 @@ const PEER: PeerView = {
   relationshipId: "rel_1",
   state: "active",
   preset: "restricted",
-  mode: "mediated",
-  lowerSecurityTier: false,
   keyState: "v3",
   legacyV2: false,
   peerKeyGeneration: 0,
@@ -141,7 +139,9 @@ describe("Conversation transcript and Ask agent", () => {
     expect(within(outbound).getByText("SENT")).toBeInTheDocument();
     expect(within(outbound).getByText("Thanks, I will check.")).toBeInTheDocument();
     expect(screen.getByText("2 message(s)")).toBeInTheDocument();
-    // Pending approvals banner links to the filtered approval center.
+    // Pending approvals banner explains exact-draft approval (no citation) and links to the filtered center.
+    expect(screen.getByText(/Nothing is sent until you explicitly approve/)).toBeInTheDocument();
+    expect(screen.queryByText(/citation/i)).not.toBeInTheDocument();
     const link = screen.getByRole("link", { name: "Open Approval center" });
     expect(link).toHaveAttribute("href", "/approvals?peer=prg_bob");
     // Loading transcript only performs GET requests (never mutates).

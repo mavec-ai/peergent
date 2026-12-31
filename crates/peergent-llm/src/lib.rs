@@ -10,7 +10,18 @@ pub mod client;
 pub mod error;
 pub mod reviewer;
 
-pub use broker::{BrokerAgent, BrokerInput, BrokerOutput, FreeBusyProvider, FreeBusySlot};
-pub use client::{ChatModel, ChatRequest, ChatTimeouts, OpenAiCompatClient};
+pub use broker::{
+    BROKER_PROMPT_ID, BROKER_SYSTEM_PROMPT, BrokerAgent, BrokerInput, BrokerOutput, BrokerProposal,
+    BrokerQuickReply, DEFAULT_BROKER_MAX_TOKENS, FreeBusyProvider, FreeBusySlot,
+    MAX_BROKER_QUICK_REPLY_PROMPT_CHARS, render_quick_replies_json,
+};
+pub use client::{
+    CHAT_TEMPERATURE, ChatModel, ChatRequest, ChatTimeouts, OpenAiCompatClient,
+    validate_extra_headers,
+};
 pub use error::LlmError;
-pub use reviewer::{ReviewInput, Reviewer};
+pub use reviewer::{
+    DEFAULT_REVIEWER_MAX_TOKENS, REVIEWER_PROMPT_ID, REVIEWER_REQUEST_VERSION,
+    REVIEWER_SYSTEM_PROMPT, ReviewInput, Reviewer, request_for_review,
+    request_for_review_with_max_tokens,
+};

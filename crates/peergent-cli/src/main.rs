@@ -5,6 +5,7 @@
 //! raw inbound messages, revoking peers) live here and are intentionally NOT
 //! exposed over the MCP server used by host agents.
 
+mod connectors;
 #[cfg(test)]
 mod ux_tests;
 
@@ -14,21 +15,29 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{SyncSender, sync_channel},
+    },
     time::Duration,
 };
 
 use clap::{Parser, Subcommand, ValueEnum};
 use peergent::{
-    AcpAgentSpec, AcpAsk, AcpRuntime, AuditEntry, BrokerDraft, BrokerDraftOutcome, BrokerOptions,
-    Daemon, DaemonError, DaemonOptions, DeviceEnrollPrompt, DeviceJoinHost, DeviceJoinOptions,
-    DeviceJoinPrompt, EndpointDescriptor, IdentityRotationOutcome, IrohConfig,
-    MAX_ACP_TIMEOUT_SECS, MessageDirection, PairingHost, PostboxApi, PostboxClientConfig,
-    PostboxEndpoint, ResolveOutcome, RuleExpiry, SetupOptionsView, StoredMessage, SubmitOutcome,
-    TcpPostboxClient, TransportOptions,
+    AcpAgentSpec, AcpAsk, AcpRuntime, AgentHandle, AuditEntry, BrokerDraft, BrokerDraftOutcome,
+    BrokerOptions, DEFAULT_AUTH_PROVIDER, DEFAULT_CPU_PERCENT, DEFAULT_FILE_MIB,
+    DEFAULT_MEMORY_MIB, DEFAULT_TASKS_MAX, DEFAULT_WORKSPACE_MIB, Daemon, DaemonError,
+    DaemonOptions, DeviceEnrollPrompt, DeviceJoinHost, DeviceJoinOptions, DeviceJoinPrompt,
+    EndpointDescriptor, IdentityRotationOutcome, IrohConfig, MAX_ACP_TIMEOUT_SECS, MAX_CPU_PERCENT,
+    MAX_TASKS_MAX, MIN_CPU_PERCENT, MIN_TASKS_MAX, MessageDirection, PairingHost, PostboxApi,
+    PostboxClientConfig, PostboxEndpoint, ResolveOutcome, ResourceLimits, RuleExpiry,
+    SetupOptionsView, StoredMessage, SubmitOutcome, TcpPostboxClient, TransportOptions,
     chat::{ChatCommand, ChatSession, parse_chat_command},
+    diagnose_sandbox_with_limits, inspect_credential_store, parse_auth_providers_env,
+    probe_opencode_binary, resolve_allowed_hosts_env, run_sandbox_relay,
     util::now_ms,
-    write_backup_file_new,
+    validate_model_for_providers, write_backup_file_new,
 };
 use peergent_adapters::{
     AdapterError, Agent, InstallContext, PathOverrides,
@@ -39,11 +48,14 @@ use peergent_adapters::{
     templates::print_snippet,
 };
 use peergent_core::{
-    Approval, ApprovalDecision, ApprovalStatus, Capability, ExpiryBasis, JobPreview,
-    MAX_JOB_TTL_MS, MIN_JOB_TTL_MS, OngoingJob, OngoingJobKind, Part, RelationshipMode,
-    RelationshipState, RuleEffect, RuleProposal, RuleProposalStatus, TrustPreset, UserMessage,
-    UserMessageKind, VerifiedCitation, format_utc_ms, normalize_supported_data_classes,
-    validate_job_creation, validate_rule_fields, validate_rule_proposal, verify_approval_citations,
+    Approval, ApprovalDecision, ApprovalStatus, Capability, DEFAULT_QUICK_REPLY_MAX_USES,
+    DEFAULT_QUICK_REPLY_TTL_HOURS, ExpiryBasis, JobPreview, MAX_JOB_TTL_MS,
+    MAX_QUICK_REPLY_TTL_HOURS, MIN_JOB_TTL_MS, MIN_QUICK_REPLY_TTL_HOURS, OngoingJob,
+    OngoingJobKind, Part, QuickReplyPreview, QuickReplyTemplate, RelationshipState, RuleEffect,
+    RuleProposal, RuleProposalStatus, TrustPreset, UserMessage, UserMessageKind, format_utc_ms,
+    is_valid_choice_id, normalize_supported_data_classes, normalize_template_label,
+    validate_create_expiry, validate_job_creation, validate_max_uses, validate_rule_fields,
+    validate_rule_proposal, validate_template_text,
 };
 use peergent_crypto::{
     DEVICE_ENROLL_SCHEME_PREFIX, DEVICE_ENROLL_TTL_MS, MAX_BACKUP_FILE_BYTES,
@@ -120,7 +132,7 @@ enum Commands {
         #[arg(long)]
         advertise: Option<String>,
     },
-    /// Inspect paired peers and change per-peer trust preset or outbound mode (human only)
+    /// Inspect paired peers and change per-peer trust preset (human only)
     Peers {
         #[command(subcommand)]
         command: PeersCommands,
@@ -135,17 +147,15 @@ enum Commands {
         #[command(subcommand)]
         command: JobsCommands,
     },
-    /// Submit a draft for mediated review/delivery
+    /// Send an exact human-typed message (human-only; requires an interactive TTY)
     Send {
         #[arg(long)]
         peer: String,
         #[arg(long)]
         text: String,
-        #[arg(long)]
-        request: Option<String>,
     },
     /// Ask a local draft runtime (broker model or external ACP harness) to draft a
-    /// mediated reply to a peer
+    /// reply to a peer (always held for human approval or denied; never auto-sent)
     Ask {
         #[arg(long)]
         peer: String,
@@ -167,12 +177,9 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Approve a held draft with a daemon-verified citation (human only)
+    /// Approve a held draft with one local gesture on its exact hash (human only)
     Approve {
         approval_id: String,
-        /// Cite a previously recorded human message; omit to record your typed confirmation
-        #[arg(long)]
-        cite: Option<String>,
         #[arg(long)]
         reason: Option<String>,
     },
@@ -182,7 +189,8 @@ enum Commands {
         #[arg(long)]
         reason: Option<String>,
     },
-    /// Drop/discard a held draft without delivery (human only)
+    /// Drop/discard a held draft without delivery (human only; secondary to deny)
+    #[command(hide = true)]
     Drop {
         approval_id: String,
         #[arg(long)]
@@ -217,6 +225,35 @@ enum Commands {
     Devices {
         #[command(subcommand)]
         command: DevicesCommands,
+    },
+    /// Manage the connector credential vault and calendar action grants
+    Connectors {
+        #[command(subcommand)]
+        command: connectors::ConnectorsCommands,
+    },
+    /// Internal privilege-separated connector worker
+    #[command(name = "connector-worker", hide = true)]
+    ConnectorWorker {
+        #[arg(long)]
+        vault: PathBuf,
+        #[arg(long)]
+        passphrase_file: PathBuf,
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        token_file: PathBuf,
+        #[arg(long)]
+        run_dir: PathBuf,
+    },
+    /// Manage human-authored typed quick replies (human-only create/revoke)
+    Templates {
+        #[command(subcommand)]
+        command: TemplatesCommands,
+    },
+    /// Manage the flagged-inbound quick-reply latch (human only)
+    Flags {
+        #[command(subcommand)]
+        command: FlagsCommands,
     },
     /// Run the MCP stdio server for host agents
     Mcp,
@@ -255,6 +292,55 @@ enum Commands {
         #[arg(long)]
         home: Option<PathBuf>,
     },
+    /// Internal Linux sandbox relay: loopback TCP proxy -> host Unix socket
+    #[command(name = "sandbox-relay", hide = true)]
+    SandboxRelay {
+        #[arg(long)]
+        unix_socket: PathBuf,
+        #[arg(long)]
+        token_file: PathBuf,
+        #[arg(long)]
+        file_limit_bytes: u64,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TemplatesCommands {
+    /// List quick replies for current connections (read-only)
+    List {
+        #[arg(long)]
+        peer: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create an exact-text quick reply (TTY + typed confirmation; --dry-run previews)
+    Create {
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        label: String,
+        #[arg(long)]
+        text: String,
+        #[arg(long, default_value_t = DEFAULT_QUICK_REPLY_TTL_HOURS)]
+        expires_in_hours: u64,
+        #[arg(long, default_value_t = DEFAULT_QUICK_REPLY_MAX_USES)]
+        max_uses: u32,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Revoke a quick reply immediately (TTY + confirmation; idempotent)
+    Revoke { choice_id: String },
+}
+
+#[derive(Subcommand)]
+enum FlagsCommands {
+    /// Clear the flagged-inbound quick-reply latch with the displayed token
+    Clear {
+        #[arg(long)]
+        peer: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -291,13 +377,6 @@ enum PeersCommands {
         peer: String,
         #[arg(long)]
         preset: String,
-    },
-    /// Change the outbound mode for a peer (human only; Direct is lower security)
-    SetMode {
-        #[arg(long)]
-        peer: String,
-        #[arg(long)]
-        mode: String,
     },
 }
 
@@ -476,9 +555,9 @@ enum DevicesCommands {
         /// Reachable host:port to advertise when --listen is a wildcard
         #[arg(long)]
         advertise: Option<String>,
-        /// Optional expected existing agent_id to pin before prompting
+        /// Required existing agent_id to pin before prompting (run `peergent status` on the existing device)
         #[arg(long)]
-        expect_agent: Option<String>,
+        expect_agent: String,
     },
     /// Enroll this existing device's identity to a waiting new device
     Enroll {
@@ -588,8 +667,51 @@ fn build_openai_model(
             "{model_var} is required when {base_url_var} is set"
         ))));
     }
-    let client = OpenAiCompatClient::new(base_url, api_key, model)?;
+    let client = OpenAiCompatClient::new(base_url, api_key, model)?
+        .with_extra_headers(parse_extra_headers_env()?)?;
     Ok(Some(Arc::new(client)))
+}
+
+fn parse_max_tokens_env(var: &str, default: u32, max: u32) -> CliResult<u32> {
+    match std::env::var(var) {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let value: u32 = raw
+                .trim()
+                .parse()
+                .map_err(|_| CliError(format!("{var} must be an integer between 1 and {max}")))?;
+            if value == 0 || value > max {
+                return Err(Box::new(CliError(format!(
+                    "{var} must be between 1 and {max}"
+                ))));
+            }
+            Ok(value)
+        }
+        _ => Ok(default),
+    }
+}
+
+fn parse_extra_headers_env() -> CliResult<Vec<(String, String)>> {
+    let raw = std::env::var("PEERGENT_LLM_EXTRA_HEADERS").unwrap_or_default();
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|_| {
+        CliError(
+            "PEERGENT_LLM_EXTRA_HEADERS must be a JSON object of string header values".to_string(),
+        )
+    })?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| CliError("PEERGENT_LLM_EXTRA_HEADERS must be a JSON object".to_string()))?;
+    let mut headers = Vec::with_capacity(object.len());
+    for (name, value) in object {
+        let value = value.as_str().ok_or_else(|| {
+            CliError("PEERGENT_LLM_EXTRA_HEADERS values must be strings".to_string())
+        })?;
+        headers.push((name.clone(), value.to_string()));
+    }
+    peergent_llm::validate_extra_headers(&headers).map_err(|err| CliError(err.to_string()))?;
+    Ok(headers)
 }
 
 fn build_reviewer() -> CliResult<Option<Arc<dyn ChatModel>>> {
@@ -623,8 +745,17 @@ fn build_broker(reviewer: Option<Arc<dyn ChatModel>>) -> CliResult<Option<Broker
         None => reviewer,
     };
     let auto_draft = parse_auto_draft()?;
+    let max_tokens = parse_max_tokens_env(
+        "PEERGENT_BROKER_MAX_TOKENS",
+        peergent_llm::DEFAULT_BROKER_MAX_TOKENS,
+        16_384,
+    )?;
     match broker_model {
-        Some(model) => Ok(Some(BrokerOptions::new(model).with_auto_draft(auto_draft))),
+        Some(model) => Ok(Some(
+            BrokerOptions::new(model)
+                .with_auto_draft(auto_draft)
+                .with_max_tokens(max_tokens),
+        )),
         None if auto_draft => Err(Box::new(CliError(
             "PEERGENT_AUTO_DRAFT is enabled but no broker model is configured; set \
              PEERGENT_BROKER_BASE_URL and PEERGENT_BROKER_MODEL (or PEERGENT_REVIEWER_*)"
@@ -634,19 +765,61 @@ fn build_broker(reviewer: Option<Arc<dyn ChatModel>>) -> CliResult<Option<Broker
     }
 }
 
-fn build_acp() -> CliResult<Option<AcpRuntime>> {
-    let agent_raw = std::env::var("PEERGENT_ACP_AGENT").unwrap_or_default();
-    let agent = agent_raw.trim();
-    let command_raw = std::env::var("PEERGENT_ACP_COMMAND").unwrap_or_default();
-    let command = command_raw.trim();
-    let timeout_raw = std::env::var("PEERGENT_ACP_TIMEOUT_SECS").unwrap_or_default();
-    let timeout_raw = timeout_raw.trim();
-    let timeout = if timeout_raw.is_empty() {
+fn read_env_utf8(name: &str) -> CliResult<Option<String>> {
+    match std::env::var_os(name) {
+        None => Ok(None),
+        Some(value) => value.into_string().map(Some).map_err(|_| {
+            Box::new(CliError(format!("{name} is not valid UTF-8"))) as Box<dyn std::error::Error>
+        }),
+    }
+}
+
+struct AcpEnvConfig {
+    timeout: Duration,
+    allowed_hosts: Vec<String>,
+    providers: Vec<String>,
+    model: Option<String>,
+    limits: ResourceLimits,
+}
+
+fn parse_acp_u64_env(name: &str, raw: Option<&str>) -> CliResult<Option<u64>> {
+    let Some(text) = raw.map(str::trim).filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    text.parse::<u64>().map(Some).map_err(|_| {
+        Box::new(CliError(format!("{name}='{text}' is not an integer")))
+            as Box<dyn std::error::Error>
+    })
+}
+
+fn parse_acp_env_config() -> CliResult<Option<AcpEnvConfig>> {
+    let agent_raw = read_env_utf8("PEERGENT_ACP_AGENT")?;
+    let agent = agent_raw.as_deref().unwrap_or("").trim();
+    let command_raw = read_env_utf8("PEERGENT_ACP_COMMAND")?;
+    let command = command_raw.as_deref().unwrap_or("").trim();
+    let timeout_raw = read_env_utf8("PEERGENT_ACP_TIMEOUT_SECS")?;
+    let timeout_text = timeout_raw.as_deref().unwrap_or("").trim();
+    let hosts_raw = read_env_utf8("PEERGENT_ACP_ALLOWED_HOSTS")?;
+    let providers_raw = read_env_utf8("PEERGENT_ACP_AUTH_PROVIDERS")?;
+    let model_raw = read_env_utf8("PEERGENT_ACP_MODEL")?;
+    let cpu_raw = read_env_utf8("PEERGENT_ACP_CPU_PERCENT")?;
+    let memory_raw = read_env_utf8("PEERGENT_ACP_MEMORY_MIB")?;
+    let tasks_raw = read_env_utf8("PEERGENT_ACP_TASKS_MAX")?;
+    let workspace_raw = read_env_utf8("PEERGENT_ACP_WORKSPACE_MIB")?;
+    let file_raw = read_env_utf8("PEERGENT_ACP_FILE_MIB")?;
+
+    if !command.is_empty() {
+        return Err(Box::new(CliError(
+            "PEERGENT_ACP_COMMAND is not supported in Phase 1; use PEERGENT_ACP_AGENT=opencode (strict Linux bubblewrap sandbox only)"
+                .to_string(),
+        )));
+    }
+    let timeout = if timeout_text.is_empty() {
         None
     } else {
-        let seconds: u64 = timeout_raw.parse().map_err(|_| {
+        let seconds: u64 = timeout_text.parse().map_err(|_| {
             CliError(format!(
-                "PEERGENT_ACP_TIMEOUT_SECS='{timeout_raw}' is not an integer number of seconds"
+                "PEERGENT_ACP_TIMEOUT_SECS='{timeout_text}' is not an integer number of seconds"
             ))
         })?;
         if seconds == 0 || seconds > MAX_ACP_TIMEOUT_SECS {
@@ -656,31 +829,141 @@ fn build_acp() -> CliResult<Option<AcpRuntime>> {
         }
         Some(Duration::from_secs(seconds))
     };
-    let spec = match (agent.is_empty(), command.is_empty()) {
-        (true, true) => {
-            if timeout.is_some() {
-                return Err(Box::new(CliError(
-                    "PEERGENT_ACP_TIMEOUT_SECS is set but no ACP agent is configured; set \
-                     PEERGENT_ACP_AGENT (opencode|claude|codex|gemini) or PEERGENT_ACP_COMMAND"
-                        .to_string(),
-                )));
-            }
-            return Ok(None);
+    if agent.is_empty() {
+        let orphan = [
+            ("PEERGENT_ACP_TIMEOUT_SECS", timeout_text),
+            (
+                "PEERGENT_ACP_ALLOWED_HOSTS",
+                hosts_raw.as_deref().unwrap_or("").trim(),
+            ),
+            (
+                "PEERGENT_ACP_AUTH_PROVIDERS",
+                providers_raw.as_deref().unwrap_or("").trim(),
+            ),
+            (
+                "PEERGENT_ACP_MODEL",
+                model_raw.as_deref().unwrap_or("").trim(),
+            ),
+            (
+                "PEERGENT_ACP_CPU_PERCENT",
+                cpu_raw.as_deref().unwrap_or("").trim(),
+            ),
+            (
+                "PEERGENT_ACP_MEMORY_MIB",
+                memory_raw.as_deref().unwrap_or("").trim(),
+            ),
+            (
+                "PEERGENT_ACP_TASKS_MAX",
+                tasks_raw.as_deref().unwrap_or("").trim(),
+            ),
+            (
+                "PEERGENT_ACP_WORKSPACE_MIB",
+                workspace_raw.as_deref().unwrap_or("").trim(),
+            ),
+            (
+                "PEERGENT_ACP_FILE_MIB",
+                file_raw.as_deref().unwrap_or("").trim(),
+            ),
+        ]
+        .into_iter()
+        .find(|(_, value)| !value.is_empty());
+        if let Some((name, _)) = orphan {
+            return Err(Box::new(CliError(format!(
+                "{name} is set but no ACP agent is configured; set PEERGENT_ACP_AGENT=opencode"
+            ))));
         }
-        (false, false) => {
-            return Err(Box::new(CliError(
-                "set either PEERGENT_ACP_AGENT or PEERGENT_ACP_COMMAND, not both".to_string(),
-            )));
-        }
-        (false, true) => AcpAgentSpec::preset(agent)
-            .map_err(|err| CliError(format!("invalid PEERGENT_ACP_AGENT: {err}")))?,
-        (true, false) => AcpAgentSpec::from_command_line(command)
-            .map_err(|err| CliError(format!("invalid PEERGENT_ACP_COMMAND: {err}")))?,
-    };
-    let mut runtime = AcpRuntime::new(spec);
-    if let Some(timeout) = timeout {
-        runtime = runtime.with_timeout(timeout);
+        return Ok(None);
     }
+    if !agent.eq_ignore_ascii_case("opencode") {
+        return Err(Box::new(CliError(format!(
+            "PEERGENT_ACP_AGENT='{agent}' is not supported in Phase 1; only PEERGENT_ACP_AGENT=opencode is supported in the strict Linux bubblewrap sandbox"
+        ))));
+    }
+    let providers = match providers_raw.as_deref().map(str::trim) {
+        None | Some("") => vec![DEFAULT_AUTH_PROVIDER.to_string()],
+        Some(raw) => parse_auth_providers_env(raw).map_err(|err| {
+            Box::new(CliError(format!(
+                "invalid PEERGENT_ACP_AUTH_PROVIDERS: {err}"
+            ))) as Box<dyn std::error::Error>
+        })?,
+    };
+    let allowed_hosts =
+        resolve_allowed_hosts_env(hosts_raw.as_deref(), &providers).map_err(|err| {
+            Box::new(CliError(format!("invalid ACP egress allowlist: {err}")))
+                as Box<dyn std::error::Error>
+        })?;
+    let model = match model_raw.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => Some(
+            validate_model_for_providers(raw, &providers).map_err(|err| {
+                Box::new(CliError(format!("invalid PEERGENT_ACP_MODEL: {err}")))
+                    as Box<dyn std::error::Error>
+            })?,
+        ),
+    };
+    let cpu_raw_value = parse_acp_u64_env("PEERGENT_ACP_CPU_PERCENT", cpu_raw.as_deref())?
+        .unwrap_or(u64::from(DEFAULT_CPU_PERCENT));
+    let memory_mib = parse_acp_u64_env("PEERGENT_ACP_MEMORY_MIB", memory_raw.as_deref())?
+        .unwrap_or(DEFAULT_MEMORY_MIB);
+    let tasks_raw_value = parse_acp_u64_env("PEERGENT_ACP_TASKS_MAX", tasks_raw.as_deref())?
+        .unwrap_or(u64::from(DEFAULT_TASKS_MAX));
+    let workspace_mib = parse_acp_u64_env("PEERGENT_ACP_WORKSPACE_MIB", workspace_raw.as_deref())?
+        .unwrap_or(DEFAULT_WORKSPACE_MIB);
+    let default_file_mib = DEFAULT_FILE_MIB.min(workspace_mib);
+    let file_mib = parse_acp_u64_env("PEERGENT_ACP_FILE_MIB", file_raw.as_deref())?
+        .unwrap_or(default_file_mib);
+    let limits = ResourceLimits {
+        cpu_percent: u32::try_from(cpu_raw_value).map_err(|_| {
+            CliError(format!(
+                "PEERGENT_ACP_CPU_PERCENT must be between {MIN_CPU_PERCENT} and {MAX_CPU_PERCENT}"
+            ))
+        })?,
+        memory_mib,
+        tasks_max: u32::try_from(tasks_raw_value).map_err(|_| {
+            CliError(format!(
+                "PEERGENT_ACP_TASKS_MAX must be between {MIN_TASKS_MAX} and {MAX_TASKS_MAX}"
+            ))
+        })?,
+        workspace_mib,
+        tmp_mib: peergent::DEFAULT_TMP_MIB,
+        file_mib,
+    };
+    limits.validate().map_err(|err| {
+        Box::new(CliError(format!("invalid ACP resource limits: {err}")))
+            as Box<dyn std::error::Error>
+    })?;
+    let timeout = timeout.unwrap_or(peergent::DEFAULT_ACP_TIMEOUT);
+    Ok(Some(AcpEnvConfig {
+        timeout,
+        allowed_hosts,
+        providers,
+        model,
+        limits,
+    }))
+}
+
+fn build_acp() -> CliResult<Option<AcpRuntime>> {
+    let Some(config) = parse_acp_env_config()? else {
+        return Ok(None);
+    };
+    let spec = AcpAgentSpec::preset("opencode").map_err(|err| {
+        Box::new(CliError(format!("invalid PEERGENT_ACP_AGENT: {err}")))
+            as Box<dyn std::error::Error>
+    })?;
+    let relay_binary = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map_err(|err| {
+            Box::new(CliError(format!(
+                "failed to resolve current executable for sandbox relay: {err}"
+            ))) as Box<dyn std::error::Error>
+        })?;
+    let runtime = AcpRuntime::new(spec)
+        .with_timeout(config.timeout)
+        .with_allowed_hosts(config.allowed_hosts)
+        .with_auth_providers(config.providers)
+        .with_model(config.model)
+        .with_relay_binary(relay_binary)
+        .with_resource_limits(config.limits);
     Ok(Some(runtime))
 }
 
@@ -693,9 +976,7 @@ fn parse_postbox_poll_secs(raw: &str) -> CliResult<Option<u64>> {
         return Ok(None);
     }
     let secs: u64 = trimmed.parse().map_err(|_| {
-        CliError(format!(
-            "PEERGENT_POSTBOX_POLL_SECS='{trimmed}' is not an integer number of seconds"
-        ))
+        CliError("PEERGENT_POSTBOX_POLL_SECS is not an integer number of seconds".to_string())
     })?;
     if secs == 0 || secs > POSTBOX_MAX_POLL_SECS {
         return Err(Box::new(CliError(format!(
@@ -719,9 +1000,10 @@ fn build_postbox() -> CliResult<Option<(Arc<dyn PostboxApi>, u64)>> {
         return Ok(None);
     }
     let endpoint = PostboxEndpoint::parse(url).map_err(|_| {
-        CliError(format!(
-            "invalid PEERGENT_POSTBOX_URL '{url}': expected tcp://host:port with no credentials, path, query, or fragment"
-        ))
+        CliError(
+            "invalid PEERGENT_POSTBOX_URL: expected tcp://host:port with no credentials, path, query, or fragment"
+                .to_string(),
+        )
     })?;
     let poll_secs = poll.unwrap_or(POSTBOX_DEFAULT_POLL_SECS);
     let client: Arc<dyn PostboxApi> = Arc::new(TcpPostboxClient::new(
@@ -747,24 +1029,35 @@ fn cli_transport_options(no_iroh: bool) -> TransportOptions {
     }
 }
 
-fn build_daemon_options(no_iroh: bool) -> CliResult<DaemonOptions> {
+fn build_daemon_options(dir: &Path, no_iroh: bool) -> CliResult<DaemonOptions> {
+    let reviewer_max_tokens = parse_max_tokens_env(
+        "PEERGENT_REVIEWER_MAX_TOKENS",
+        peergent_llm::DEFAULT_REVIEWER_MAX_TOKENS,
+        8_192,
+    )?;
+    let _ = parse_extra_headers_env()?;
     let reviewer = build_reviewer()?;
     let broker = build_broker(reviewer.clone())?;
     let acp = build_acp()?;
     let postbox = build_postbox()?.map(|(client, _poll_secs)| client);
-    Ok(DaemonOptions {
+    let connector = connectors::build_connector_runtime(dir)?;
+    let mut options = DaemonOptions {
         reviewer,
+        reviewer_max_tokens: Some(reviewer_max_tokens),
         transport: cli_transport_options(no_iroh),
         broker,
         acp,
         extra_inbound_detector: None,
         postbox,
-    })
+        connector: None,
+    };
+    options = options.with_connector(connector);
+    Ok(options)
 }
 
 fn open_daemon(dir: &Path, no_iroh: bool) -> CliResult<Daemon> {
     let pass = passphrase()?;
-    let options = build_daemon_options(no_iroh)?;
+    let options = build_daemon_options(dir, no_iroh)?;
     Ok(Daemon::open_with_options(dir, &pass, options)?)
 }
 
@@ -850,12 +1143,17 @@ fn rotation_confirmation_prompt(target_device_id: Option<&str>) -> String {
 fn device_join_prompt_lines(prompt: &DeviceJoinPrompt) -> Vec<String> {
     vec![
         "warning: only confirm if the agent_id and ML-DSA fingerprint match your existing device; otherwise you may be installing an impostor identity.".to_string(),
-        format!("Existing agent: {} ({})", prompt.display_name, prompt.agent_id),
+        format!(
+            "Existing agent: {} ({})",
+            sanitize_card_text(&prompt.display_name, 80),
+            prompt.agent_id
+        ),
         format!("Key generation: {}", prompt.key_generation),
         format!("ML-DSA fingerprint: {}", prompt.ml_dsa_fingerprint),
         format!(
             "Existing device: {} ({})",
-            prompt.existing_device_name, prompt.existing_device_id
+            sanitize_card_text(&prompt.existing_device_name, 80),
+            prompt.existing_device_id
         ),
         format!("SAS: {}", prompt.sas.display()),
     ]
@@ -870,7 +1168,8 @@ fn device_enroll_prompt_lines(prompt: &DeviceEnrollPrompt) -> Vec<String> {
         format!("ML-DSA fingerprint: {}", prompt.ml_dsa_fingerprint),
         format!(
             "New device: {} ({})",
-            prompt.new_device_name, prompt.new_device_id
+            sanitize_card_text(&prompt.new_device_name, 80),
+            prompt.new_device_id
         ),
         format!("SAS: {}", prompt.sas.display()),
     ]
@@ -914,6 +1213,19 @@ fn prompt_device_enroll(prompt: &DeviceEnrollPrompt) -> bool {
     matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
+fn doctor_acp_providers() -> Vec<String> {
+    let raw = std::env::var_os("PEERGENT_ACP_AUTH_PROVIDERS")
+        .and_then(|value| value.into_string().ok())
+        .unwrap_or_default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        vec![DEFAULT_AUTH_PROVIDER.to_string()]
+    } else {
+        parse_auth_providers_env(trimmed)
+            .unwrap_or_else(|_| vec![DEFAULT_AUTH_PROVIDER.to_string()])
+    }
+}
+
 fn doctor_warnings(status: &serde_json::Value) -> Vec<String> {
     let mut warnings = Vec::new();
     if status["legacy_pq_keys"] == true {
@@ -926,6 +1238,80 @@ fn doctor_warnings(status: &serde_json::Value) -> Vec<String> {
             "warning: root ML-DSA key is legacy-derived and remains legacy root authority; old v1 keystores/backups stay root-equivalent until you create a fresh identity".to_string(),
         );
     }
+    if let Some(connectors) = status["connectors"].as_object() {
+        let vault_present = connectors
+            .get("vault_present")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let vault_ok = connectors
+            .get("vault_permissions_ok")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let pass_present = connectors
+            .get("passphrase_present")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let pass_ok = connectors
+            .get("passphrase_permissions_ok")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let configured = connectors
+            .get("connector_configured")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let catalog = connectors
+            .get("catalog_state")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("missing");
+        let grants_active = connectors
+            .get("grants_active")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if vault_present && !pass_present {
+            warnings.push(
+                "warning: connector vault is present but the passphrase file is missing; connector actions will fail closed until it is restored".to_string(),
+            );
+        }
+        if pass_present && !vault_present {
+            warnings.push(
+                "warning: connector passphrase file is present but the vault is missing; link an account or remove the stray passphrase file".to_string(),
+            );
+        }
+        if vault_present && !vault_ok {
+            warnings.push(
+                "warning: connector vault permissions are too open or not owner-controlled; run `chmod 600` on the vault (owner-only)".to_string(),
+            );
+        }
+        if pass_present && !pass_ok {
+            warnings.push(
+                "warning: connector passphrase file permissions are too open or not owner-controlled; run `chmod 600` on the passphrase file".to_string(),
+            );
+        }
+        if vault_present && catalog != "ok" {
+            warnings.push(format!(
+                "warning: connector catalog is {catalog}; run `peergent connectors sync` to rebuild it from the vault"
+            ));
+        }
+        if vault_present && !configured {
+            warnings.push(
+                "warning: connector vault is present but connector mode is off; check passphrase/vault paths".to_string(),
+            );
+        }
+        if grants_active > 0 && status["connector_mode"].as_str() == Some("off") {
+            warnings.push(
+                "warning: connector action grants are active but connector mode is off; the vault/passphrase is not configured".to_string(),
+            );
+        }
+        let mode = connectors
+            .get("mode")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("off");
+        if mode == "vault_worker" && !vault_present && !pass_present {
+            warnings.push(
+                "warning: connector mode is vault_worker (configured by env override) but neither the vault nor passphrase file exists; connector actions fail closed until configured".to_string(),
+            );
+        }
+    }
     if let Some(adapters) = status["adapters"].as_object() {
         for agent in ["opencode", "claude-code", "codex", "gemini", "antigravity"] {
             if adapters
@@ -936,6 +1322,75 @@ fn doctor_warnings(status: &serde_json::Value) -> Vec<String> {
                 warnings.push(format!(
                     "adapter {agent} is installed but differs from the current setup; run `peergent setup {agent}` to refresh (backups are kept)."
                 ));
+            }
+        }
+    }
+    if status["acp_mode"]
+        .as_str()
+        .is_some_and(|mode| mode != "off")
+        && let Some(sandbox) = status["acp_sandbox"].as_object()
+    {
+        if sandbox
+            .get("available")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+        {
+            let reason = sandbox
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unavailable");
+            let remediation = sandbox
+                .get("remediation")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("run `peergent doctor` for details");
+            warnings.push(format!(
+                "warning: ACP sandbox is unavailable ({reason}): {remediation}"
+            ));
+        }
+        if sandbox
+            .get("allowed_hosts")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|hosts| hosts.is_empty())
+        {
+            warnings.push(
+                "warning: ACP egress allowlist is empty; sandboxed OpenCode will have no network access"
+                    .to_string(),
+            );
+        }
+        if let Some(store) = sandbox
+            .get("credential_store")
+            .and_then(serde_json::Value::as_object)
+        {
+            let kind = store
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("missing");
+            if kind == "missing" {
+                warnings.push(
+                    "warning: OpenCode credential store was not found; run `opencode auth login`"
+                        .to_string(),
+                );
+            } else if store
+                .get("oauth_providers")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|items| !items.is_empty())
+            {
+                warnings.push(
+                    "warning: OAuth OpenCode credentials are unsupported in Phase 1; use an API-key credential"
+                        .to_string(),
+                );
+            } else if let Some(error) = store.get("error").and_then(serde_json::Value::as_str) {
+                if error == "credential_metadata_unsupported" {
+                    warnings.push(
+                        "warning: metadata-bearing OpenCode credentials are unsupported in Phase 1; use a metadata-free API-key credential"
+                            .to_string(),
+                    );
+                } else {
+                    warnings.push(
+                        "warning: OpenCode credential store is unreadable; run `peergent doctor` after fixing the file"
+                            .to_string(),
+                    );
+                }
             }
         }
     }
@@ -1004,34 +1459,12 @@ fn confirm_human(action: &str) -> CliResult<()> {
 }
 
 /// True for characters that must never reach a terminal card raw.
+fn format_cli_error(message: &str) -> String {
+    escape_card_text(message)
+}
+
 fn is_unsafe_card_char(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00AD}'
-                | '\u{034F}'
-                | '\u{0600}'..='\u{0605}'
-                | '\u{061C}'
-                | '\u{06DD}'
-                | '\u{070F}'
-                | '\u{0890}'..='\u{0891}'
-                | '\u{08E2}'
-                | '\u{180B}'..='\u{180F}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}'
-                | '\u{FE00}'..='\u{FE0F}'
-                | '\u{FEFF}'
-                | '\u{FFF9}'..='\u{FFFB}'
-                | '\u{110BD}'
-                | '\u{110CD}'
-                | '\u{13430}'..='\u{1343F}'
-                | '\u{1BCA0}'..='\u{1BCA3}'
-                | '\u{1D173}'..='\u{1D17A}'
-                | '\u{E0001}'
-                | '\u{E0020}'..='\u{E007F}'
-                | '\u{E0100}'..='\u{E01EF}'
-        )
+    c.is_control() || peergent_core::is_invisible_format_char(c)
 }
 
 /// Escape unsafe Unicode/control characters as visible ASCII `\u{xxxx}` sequences.
@@ -1081,9 +1514,11 @@ fn format_expiry(expires_at_ms: Option<u64>, basis: ExpiryBasis) -> String {
 
 fn effect_meaning(effect: RuleEffect) -> &'static str {
     match effect {
-        RuleEffect::Allow => "reviewer may auto-send drafts within this exact scope",
-        RuleEffect::Deny => "reviewer should deny drafts in scope",
-        RuleEffect::Ask => "hold drafts for human approval",
+        RuleEffect::Allow => {
+            "tool/context permission only; rules never authorize outbound messages"
+        }
+        RuleEffect::Deny => "deny matching tool/context requests",
+        RuleEffect::Ask => "hold matching tool/context requests for human approval",
     }
 }
 
@@ -1106,7 +1541,6 @@ fn render_rule_card(
     proposal: &RuleProposal,
     source: &UserMessage,
     peer_display: &str,
-    direct_mode: bool,
     existing_rule_covers: bool,
     now_ms: u64,
 ) -> Vec<String> {
@@ -1147,12 +1581,6 @@ fn render_rule_card(
         ),
         format!("Source quote hash: {}", proposal.source_quote_hash),
     ];
-    if direct_mode {
-        lines.push(
-            "WARNING: Direct mode is ON: outbound rules are not consulted in Direct mode."
-                .to_string(),
-        );
-    }
     if proposal.expiry_basis == ExpiryBasis::Default24h {
         lines.push(
             "WARNING: Default 24-hour expiry was applied because no duration was given."
@@ -1193,7 +1621,6 @@ fn render_structured_rule_card(
     expires_at_ms: Option<u64>,
     rule_text: &str,
     peer_display: &str,
-    direct_mode: bool,
     now_ms: u64,
 ) -> Vec<String> {
     let basis = if expires_at_ms.is_some() {
@@ -1210,12 +1637,6 @@ fn render_structured_rule_card(
         format!("Expires: {}", format_expiry(expires_at_ms, basis)),
         format!("Exact rule text: \"{}\"", escape_card_text(rule_text)),
     ];
-    if direct_mode {
-        lines.push(
-            "WARNING: Direct mode is ON: outbound rules are not consulted in Direct mode."
-                .to_string(),
-        );
-    }
     if effect == RuleEffect::Ask {
         lines.push("Ask rules hold drafts for human approval; they never auto-send.".to_string());
     }
@@ -1303,16 +1724,62 @@ fn render_approval_card(approval: &Approval, peer_display: &str, _now_ms: u64) -
     }
     if approval.status == ApprovalStatus::Pending {
         lines.push(format!(
-            "Approve once: reply \"approve {}\" in peergent chat --peer {}, or cite your own message with peergent approve {} --cite <user-message-id>.",
-            approval.id, approval.peer_agent_id, approval.id
+            "Send to {}: `peergent approve {}` (or `approve {}` in peergent chat --peer {}), then confirm.",
+            sanitize_card_text(peer_display, 80),
+            approval.id,
+            approval.id,
+            approval.peer_agent_id
         ));
-        lines.push(format!("Reject: deny {} [note]", approval.id));
-        lines.push(format!("Drop: drop {} [note]", approval.id));
+        lines.push(format!(
+            "Don't send: `peergent deny {} [note]` (or `deny {} [note]` in chat).",
+            approval.id, approval.id
+        ));
         lines.push(
-            "Approving once never creates or widens a rule. Standing rules need a separate preview and confirmation."
+            "One local gesture approves this exact draft hash only; it never creates or widens a rule."
                 .to_string(),
         );
     }
+    lines
+}
+
+fn approval_quick_reply_provenance_lines(
+    daemon: &Daemon,
+    approval: &Approval,
+    now: u64,
+) -> Vec<String> {
+    let Ok(Some(provenance)) = daemon.approval_quick_reply_provenance(&approval.id) else {
+        return Vec::new();
+    };
+    let template = daemon
+        .quick_reply_template_by_id(&provenance.choice_id)
+        .ok()
+        .flatten();
+    let status = match &template {
+        None => "missing".to_string(),
+        Some(template) if template.verify_integrity().is_err() => "integrity_failed".to_string(),
+        Some(template) => template.status(now).as_str().to_string(),
+    };
+    let mut lines = vec![
+        format!("Quick-reply provenance: choice_id {}", provenance.choice_id),
+        format!("Template hash: {}", provenance.template_hash),
+        format!("Template status now: {status}"),
+    ];
+    if status != "active" {
+        lines.push(format!(
+            "WARNING: the source quick reply is now {status}; this held draft is not dropped and can only be sent by explicit human approval."
+        ));
+    }
+    lines
+}
+
+fn render_approval_card_for_daemon(
+    daemon: &Daemon,
+    approval: &Approval,
+    peer_display: &str,
+    now: u64,
+) -> Vec<String> {
+    let mut lines = render_approval_card(approval, peer_display, now);
+    lines.extend(approval_quick_reply_provenance_lines(daemon, approval, now));
     lines
 }
 
@@ -1324,18 +1791,11 @@ fn render_setup_view(view: &SetupOptionsView, now_ms: u64) -> Vec<String> {
             view.peer_agent_id,
             view.relationship_id
         ),
-        format!("Mode: {}", view.mode.as_str()),
         format!("Preset: {}", view.preset.as_str()),
         format!("Existing rules: {}", view.existing_rule_count),
         format!("Pending approvals: {}", view.pending_approval_count),
         format!("Expired pending proposals: {}", view.expired_pending_count),
     ];
-    if view.direct_mode_warning {
-        lines.push(
-            "WARNING: Direct mode is ON: outbound rules are not consulted in Direct mode."
-                .to_string(),
-        );
-    }
     lines.push(
         "No option is enabled. Pick at most one option or edit it to your own words; confirming one option closes the others. Every choice needs an explicit confirmation."
             .to_string(),
@@ -1409,7 +1869,7 @@ fn render_job_card(job: &OngoingJob, peer_display: &str, now_ms: u64) -> Vec<Str
             job.expires_at_ms
         ),
         format!("Task: \"{}\"", escape_card_text(&job.task)),
-        "Each trigger still goes through precheck, reviewer, rules, and human approval holds; Direct mode and flagged inbound turns suppress it; it never sends directly."
+        "Each trigger still goes through precheck, tightening reviewer triage, and human approval holds; flagged inbound turns suppress it; it never auto-sends free text."
             .to_string(),
         format!("Cancel: peergent jobs cancel {}", job.id),
     ]
@@ -1436,7 +1896,7 @@ fn render_job_confirmation(
             preview.expires_at_ms
         ),
         format!("Task: \"{}\"", escape_card_text(&preview.task)),
-        "Each trigger still goes through precheck, reviewer, rules, and human approval holds; Direct mode and flagged inbound turns suppress it; it never sends directly."
+        "Each trigger still goes through precheck, tightening reviewer triage, and human approval holds; flagged inbound turns suppress it; it never auto-sends free text."
             .to_string(),
         "No job has been created yet.".to_string(),
     ];
@@ -1446,19 +1906,6 @@ fn render_job_confirmation(
         lines.push("EXPIRED — cannot create.".to_string());
     }
     lines
-}
-
-fn render_citation_preview(citation: &VerifiedCitation) -> Vec<String> {
-    vec![
-        format!(
-            "Cited your message {} at {} (unix {} ms)",
-            citation.message_id,
-            format_utc_ms(citation.created_at_ms),
-            citation.created_at_ms
-        ),
-        format!("\"{}\"", escape_card_text(&citation.text)),
-        format!("Quote hash: {}", citation.quote_hash),
-    ]
 }
 
 struct AuditFilter {
@@ -1572,6 +2019,37 @@ fn cli_rule_expiry(
     }
 }
 
+fn submit_outcome_json(outcome: &SubmitOutcome) -> serde_json::Value {
+    match outcome {
+        SubmitOutcome::Sent { message_id } => {
+            serde_json::json!({"status": "sent", "message_id": message_id})
+        }
+        SubmitOutcome::Queued {
+            message_id,
+            expires_at_ms,
+        } => serde_json::json!({
+            "status": "queued",
+            "message_id": message_id,
+            "expires_at_ms": expires_at_ms,
+        }),
+        SubmitOutcome::Held {
+            approval_id,
+            code,
+            reason,
+        } => serde_json::json!({
+            "status": "held",
+            "approval_id": approval_id,
+            "code": code,
+            "reason": reason,
+        }),
+        SubmitOutcome::Denied { code, reason } => serde_json::json!({
+            "status": "denied",
+            "code": code,
+            "reason": reason,
+        }),
+    }
+}
+
 fn resolve_outcome_json(outcome: &ResolveOutcome) -> serde_json::Value {
     match outcome {
         ResolveOutcome::Sent { message_id } => {
@@ -1594,7 +2072,8 @@ fn pairing_peer_lines(prompt: &peergent::PairingPrompt) -> Vec<String> {
     vec![
         format!(
             "Peer: {} ({})",
-            prompt.peer.display_name, prompt.peer.agent_id
+            sanitize_card_text(&prompt.peer.display_name, 80),
+            prompt.peer.agent_id
         ),
         format!("Peer key generation: {}", prompt.peer.key_generation),
         format!(
@@ -1621,14 +2100,15 @@ fn replacement_warning_lines(prompt: &peergent::PairingPrompt) -> Vec<String> {
     vec![
         format!(
             "warning: pairing will replace existing live relationship {} with {} (key generation {} -> {}; identity keys {identity_keys})",
-            replacement.old_rel_id,
-            replacement.new_rel_id,
+            sanitize_card_text(&replacement.old_rel_id, 80),
+            sanitize_card_text(&replacement.new_rel_id, 80),
             replacement.old_key_generation,
             replacement.new_key_generation
         ),
         format!(
             "warning: pinned ML-DSA fingerprint {} -> {} (post-quantum keys {key_state})",
-            replacement.old_ml_dsa_fingerprint, replacement.new_ml_dsa_fingerprint
+            sanitize_card_text(&replacement.old_ml_dsa_fingerprint, 80),
+            sanitize_card_text(&replacement.new_ml_dsa_fingerprint, 80)
         ),
     ]
 }
@@ -1684,8 +2164,6 @@ fn peer_json(peer: &peergent::StoredRelationship) -> serde_json::Value {
         "relationship_id": peer.relationship.id,
         "state": peer.relationship.state.as_str(),
         "preset": peer.relationship.preset.as_str(),
-        "mode": peer.relationship.mode.as_str(),
-        "lower_security_tier": peer.relationship.mode == RelationshipMode::Direct,
         "key_state": key_state,
         "legacy_v2": key_state == "legacy_v2",
         "peer_key_generation": peer.peer_key_generation,
@@ -1693,17 +2171,6 @@ fn peer_json(peer: &peergent::StoredRelationship) -> serde_json::Value {
         // Legacy M1 display field: first TCP endpoint, if any.
         "listen_addr": peer.primary_tcp_addr(),
     })
-}
-
-fn mode_change_prompt(peer: &str, mode: RelationshipMode) -> String {
-    match mode {
-        RelationshipMode::Direct => format!(
-            "Enable DIRECT mode (lower security tier) for peer {peer}: outbound drafts bypass reviewer and human approval; precheck, signing, audit, and revocation still apply; automatic background replies stay disabled"
-        ),
-        RelationshipMode::Mediated => format!(
-            "Set peer {peer} to MEDIATED mode: outbound drafts require reviewer and/or human approval"
-        ),
-    }
 }
 
 fn describe_endpoint(endpoint: &EndpointDescriptor) -> String {
@@ -1735,6 +2202,7 @@ fn status_json(daemon: &Daemon) -> CliResult<serde_json::Value> {
     let keystore_version = daemon.keystore_version();
     let pq_key_origin = daemon.pq_key_origin();
     let root_pq_origin = daemon.root_pq_origin();
+    let policy = daemon.quick_reply_policy_status(now_ms())?;
     Ok(serde_json::json!({
         "agent_id": daemon.agent_id(),
         "display_name": daemon.display_name(),
@@ -1750,28 +2218,95 @@ fn status_json(daemon: &Daemon) -> CliResult<serde_json::Value> {
         "legacy_root_keys": root_pq_origin == "legacy_v1_derived",
         "protocol_version": peergent::PROTOCOL_VERSION,
         "data_dir": daemon.data_dir().display().to_string(),
+        "outbound_policy": policy.outbound_policy,
+        "outbound_policy_detail": policy.outbound_policy_detail,
+        "quick_replies_active": policy.quick_replies_active,
         "review_mode": if daemon.has_reviewer() { "reviewer" } else { "strict" },
         "broker_mode": daemon.broker_mode(),
+        "connector_mode": daemon.connector_mode(),
+        "connector_grants_active": daemon.connector_grants_active(now_ms())?,
         "acp_mode": daemon.acp_agent().unwrap_or("off"),
         "postbox_mode": if daemon.postbox_enabled() { "on" } else { "off" },
         "postbox_outbox": postbox_outbox,
-        "direct_peers": peers
-            .iter()
-            .filter(|peer| {
-                peer.relationship.mode == RelationshipMode::Direct
-                    && !matches!(
-                        peer.relationship.state,
-                        RelationshipState::Revoked | RelationshipState::Expired
-                    )
-            })
-            .count(),
         "peers": peers.iter().map(peer_json).collect::<Vec<_>>(),
         "pending_approvals": pending.len(),
         "audit_entries": audit_entries,
     }))
 }
 
-fn spawn_postbox_poll_task(daemon: Daemon, interval: Duration) -> tokio::task::JoinHandle<()> {
+/// Bounded, non-blocking line emitter for `serve`/`pair` informational output.
+///
+/// A dedicated writer thread performs blocking writes; the protocol loop only
+/// `try_send`s into a bounded queue and drops excess lines if the consumer is
+/// not reading. Database/audit/inbox state remains authoritative.
+#[derive(Clone)]
+struct BoundedEmitter {
+    tx: SyncSender<String>,
+    dropped: Arc<AtomicUsize>,
+}
+
+#[derive(Clone, Copy)]
+enum OutputTarget {
+    Stdout,
+    Stderr,
+}
+
+impl BoundedEmitter {
+    fn new(target: OutputTarget) -> Self {
+        let (tx, rx) = sync_channel::<String>(256);
+        let dropped = Arc::new(AtomicUsize::new(0));
+        std::thread::spawn(move || {
+            for line in rx {
+                match target {
+                    OutputTarget::Stdout => {
+                        let mut out = std::io::stdout().lock();
+                        let _ = writeln!(out, "{line}");
+                        let _ = out.flush();
+                    }
+                    OutputTarget::Stderr => {
+                        let mut err = std::io::stderr().lock();
+                        let _ = writeln!(err, "{line}");
+                        let _ = err.flush();
+                    }
+                }
+            }
+        });
+        Self { tx, dropped }
+    }
+
+    fn line(&self, line: impl Into<String>) -> bool {
+        if self.tx.try_send(line.into()).is_ok() {
+            true
+        } else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
+    #[cfg(test)]
+    fn new_stalled_for_test() -> Self {
+        let (tx, rx) = sync_channel::<String>(256);
+        let dropped = Arc::new(AtomicUsize::new(0));
+        // Hold the receiver without reading to simulate a stalled stdout pipe.
+        std::thread::spawn(move || {
+            let _keep_alive = rx;
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        Self { tx, dropped }
+    }
+
+    #[cfg(test)]
+    fn dropped_for_test(&self) -> usize {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+fn spawn_postbox_poll_task(
+    daemon: Daemon,
+    interval: Duration,
+    out: BoundedEmitter,
+    err: BoundedEmitter,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             match daemon.poll_postbox(now_ms()).await {
@@ -1792,10 +2327,12 @@ fn spawn_postbox_poll_task(daemon: Daemon, interval: Duration) -> tokio::task::J
                             "report": report,
                         }))
                     {
-                        println!("{line}");
+                        out.line(line);
                     }
                 }
-                Err(err) => eprintln!("postbox poll error: {err}"),
+                Err(err_value) => {
+                    err.line(format!("postbox poll error: {err_value}"));
+                }
             }
             tokio::time::sleep(interval).await;
         }
@@ -1803,37 +2340,72 @@ fn spawn_postbox_poll_task(daemon: Daemon, interval: Duration) -> tokio::task::J
 }
 
 async fn serve_inbound_loop(daemon: &Daemon, listener: &peergent::TransportListener) {
+    serve_inbound_loop_with(
+        daemon,
+        listener,
+        BoundedEmitter::new(OutputTarget::Stdout),
+        BoundedEmitter::new(OutputTarget::Stderr),
+        None,
+    )
+    .await;
+}
+
+async fn serve_inbound_loop_with(
+    daemon: &Daemon,
+    listener: &peergent::TransportListener,
+    out: BoundedEmitter,
+    err: BoundedEmitter,
+    max_messages: Option<usize>,
+) {
     let endpoints = listener.descriptors();
     let summary = endpoints
         .iter()
         .map(describe_endpoint)
         .collect::<Vec<_>>()
         .join(", ");
-    println!("Listening for inbound messages on {summary} (Ctrl-C to stop)");
+    out.line(format!(
+        "Listening for inbound messages on {summary} (Ctrl-C to stop)"
+    ));
     let poll_task = if daemon.postbox_enabled() {
         let secs = postbox_poll_secs();
-        println!(
+        out.line(format!(
             "Postbox polling enabled every {secs}s (metadata-only poll reports; use `peergent inbox` for messages)"
-        );
+        ));
         Some(spawn_postbox_poll_task(
             daemon.clone(),
             Duration::from_secs(secs),
+            out.clone(),
+            err.clone(),
         ))
     } else {
         None
     };
+    let mut handled = 0usize;
+    let mut dropped_stdout = 0usize;
     loop {
+        if max_messages.is_some_and(|limit| handled >= limit) {
+            if let Some(task) = &poll_task {
+                task.abort();
+            }
+            break;
+        }
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = tokio::signal::ctrl_c(), if max_messages.is_none() => {
                 if let Some(task) = &poll_task {
                     task.abort();
                 }
-                println!("Shutting down.");
+                if dropped_stdout > 0 {
+                    err.line(format!(
+                        "[peergent] dropped {dropped_stdout} display line(s) while stdout was not being read; local database/audit remain authoritative"
+                    ));
+                }
+                out.line("Shutting down.");
                 break;
             }
             result = daemon.accept_inbound(listener, Duration::from_secs(3600)) => {
                 match result {
                     Ok(message) => {
+                        handled += 1;
                         let value = serde_json::json!({
                             "type": "inbound",
                             "relationship_id": message.relationship_id,
@@ -1843,9 +2415,20 @@ async fn serve_inbound_loop(daemon: &Daemon, listener: &peergent::TransportListe
                             "parts": message.envelope.parts,
                             "inbound_flags": daemon.assess_inbound(&message.envelope.parts).codes(),
                         });
-                        println!("{value}");
+                        if !out.line(value.to_string()) {
+                            dropped_stdout += 1;
+                            if dropped_stdout == 1 || dropped_stdout.is_multiple_of(100) {
+                                // Best-effort stderr note; also bounded so a stalled
+                                // stderr consumer cannot block the protocol loop.
+                                err.line(format!(
+                                    "[peergent] dropped {dropped_stdout} display line(s) while stdout was not being read; local database/audit remain authoritative"
+                                ));
+                            }
+                        }
                     }
-                    Err(err) => eprintln!("inbound error: {err}"),
+                    Err(err_value) => {
+                        err.line(format!("inbound error: {err_value}"));
+                    }
                 }
             }
         }
@@ -1854,7 +2437,13 @@ async fn serve_inbound_loop(daemon: &Daemon, listener: &peergent::TransportListe
 
 fn broker_ask_json(draft: &BrokerDraft) -> serde_json::Value {
     let steps = draft.steps;
-    match &draft.outcome {
+    let with_choice = |mut value: serde_json::Value| {
+        if let Some(choice_id) = &draft.choice_id {
+            value["choice_id"] = serde_json::json!(choice_id);
+        }
+        value
+    };
+    with_choice(match &draft.outcome {
         BrokerDraftOutcome::Sent { message_id } => serde_json::json!({
             "status": "sent",
             "runtime": "broker",
@@ -1892,7 +2481,7 @@ fn broker_ask_json(draft: &BrokerDraft) -> serde_json::Value {
             "runtime": "broker",
             "steps": steps,
         }),
-    }
+    })
 }
 
 fn acp_ask_json(ask: &AcpAsk) -> serde_json::Value {
@@ -2244,9 +2833,9 @@ async fn run(cli: Cli) -> CliResult<()> {
                 let peer = host.wait_for_peer(prompt_sas).await?;
                 println!(
                     "Paired with {} ({}) — relationship {} is active",
-                    peer.relationship.peer_display_name,
+                    sanitize_card_text(&peer.relationship.peer_display_name, 80),
                     peer.relationship.peer_agent_id,
-                    peer.relationship.id
+                    sanitize_card_text(&peer.relationship.id, 80)
                 );
                 serve_inbound_loop(&daemon, host.listener()).await;
             }
@@ -2277,9 +2866,9 @@ async fn run(cli: Cli) -> CliResult<()> {
                     .await?;
                 println!(
                     "Paired with {} ({}) — relationship {} is active",
-                    peer.relationship.peer_display_name,
+                    sanitize_card_text(&peer.relationship.peer_display_name, 80),
                     peer.relationship.peer_agent_id,
-                    peer.relationship.id
+                    sanitize_card_text(&peer.relationship.id, 80)
                 );
                 serve_inbound_loop(&daemon, &listener).await;
             }
@@ -2294,8 +2883,8 @@ async fn run(cli: Cli) -> CliResult<()> {
                 .transport_listener(Some((&listen, advertise.as_deref())), !no_iroh)
                 .await?;
             if !no_iroh && listener.iroh().is_none() {
-                eprintln!(
-                    "warning: iroh transport unavailable; serving TCP only (use --no-iroh to silence)"
+                BoundedEmitter::new(OutputTarget::Stderr).line(
+                    "warning: iroh transport unavailable; serving TCP only (use --no-iroh to silence)",
                 );
             }
             serve_inbound_loop(&daemon, &listener).await;
@@ -2325,16 +2914,6 @@ async fn run(cli: Cli) -> CliResult<()> {
                 ))?;
                 let daemon = open_daemon(&dir, no_iroh)?;
                 let updated = daemon.set_preset(&peer, parsed, now_ms())?;
-                println!("{}", serde_json::to_string_pretty(&peer_json(&updated))?);
-            }
-            PeersCommands::SetMode { peer, mode } => {
-                let parsed = RelationshipMode::from_str(&mode).map_err(|_| {
-                    CliError(format!("invalid mode '{mode}' (use mediated or direct)"))
-                })?;
-                require_tty("peers set-mode")?;
-                confirm_human(&mode_change_prompt(&peer, parsed))?;
-                let daemon = open_daemon(&dir, no_iroh)?;
-                let updated = daemon.set_mode(&peer, parsed, now_ms())?;
                 println!("{}", serde_json::to_string_pretty(&peer_json(&updated))?);
             }
         },
@@ -2403,7 +2982,6 @@ async fn run(cli: Cli) -> CliResult<()> {
                     expires_at_ms,
                     &rule_text,
                     &peer_record.relationship.peer_display_name,
-                    peer_record.relationship.mode == RelationshipMode::Direct,
                     now,
                 );
                 for line in card {
@@ -2665,43 +3243,16 @@ async fn run(cli: Cli) -> CliResult<()> {
                 println!("{}", serde_json::to_string_pretty(&cancelled)?);
             }
         },
-        Commands::Send {
-            peer,
-            text,
-            request,
-        } => {
+        Commands::Send { peer, text } => {
+            require_tty("send (human-only exact message)")?;
             let daemon = open_daemon(&dir, no_iroh)?;
             let outcome = daemon
-                .submit_draft(
-                    &peer,
-                    vec![Part::Text { text }],
-                    request.as_deref().unwrap_or(""),
-                    now_ms(),
-                )
+                .submit_local_draft(&peer, vec![Part::Text { text }], now_ms())
                 .await?;
-            let value = match outcome {
-                SubmitOutcome::Sent { message_id } => {
-                    serde_json::json!({"status": "sent", "message_id": message_id})
-                }
-                SubmitOutcome::Queued {
-                    message_id,
-                    expires_at_ms,
-                } => serde_json::json!({
-                    "status": "queued",
-                    "message_id": message_id,
-                    "expires_at_ms": expires_at_ms,
-                }),
-                SubmitOutcome::Held {
-                    approval_id,
-                    reason,
-                } => {
-                    serde_json::json!({"status": "held", "approval_id": approval_id, "reason": reason})
-                }
-                SubmitOutcome::Denied { reason } => {
-                    serde_json::json!({"status": "denied", "reason": reason})
-                }
-            };
-            println!("{}", serde_json::to_string_pretty(&value)?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&submit_outcome_json(&outcome))?
+            );
         }
         Commands::Ask {
             peer,
@@ -2722,6 +3273,33 @@ async fn run(cli: Cli) -> CliResult<()> {
                 println!("{}", serde_json::to_string_pretty(&acp_ask_json(&ask))?);
             }
         },
+        Commands::Connectors { command } => {
+            connectors::run_connectors_command(&dir, no_iroh, command).await?;
+        }
+        Commands::ConnectorWorker {
+            vault,
+            passphrase_file,
+            socket,
+            token_file,
+            run_dir,
+        } => {
+            let code = peergent_connector::run_worker_cli(peergent_connector::WorkerConfig {
+                vault_path: vault,
+                passphrase_file,
+                socket_path: socket,
+                token_file,
+                run_dir,
+            });
+            std::process::exit(code);
+        }
+        Commands::Templates { command } => {
+            run_templates_command(&dir, no_iroh, command).await?;
+        }
+        Commands::Flags {
+            command: FlagsCommands::Clear { peer },
+        } => {
+            run_flags_clear(&dir, no_iroh, &peer)?;
+        }
         Commands::Inbox { peer } => {
             confirm_human(&format!("Show raw conversation messages with peer {peer}"))?;
             let daemon = open_daemon(&dir, no_iroh)?;
@@ -2739,10 +3317,9 @@ async fn run(cli: Cli) -> CliResult<()> {
         }
         Commands::Approve {
             approval_id,
-            cite,
             reason,
         } => {
-            require_tty("approve (human-only cited approval)")?;
+            require_tty("approve (human-only exact-hash approval)")?;
             let daemon = open_daemon(&dir, no_iroh)?;
             let approval = daemon
                 .approval(&approval_id)?
@@ -2754,58 +3331,17 @@ async fn run(cli: Cli) -> CliResult<()> {
             }
             let display = peer_display_name(&daemon, &approval.peer_agent_id);
             let now = now_ms();
-            for line in render_approval_card(&approval, &display, now) {
+            for line in render_approval_card_for_daemon(&daemon, &approval, &display, now) {
                 println!("{line}");
             }
-            // Validate any explicitly cited user message BEFORE displaying its text.
-            let cited_id = if let Some(citation_id) = cite {
-                let message = daemon
-                    .user_message(&citation_id)?
-                    .ok_or_else(|| CliError(format!("user message not found: {citation_id}")))?;
-                match verify_approval_citations(
-                    std::slice::from_ref(&message),
-                    &approval.relationship_id,
-                    &approval.id,
-                    now,
-                ) {
-                    Ok(verified) => {
-                        for line in render_citation_preview(&verified[0]) {
-                            println!("{line}");
-                        }
-                        Some(citation_id)
-                    }
-                    Err(err) => {
-                        return Err(Box::new(CliError(format!(
-                            "approval citation rejected ({}): {err}",
-                            err.code()
-                        ))));
-                    }
-                }
-            } else {
-                None
-            };
-            let typed = confirm_human_line(&format!(
-                "Approve and deliver held draft {approval_id} with a verified citation"
+            let _ = confirm_human_line(&format!(
+                "Approve and deliver held draft {approval_id} (one gesture on the exact draft hash)"
             ))?;
             let fresh = now_ms();
-            let citations = if let Some(citation_id) = cited_id {
-                vec![citation_id]
-            } else {
-                let message = daemon.record_user_message(
-                    &approval.peer_agent_id,
-                    &typed,
-                    UserMessageKind::ApprovalReply,
-                    Some(&approval.id),
-                    None,
-                    fresh,
-                )?;
-                vec![message.id]
-            };
             let outcome = daemon
                 .resolve_approval(
                     &approval_id,
                     ApprovalDecision::Approve,
-                    &citations,
                     reason.as_deref(),
                     fresh,
                 )
@@ -2983,7 +3519,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                     let backup = read_backup_file(&input)?;
                     let secret = backup_secret()?;
                     let device_name = device_name.unwrap_or_else(|| "Recovered device".to_string());
-                    let options = build_daemon_options(no_iroh)?;
+                    let options = build_daemon_options(&dir, no_iroh)?;
                     let restored = Daemon::restore_from_backup(
                         &dir,
                         &local_pass,
@@ -3057,12 +3593,12 @@ async fn run(cli: Cli) -> CliResult<()> {
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "agent_id": outcome.agent_id,
-                        "display_name": outcome.display_name,
+                        "display_name": sanitize_card_text(&outcome.display_name, 80),
                         "key_generation": outcome.key_generation,
                         "device_id": outcome.device_id,
-                        "device_name": outcome.device_name,
+                        "device_name": sanitize_card_text(&outcome.device_name, 80),
                         "parent_device_id": outcome.parent_device_id,
-                        "parent_device_name": outcome.parent_device_name,
+                        "parent_device_name": sanitize_card_text(&outcome.parent_device_name, 80),
                         "sas": outcome.sas.display(),
                     }))?
                 );
@@ -3078,7 +3614,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                         "agent_id": outcome.agent_id,
                         "key_generation": outcome.key_generation,
                         "new_device_id": outcome.new_device_id,
-                        "new_device_name": outcome.new_device_name,
+                        "new_device_name": sanitize_card_text(&outcome.new_device_name, 80),
                         "sas": outcome.sas.display(),
                     }))?
                 );
@@ -3097,7 +3633,7 @@ async fn run(cli: Cli) -> CliResult<()> {
         },
         Commands::Mcp => {
             let daemon = open_daemon(&dir, no_iroh)?;
-            let server = McpServer::new(daemon);
+            let server = McpServer::new(AgentHandle::new(daemon));
             let stdin = tokio::io::stdin();
             let mut reader = BufReader::new(stdin);
             let mut stdout = tokio::io::stdout();
@@ -3145,12 +3681,71 @@ async fn run(cli: Cli) -> CliResult<()> {
             let daemon = open_daemon(&doctor_dir, no_iroh)?;
             let mut status = status_json(&daemon)?;
             status["adapters"] = adapters_status_json(home.as_deref(), &overrides, &doctor_dir);
+            let acp_config = parse_acp_env_config()?;
+            let (providers, allowed_hosts, limits, timeout) = match acp_config {
+                Some(config) => (
+                    config.providers,
+                    Some(config.allowed_hosts),
+                    config.limits,
+                    config.timeout,
+                ),
+                None => (
+                    doctor_acp_providers(),
+                    None,
+                    ResourceLimits::default(),
+                    peergent::DEFAULT_ACP_TIMEOUT,
+                ),
+            };
+            let sandbox = diagnose_sandbox_with_limits(&limits);
+            let credential_store = inspect_credential_store(&providers, None);
+            let (opencode_binary, opencode_version) = if status["acp_mode"]
+                .as_str()
+                .is_some_and(|mode| mode != "off")
+                && cfg!(target_os = "linux")
+            {
+                probe_opencode_binary()
+            } else {
+                (None, None)
+            };
+            let mut sandbox_value = serde_json::to_value(&sandbox)?;
+            sandbox_value["configured_providers"] = serde_json::json!(providers);
+            sandbox_value["allowed_hosts"] = match &allowed_hosts {
+                Some(hosts) => serde_json::json!(hosts),
+                None => serde_json::Value::Null,
+            };
+            sandbox_value["credential_store"] = serde_json::to_value(&credential_store)?;
+            sandbox_value["opencode_binary"] = serde_json::json!(opencode_binary);
+            sandbox_value["opencode_version"] = serde_json::json!(opencode_version);
+            if let Some(containment) = sandbox_value
+                .get_mut("containment")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                containment.insert(
+                    "runtime_max_secs".to_string(),
+                    serde_json::json!(limits.runtime_max_secs(timeout).unwrap_or(0)),
+                );
+            }
+            status["acp_sandbox"] = sandbox_value;
+            let connector_diag = serde_json::to_value(daemon.connector_diagnostics())?;
+            status["connectors"] = connector_diag;
             let warnings = doctor_warnings(&status);
             status["warnings"] = serde_json::json!(warnings);
             status["audit_ok"] = serde_json::json!(true);
             status["keystore"] = serde_json::json!(doctor_dir.join("identity.json").exists());
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
+        Commands::SandboxRelay {
+            unix_socket,
+            token_file,
+            file_limit_bytes,
+            command,
+        } => match run_sandbox_relay(&unix_socket, &token_file, file_limit_bytes, &command) {
+            Ok(code) => std::process::exit(code),
+            Err(err) => {
+                eprintln!("sandbox-relay error ({}): {err}", err.code());
+                std::process::exit(1);
+            }
+        },
     }
     Ok(())
 }
@@ -3161,14 +3756,427 @@ fn job_kind_from_arg(kind: JobKindArg) -> OngoingJobKind {
     }
 }
 
+fn quick_reply_template_status(template: &QuickReplyTemplate, now: u64) -> &'static str {
+    template.status(now).as_str()
+}
+
+fn quick_reply_template_json(
+    template: &QuickReplyTemplate,
+    peer_display_name: &str,
+    relationship_active_with_chat_send: bool,
+    now: u64,
+) -> serde_json::Value {
+    let integrity_ok = template.verify_integrity().is_ok();
+    let status = quick_reply_template_status(template, now);
+    let usable = integrity_ok && relationship_active_with_chat_send && status == "active";
+    serde_json::json!({
+        "choice_id": template.choice_id,
+        "peer": template.peer_agent_id,
+        "peer_display_name": peer_display_name,
+        "relationship_id": template.relationship_id,
+        "label": template.label,
+        "text": template.text,
+        "template_hash": template.template_hash,
+        "draft_hash": template.draft_hash,
+        "max_uses": template.max_uses,
+        "uses_count": template.uses_count,
+        "remaining_uses": template.uses_remaining(),
+        "created_at_ms": template.created_at_ms,
+        "expires_at_ms": template.expires_at_ms,
+        "revoked_at_ms": template.revoked_at_ms,
+        "revoke_reason": template.revoke_reason.map(|reason| reason.as_str()),
+        "integrity_ok": integrity_ok,
+        "status": status,
+        "usable": usable,
+    })
+}
+
+fn peer_can_receive_quick_reply(peer: &peergent::StoredRelationship) -> bool {
+    peer.relationship.state == RelationshipState::Active
+        && peer.relationship.has_capability(Capability::ChatSend)
+}
+
+fn render_quick_reply_preview_card(
+    preview: &QuickReplyPreview,
+    peer_display: &str,
+    relationship_id: &str,
+    broker_mode: &str,
+) -> Vec<String> {
+    let mut lines = vec![
+        "Quick reply preview".to_string(),
+        format!(
+            "Connection: {} ({}, {})",
+            sanitize_card_text(peer_display, 80),
+            preview.peer_agent_id,
+            relationship_id
+        ),
+        format!("Label: \"{}\"", escape_card_text(&preview.label)),
+        format!(
+            "Label: {} chars; Text: {} chars",
+            preview.label_chars, preview.text_chars
+        ),
+        "Exact text:".to_string(),
+    ];
+    for line in preview.text.split('\n') {
+        lines.push(format!("  {}", escape_card_text(line)));
+    }
+    lines.push(format!("Data classes: {}", preview.data_classes.join(", ")));
+    lines.push(format!(
+        "Auto-send: up to {} use(s); expires {} (unix {} ms)",
+        preview.max_uses,
+        format_utc_ms(preview.expires_at_ms),
+        preview.expires_at_ms
+    ));
+    lines.push(format!("Template hash: {}", preview.template_hash));
+    lines.push(format!("Draft hash: {}", preview.draft_hash));
+    lines.push(
+        "Behavior: auto-sends only as a reply to an unflagged inbound turn within its use/expiry caps; flagged inbound holds it for human approval; each send attempt after reservation consumes one use and uses are never refunded."
+            .to_string(),
+    );
+    if broker_mode == "auto" {
+        lines.push(
+            "WARNING: Broker auto-draft is ON; the broker may auto-select this quick reply on unflagged inbound turns."
+                .to_string(),
+        );
+    }
+    lines.push("Only create replies you would be fine sending unexpectedly.".to_string());
+    lines
+}
+
+fn render_quick_reply_template_card(
+    template: &QuickReplyTemplate,
+    peer_display: &str,
+    now: u64,
+) -> Vec<String> {
+    let integrity_ok = template.verify_integrity().is_ok();
+    let mut lines = vec![
+        format!("Quick reply {}", template.choice_id),
+        format!(
+            "Connection: {} ({}, {})",
+            sanitize_card_text(peer_display, 80),
+            template.peer_agent_id,
+            template.relationship_id
+        ),
+        format!("Label: \"{}\"", escape_card_text(&template.label)),
+        format!(
+            "Status: {}; Integrity: {}; Uses: {}/{} ({} remaining)",
+            quick_reply_template_status(template, now),
+            if integrity_ok { "ok" } else { "FAILED" },
+            template.uses_count,
+            template.max_uses,
+            template.uses_remaining()
+        ),
+        format!(
+            "Created: {}; Expires: {} (unix {} ms)",
+            format_utc_ms(template.created_at_ms),
+            format_utc_ms(template.expires_at_ms),
+            template.expires_at_ms
+        ),
+    ];
+    if let Some(revoked_at) = template.revoked_at_ms {
+        lines.push(format!(
+            "Revoked: {} (unix {} ms)",
+            format_utc_ms(revoked_at),
+            revoked_at
+        ));
+    }
+    lines.push(format!("Template hash: {}", template.template_hash));
+    lines.push(format!("Draft hash: {}", template.draft_hash));
+    lines.push("Exact text:".to_string());
+    for line in template.text.split('\n') {
+        lines.push(format!("  {}", escape_card_text(line)));
+    }
+    if !integrity_ok {
+        lines.push(
+            "WARNING: Integrity check FAILED; this row cannot be used and should be revoked."
+                .to_string(),
+        );
+    }
+    lines
+}
+
+async fn run_templates_command(
+    dir: &Path,
+    no_iroh: bool,
+    command: TemplatesCommands,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match command {
+        TemplatesCommands::List { peer, json } => {
+            let daemon = open_daemon(dir, no_iroh)?;
+            let now = now_ms();
+            let peers = match peer.as_deref() {
+                Some(peer_agent_id) => vec![daemon.peer(peer_agent_id)?],
+                None => {
+                    let mut seen = HashSet::new();
+                    let mut current = Vec::new();
+                    for stored in daemon.list_peers()? {
+                        let peer_id = stored.relationship.peer_agent_id.clone();
+                        if !seen.insert(peer_id.clone()) {
+                            continue;
+                        }
+                        if let Ok(peer) = daemon.peer(&peer_id) {
+                            current.push(peer);
+                        }
+                    }
+                    current
+                }
+            };
+            if json {
+                let mut rows: Vec<(String, u64, String, serde_json::Value)> = Vec::new();
+                for stored in &peers {
+                    let templates =
+                        daemon.list_quick_reply_templates(&stored.relationship.peer_agent_id)?;
+                    let eligible = peer_can_receive_quick_reply(stored);
+                    for template in templates {
+                        let value = quick_reply_template_json(
+                            &template,
+                            &stored.relationship.peer_display_name,
+                            eligible,
+                            now,
+                        );
+                        rows.push((
+                            template.peer_agent_id.clone(),
+                            template.created_at_ms,
+                            template.choice_id.clone(),
+                            value,
+                        ));
+                    }
+                }
+                rows.sort_by(|a, b| {
+                    (a.0.as_str(), a.1, a.2.as_str()).cmp(&(b.0.as_str(), b.1, b.2.as_str()))
+                });
+                let values: Vec<serde_json::Value> =
+                    rows.into_iter().map(|(_, _, _, value)| value).collect();
+                println!("{}", serde_json::to_string_pretty(&values)?);
+            } else {
+                let mut output = String::new();
+                for stored in &peers {
+                    let templates =
+                        daemon.list_quick_reply_templates(&stored.relationship.peer_agent_id)?;
+                    let peer_display = stored.relationship.peer_display_name.clone();
+                    let latch =
+                        daemon.quick_reply_flag_latch(&stored.relationship.peer_agent_id)?;
+                    output.push_str(&format!(
+                        "Quick replies for {} ({}, relationship {})\n",
+                        sanitize_card_text(&peer_display, 80),
+                        stored.relationship.peer_agent_id,
+                        stored.relationship.id
+                    ));
+                    if let Some(latch) = &latch {
+                        output.push_str(&format!(
+                            "WARNING: flagged-inbound hold is active (flagged message {} at {}). Quick replies are held until you run `peergent flags clear --peer {}`; clearing the latch does not send or approve the flagged message, and the latest flagged inbound still holds until a human reply or newer benign turn.\n",
+                            latch.flagged_message_id,
+                            format_utc_ms(latch.set_at_ms),
+                            stored.relationship.peer_agent_id
+                        ));
+                    }
+                    if templates.is_empty() {
+                        output.push_str("No quick replies for this connection.\n");
+                    }
+                    for template in &templates {
+                        for line in render_quick_reply_template_card(template, &peer_display, now) {
+                            output.push_str(&line);
+                            output.push('\n');
+                        }
+                        output.push('\n');
+                    }
+                    output.push('\n');
+                }
+                print!("{output}");
+            }
+        }
+        TemplatesCommands::Create {
+            peer,
+            label,
+            text,
+            expires_in_hours,
+            max_uses,
+            dry_run,
+        } => {
+            if !(MIN_QUICK_REPLY_TTL_HOURS..=MAX_QUICK_REPLY_TTL_HOURS).contains(&expires_in_hours)
+            {
+                return Err(Box::new(CliError(format!(
+                    "--expires-in-hours must be between {MIN_QUICK_REPLY_TTL_HOURS} and {MAX_QUICK_REPLY_TTL_HOURS}"
+                ))));
+            }
+            validate_max_uses(max_uses).map_err(|err| CliError(err.to_string()))?;
+            normalize_template_label(&label).map_err(|err| CliError(err.to_string()))?;
+            validate_template_text(&text).map_err(|err| CliError(err.to_string()))?;
+            if !dry_run {
+                require_tty("templates create (human-only quick reply)")?;
+            }
+            let daemon = open_daemon(dir, no_iroh)?;
+            let peer_stored = daemon.peer(&peer)?;
+            let now = now_ms();
+            let expires_at_ms = now.saturating_add(expires_in_hours.saturating_mul(3_600_000));
+            let preview = daemon.preview_quick_reply_template(
+                &peer,
+                &label,
+                &text,
+                max_uses,
+                expires_at_ms,
+                now,
+            )?;
+            let card = render_quick_reply_preview_card(
+                &preview,
+                &peer_stored.relationship.peer_display_name,
+                &peer_stored.relationship.id,
+                daemon.broker_mode(),
+            );
+            println!("{}", card.join("\n"));
+            if dry_run {
+                println!("Dry run: no quick reply created.");
+                return Ok(());
+            }
+            confirm_human_line("Create this quick reply")?;
+            let fresh_now = now_ms();
+            validate_create_expiry(expires_at_ms, fresh_now)
+                .map_err(|err| CliError(err.to_string()))?;
+            let refreshed = daemon.preview_quick_reply_template(
+                &peer,
+                &label,
+                &text,
+                max_uses,
+                expires_at_ms,
+                fresh_now,
+            )?;
+            if refreshed.template_hash != preview.template_hash
+                || refreshed.expires_at_ms != preview.expires_at_ms
+            {
+                return Err(Box::new(CliError(
+                    "quick reply preview changed before confirmation; retry".to_string(),
+                )));
+            }
+            let created = daemon.create_quick_reply_template(
+                &peer,
+                &label,
+                &text,
+                max_uses,
+                expires_at_ms,
+                &preview.template_hash,
+                fresh_now,
+            )?;
+            let value = quick_reply_template_json(
+                &created,
+                &peer_stored.relationship.peer_display_name,
+                peer_can_receive_quick_reply(&peer_stored),
+                fresh_now,
+            );
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        TemplatesCommands::Revoke { choice_id } => {
+            if !is_valid_choice_id(&choice_id) {
+                return Err(Box::new(CliError(
+                    "choice id must be tpl_ followed by 32 lowercase hex characters".to_string(),
+                )));
+            }
+            require_tty("templates revoke (human-only quick reply)")?;
+            let daemon = open_daemon(dir, no_iroh)?;
+            let template = daemon
+                .quick_reply_template_by_id(&choice_id)?
+                .ok_or_else(|| CliError(format!("quick reply not found: {choice_id}")))?;
+            let peer_display = daemon
+                .peer(&template.peer_agent_id)
+                .map(|peer| peer.relationship.peer_display_name)
+                .unwrap_or_else(|_| template.peer_agent_id.clone());
+            let now = now_ms();
+            let mut lines = render_quick_reply_template_card(&template, &peer_display, now);
+            lines.push(
+                "Revoking is immediate and idempotent: queued Postbox copies are withdrawn (never deleted), and already-held drafts stay pending for explicit human decision."
+                    .to_string(),
+            );
+            if template.revoked_at_ms.is_some() {
+                lines.push(
+                    "This quick reply is already revoked; confirming only re-checks status."
+                        .to_string(),
+                );
+            }
+            println!("{}", lines.join("\n"));
+            confirm_human_line("Revoke this quick reply")?;
+            let result = daemon
+                .revoke_quick_reply_template(&choice_id, now_ms())
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "revoked": true,
+                    "already_revoked": !result.newly_revoked,
+                    "choice_id": result.template.choice_id,
+                    "cancelled_outbox": result.cancelled_outbox,
+                    "pending_holds": result.pending_holds,
+                }))?
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_flags_clear(
+    dir: &Path,
+    no_iroh: bool,
+    peer: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if peer.trim().is_empty() {
+        return Err(Box::new(CliError("--peer must not be empty".to_string())));
+    }
+    require_tty("flags clear (human-only flagged-inbound latch)")?;
+    let daemon = open_daemon(dir, no_iroh)?;
+    let stored = daemon.peer(peer)?;
+    let peer_display = stored.relationship.peer_display_name.clone();
+    let Some(latch) = daemon.quick_reply_flag_latch(peer)? else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({"cleared": false}))?
+        );
+        return Ok(());
+    };
+    println!(
+        "{}",
+        [
+            format!(
+                "Clear flagged-inbound hold for {} ({})",
+                sanitize_card_text(&peer_display, 80),
+                stored.relationship.peer_agent_id
+            ),
+            format!("Flagged message: {}", latch.flagged_message_id),
+            format!(
+                "Set at: {} (unix {} ms)",
+                format_utc_ms(latch.set_at_ms),
+                latch.set_at_ms
+            ),
+            "WARNING: clearing the latch does not send or approve the flagged message. The latest flagged inbound message itself still holds quick replies until a human reply/approval or a newer benign turn."
+                .to_string(),
+        ]
+        .join("\n")
+    );
+    confirm_human("Clear flagged-inbound hold for this peer")?;
+    match daemon.clear_quick_reply_flag_latch(peer, &latch, now_ms()) {
+        Ok(Some(cleared)) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "cleared": true,
+                    "flagged_message_id": cleared.flagged_message_id,
+                    "set_at_ms": cleared.set_at_ms,
+                    "relationship_id": cleared.relationship_id,
+                }))?
+            );
+        }
+        Ok(None) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({"cleared": false}))?
+            );
+        }
+        Err(err) => return Err(Box::new(CliError(err.to_string()))),
+    }
+    Ok(())
+}
+
 fn rule_card_lines(daemon: &Daemon, proposal: &RuleProposal, now: u64) -> CliResult<Vec<String>> {
     let source = daemon
         .user_message(&proposal.source_message_id)?
         .ok_or_else(|| CliError("proposal source message is missing".to_string()))?;
-    let direct_mode = daemon
-        .peer(&proposal.peer_agent_id)
-        .map(|peer| peer.relationship.mode == RelationshipMode::Direct)
-        .unwrap_or(false);
     let covered = daemon
         .list_rules(&proposal.peer_agent_id)
         .map(|rules| {
@@ -3184,7 +4192,6 @@ fn rule_card_lines(daemon: &Daemon, proposal: &RuleProposal, now: u64) -> CliRes
         proposal,
         &source,
         &proposal.peer_display_name,
-        direct_mode,
         covered,
         now,
     ))
@@ -3220,7 +4227,9 @@ fn pending_output(daemon: &Daemon, peer_filter: Option<&str>, json: bool) -> Cli
         if !lines.is_empty() {
             lines.push(String::new());
         }
-        lines.extend(render_approval_card(approval, &display, now));
+        lines.extend(render_approval_card_for_daemon(
+            daemon, approval, &display, now,
+        ));
     }
     if !lines.is_empty() {
         lines.push(String::new());
@@ -3254,7 +4263,12 @@ fn print_peer_overview(
         approval.relationship_id == peer.relationship.id
             && approval.peer_agent_id == peer.relationship.peer_agent_id
     }) {
-        for line in render_approval_card(&approval, &peer.relationship.peer_display_name, now) {
+        for line in render_approval_card_for_daemon(
+            daemon,
+            &approval,
+            &peer.relationship.peer_display_name,
+            now,
+        ) {
             println!("{line}");
         }
         println!();
@@ -3284,7 +4298,7 @@ fn print_peer_overview(
 
 fn print_chat_help() {
     println!(
-        "Commands:\n  approve <approval-id>             approve a shown draft (your line is the verified citation)\n  deny <approval-id> [note]         reject a shown draft\n  drop <approval-id> [note]         discard a shown draft without sending\n  rule <request>                    preview a natural-language rule (e.g. \"rule Allow plain-text replies for 2 days\" or \"rule izinkan pesan selama 24 jam\")\n  edit <proposal-id> <request>      edit a pending preview (new revision; old card is superseded)\n  show <id>                         show an approval or proposal card\n  confirm <proposal-id>             confirm a shown card exactly (type it twice if the card was not shown yet)\n  reject <proposal-id>              discard a pending preview\n  setup                             show tailored 2-3 opt-in setup options (pick at most one)\n  pending                           show pending approvals, proposals, and suggestions\n  suggest                           show standing-rule suggestions\n  promote <suggestion-id>           preview a bounded 7-day standing rule\n  rules                             print active rules JSON\n  help                              show this help\n  quit / exit                       leave chat\nFree text is saved as your own message; it never approves or confirms anything by itself."
+        "Commands:\n  approve <approval-id>             approve a shown draft by exact draft hash (one local gesture)\n  deny <approval-id> [note]         reject a shown draft\n  rule <request>                    preview a natural-language rule (e.g. \"rule Allow plain-text replies for 2 days\" or \"rule izinkan pesan selama 24 jam\")\n  edit <proposal-id> <request>      edit a pending preview (new revision; old card is superseded)\n  show <id>                         show an approval or proposal card\n  confirm <proposal-id>             confirm a shown card exactly (type it twice if the card was not shown yet)\n  reject <proposal-id>              discard a pending preview\n  setup                             show tailored 2-3 opt-in setup options (pick at most one)\n  pending                           show pending approvals, proposals, and suggestions\n  suggest                           show standing-rule suggestions\n  promote <suggestion-id>           preview a bounded 7-day standing rule\n  rules                             print active rules JSON\n  help                              show this help\n  quit / exit                       leave chat\nFree text is saved as your own message; it never approves or confirms anything by itself.\nQuick replies are human-authored exact templates managed only via `peergent templates` or the local web UI; chat creates none. Flagged inbound holds appear here as ordinary approvals (approve/deny)."
     );
 }
 
@@ -3355,9 +4369,12 @@ async fn run_chat(dir: &Path, no_iroh: bool, peer_id: &str) -> CliResult<()> {
                 };
                 if !session.approval_seen(&approval.id, &approval.draft_hash) {
                     session.mark_approval(&approval.id, &approval.draft_hash);
-                    for line in
-                        render_approval_card(&approval, &peer.relationship.peer_display_name, now)
-                    {
+                    for line in render_approval_card_for_daemon(
+                        &daemon,
+                        &approval,
+                        &peer.relationship.peer_display_name,
+                        now,
+                    ) {
                         println!("{line}");
                     }
                     println!(
@@ -3367,29 +4384,8 @@ async fn run_chat(dir: &Path, no_iroh: bool, peer_id: &str) -> CliResult<()> {
                     continue;
                 }
                 let fresh = now_ms();
-                let record = daemon.record_user_message(
-                    &peer.relationship.peer_agent_id,
-                    line.trim(),
-                    UserMessageKind::ApprovalReply,
-                    Some(&approval.id),
-                    None,
-                    fresh,
-                );
-                let message = match record {
-                    Ok(message) => message,
-                    Err(err) => {
-                        println!("Error: {err}");
-                        continue;
-                    }
-                };
                 match daemon
-                    .resolve_approval(
-                        &approval.id,
-                        ApprovalDecision::Approve,
-                        std::slice::from_ref(&message.id),
-                        None,
-                        fresh,
-                    )
+                    .resolve_approval(&approval.id, ApprovalDecision::Approve, None, fresh)
                     .await
                 {
                     Ok(outcome) => {
@@ -3415,9 +4411,12 @@ async fn run_chat(dir: &Path, no_iroh: bool, peer_id: &str) -> CliResult<()> {
                 };
                 if !session.approval_seen(&approval.id, &approval.draft_hash) {
                     session.mark_approval(&approval.id, &approval.draft_hash);
-                    for line in
-                        render_approval_card(&approval, &peer.relationship.peer_display_name, now)
-                    {
+                    for line in render_approval_card_for_daemon(
+                        &daemon,
+                        &approval,
+                        &peer.relationship.peer_display_name,
+                        now,
+                    ) {
                         println!("{line}");
                     }
                     println!(
@@ -3428,25 +4427,13 @@ async fn run_chat(dir: &Path, no_iroh: bool, peer_id: &str) -> CliResult<()> {
                     continue;
                 }
                 let fresh = now_ms();
-                let record = daemon.record_user_message(
-                    &peer.relationship.peer_agent_id,
-                    line.trim(),
-                    UserMessageKind::ApprovalReply,
-                    Some(&approval.id),
-                    None,
-                    fresh,
-                );
-                if let Err(err) = record {
-                    println!("Error: {err}");
-                    continue;
-                }
                 let decision = if is_drop {
                     ApprovalDecision::Drop
                 } else {
                     ApprovalDecision::Deny
                 };
                 match daemon
-                    .resolve_approval(&approval.id, decision, &[], note.as_deref(), fresh)
+                    .resolve_approval(&approval.id, decision, note.as_deref(), fresh)
                     .await
                 {
                     Ok(outcome) => {
@@ -3532,7 +4519,8 @@ async fn run_chat(dir: &Path, no_iroh: bool, peer_id: &str) -> CliResult<()> {
                 if id.starts_with("appr_") {
                     match daemon.approval(&id) {
                         Ok(Some(approval)) => {
-                            for line in render_approval_card(
+                            for line in render_approval_card_for_daemon(
+                                &daemon,
                                 &approval,
                                 &peer_display_name(&daemon, &approval.peer_agent_id),
                                 now,
@@ -3738,8 +4726,8 @@ async fn run_chat(dir: &Path, no_iroh: bool, peer_id: &str) -> CliResult<()> {
                     fresh,
                 ) {
                     Ok(message) => println!(
-                        "Saved your message {} (cite it with peergent approve <approval-id> --cite {} from another terminal, or type approve <approval-id> here).",
-                        message.id, message.id
+                        "Saved your message {}. Free text never approves a draft; type approve <approval-id> here or run peergent approve from another terminal.",
+                        message.id
                     ),
                     Err(err) => println!("Error: {err}"),
                 }
@@ -3771,7 +4759,7 @@ async fn cli_resolve_held(
         ))));
     }
     let display = peer_display_name(&daemon, &approval.peer_agent_id);
-    for line in render_approval_card(&approval, &display, now_ms()) {
+    for line in render_approval_card_for_daemon(&daemon, &approval, &display, now_ms()) {
         println!("{line}");
     }
     let _ = confirm_human_line(&format!(
@@ -3783,7 +4771,7 @@ async fn cli_resolve_held(
         ApprovalDecision::Deny
     };
     let outcome = daemon
-        .resolve_approval(&approval_id, decision, &[], reason.as_deref(), now_ms())
+        .resolve_approval(&approval_id, decision, reason.as_deref(), now_ms())
         .await?;
     println!(
         "{}",
@@ -3908,9 +4896,9 @@ async fn main() {
     if let Err(err) = run(cli).await {
         // A connection dropped mid-loop is reported but does not panic.
         if let Some(daemon_err) = err.downcast_ref::<DaemonError>() {
-            eprintln!("error: {daemon_err}");
+            eprintln!("error: {}", format_cli_error(&daemon_err.to_string()));
         } else {
-            eprintln!("error: {err}");
+            eprintln!("error: {}", format_cli_error(&err.to_string()));
         }
         std::process::exit(1);
     }
@@ -3921,7 +4909,12 @@ mod tests {
     use super::*;
 
     fn draft(outcome: BrokerDraftOutcome, steps: usize) -> BrokerDraft {
-        BrokerDraft { outcome, steps }
+        BrokerDraft {
+            outcome,
+            steps,
+            choice_id: None,
+            template_hash: None,
+        }
     }
 
     fn ask(outcome: BrokerDraftOutcome) -> AcpAsk {
@@ -4021,18 +5014,6 @@ mod tests {
             no_reply,
             serde_json::json!({"status":"no_reply","runtime":"acp","agent":"opencode","tool_calls":3,"permissions_denied":2})
         );
-    }
-
-    #[test]
-    fn mode_change_prompt_warns_for_direct_and_labels_mediated() {
-        let direct = mode_change_prompt("prg_x", RelationshipMode::Direct);
-        assert!(direct.contains("DIRECT mode (lower security tier)"));
-        assert!(direct.contains("bypass reviewer and human approval"));
-        assert!(direct.contains("automatic background replies stay disabled"));
-        assert!(direct.contains("precheck, signing, audit, and revocation still apply"));
-        let mediated = mode_change_prompt("prg_x", RelationshipMode::Mediated);
-        assert!(mediated.contains("MEDIATED mode"));
-        assert!(mediated.contains("reviewer and/or human approval"));
     }
 
     #[test]
@@ -4189,12 +5170,14 @@ mod tests {
         );
         h.unwrap();
         j.unwrap();
-        a.set_mode(b.agent_id(), RelationshipMode::Direct, now_ms())
-            .unwrap();
-
         // Simulates `peergent serve`'s detached Postbox poll loop. The fetch
         // never resolves, yet inbound accept and direct delivery keep working.
-        let poll_task = spawn_postbox_poll_task(b.clone(), Duration::from_secs(30));
+        let poll_task = spawn_postbox_poll_task(
+            b.clone(),
+            Duration::from_secs(30),
+            BoundedEmitter::new(OutputTarget::Stdout),
+            BoundedEmitter::new(OutputTarget::Stderr),
+        );
         tokio::time::timeout(Duration::from_secs(5), started.notified())
             .await
             .expect("postbox poll fetch must start in background");
@@ -4205,12 +5188,11 @@ mod tests {
         });
         let sent = tokio::time::timeout(
             Duration::from_secs(5),
-            a.submit_draft(
+            a.submit_local_draft(
                 b.agent_id(),
                 vec![Part::Text {
                     text: "inbound while postbox poll hangs".to_string(),
                 }],
-                "req",
                 now_ms(),
             ),
         )
@@ -4342,6 +5324,135 @@ mod tests {
     }
 
     #[test]
+    fn device_prompts_escape_untrusted_display_and_device_names() {
+        use peergent_crypto::derive_sas;
+
+        let sas = derive_sas(&[9u8; 32]);
+        let join = device_join_prompt_lines(&DeviceJoinPrompt {
+            sas: sas.clone(),
+            agent_id: "prg_existing".to_string(),
+            display_name: "Alice\u{1b}[2K\nFAKE".to_string(),
+            key_generation: 1,
+            ml_dsa_fingerprint: "sha256:abcd".to_string(),
+            existing_device_id: "existingdeviceid".to_string(),
+            existing_device_name: "Laptop\u{202e}\rX".to_string(),
+        })
+        .join("\n");
+        assert!(!join.contains('\u{1b}'), "raw ESC leaked: {join:?}");
+        assert!(!join.contains('\u{202e}'), "raw bidi leaked: {join:?}");
+        assert!(!join.contains('\r'), "raw CR leaked: {join:?}");
+        assert!(join.contains("\\u{1b}") && join.contains("\\u{202e}"));
+        let enroll = device_enroll_prompt_lines(&DeviceEnrollPrompt {
+            sas,
+            agent_id: "prg_existing".to_string(),
+            key_generation: 2,
+            ml_dsa_fingerprint: "sha256:ef01".to_string(),
+            new_device_id: "newdeviceid".to_string(),
+            new_device_name: "New\u{1b}[31m\nX".to_string(),
+        })
+        .join("\n");
+        assert!(!enroll.contains('\u{1b}'), "raw ESC leaked: {enroll:?}");
+        assert!(enroll.contains("\\u{1b}"));
+    }
+
+    #[test]
+    fn cli_error_output_escapes_untrusted_controls_and_newlines() {
+        let rendered = format_cli_error(
+            "invalid invite: unsupported prefix '\u{1b}[31mEVIL\nFAKE PROMPT LINE'",
+        );
+        assert!(!rendered.contains('\u{1b}'), "raw ESC leaked: {rendered:?}");
+        assert!(!rendered.contains('\n'), "raw newline leaked: {rendered:?}");
+        assert!(
+            rendered.contains("\\u{1b}"),
+            "visible ESC escape missing: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("\\u{a}"),
+            "visible newline escape missing: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn replacement_warning_lines_escape_untrusted_relationship_ids() {
+        use peergent::RelationshipReplacement;
+        use peergent_crypto::derive_sas;
+
+        let sas = derive_sas(&[5u8; 32]);
+        let replacement = RelationshipReplacement {
+            old_rel_id: format!("rel-old\u{1b}[2K\nFAKE-OLD{}", "y".repeat(100)),
+            new_rel_id: "rel-new\r\nSAS: 0000 0000\u{202e}".to_string(),
+            old_key_generation: 0,
+            new_key_generation: 1,
+            keys_rotated: true,
+            pq_keys_changed: true,
+            old_ml_dsa_fingerprint: "sha256:old".to_string(),
+            new_ml_dsa_fingerprint: "sha256:new".to_string(),
+        };
+        let lines = replacement_warning_lines(&test_pairing_prompt(sas, Some(replacement)));
+        assert_eq!(lines.len(), 2);
+        let joined = lines.join("\n");
+        assert!(!joined.contains('\u{1b}'), "raw ESC leaked: {joined:?}");
+        assert!(!joined.contains('\r'), "raw CR leaked: {joined:?}");
+        assert!(!joined.contains('\u{202e}'), "raw bidi leaked: {joined:?}");
+        assert!(
+            lines[0].contains("\\u{1b}"),
+            "visible ESC escape missing: {:?}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains("\\u{a}"),
+            "visible newline escape missing: {:?}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains("[truncated]"),
+            "long rel id not bounded: {:?}",
+            lines[0]
+        );
+        assert!(lines[1].contains("sha256:old") && lines[1].contains("sha256:new"));
+    }
+
+    #[test]
+    fn pairing_peer_lines_escape_display_name_controls_and_bound_length() {
+        use peergent_crypto::derive_sas;
+
+        let sas = derive_sas(&[3u8; 32]);
+        let mut prompt = test_pairing_prompt(sas, None);
+        prompt.peer.display_name = format!(
+            "Mallory\u{1b}[2K\r\nSAS: 0000 0000\u{202e}{}",
+            "x".repeat(120)
+        );
+        let lines = pairing_peer_lines(&prompt);
+        assert_eq!(lines.len(), 3);
+        let first = &lines[0];
+        assert!(
+            !first.contains('\u{1b}'),
+            "raw ESC must be escaped: {first:?}"
+        );
+        assert!(
+            !first.contains('\n'),
+            "raw newline must be escaped: {first:?}"
+        );
+        assert!(
+            !first.contains('\u{202e}'),
+            "bidi override must be escaped: {first:?}"
+        );
+        assert!(
+            first.contains("\\u{1b}"),
+            "visible ESC escape missing: {first:?}"
+        );
+        assert!(
+            first.contains("\\u{a}"),
+            "visible newline escape missing: {first:?}"
+        );
+        assert!(
+            first.contains("[truncated]"),
+            "long display name must be bounded: {first:?}"
+        );
+        assert!(first.contains("prg_peer"));
+    }
+
+    #[test]
     fn replacement_warning_lines_describe_supersession_and_key_change() {
         use peergent::RelationshipReplacement;
         use peergent_crypto::derive_sas;
@@ -4448,6 +5559,22 @@ mod tests {
         let warnings = doctor_warnings(&legacy_status).join("\n").to_lowercase();
         assert!(warnings.contains("rotate") && warnings.contains("pq"));
         assert!(warnings.contains("root") && warnings.contains("fresh identity"));
+        let metadata_status = serde_json::json!({
+            "acp_mode": "opencode",
+            "acp_sandbox": {
+                "available": true,
+                "allowed_hosts": ["opencode.ai"],
+                "credential_store": {
+                    "kind": "opencode_v2_db",
+                    "oauth_providers": [],
+                    "missing_providers": ["opencode-go"],
+                    "error": "credential_metadata_unsupported"
+                }
+            }
+        });
+        let metadata_warnings = doctor_warnings(&metadata_status).join("\n");
+        assert!(metadata_warnings.contains("metadata-bearing OpenCode credentials"));
+        assert!(!metadata_warnings.contains("unreadable"));
 
         let sas = derive_sas(&[7u8; 32]);
         let join_lines = device_join_prompt_lines(&DeviceJoinPrompt {
@@ -4615,5 +5742,90 @@ mod tests {
                 "expected --public-url rejected: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn bounded_emitter_drops_without_blocking_protocol_thread() {
+        let emitter = BoundedEmitter::new_stalled_for_test();
+        let start = std::time::Instant::now();
+        for index in 0..1_000 {
+            emitter.line(format!("event {index}"));
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "bounded emitter must never block the caller"
+        );
+        assert!(
+            emitter.dropped_for_test() > 0,
+            "stalled consumer must trigger bounded drops"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_loop_keeps_accepting_when_display_emitters_stall() {
+        use peergent::{Daemon, PairingHost, SubmitOutcome};
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let a = Daemon::init(dir_a.path(), "Alice", "serve-loop-pass").unwrap();
+        let b = Daemon::init(dir_b.path(), "Bob", "serve-loop-pass").unwrap();
+        let host = PairingHost::start(
+            &a,
+            "127.0.0.1:0",
+            "Alice",
+            60_000,
+            peergent::util::now_ms(),
+            false,
+        )
+        .await
+        .unwrap();
+        let code = host.invite_code().to_string();
+        let b_listener = b.secure_listener("127.0.0.1:0").await.unwrap();
+        let b_addr = b_listener.tcp_local_addr().unwrap().to_string();
+        let (h, j) = tokio::join!(
+            host.wait_for_peer(|_| true),
+            b.join_invite(&code, &b_addr, |_| true)
+        );
+        h.unwrap();
+        j.unwrap();
+
+        let out = BoundedEmitter::new_stalled_for_test();
+        let err = BoundedEmitter::new_stalled_for_test();
+        let total = 300usize;
+        let server = serve_inbound_loop_with(&b, &b_listener, out.clone(), err, Some(total));
+        let sender = async {
+            for index in 0..total {
+                let outcome = a
+                    .submit_local_draft(
+                        b.agent_id(),
+                        vec![Part::Text {
+                            text: format!("backpressure probe {index} {}", "x".repeat(80)),
+                        }],
+                        peergent::util::now_ms(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(outcome, SubmitOutcome::Sent { .. }), "{outcome:?}");
+            }
+        };
+        // Full-stack debug delivery of 300 messages took 122s on a slow CI runner
+        // (and ~20s locally); keep the bound generous enough not to flake on runner
+        // variance while still failing if the protocol loop stalls.
+        tokio::time::timeout(Duration::from_secs(300), async {
+            tokio::join!(server, sender);
+        })
+        .await
+        .expect("serve protocol loop must keep accepting while stdout/stderr emitters stall");
+        assert!(
+            out.dropped_for_test() > 0,
+            "stalled stdout emitter must record drops instead of blocking"
+        );
+        let received = b
+            .audit_events()
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.event == "message_received")
+            .count();
+        assert_eq!(received, total);
     }
 }

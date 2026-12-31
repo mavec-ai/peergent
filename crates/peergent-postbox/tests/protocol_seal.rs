@@ -988,3 +988,48 @@ fn seeded_malformed_plaintext_json_never_panics() {
         }
     }
 }
+
+#[test]
+fn seeded_malformed_postbox_request_response_and_record_never_panic() {
+    use peergent_postbox::protocol::{
+        PostboxRecord, PostboxRequest, PostboxResponse, validate_record_shape, validate_request,
+    };
+    let mut state = 0xa5a5_5a5a_1234_5678u64;
+    let mut next = || {
+        let mut x = state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        state = x;
+        x
+    };
+    let valid_req = serde_json::to_vec(&serde_json::json!({
+        "op": "fetch", "v": 1, "routing_ids": ["AAAA"]
+    }))
+    .unwrap();
+    for _ in 0..400 {
+        let len = (next() as usize) % 256;
+        let bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+        let _ = serde_json::from_slice::<PostboxRequest>(&bytes);
+        let _ = serde_json::from_slice::<PostboxResponse>(&bytes);
+        let _ = serde_json::from_slice::<PostboxRecord>(&bytes);
+        let _ = validate_record_shape(&PostboxRecord {
+            v: next() as u8,
+            routing_id: String::new(),
+            deposit_id: String::new(),
+            expires_at_ms: next(),
+            ephemeral_pub: String::new(),
+            nonce: String::new(),
+            ciphertext: String::new(),
+        });
+        let mut mutated = valid_req.clone();
+        let pos = (next() as usize) % mutated.len();
+        mutated[pos] = next() as u8;
+        let cut = (next() as usize) % (mutated.len() + 1);
+        mutated.truncate(cut);
+        if let Ok(request) = serde_json::from_slice::<PostboxRequest>(&mutated) {
+            let _ = validate_request(&request);
+            let _ = serde_json::to_vec(&request);
+        }
+    }
+}

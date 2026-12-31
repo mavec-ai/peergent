@@ -1,15 +1,15 @@
-//! Daemon-side ACP runtime wiring: explicit `ask_acp` drafts through precheck and
-//! the Mediated reviewer/hold pipeline (or direct delivery for Direct-mode
-//! relationships, except flagged-inbound turns which always hold for human approval),
-//! with audit events for permission denials, drafts, no-replies and failures.
+//! Daemon-side ACP runtime wiring: explicit `ask_acp` drafts through precheck,
+//! tightening reviewer triage, and human approval holds. ACP free text is
+//! always held or denied, never sent automatically, with audit events for
+//! permission denials, drafts, no-replies and failures.
 
-use peergent_acp::{AcpDraftRequest, AcpDraftText, AcpRunReport, AcpRuntime};
-use peergent_core::{InboundAssessment, Part, RelationshipState, Rule};
+use peergent_acp::{AcpDraftRequest, AcpDraftText, AcpRunReport, AcpRuntime, EgressOutcome};
+use peergent_core::{InboundAssessment, Part, ProposalSource, RelationshipState};
 use serde_json::json;
 
 use crate::{
     broker::{BrokerDraftOutcome, MAX_BROKER_TASK_CHARS},
-    daemon::{Daemon, DraftOrigin},
+    daemon::Daemon,
     error::DaemonError,
     util::now_ms,
 };
@@ -17,9 +17,8 @@ use crate::{
 /// Result of one explicit `ask` through the ACP runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpAsk {
-    /// Pipeline outcome (or `NoReply`): Mediated relationships review/hold; Direct
-    /// relationships send directly after precheck with origin `acp_ask` audited,
-    /// except flagged-inbound turns which hold as `flagged_inbound`.
+    /// Pipeline outcome (or `NoReply`): ACP free text is always held for human
+    /// approval or denied by tightening triage; it is never sent automatically.
     pub outcome: BrokerDraftOutcome,
     /// Agent label (`opencode`, `claude`, `codex`, `gemini`, or `custom`).
     pub agent: String,
@@ -38,19 +37,17 @@ impl Daemon {
     /// Ask the configured ACP harness for a draft to `peer_agent_id`.
     ///
     /// The relationship's latest stored inbound message is used as untrusted peer
-    /// context and the relationship's rules are passed as trusted local context. The
-    /// harness runs in an isolated workspace without `PEERGENT_*` env vars and with all
-    /// permission requests denied; its text-only reply is submitted to precheck and
-    /// then either the Mediated reviewer → hold/approve → deliver pipeline or direct
-    /// delivery for a Direct-mode relationship, with origin `acp_ask` and pinned to the
-    /// relationship id resolved before the run. Deterministic inbound flags are passed
-    /// to the harness, and a flagged latest inbound turn is always held as
-    /// `flagged_inbound` (even in Direct mode or after a reviewer allow).
+    /// context; rules are not sent to the harness. The harness runs in an isolated
+    /// workspace without `PEERGENT_*` env vars and with all permission requests denied;
+    /// its text-only reply is submitted to precheck and tightening reviewer triage and
+    /// then always held for human approval or denied (origin `acp_ask`, pinned to the
+    /// relationship id resolved before the run). Deterministic inbound flags are passed
+    /// to the harness; a flagged latest inbound turn is held as `flagged_inbound`.
     pub async fn ask_acp(&self, peer_agent_id: &str, task: &str) -> Result<AcpAsk, DaemonError> {
         let Some(runtime) = self.inner.acp.clone() else {
             return Err(DaemonError::Acp(
-                "ACP runtime is not configured; set PEERGENT_ACP_AGENT \
-(opencode|claude|codex|gemini) or PEERGENT_ACP_COMMAND"
+                "ACP runtime is not configured; set PEERGENT_ACP_AGENT=opencode \
+(strict Linux bubblewrap sandbox only)"
                     .to_string(),
             ));
         };
@@ -70,9 +67,32 @@ impl Daemon {
             )));
         }
         let rel_id = peer.relationship.id;
+        if !self.reserve_untrusted_submission(&rel_id, ProposalSource::Acp, now_ms())? {
+            self.audit(
+                "draft_blocked",
+                json!({
+                    "rel_id": rel_id,
+                    "kind": "rate_limit",
+                    "reason": "rate limit exceeded",
+                    "origin": "acp_ask",
+                }),
+                now_ms(),
+            )?;
+            return Ok(AcpAsk {
+                outcome: BrokerDraftOutcome::Denied {
+                    reason: "rate limit exceeded".to_string(),
+                },
+                agent: runtime.agent_label().to_string(),
+                tool_calls: 0,
+                permissions_denied: 0,
+            });
+        }
         let context = self.latest_inbound_context(&rel_id)?;
-        let peer_message = context.peer_message;
-        let rules = self.rules_context(&rel_id)?;
+        let crate::broker::InboundContext {
+            message_id,
+            peer_message,
+            assessment,
+        } = context;
         let agent = runtime.agent_label().to_string();
         self.acp_draft(
             &runtime,
@@ -80,16 +100,66 @@ impl Daemon {
             &rel_id,
             task,
             &peer_message,
-            &rules,
             &agent,
-            context.assessment,
+            assessment,
+            true,
+            message_id.as_deref(),
         )
         .await
     }
 
-    fn rules_context(&self, relationship_id: &str) -> Result<String, DaemonError> {
-        let rules = self.lock_store()?.list_rules(relationship_id)?;
-        rules_to_json(&rules)
+    fn audit_acp_egress(
+        &self,
+        rel_id: &str,
+        peer_agent_id: &str,
+        agent: &str,
+        egress: &peergent_acp::EgressReport,
+        now: u64,
+    ) -> Result<(), DaemonError> {
+        for event in &egress.events {
+            match event.outcome {
+                EgressOutcome::Allowed => {
+                    self.audit(
+                        "acp_egress",
+                        json!({
+                            "rel_id": rel_id,
+                            "peer_agent_id": peer_agent_id,
+                            "agent": agent,
+                            "host": event.host,
+                            "port": event.port,
+                            "bytes_up": event.bytes_up,
+                            "bytes_down": event.bytes_down,
+                        }),
+                        now,
+                    )?;
+                }
+                EgressOutcome::Rejected => {
+                    self.audit(
+                        "acp_egress_rejected",
+                        json!({
+                            "rel_id": rel_id,
+                            "peer_agent_id": peer_agent_id,
+                            "agent": agent,
+                            "reason": event.reason,
+                        }),
+                        now,
+                    )?;
+                }
+            }
+        }
+        if egress.dropped > 0 {
+            self.audit(
+                "acp_egress_dropped",
+                json!({
+                    "rel_id": rel_id,
+                    "peer_agent_id": peer_agent_id,
+                    "agent": agent,
+                    "count": egress.dropped,
+                }),
+                now,
+            )?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -100,16 +170,17 @@ impl Daemon {
         rel_id: &str,
         task: &str,
         peer_message: &str,
-        rules: &str,
         agent: &str,
         assessment: InboundAssessment,
+        attempt_reserved: bool,
+        source_turn_message_id: Option<&str>,
     ) -> Result<AcpAsk, DaemonError> {
         let flag_codes = assessment.codes();
         let report = runtime
             .run(&AcpDraftRequest {
                 task,
                 peer_message,
-                context: Some(rules),
+                context: None,
                 inbound_flags: &flag_codes,
             })
             .await;
@@ -120,6 +191,8 @@ impl Daemon {
             tool_calls,
             permission_denials,
             permission_denied_count,
+            backend,
+            egress,
         } = report;
         let agent = if report_agent.is_empty() {
             agent.to_string()
@@ -136,13 +209,15 @@ impl Daemon {
                     "rel_id": rel_id,
                     "peer_agent_id": peer_agent_id,
                     "agent": agent,
-                    "title": denial.title,
-                    "kind": denial.kind,
+                    "kind": "permission_request",
                     "decision": denial.decision.as_str(),
                 }),
                 now_ms(),
             )?;
         }
+
+        // Audit bounded egress telemetry on both success and failure paths.
+        self.audit_acp_egress(rel_id, peer_agent_id, &agent, &egress, now_ms())?;
 
         let output = match outcome {
             Ok(output) => output,
@@ -156,7 +231,8 @@ impl Daemon {
                         "rel_id": rel_id,
                         "peer_agent_id": peer_agent_id,
                         "agent": agent,
-                        "error": message,
+                        "error_code": err.code(),
+                        "sandbox": backend,
                     }),
                     now_ms(),
                 );
@@ -174,6 +250,7 @@ impl Daemon {
                         "agent": agent,
                         "tool_calls": tool_calls,
                         "permission_denied_count": permission_denied_count,
+                        "sandbox": backend,
                     }),
                     now_ms(),
                 )?;
@@ -187,28 +264,30 @@ impl Daemon {
             AcpDraftText::Reply(text) => {
                 let now_after = now_ms();
                 let submitted = self
-                    .submit_draft_with_context(
+                    .submit_untrusted_draft(
                         peer_agent_id,
                         vec![Part::Text { text }],
-                        task,
+                        ProposalSource::Acp,
+                        "acp_ask",
                         peer_message,
                         assessment.flags(),
-                        DraftOrigin::AcpAsk,
                         Some(rel_id),
+                        attempt_reserved,
+                        source_turn_message_id,
                         now_after,
                     )
                     .await;
                 let outcome = match submitted {
                     Ok(outcome) => BrokerDraftOutcome::from(outcome),
                     Err(err) => {
-                        let message = err.to_string();
                         let _ = self.audit(
                             "acp_failed",
                             json!({
                                 "rel_id": rel_id,
                                 "peer_agent_id": peer_agent_id,
                                 "agent": agent,
-                                "error": message,
+                                "error_code": "draft_submission_failed",
+                                "sandbox": backend,
                             }),
                             now_ms(),
                         );
@@ -223,6 +302,7 @@ impl Daemon {
                     "tool_calls": tool_calls,
                     "permission_denied_count": permission_denied_count,
                     "inbound_flags": assessment.codes(),
+                    "sandbox": backend,
                 });
                 if let BrokerDraftOutcome::Held { approval_id, .. } = &outcome {
                     detail["approval_id"] = json!(approval_id);
@@ -249,21 +329,65 @@ impl Daemon {
     }
 }
 
-fn rules_to_json(rules: &[Rule]) -> Result<String, DaemonError> {
-    let values: Vec<_> = rules
-        .iter()
-        .map(|rule| {
-            json!({
-                "id": rule.id,
-                "effect": rule.effect,
-                "capabilities": rule.capabilities,
-                "data_classes": rule.data_classes,
-                "text": rule.text,
-                "constraints": rule.constraints,
-                "expires_at_ms": rule.expires_at_ms,
-            })
-        })
-        .collect();
-    serde_json::to_string(&values)
-        .map_err(|err| DaemonError::Acp(format!("failed to serialize rules: {err}")))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peergent_acp::{EgressEvent, EgressOutcome, EgressReport};
+
+    #[test]
+    fn egress_audit_records_closed_bounded_events_without_rejected_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::init(dir.path(), "Alice", "egress-audit-pass").unwrap();
+        let mut report = EgressReport::default();
+        report.push(EgressEvent {
+            outcome: EgressOutcome::Allowed,
+            host: Some("opencode.ai".to_string()),
+            port: Some(443),
+            reason: None,
+            bytes_up: 12,
+            bytes_down: 34,
+        });
+        report.push(EgressEvent {
+            outcome: EgressOutcome::Rejected,
+            host: None,
+            port: None,
+            reason: Some("proxy_host_not_allowed".to_string()),
+            bytes_up: 0,
+            bytes_down: 0,
+        });
+        report.dropped = 7;
+        daemon
+            .audit_acp_egress("rel_1", "prg_peer", "opencode", &report, 1234)
+            .unwrap();
+        let events = daemon.audit_events().unwrap();
+        let detail = |name: &str| -> Vec<serde_json::Value> {
+            events
+                .iter()
+                .filter(|entry| entry.event == name)
+                .map(|entry| serde_json::from_str(&entry.detail_json).unwrap())
+                .collect()
+        };
+        let allowed = detail("acp_egress");
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(allowed[0]["host"], "opencode.ai");
+        assert_eq!(allowed[0]["port"], 443);
+        assert_eq!(allowed[0]["bytes_up"], 12);
+        assert_eq!(allowed[0]["bytes_down"], 34);
+        assert!(allowed[0].get("reason").is_none());
+        let rejected = detail("acp_egress_rejected");
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0]["reason"], "proxy_host_not_allowed");
+        assert!(rejected[0].get("host").is_none());
+        assert!(rejected[0].get("port").is_none());
+        let dropped = detail("acp_egress_dropped");
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0]["count"], 7);
+        let serialized: String = events
+            .iter()
+            .map(|entry| format!("{} {}", entry.event, entry.detail_json))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!serialized.contains("sk-"));
+        assert!(!serialized.contains("token"));
+    }
 }

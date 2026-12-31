@@ -3,6 +3,13 @@ import { displaySafeLine, displaySafeText } from "@/lib/display";
 import type { AuditEntryView } from "@/lib/types";
 
 const EVENT_LABELS: Record<string, string> = {
+  template_created: "Quick reply created",
+  template_revoked: "Quick reply revoked",
+  template_use_lost: "Quick-reply delivery state lost after send",
+  inbound_flag_latch_set: "Flagged-inbound hold set",
+  inbound_flag_latch_cleared: "Flagged-inbound hold cleared",
+  inbound_flag_latch_clear_conflict: "Flagged-inbound hold clear conflict",
+  message_id_collision: "Inbound message id collision",
   draft_held: "Draft held for human approval",
   draft_sent: "Draft sent",
   draft_denied: "Draft denied",
@@ -52,6 +59,14 @@ const EVENT_LABELS: Record<string, string> = {
   broker_no_reply: "Broker chose no reply",
   broker_tool_used: "Broker used a tool",
   broker_tool_denied: "Broker tool call denied",
+  connector_account_linked: "Connector account linked",
+  connector_account_revoked: "Connector account revoked",
+  connector_grant_created: "Connector action grant created",
+  connector_grant_superseded: "Connector action grant superseded",
+  connector_grant_revoked: "Connector action grant revoked",
+  connector_action_used: "Connector action executed",
+  connector_action_denied: "Connector action denied",
+  connector_action_failed: "Connector action failed",
   acp_drafted: "ACP agent drafted a reply",
   acp_failed: "ACP agent failed",
   acp_no_reply: "ACP agent chose no reply",
@@ -98,6 +113,10 @@ function detailFacts(entry: AuditEntryView): string[] {
   if (scalar(detail.recovered) !== null) facts.push(`recovered ${scalar(detail.recovered)}`);
   if (scalar(detail.option) !== null) facts.push(`option ${scalar(detail.option)}`);
   if (scalar(detail.max_triggers) !== null) facts.push(`max triggers ${scalar(detail.max_triggers)}`);
+  push("choice", "choice_id", 64);
+  push("use", "use_id", 64);
+  push("kind", "kind", 48);
+  push("via", "via", 32);
   push("job", "job_id", 40);
   push("approval", "approval_id", 40);
   push("rule", "rule_id", 40);

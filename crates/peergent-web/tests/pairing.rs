@@ -3,7 +3,7 @@ mod support;
 use std::time::Duration;
 
 use peergent::{SubmitOutcome, util::now_ms};
-use peergent_core::{Part, RelationshipMode};
+use peergent_core::Part;
 use serde_json::{Value, json};
 use support::{Session, TestApp};
 
@@ -309,21 +309,13 @@ async fn web_pairing_requires_both_confirmations_and_serves_inbound() {
 
     // Both web listeners actually serve inbound messages over the paired TLS/Noise
     // transport (paired worker threads keep their listeners alive).
-    alice
-        .daemon
-        .set_mode(bob.daemon.agent_id(), RelationshipMode::Direct, now_ms())
-        .unwrap();
-    bob.daemon
-        .set_mode(alice.daemon.agent_id(), RelationshipMode::Direct, now_ms())
-        .unwrap();
     let sent = bob
         .daemon
-        .submit_draft(
+        .submit_local_draft(
             alice.daemon.agent_id(),
             vec![Part::Text {
                 text: "hello through the paired web listener".to_string(),
             }],
-            "test",
             now_ms(),
         )
         .await
@@ -728,21 +720,13 @@ async fn paired_listener_survives_record_cleanup_and_revoke_repair_serves_inboun
     );
 
     // Listener still accepts messages after the UI record is gone.
-    alice
-        .daemon
-        .set_mode(&alice_peer_id, RelationshipMode::Direct, now_ms())
-        .unwrap();
-    bob.daemon
-        .set_mode(&bob_peer_id, RelationshipMode::Direct, now_ms())
-        .unwrap();
     let sent = bob
         .daemon
-        .submit_draft(
+        .submit_local_draft(
             &bob_peer_id,
             vec![Part::Text {
                 text: "after record cleanup".to_string(),
             }],
-            "test",
             now_ms(),
         )
         .await
@@ -774,21 +758,13 @@ async fn paired_listener_survives_record_cleanup_and_revoke_repair_serves_inboun
     assert_eq!(alice_peers["peers"][0]["inboundListenerActive"], true);
     let bob_peers = get_json(&bob, &bob_session, "/api/peers").await;
     assert_eq!(bob_peers["peers"][0]["inboundListenerActive"], true);
-    alice
-        .daemon
-        .set_mode(&alice_peer_id, RelationshipMode::Direct, now_ms())
-        .unwrap();
-    bob.daemon
-        .set_mode(&bob_peer_id, RelationshipMode::Direct, now_ms())
-        .unwrap();
     let sent = alice
         .daemon
-        .submit_draft(
+        .submit_local_draft(
             &alice_peer_id,
             vec![Part::Text {
                 text: "new pairing listener works".to_string(),
             }],
-            "test",
             now_ms(),
         )
         .await

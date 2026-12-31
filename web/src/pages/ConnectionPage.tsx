@@ -2,10 +2,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, BellRing, Link2, Power, RotateCcw, ShieldAlert, Unplug } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import { InboundListenerBadge, ModeBadge, PeerStateBadge, PresetBadge } from "@/components/ConnectionBadges";
+import { InboundListenerBadge, PeerStateBadge, PresetBadge } from "@/components/ConnectionBadges";
 import { ConversationTab } from "@/components/ConversationTab";
 import { JobsSection } from "@/components/JobsSection";
-import { ModeTrustSection } from "@/components/ModeTrustSection";
+import { TrustSection } from "@/components/TrustSection";
 import { RulesSection } from "@/components/RulesSection";
 import { CopyButton } from "@/components/CopyButton";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
@@ -52,7 +52,6 @@ function ConnectionDetails({ peer }: { peer: PeerView }) {
         <dt className="text-muted">Status</dt>
         <dd className="flex flex-wrap items-center gap-2">
           <PeerStateBadge state={peer.state} />
-          <ModeBadge mode={peer.mode} />
           <PresetBadge preset={peer.preset} />
           <InboundListenerBadge active={peer.inboundListenerActive} />
           {peer.spaceOnly ? <Badge tone="outline">Space-only</Badge> : null}
@@ -212,7 +211,6 @@ export function ConnectionPage() {
           </h1>
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <PeerStateBadge state={peer.state} />
-            <ModeBadge mode={peer.mode} />
             <PresetBadge preset={peer.preset} />
             <InboundListenerBadge active={peer.inboundListenerActive} />
             {peer.pendingApprovals > 0 ? (
@@ -252,18 +250,11 @@ export function ConnectionPage() {
         </Notice>
       ) : null}
 
-      {peer.mode === "direct" ? (
-        <Notice tone="warning" title="Direct mode is on — lower security tier">
-          Outbound drafts to this peer bypass the reviewer and human hold/approval for benign turns. Precheck, signing,
-          audit, revocation, and pinned keys still apply. Automatic broker drafts and Reply-watch jobs stay disabled.
-        </Notice>
-      ) : null}
-
       {isPaused ? (
         <Notice tone="warning" title="Connection detached">
           Inbound and outbound delivery, approving held drafts, and rule authoring/confirmation are blocked until you
           re-attach. History, active rules, and pending cards are preserved. Active jobs were cancelled; Postbox mail
-          is deferred and suspended outbox rows resume automatically. Deny, drop, reject, delete, and mode/preset
+          is deferred and suspended outbox rows resume automatically. Deny, drop, reject, delete, and preset
           changes remain available.
         </Notice>
       ) : null}
@@ -341,7 +332,7 @@ export function ConnectionPage() {
               {isInactive ? <span className="self-center text-[12px] text-muted">No lifecycle actions available.</span> : null}
             </div>
           </section>
-          <ModeTrustSection peer={peer} />
+          <TrustSection peer={peer} />
           <RulesSection peer={peer} />
           <JobsSection peer={peer} />
         </TabsContent>

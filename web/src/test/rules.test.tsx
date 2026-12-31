@@ -31,9 +31,9 @@ describe("Connection Settings — Permissions & rules", () => {
 
     // Setup option warnings.
     expect(screen.getByText(/Default 24-hour expiry was applied/)).toBeInTheDocument();
-    expect(screen.getByText(/Direct mode is ON for this connection/)).toBeInTheDocument();
+    expect(screen.queryByText(/Direct mode/)).not.toBeInTheDocument();
     expect(screen.getByText(/An existing rule already covers this scope/)).toBeInTheDocument();
-    expect(screen.getByText(/Ask rules hold drafts for human approval/)).toBeInTheDocument();
+    expect(screen.getByText(/Ask rules mark drafts for human review/)).toBeInTheDocument();
     expect(screen.getByText(/Already covered by an active rule/)).toBeInTheDocument();
     expect(screen.getByText(/At most one option can ever be confirmed/)).toBeInTheDocument();
 
@@ -258,8 +258,6 @@ describe("Rules overview", () => {
       agentId: "prg_carol",
       displayName: "Carol",
       relationshipId: "rel_2",
-      mode: "direct",
-      lowerSecurityTier: true,
     };
     const { requests } = installSettingsBackend({
       peers: [BASE_PEER, carol],
@@ -313,5 +311,15 @@ describe("Rules overview", () => {
     renderAppAt("/rules");
     expect(await screen.findByText("No connections yet")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "New connection" })).toHaveAttribute("href", "/connect");
+  });
+
+  it("explains every free-text draft is held when a connection has no standing rules", async () => {
+    installSettingsBackend({
+      rules: makeRulesResponse({ rules: [], proposals: [], suggestions: [] }),
+    });
+    renderAppAt("/rules");
+    expect(await screen.findByText(/No standing rules\. Every free-text draft is still held for human approval/)).toBeInTheDocument();
+    expect(screen.queryByText(/Direct mode/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/non-Direct/)).not.toBeInTheDocument();
   });
 });

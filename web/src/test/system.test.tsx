@@ -25,10 +25,11 @@ function makeDoctor(overrides: Partial<DoctorView> = {}): DoctorView {
       rootPqOrigin: "fresh",
       reviewMode: "reviewer",
       brokerMode: "on",
+      connectorMode: "vault_worker",
+      connectorGrantsActive: 1,
       acpMode: "off",
       postboxMode: "on",
       postboxOutbox: { pending: 1, deposited: 2, withdrawPending: 3 },
-      directPeers: 1,
       peerCount: 2,
       activePeerCount: 1,
       pendingApprovals: 4,
@@ -46,6 +47,17 @@ function makeDoctor(overrides: Partial<DoctorView> = {}): DoctorView {
     },
     audit: { ok: true, entries: 12, error: null },
     keystoreExists: true,
+    connectors: {
+      mode: "vault_worker",
+      connectorConfigured: true,
+      vaultPresent: true,
+      vaultPermissionsOk: true,
+      passphrasePresent: true,
+      passphrasePermissionsOk: true,
+      catalogState: "ok",
+      catalogAccounts: 1,
+      grantsActive: 1,
+    },
     checks: [
       { id: "keystore", label: "Keystore readable", status: "ok", detail: "Keystore v3 opened." },
       {
@@ -56,7 +68,7 @@ function makeDoctor(overrides: Partial<DoctorView> = {}): DoctorView {
       },
       { id: "postbox", label: "Postbox", status: "ok", detail: "Postbox on." },
     ],
-    warnings: ["Direct mode is enabled for 1 peer.", "Legacy peer \u202E name present."],
+    warnings: ["Legacy v2 peer present.", "Legacy peer \u202E name present."],
     ...overrides,
   };
 }
@@ -115,8 +127,18 @@ describe("System page", () => {
 
     // Runtime modes and explanations.
     expect(screen.getByRole("heading", { name: "Runtime modes" })).toBeInTheDocument();
+    expect(screen.getByText("Outbound policy")).toBeInTheDocument();
+    expect(screen.getByText("quick_replies_only")).toBeInTheDocument();
+    expect(screen.getByText(/Free-text drafts always wait for your explicit approval/)).toBeInTheDocument();
+    expect(screen.getByText("free text:")).toBeInTheDocument();
+    expect(screen.getAllByText("hold_for_human_approval").length).toBe(2);
+    expect(screen.getByText("auto_send_if_unflagged")).toBeInTheDocument();
+    expect(screen.getByText("forbidden")).toBeInTheDocument();
+    expect(screen.getByText(/Active quick replies:/)).toBeInTheDocument();
     expect(screen.getByText("reviewer")).toBeInTheDocument();
-    expect(screen.getByText(/Reviewer model configured/)).toBeInTheDocument();
+    expect(screen.getByText(/Reviewer triage configured \(tightening only\)/)).toBeInTheDocument();
+    expect(screen.queryByText("Direct peers")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Direct mode/)).not.toBeInTheDocument();
     expect(screen.getByText(/outbox pending 1 · deposited 2 · withdraw pending 3/)).toBeInTheDocument();
 
     // Counts and inbound listener.
@@ -132,13 +154,17 @@ describe("System page", () => {
     expect(screen.getByRole("heading", { name: "Doctor checks" })).toBeInTheDocument();
     expect(screen.getByText("Keystore readable")).toBeInTheDocument();
     expect(screen.getAllByText("Broker model").length).toBeGreaterThan(0);
+    expect(screen.getByText("Connector vault")).toBeInTheDocument();
+    expect(screen.getByText("Vault worker")).toBeInTheDocument();
+    expect(screen.getByText(/active grants 1/)).toBeInTheDocument();
+    expect(screen.getByText(/Connector vault vault_worker/)).toBeInTheDocument();
     const brokerDetail = screen.getByText(/Broker configured for drafts only/);
     expect(brokerDetail.textContent).toContain("\\u{202E} <script>alert(1)</script>");
     expect(document.querySelector("script")).toBeNull();
     expect(screen.getAllByText("ok").length).toBeGreaterThan(0);
     expect(screen.getByText("warn")).toBeInTheDocument();
     expect(screen.getByText("Warnings (2)")).toBeInTheDocument();
-    expect(screen.getByText("Direct mode is enabled for 1 peer.")).toBeInTheDocument();
+    expect(screen.getByText("Legacy v2 peer present.")).toBeInTheDocument();
     expect(screen.getByText(/Legacy peer \\u\{202E\} name present\./)).toBeInTheDocument();
     expect(screen.getByText(/12 entries/)).toBeInTheDocument();
 
@@ -172,6 +198,17 @@ describe("System page", () => {
           checks: [],
           warnings: [],
           keystoreExists: false,
+          connectors: {
+            mode: "off",
+            connectorConfigured: false,
+            vaultPresent: false,
+            vaultPermissionsOk: false,
+            passphrasePresent: false,
+            passphrasePermissionsOk: false,
+            catalogState: "missing",
+            catalogAccounts: 0,
+            grantsActive: 0,
+          },
           audit: { ok: false, entries: null, error: "chain file missing" },
         }),
       );
@@ -192,7 +229,9 @@ describe("System page", () => {
     expect(await screen.findByText("Could not load system status")).toBeInTheDocument();
     expect(screen.getByText(/Keystore unavailable/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByText(/Strict hold-all: no reviewer model configured/)).toBeInTheDocument();
+    expect(
+      await screen.findByText(/No reviewer configured: free-text drafts are always held for human approval/),
+    ).toBeInTheDocument();
     expect(screen.getByText(/No inbound listeners are active in this web process/)).toBeInTheDocument();
     expect(screen.getByText("No doctor checks were reported.")).toBeInTheDocument();
     expect(screen.getByText("No warnings reported.")).toBeInTheDocument();

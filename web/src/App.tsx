@@ -17,6 +17,9 @@ const ApprovalsPage = lazy(() =>
   import("@/pages/ApprovalsPage").then((module) => ({ default: module.ApprovalsPage })),
 );
 const RulesPage = lazy(() => import("@/pages/RulesPage").then((module) => ({ default: module.RulesPage })));
+const TemplatesPage = lazy(() =>
+  import("@/pages/TemplatesPage").then((module) => ({ default: module.TemplatesPage })),
+);
 const AuditPage = lazy(() => import("@/pages/AuditPage").then((module) => ({ default: module.AuditPage })));
 const SystemPage = lazy(() => import("@/pages/SystemPage").then((module) => ({ default: module.SystemPage })));
 const NotFoundPage = lazy(() =>
@@ -59,6 +62,7 @@ function AuthenticatedApp() {
             <Route path="/connections/:peer" element={<ConnectionPage />} />
             <Route path="/approvals" element={<ApprovalsPage />} />
             <Route path="/rules" element={<RulesPage />} />
+            <Route path="/templates" element={<TemplatesPage />} />
             <Route path="/audit" element={<AuditPage />} />
             <Route path="/system" element={<SystemPage />} />
             <Route path="/connections" element={<Navigate to="/" replace />} />

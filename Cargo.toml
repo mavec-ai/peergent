@@ -8,6 +8,7 @@ members = [
     "crates/peergent-store",
     "crates/peergent-transport",
     "crates/peergent-llm",
+    "crates/peergent-sandbox",
     "crates/peergent-acp",
     "crates/peergent",
     "crates/peergent-mcp",
@@ -15,10 +16,12 @@ members = [
     "crates/peergent-web",
     "crates/peergent-acp-mock",
     "crates/peergent-adapters",
+    "crates/peergent-connector",
+    "crates/peergent-eval",
 ]
 
 [workspace.package]
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/mavec-ai/peergent"
@@ -26,17 +29,19 @@ rust-version = "1.96"
 authors = ["Mavec AI and Peergent contributors"]
 
 [workspace.dependencies]
-peergent-core = { path = "crates/peergent-core" }
-peergent-crypto = { path = "crates/peergent-crypto" }
-peergent-postbox = { path = "crates/peergent-postbox" }
-peergent-store = { path = "crates/peergent-store" }
-peergent-transport = { path = "crates/peergent-transport" }
-peergent-llm = { path = "crates/peergent-llm" }
-peergent-acp = { path = "crates/peergent-acp" }
-peergent = { path = "crates/peergent" }
-peergent-mcp = { path = "crates/peergent-mcp" }
-peergent-web = { path = "crates/peergent-web" }
-peergent-adapters = { path = "crates/peergent-adapters" }
+peergent-core = { path = "crates/peergent-core", version = "0.1.0-alpha.4" }
+peergent-crypto = { path = "crates/peergent-crypto", version = "0.1.0-alpha.4" }
+peergent-postbox = { path = "crates/peergent-postbox", version = "0.1.0-alpha.4" }
+peergent-store = { path = "crates/peergent-store", version = "0.1.0-alpha.4" }
+peergent-transport = { path = "crates/peergent-transport", version = "0.1.0-alpha.4" }
+peergent-llm = { path = "crates/peergent-llm", version = "0.1.0-alpha.4" }
+peergent-sandbox = { path = "crates/peergent-sandbox", version = "0.1.0-alpha.4" }
+peergent-acp = { path = "crates/peergent-acp", version = "0.1.0-alpha.4" }
+peergent = { path = "crates/peergent", version = "0.1.0-alpha.4" }
+peergent-mcp = { path = "crates/peergent-mcp", version = "0.1.0-alpha.4" }
+peergent-web = { path = "crates/peergent-web", version = "0.1.0-alpha.4" }
+peergent-adapters = { path = "crates/peergent-adapters", version = "0.1.0-alpha.4" }
+peergent-connector = { path = "crates/peergent-connector", version = "0.1.0-alpha.4" }
 
 agent-client-protocol = { version = "5.10.0", default-features = false }
 aho-corasick = "1"
@@ -57,7 +62,7 @@ noq = { version = "1.7.0", default-features = false, features = ["rustls"] }
 rand = "0.8"
 regex = "1"
 unicode-normalization = "0.1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 rustix = { version = "1", features = ["process"] }
 rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }

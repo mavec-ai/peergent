@@ -31,7 +31,7 @@ async fn measure_local_device_enrollment_performance() {
             advertise: None,
             ttl_ms: 600_000,
             now_ms: peergent::util::now_ms(),
-            expected_agent_id: Some(existing.agent_id().to_string()),
+            expected_agent_id: existing.agent_id().to_string(),
         })
         .await
         .unwrap();

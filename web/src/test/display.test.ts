@@ -22,6 +22,12 @@ describe("displaySafeText", () => {
     );
   });
 
+  it("escapes Default_Ignorable and filler chars shared with the Rust predicate", () => {
+    expect(displaySafeText("a\u3164b\uFFF0c\u2800d\u{E0080}e\u{13440}f")).toBe(
+      "a\\u{3164}b\\u{FFF0}c\\u{2800}d\\u{E0080}e\\u{13440}f",
+    );
+  });
+
   it("leaves markup characters for React escaping, never interpreting HTML", () => {
     expect(displaySafeText('<img src=x onerror="alert(1)">')).toBe('<img src=x onerror="alert(1)">');
   });

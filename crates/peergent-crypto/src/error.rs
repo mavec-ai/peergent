@@ -19,6 +19,8 @@ pub enum CryptoError {
     InvalidRecoveryCode(String),
     #[error("invalid backup: {0}")]
     InvalidBackup(String),
+    #[error("invalid sealed secret: {0}")]
+    InvalidSealed(String),
     #[error("invalid secret bundle: {0}")]
     InvalidSecretBundle(String),
     #[error("encoding error: {0}")]

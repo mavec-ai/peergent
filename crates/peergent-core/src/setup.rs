@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Approval, ApprovalStatus, Capability, ExpiryBasis, RelationshipMode, Rule, RuleEffect,
+    Approval, ApprovalStatus, Capability, ExpiryBasis, HoldTrigger, Rule, RuleEffect,
     canonical_rule_text, rule_authoring::RULE_CAPABILITIES, rule_proposal::PROMOTION_RULE_TTL_MS,
 };
 
@@ -198,23 +198,17 @@ pub fn standing_rule_suggestions(
     relationship_id: &str,
     peer_agent_id: &str,
     peer_display_name: &str,
-    mode: RelationshipMode,
     approvals: &[Approval],
     existing_rules: &[Rule],
     now_ms: u64,
 ) -> Vec<StandingRuleSuggestion> {
-    if mode == RelationshipMode::Direct {
-        return Vec::new();
-    }
     let mut groups: BTreeMap<String, (Vec<String>, BTreeSet<String>)> = BTreeMap::new();
     for approval in approvals {
         if approval.status != ApprovalStatus::Approved
             || approval.relationship_id != relationship_id
             || approval.draft.capability != Capability::ChatSend
-            || matches!(
-                approval.trigger.as_str(),
-                "flagged_inbound" | "reviewer_error"
-            )
+            || HoldTrigger::from_closed_code(approval.trigger.as_str())
+                .is_some_and(|trigger| !trigger.counts_as_standing_rule_consent())
         {
             continue;
         }

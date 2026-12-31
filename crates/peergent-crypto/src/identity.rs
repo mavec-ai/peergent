@@ -145,6 +145,19 @@ pub fn agent_id_for(ed25519_pub: &[u8; 32], x25519_pub: &[u8; 32]) -> String {
     format!("prg_{}", &encoded[..26])
 }
 
+/// Validate an agent id in canonical `prg_` form: `prg_` followed by exactly
+/// 26 lowercase RFC 4648 base32 characters (a-z, 2-7). This checks syntax only;
+/// identity binding is verified cryptographically elsewhere.
+pub fn is_valid_agent_id(value: &str) -> bool {
+    let Some(suffix) = value.strip_prefix("prg_") else {
+        return false;
+    };
+    suffix.len() == 26
+        && suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(&byte))
+}
+
 /// Human-facing ML-DSA fingerprint: `sha256:` + first 8 bytes (16 hex chars)
 /// of plain SHA-256 of the decoded public key. Empty pins render `none`;
 /// undecodable non-empty pins hash the raw string bytes (display only).

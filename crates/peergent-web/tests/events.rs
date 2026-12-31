@@ -308,3 +308,35 @@ async fn shutdown_closes_open_sse_stream_and_returns_promptly() {
         .expect("server shutdown must not hang while an SSE stream is open");
     stream.read_to_eof(2_000).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sse_logout_prevents_later_change_events() {
+    let app = TestApp::start_with(|options| {
+        options.event_poll_ms = 30;
+        options.sse_keepalive_ms = 5_000;
+    })
+    .await;
+    let session = app.bootstrap().await;
+    let mut stream = SseConn::connect(&app, &sse_req(&app, &session)).await;
+    assert_eq!(stream.status(), 200);
+    stream.read_until("event: ready", 3_000).await;
+
+    let logout = app
+        .send(
+            app.authed_req(&session, "POST", "/api/auth/logout")
+                .body_json(&serde_json::json!({})),
+        )
+        .await;
+    assert_eq!(logout.status, 200);
+    // A later external write bumps the revision; the logged-out stream must not
+    // receive a change event and must close promptly.
+    let (bob, _host, _listener, _bob_dir) = pair_for_events(&app).await;
+    app.daemon
+        .set_preset(bob.agent_id(), TrustPreset::Collaborator, now_ms())
+        .unwrap();
+    let tail = stream.read_to_eof(2_000).await;
+    assert!(
+        !tail.contains("event: change"),
+        "logged-out stream received change event: {tail:?}"
+    );
+}

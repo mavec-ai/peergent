@@ -1,8 +1,13 @@
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use url::{Host, Url};
 
 use crate::error::LlmError;
+
+/// Sampling temperature used for every OpenAI-compatible request.
+pub const CHAT_TEMPERATURE: u32 = 0;
 
 /// A single chat completion request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +50,7 @@ pub struct OpenAiCompatClient {
     api_key: Option<String>,
     model: String,
     agent: ureq::Agent,
+    extra_headers: Vec<(String, String)>,
 }
 
 impl OpenAiCompatClient {
@@ -74,6 +80,8 @@ impl OpenAiCompatClient {
             ));
         }
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .try_proxy_from_env(false)
             .timeout_connect(timeouts.connect)
             .timeout_read(timeouts.read)
             .timeout_write(timeouts.write)
@@ -84,7 +92,16 @@ impl OpenAiCompatClient {
             api_key,
             model,
             agent,
+            extra_headers: Vec::new(),
         })
+    }
+
+    /// Attach validated extra request headers (e.g. provider routing/session
+    /// headers). Values are never logged or included in errors.
+    pub fn with_extra_headers(mut self, headers: Vec<(String, String)>) -> Result<Self, LlmError> {
+        validate_extra_headers(&headers)?;
+        self.extra_headers = headers;
+        Ok(self)
     }
 
     /// The configured model name.
@@ -102,7 +119,7 @@ impl ChatModel for OpenAiCompatClient {
                 {"role": "system", "content": request.system},
                 {"role": "user", "content": request.user}
             ],
-            "temperature": 0,
+            "temperature": CHAT_TEMPERATURE,
             "max_tokens": request.max_tokens,
             "stream": false
         });
@@ -114,10 +131,14 @@ impl ChatModel for OpenAiCompatClient {
         if let Some(api_key) = &self.api_key {
             builder = builder.set("Authorization", &format!("Bearer {api_key}"));
         }
+        for (name, value) in &self.extra_headers {
+            builder = builder.set(name, value);
+        }
         let response = match builder.send_json(body) {
             Ok(response) => response,
             Err(ureq::Error::Status(status, response)) => {
                 let body = response.into_string().unwrap_or_default();
+                let body = scrub_secrets(&body, &self.api_key, &self.extra_headers);
                 return Err(LlmError::Http {
                     status,
                     body: truncate(&body, 512),
@@ -132,6 +153,15 @@ impl ChatModel for OpenAiCompatClient {
                 return Err(LlmError::Transport(message));
             }
         };
+        let status = response.status();
+        if !(200..300).contains(&status) {
+            let body = response.into_string().unwrap_or_default();
+            let body = scrub_secrets(&body, &self.api_key, &self.extra_headers);
+            return Err(LlmError::Http {
+                status,
+                body: truncate(&body, 512),
+            });
+        }
         let value: Value = response
             .into_json()
             .map_err(|e| LlmError::InvalidJson(e.to_string()))?;
@@ -151,6 +181,36 @@ impl ChatModel for OpenAiCompatClient {
     }
 }
 
+fn scrub_secrets(
+    body: &str,
+    api_key: &Option<String>,
+    extra_headers: &[(String, String)],
+) -> String {
+    let mut scrubbed = body.to_string();
+    let mut secrets: Vec<&str> = extra_headers
+        .iter()
+        .map(|(_, value)| value.as_str())
+        .filter(|value| !value.is_empty())
+        .collect();
+    if let Some(key) = api_key.as_deref()
+        && !key.is_empty()
+    {
+        secrets.push(key);
+    }
+    for secret in secrets {
+        if scrubbed.contains(secret) {
+            scrubbed = scrubbed.replace(secret, "[redacted]");
+        }
+        // Also scrub the JSON-escaped form if the provider echoed it escaped.
+        let escaped = serde_json::to_string(secret).unwrap_or_default();
+        let escaped = escaped.trim_matches('"');
+        if !escaped.is_empty() && escaped != secret && scrubbed.contains(escaped) {
+            scrubbed = scrubbed.replace(escaped, "[redacted]");
+        }
+    }
+    scrubbed
+}
+
 fn truncate(value: &str, max: usize) -> String {
     if value.chars().count() <= max {
         return value.to_string();
@@ -160,41 +220,80 @@ fn truncate(value: &str, max: usize) -> String {
 }
 
 fn validate_base_url(base_url: &str) -> Result<(), LlmError> {
-    let url = base_url.trim();
-    if url.is_empty() || url.chars().any(char::is_whitespace) {
+    let raw = base_url.trim();
+    if raw.is_empty() || raw.chars().any(char::is_whitespace) {
         return Err(LlmError::InvalidEndpoint(
             "base URL must be non-empty and contain no whitespace".to_string(),
         ));
     }
-    let rest = if let Some(rest) = url.strip_prefix("https://") {
-        rest
-    } else if let Some(rest) = url.strip_prefix("http://") {
-        let authority = rest.split('/').next().unwrap_or("");
-        let host_port = authority.rsplit('@').next().unwrap_or(authority);
-        let host = if host_port.starts_with('[') {
-            host_port
-                .split(']')
-                .next()
-                .map(|h| format!("{h}]"))
-                .unwrap_or_default()
-        } else {
-            host_port.split(':').next().unwrap_or("").to_string()
-        };
-        let loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]");
-        if !loopback {
+    let parsed = Url::parse(raw).map_err(|_| {
+        LlmError::InvalidEndpoint(
+            "URL must start with https:// (or http:// for loopback)".to_string(),
+        )
+    })?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" => {
+            let loopback = match parsed.host() {
+                Some(Host::Domain("localhost")) => true,
+                Some(Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
+                Some(Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+                _ => false,
+            };
+            if !loopback {
+                return Err(LlmError::InvalidEndpoint(
+                    "plain http is only allowed for loopback hosts; use https".to_string(),
+                ));
+            }
+        }
+        _ => {
             return Err(LlmError::InvalidEndpoint(
-                "plain http is only allowed for loopback hosts; use https".to_string(),
+                "URL must start with https:// (or http:// for loopback)".to_string(),
             ));
         }
-        rest
-    } else {
-        return Err(LlmError::InvalidEndpoint(
-            "URL must start with https:// (or http:// for loopback)".to_string(),
-        ));
-    };
-    let host = rest.split('/').next().unwrap_or("");
-    if host.is_empty() {
+    }
+    if parsed.host().is_none() {
         return Err(LlmError::InvalidEndpoint("URL has no host".to_string()));
+    }
+    Ok(())
+}
+
+pub fn validate_extra_headers(headers: &[(String, String)]) -> Result<(), LlmError> {
+    if headers.len() > 16 {
+        return Err(LlmError::InvalidEndpoint(
+            "too many extra headers (max 16)".to_string(),
+        ));
+    }
+    let mut total = 0usize;
+    for (name, value) in headers {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(LlmError::InvalidEndpoint(
+                "extra header name must be ASCII letters/digits/hyphen".to_string(),
+            ));
+        }
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "authorization" | "host" | "content-length" | "content-type" | "connection"
+        ) {
+            return Err(LlmError::InvalidEndpoint(format!(
+                "extra header '{name}' is reserved"
+            )));
+        }
+        if value
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b == 0 || b < 0x20 || b == 0x7f)
+        {
+            return Err(LlmError::InvalidEndpoint(
+                "extra header value contains control characters".to_string(),
+            ));
+        }
+        total += name.len() + value.len();
+    }
+    if total > 8192 {
+        return Err(LlmError::InvalidEndpoint(
+            "extra headers exceed 8192 bytes".to_string(),
+        ));
     }
     Ok(())
 }

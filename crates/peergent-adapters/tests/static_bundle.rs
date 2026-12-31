@@ -21,7 +21,7 @@ fn stub_dir() -> tempfile::TempDir {
 
 fn log_script(log: &Path) -> String {
     format!(
-        "#!/bin/sh\n{{ printf 'ARGS'; for a in \"$@\"; do printf ' [%s]' \"$a\"; done; printf '\\n'; printf 'ENV=%s\\n' \"${{PEERGENT_PASSPHRASE:-unset}}\"; printf 'DATA=%s\\n' \"${{PEERGENT_DATA_DIR:-unset}}\"; }} >> '{}'\nif [ -n \"${{STUB_STDOUT:-}}\" ]; then printf '%s\\n' \"$STUB_STDOUT\"; fi\nif [ -n \"${{STUB_STDERR:-}}\" ]; then printf '%s\\n' \"$STUB_STDERR\" >&2; fi\nexit \"${{STUB_EXIT:-0}}\"\n",
+        "#!/bin/sh\n{{ printf 'ARGS'; for a in \"$@\"; do printf ' [%s]' \"$a\"; done; printf '\\n'; printf 'ENV=%s\\n' \"${{PEERGENT_PASSPHRASE:-unset}}\"; printf 'CONNECTOR=%s\\n' \"${{PEERGENT_CONNECTOR_PASSPHRASE_FILE:-unset}}\"; printf 'DATA=%s\\n' \"${{PEERGENT_DATA_DIR:-unset}}\"; }} >> '{}'\nif [ -n \"${{STUB_STDOUT:-}}\" ]; then printf '%s\\n' \"$STUB_STDOUT\"; fi\nif [ -n \"${{STUB_STDERR:-}}\" ]; then printf '%s\\n' \"$STUB_STDERR\" >&2; fi\nexit \"${{STUB_EXIT:-0}}\"\n",
         log.display()
     )
 }
@@ -38,6 +38,7 @@ fn run_wrapper(
         .env("PATH", path_env)
         .env("HOME", "/nonexistent-home-for-static-bundle-test")
         .env_remove("PEERGENT_PASSPHRASE")
+        .env_remove("PEERGENT_CONNECTOR_PASSPHRASE_FILE")
         .env_remove("PEERGENT_DATA_DIR");
     for (key, value) in extra {
         cmd.env(key, value);
@@ -125,6 +126,7 @@ fn static_hook_wrapper_passes_through_and_fails_open() {
         &path_env,
         &[
             ("PEERGENT_PASSPHRASE", "secret-value"),
+            ("PEERGENT_CONNECTOR_PASSPHRASE_FILE", "/canary/pass"),
             ("STUB_STDOUT", "{\"systemMessage\":\"hi\"}"),
             ("STUB_EXIT", "0"),
         ],
@@ -138,6 +140,8 @@ fn static_hook_wrapper_passes_through_and_fails_open() {
     let log_text = fs::read_to_string(&log).unwrap();
     assert!(log_text.contains("ARGS [hook] [--agent] [claude-code] [--event] [SessionStart]"));
     assert!(log_text.contains("ENV=unset"));
+    assert!(log_text.contains("CONNECTOR=unset"));
+    assert!(!log_text.contains("/canary/pass"));
 
     // Failing stub with partial stdout + stderr: silent, exit 0.
     fs::remove_file(&log).unwrap();
@@ -210,6 +214,7 @@ fn static_mcp_wrapper_env_keychain_and_errors() {
         &path_env,
         &[
             ("PEERGENT_PASSPHRASE", "env-pass"),
+            ("PEERGENT_CONNECTOR_PASSPHRASE_FILE", "/canary/pass"),
             ("PEERGENT_DATA_DIR", "/tmp/static-data"),
         ],
     );
@@ -221,6 +226,8 @@ fn static_mcp_wrapper_env_keychain_and_errors() {
     let log_text = fs::read_to_string(&log).unwrap();
     assert!(log_text.contains("ARGS [mcp]"));
     assert!(log_text.contains("ENV=env-pass"));
+    assert!(log_text.contains("CONNECTOR=unset"));
+    assert!(!log_text.contains("/canary/pass"));
     assert!(log_text.contains("DATA=/tmp/static-data"));
 
     // Missing binary on PATH with no keychain helper: clear error, exit nonzero.
@@ -276,4 +283,37 @@ fn static_mcp_wrapper_env_keychain_and_errors() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(fs::read_to_string(&log4).unwrap().contains("ENV=st-pass"));
+}
+
+#[test]
+fn root_mcp_wrapper_scrubs_connector_passphrase_env() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../integrations/peergent-mcp-wrapper.sh")
+        .canonicalize()
+        .unwrap();
+    let dir = stub_dir();
+    let log = dir.path().join("log");
+    write_script(&dir.path().join("peergent"), &log_script(&log));
+    let path_env = format!("{}:/usr/bin:/bin", dir.path().display());
+    let out = run_wrapper(
+        &root,
+        &[],
+        &path_env,
+        &[
+            ("PEERGENT_PASSPHRASE", "env-pass"),
+            ("PEERGENT_CONNECTOR_PASSPHRASE_FILE", "/canary/pass"),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log_text = fs::read_to_string(&log).unwrap();
+    assert!(log_text.contains("ARGS [mcp]"));
+    assert!(log_text.contains("ENV=env-pass"));
+    assert!(log_text.contains("CONNECTOR=unset"));
+    assert!(!log_text.contains("/canary/pass"));
+    let sh = Command::new("sh").arg("-n").arg(&root).output().unwrap();
+    assert!(sh.status.success(), "sh -n failed for root wrapper");
 }

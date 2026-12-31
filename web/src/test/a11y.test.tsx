@@ -34,6 +34,17 @@ const DOCTOR = {
   },
   audit: { ok: true, entries: 2, error: null },
   keystoreExists: true,
+  connectors: {
+    mode: "off",
+    connectorConfigured: false,
+    vaultPresent: false,
+    vaultPermissionsOk: false,
+    passphrasePresent: false,
+    passphrasePermissionsOk: false,
+    catalogState: "missing",
+    catalogAccounts: 0,
+    grantsActive: 0,
+  },
   checks: [{ id: "keystore", label: "Keystore readable", status: "ok", detail: "Keystore v3 opened." }],
   warnings: [],
 };
@@ -97,6 +108,7 @@ describe("Accessibility smoke (axe, serious/critical)", () => {
         if (path === "/api/doctor") return jsonResponse(200, DOCTOR);
         if (path === "/api/audit/verify") return jsonResponse(200, { ok: true, entries: 2 });
         if (path.startsWith("/api/audit?")) return jsonResponse(200, AUDIT);
+        if (path === "/api/peers/prg_bob/templates") return jsonResponse(200, { templates: [], flaggedInbound: null });
         return null;
       },
     });
@@ -130,6 +142,13 @@ describe("Accessibility smoke (axe, serious/critical)", () => {
     await waitFor(() => expect(screen.getAllByText("Allow messages for 1 day").length).toBeGreaterThan(0));
     await expectNoSeriousViolations();
     rules.unmount();
+
+    // Quick replies
+    const templates = renderAppAt("/templates");
+    expect(await screen.findByRole("heading", { name: "Quick replies" })).toBeInTheDocument();
+    expect(await screen.findByText(/How quick replies work/)).toBeInTheDocument();
+    await expectNoSeriousViolations();
+    templates.unmount();
   });
 
   it("Loading placeholders announce status and have no serious or critical violations", async () => {

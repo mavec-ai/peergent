@@ -95,7 +95,7 @@ fn fresh_schema_is_v7_with_generation_root_and_device_structures() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 12);
     let identity_cols: Vec<String> = conn
         .prepare("SELECT name FROM pragma_table_info('identity')")
         .unwrap()
@@ -184,6 +184,19 @@ fn v6_database_migrates_to_v7_with_root_pin_backfill_and_no_devices() {
              DROP TABLE ongoing_jobs;
              DROP TABLE rule_proposals;
              DROP TABLE user_messages;
+             DROP INDEX idx_approvals_pending_draft;
+             ALTER TABLE approvals DROP COLUMN draft_hash;
+             DROP TABLE submission_attempts;
+             DROP TABLE idempotency_keys;
+             DROP TABLE policy_meta;
+             DROP TABLE connector_action_uses;
+         DROP TABLE connector_action_grants;
+         DROP TABLE quick_reply_uses;
+             DROP TABLE quick_reply_attempts;
+             DROP TABLE approval_quick_reply_provenance;
+             DROP TABLE inbound_message_flags;
+             DROP TABLE relationship_flag_latches;
+             DROP TABLE quick_reply_templates;
              PRAGMA user_version = 6;",
         )
         .unwrap();
@@ -214,7 +227,7 @@ fn v6_database_migrates_to_v7_with_root_pin_backfill_and_no_devices() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 12);
 }
 
 #[test]
@@ -785,19 +798,20 @@ fn rotate_without_target_revokes_all_noncurrent_devices_and_for_other_peer_keeps
     store.insert_device(&other).unwrap();
     let rel = active_relationship("rel-a", "prg_a");
     store.upsert_relationship(&rel).unwrap();
+    let draft = peergent_core::Draft::new(
+        vec![peergent_core::Part::Text {
+            text: "hello".to_string(),
+        }],
+        peergent_core::Capability::ChatSend,
+        vec!["message".to_string()],
+    );
     let approval = peergent_core::Approval {
         id: "appr-1".to_string(),
         relationship_id: "rel-a".to_string(),
         peer_agent_id: "prg_a".to_string(),
-        draft_hash: "hash".to_string(),
-        draft: peergent_core::Draft::new(
-            vec![peergent_core::Part::Text {
-                text: "hello".to_string(),
-            }],
-            peergent_core::Capability::ChatSend,
-            vec!["message".to_string()],
-        ),
-        trigger: "no_reviewer".to_string(),
+        draft_hash: peergent_core::draft_hash("rel-a", &draft),
+        draft,
+        trigger: "human_approval_required".to_string(),
         status: peergent_core::ApprovalStatus::Pending,
         reason: None,
         created_at_ms: 100,

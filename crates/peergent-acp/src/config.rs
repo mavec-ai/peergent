@@ -1,6 +1,8 @@
 //! ACP agent presets, custom command parsing, and runtime configuration.
 
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
+
+use peergent_sandbox::ResourceLimits;
 
 use crate::error::AcpConfigError;
 
@@ -96,20 +98,84 @@ impl AcpAgentSpec {
 pub struct AcpRuntime {
     agent: AcpAgentSpec,
     timeout: Duration,
+    allowed_hosts: Vec<String>,
+    auth_providers: Vec<String>,
+    model: Option<String>,
+    auth_path: Option<PathBuf>,
+    relay_binary: Option<PathBuf>,
+    resource_limits: ResourceLimits,
+    #[cfg(feature = "test-support")]
+    unsandboxed_for_tests: bool,
 }
 
 impl AcpRuntime {
-    /// Create a runtime with the default 120 s timeout.
+    /// Create a sandbox-required runtime with the default 120 s timeout.
+    ///
+    /// Production constructors never disable the OS sandbox. The only
+    /// unsandboxed constructor is compiled behind the non-default
+    /// `test-support` feature for mock-harness protocol tests.
     pub fn new(agent: AcpAgentSpec) -> Self {
         Self {
             agent,
             timeout: DEFAULT_ACP_TIMEOUT,
+            allowed_hosts: Vec::new(),
+            auth_providers: vec![crate::staging::DEFAULT_AUTH_PROVIDER.to_string()],
+            model: None,
+            auth_path: None,
+            relay_binary: None,
+            resource_limits: ResourceLimits::default(),
+            #[cfg(feature = "test-support")]
+            unsandboxed_for_tests: false,
         }
+    }
+
+    /// Test-only unsandboxed constructor for mock ACP protocol/pipeline tests.
+    #[cfg(feature = "test-support")]
+    pub fn new_unsandboxed_for_tests(agent: AcpAgentSpec) -> Self {
+        let mut runtime = Self::new(agent);
+        runtime.unsandboxed_for_tests = true;
+        runtime
     }
 
     /// Override the overall run timeout.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Exact egress proxy allowlist (canonical DNS host names, port 443 only).
+    pub fn with_allowed_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.allowed_hosts = hosts;
+        self
+    }
+
+    /// Selected OpenCode credential-store providers to stage per run.
+    pub fn with_auth_providers(mut self, providers: Vec<String>) -> Self {
+        self.auth_providers = providers;
+        self
+    }
+
+    /// Optional explicit model (validated when staging).
+    pub fn with_model(mut self, model: Option<String>) -> Self {
+        self.model = model;
+        self
+    }
+
+    /// Explicit credential-store path (tests/library use; never a CLI env).
+    pub fn with_auth_path(mut self, path: PathBuf) -> Self {
+        self.auth_path = Some(path);
+        self
+    }
+
+    /// Explicit Linux relay binary (the Peergent CLI executable).
+    pub fn with_relay_binary(mut self, path: PathBuf) -> Self {
+        self.relay_binary = Some(path);
+        self
+    }
+
+    /// Per-run resource limits (validated when the sandbox launch is prepared).
+    pub fn with_resource_limits(mut self, limits: ResourceLimits) -> Self {
+        self.resource_limits = limits;
         self
     }
 
@@ -126,6 +192,35 @@ impl AcpRuntime {
     /// Overall run timeout.
     pub fn timeout(&self) -> Duration {
         self.timeout
+    }
+
+    pub(crate) fn allowed_hosts(&self) -> &[String] {
+        &self.allowed_hosts
+    }
+
+    pub(crate) fn auth_providers(&self) -> &[String] {
+        &self.auth_providers
+    }
+
+    pub(crate) fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    pub(crate) fn auth_path(&self) -> Option<&std::path::Path> {
+        self.auth_path.as_deref()
+    }
+
+    pub(crate) fn relay_binary(&self) -> Option<&std::path::Path> {
+        self.relay_binary.as_deref()
+    }
+
+    pub(crate) fn resource_limits(&self) -> ResourceLimits {
+        self.resource_limits
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn is_unsandboxed_for_tests(&self) -> bool {
+        self.unsandboxed_for_tests
     }
 }
 
@@ -201,6 +296,7 @@ mod tests {
     fn runtime_defaults_to_120_seconds_and_can_override() {
         let runtime = AcpRuntime::new(AcpAgentSpec::preset("opencode").unwrap());
         assert_eq!(runtime.timeout(), DEFAULT_ACP_TIMEOUT);
+        assert_eq!(runtime.resource_limits(), ResourceLimits::default());
         assert_eq!(runtime.timeout(), Duration::from_secs(120));
         assert_eq!(runtime.agent_label(), "opencode");
         let custom = runtime.with_timeout(Duration::from_millis(250));

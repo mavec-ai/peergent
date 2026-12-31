@@ -116,19 +116,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ahash"
-version = "0.8.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
-dependencies = [
- "cfg-if",
- "getrandom 0.4.4",
- "once_cell",
- "version_check",
- "zerocopy",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1462,9 +1449,6 @@ name = "hashbrown"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
-dependencies = [
- "ahash",
-]
 
 [[package]]
 name = "hashbrown"
@@ -1477,11 +1461,11 @@ dependencies = [
 
 [[package]]
 name = "hashlink"
-version = "0.9.1"
+version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ba4ff7128dee98c7dc9794b6a411377e1404dba1c97deb8d1a55297bd25d8af"
+checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
 dependencies = [
- "hashbrown 0.14.5",
+ "hashbrown 0.17.2",
 ]
 
 [[package]]
@@ -2278,12 +2262,13 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libsqlite3-sys"
-version = "0.30.1"
+version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e99fb7a497b1e3339bc746195567ed8d3e24945ecd636e3619d20b9de9e9149"
+checksum = "7afda52a0fe64b054cb7027592478e1121f85e3a81cb767e9920eeb4578572aa"
 dependencies = [
  "cc",
  "pkg-config",
+ "sqlite-wasm-rs",
  "vcpkg",
 ]
 
@@ -2943,7 +2928,7 @@ dependencies = [
 
 [[package]]
 name = "peergent"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "argon2",
  "async-trait",
@@ -2953,6 +2938,7 @@ dependencies = [
  "iroh",
  "iroh-relay",
  "peergent-acp",
+ "peergent-connector",
  "peergent-core",
  "peergent-crypto",
  "peergent-llm",
@@ -2960,6 +2946,7 @@ dependencies = [
  "peergent-store",
  "peergent-transport",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2972,11 +2959,16 @@ dependencies = [
 
 [[package]]
 name = "peergent-acp"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "agent-client-protocol",
+ "peergent-sandbox",
+ "rusqlite",
  "rustix",
+ "serde",
+ "serde_json",
  "shell-words",
+ "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
@@ -2985,13 +2977,15 @@ dependencies = [
 
 [[package]]
 name = "peergent-acp-mock"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "agent-client-protocol",
+ "base64 0.22.1",
  "peergent",
  "peergent-acp",
  "peergent-core",
  "peergent-llm",
+ "peergent-sandbox",
  "peergent-transport",
  "rustix",
  "serde_json",
@@ -3002,7 +2996,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-adapters"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "peergent-core",
  "peergent-store",
@@ -3016,7 +3010,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-cli"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "argon2",
  "async-trait",
@@ -3025,6 +3019,7 @@ dependencies = [
  "hex",
  "peergent",
  "peergent-adapters",
+ "peergent-connector",
  "peergent-core",
  "peergent-crypto",
  "peergent-llm",
@@ -3032,6 +3027,8 @@ dependencies = [
  "peergent-store",
  "peergent-transport",
  "peergent-web",
+ "rustix",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -3041,8 +3038,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "peergent-connector"
+version = "0.1.0-alpha.4"
+dependencies = [
+ "hex",
+ "peergent-core",
+ "peergent-crypto",
+ "peergent-llm",
+ "peergent-sandbox",
+ "rand 0.8.8",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.24",
+ "ureq",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "peergent-core"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -3058,7 +3076,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-crypto"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -3079,19 +3097,34 @@ dependencies = [
 ]
 
 [[package]]
-name = "peergent-llm"
-version = "0.1.0-alpha.3"
+name = "peergent-eval"
+version = "0.1.0-alpha.4"
 dependencies = [
+ "base64 0.22.1",
  "peergent-core",
  "serde",
  "serde_json",
  "thiserror 2.0.24",
+]
+
+[[package]]
+name = "peergent-llm"
+version = "0.1.0-alpha.4"
+dependencies = [
+ "hex",
+ "peergent-core",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.24",
  "ureq",
+ "url",
+ "uuid",
 ]
 
 [[package]]
 name = "peergent-mcp"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "peergent",
  "peergent-core",
@@ -3105,7 +3138,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-postbox"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "async-trait",
  "hex",
@@ -3120,8 +3153,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "peergent-sandbox"
+version = "0.1.0-alpha.4"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "rand 0.8.8",
+ "rustix",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.24",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "peergent-store"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "hex",
  "peergent-core",
@@ -3136,7 +3184,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-transport"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "base64 0.22.1",
  "clatter",
@@ -3159,7 +3207,7 @@ dependencies = [
 
 [[package]]
 name = "peergent-web"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -3664,10 +3712,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "rusqlite"
-version = "0.32.1"
+name = "rsqlite-vfs"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7753b721174eb8ff87a9a0e799e2d7bc3749323e773db92e0984debb00019d6e"
+checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
+dependencies = [
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "rusqlite"
+version = "0.44.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18c59678a9392184cbb205d0b162dd5a96950101ed44679c7afbe676dd6e2cb9"
 dependencies = [
  "bitflags",
  "fallible-iterator",
@@ -4278,6 +4335,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 dependencies = [
  "zeroize",
+]
+
+[[package]]
+name = "sqlite-wasm-rs"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96a699020b511fe064f00451f05c8730f19da4d06a1c979e601737569e8ab468"
+dependencies = [
+ "cc",
+ "rsqlite-vfs",
 ]
 
 [[package]]

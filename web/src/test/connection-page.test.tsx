@@ -18,8 +18,6 @@ function makePeer(overrides: Partial<PeerView> = {}): PeerView {
     relationshipId: "rel_1",
     state: "active",
     preset: "collaborator",
-    mode: "mediated",
-    lowerSecurityTier: false,
     keyState: "v3",
     legacyV2: false,
     peerKeyGeneration: 1,
@@ -52,7 +50,6 @@ function installBackend(initialPeer: PeerView, options: { failPause?: boolean } 
         ...EMPTY_STATUS,
         peerCount: 1,
         activePeerCount: peer.state === "active" ? 1 : 0,
-        directPeers: peer.mode === "direct" ? 1 : 0,
         pendingApprovals: peer.pendingApprovals,
       });
     }
@@ -106,12 +103,12 @@ describe("Connection page", () => {
     const { unmount } = renderAppAt("/connections/prg_bob");
     expect(await screen.findByRole("heading", { name: "Bob" })).toBeInTheDocument();
     const main = screen.getByRole("main");
-    expect(within(main).getByText("Mediated")).toBeInTheDocument();
+    expect(within(main).queryByText("Mediated")).not.toBeInTheDocument();
     expect(within(main).getByText("Collaborator preset")).toBeInTheDocument();
     expect(within(main).getByText("Inbound listener active")).toBeInTheDocument();
     expect(within(main).getByText("1 pending approval(s)")).toBeInTheDocument();
     expect(within(main).getByRole("heading", { name: "Transcript" })).toBeInTheDocument();
-    expect(within(main).queryByText("Direct mode is on — lower security tier")).not.toBeInTheDocument();
+    expect(within(main).queryByText(/Direct mode/)).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("tab", { name: "Settings" }));
     expect(await screen.findByRole("heading", { name: "Connection details" })).toBeInTheDocument();
@@ -128,12 +125,10 @@ describe("Connection page", () => {
     expect(screen.queryByRole("heading", { name: "Connection details" })).not.toBeInTheDocument();
   });
 
-  it("shows Direct, detached, and no-listener banners with lifecycle actions", async () => {
+  it("shows detached and no-listener banners with lifecycle actions", async () => {
     installBackend(
       makePeer({
         state: "paused",
-        mode: "direct",
-        lowerSecurityTier: true,
         canDetach: false,
         canResume: true,
         inboundListenerActive: false,
@@ -142,7 +137,8 @@ describe("Connection page", () => {
     );
     renderAppAt("/connections/prg_bob");
     expect(await screen.findByRole("heading", { name: "Bob" })).toBeInTheDocument();
-    expect(screen.getByText("Direct mode is on — lower security tier")).toBeInTheDocument();
+    expect(screen.queryByText(/Direct mode/)).not.toBeInTheDocument();
+    expect(screen.queryByText("Direct")).not.toBeInTheDocument();
     expect(screen.getByText("Connection detached")).toBeInTheDocument();
     expect(screen.getAllByText("No inbound listener is active in this web process").length).toBeGreaterThan(0);
     expect(screen.getByText("Paused · detached")).toBeInTheDocument();

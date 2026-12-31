@@ -34,16 +34,12 @@ export interface UserMessageView {
 
 export type PeerState = "pending" | "accepted" | "connecting" | "active" | "paused" | "revoked" | "expired";
 export type TrustPreset = "restricted" | "collaborator" | "trusted";
-export type RelationshipMode = "mediated" | "direct";
-
 export interface PeerView {
   agentId: string;
   displayName: string;
   relationshipId: string;
   state: PeerState;
   preset: TrustPreset;
-  mode: RelationshipMode;
-  lowerSecurityTier: boolean;
   keyState: string;
   legacyV2: boolean;
   peerKeyGeneration: number;
@@ -66,6 +62,12 @@ export interface PeerView {
 export type ApprovalStatus = "pending" | "sending" | "approved" | "denied" | "dropped";
 export type BlockedReason = "relationship_paused" | "relationship_inactive" | "relationship_superseded";
 
+export interface ApprovalQuickReplyProvenanceView {
+  choiceId: string;
+  templateHash: string;
+  templateStatus: string;
+}
+
 export interface ApprovalView {
   approvalId: string;
   relationshipId: string;
@@ -82,6 +84,7 @@ export interface ApprovalView {
   resolvedAtMs: number | null;
   integrityOk: boolean;
   blockedReason: BlockedReason | null;
+  quickReplyProvenance: ApprovalQuickReplyProvenanceView | null;
 }
 
 export type RuleEffect = "allow" | "deny" | "ask";
@@ -143,7 +146,6 @@ export interface ProposalView {
   confirmedRuleId: string | null;
   expired: boolean;
   existingRuleCovers: boolean;
-  directMode: boolean;
   actionable: boolean;
   sourceMessage: UserMessageView | null;
 }
@@ -165,7 +167,6 @@ export interface SetupSummaryView {
   existingRuleCount: number;
   pendingApprovalCount: number;
   expiredPendingCount: number;
-  directModeWarning: boolean;
 }
 
 export interface RulesResponse {
@@ -185,10 +186,8 @@ export interface SetupView {
   peerAgentId: string;
   peerDisplayName: string;
   preset: TrustPreset;
-  mode: RelationshipMode;
   existingRuleCount: number;
   pendingApprovalCount: number;
-  directModeWarning: boolean;
   expiredPendingCount: number;
   options: SetupOptionView[];
 }
@@ -254,6 +253,13 @@ export interface InboundListenerView {
   endpoints: EndpointDto[];
 }
 
+export interface OutboundPolicyDetailView {
+  freeText: string;
+  quickReplies: string;
+  flaggedInbound: string;
+  acpQuickReplies: string;
+}
+
 export interface StatusView {
   agentId: string;
   displayName: string;
@@ -269,12 +275,16 @@ export interface StatusView {
   legacyRootKeys: boolean;
   protocolVersion: number;
   version: string;
+  outboundPolicy: string;
+  outboundPolicyDetail: OutboundPolicyDetailView;
+  quickRepliesActive: number;
   reviewMode: "reviewer" | "strict";
   brokerMode: string;
+  connectorMode: string;
+  connectorGrantsActive: number;
   acpMode: string;
   postboxMode: "on" | "off";
   postboxOutbox: { pending: number; deposited: number; withdrawPending: number };
-  directPeers: number;
   peerCount: number;
   activePeerCount: number;
   pendingApprovals: number;
@@ -293,10 +303,23 @@ export interface DoctorCheck {
   detail: string;
 }
 
+export interface ConnectorDiagnosticsView {
+  mode: string;
+  connectorConfigured: boolean;
+  vaultPresent: boolean;
+  vaultPermissionsOk: boolean;
+  passphrasePresent: boolean;
+  passphrasePermissionsOk: boolean;
+  catalogState: string;
+  catalogAccounts: number;
+  grantsActive: number;
+}
+
 export interface DoctorView {
   status: StatusView;
   audit: { ok: boolean; entries: number | null; error: string | null };
   keystoreExists: boolean;
+  connectors: ConnectorDiagnosticsView;
   checks: DoctorCheck[];
   warnings: string[];
 }
@@ -394,7 +417,6 @@ export interface SetupResponse {
 }
 export interface ApproveResponse {
   outcome: ResolveOutcomeView;
-  recordedMessage: UserMessageView | null;
 }
 export interface OutcomeResponse {
   outcome: ResolveOutcomeView;
@@ -404,4 +426,73 @@ export interface PairingSessionsResponse {
 }
 export interface PairingSessionResponse {
   session: PairingSessionView;
+}
+
+export type QuickReplyTemplateStatus = "active" | "expired" | "exhausted" | "revoked";
+
+export interface QuickReplyTemplateView {
+  choiceId: string;
+  relationshipId: string;
+  peerAgentId: string;
+  peerDisplayName: string;
+  label: string;
+  text: string;
+  templateHash: string;
+  draftHash: string;
+  capability: string;
+  dataClasses: string[];
+  maxUses: number;
+  usesCount: number;
+  remainingUses: number;
+  createdAtMs: number;
+  expiresAtMs: number;
+  revokedAtMs: number | null;
+  revokeReason: string | null;
+  integrityOk: boolean;
+  status: QuickReplyTemplateStatus;
+  usable: boolean;
+}
+
+export interface FlagLatchView {
+  relationshipId: string;
+  flaggedMessageId: string;
+  setAtMs: number;
+}
+
+export interface TemplatesResponse {
+  templates: QuickReplyTemplateView[];
+  flaggedInbound: FlagLatchView | null;
+}
+
+export interface TemplatePreviewView {
+  label: string;
+  text: string;
+  labelChars: number;
+  textChars: number;
+  dataClasses: string[];
+  maxUses: number;
+  expiresInHours: number;
+  expiresAtMs: number;
+  templateHash: string;
+  draftHash: string;
+}
+
+export interface TemplatePreviewResponse {
+  preview: TemplatePreviewView;
+}
+
+export interface TemplateResponse {
+  template: QuickReplyTemplateView;
+}
+
+export interface TemplateRevokeResponse {
+  template: QuickReplyTemplateView;
+  alreadyRevoked: boolean;
+  cancelledOutbox: number;
+  pendingHolds: number;
+}
+
+export interface FlagsClearResponse {
+  cleared: boolean;
+  latch: FlagLatchView | null;
 }

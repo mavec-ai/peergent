@@ -1,17 +1,23 @@
 use std::collections::{BTreeSet, HashMap};
 
-use peergent::{AuditEntry, Daemon, MessageDirection, StoredMessage, StoredRelationship};
+use peergent::{
+    ApprovalQuickReplyProvenance, AuditEntry, Daemon, MessageDirection, RelationshipFlagLatch,
+    StoredMessage, StoredRelationship,
+};
 use peergent_core::{
-    Approval, ApprovalStatus, EndpointDescriptor, MessageKind, OngoingJob, Part, Rule,
-    RuleProposal, RuleProposalOrigin, RuleProposalStatus, StandingRuleSuggestion, UserMessage,
+    Approval, ApprovalStatus, EndpointDescriptor, MessageKind, OngoingJob, Part, QuickReplyPreview,
+    QuickReplyTemplate, RelationshipState, Rule, RuleProposal, RuleProposalOrigin,
+    RuleProposalStatus, StandingRuleSuggestion, UserMessage, derive_data_classes,
     existing_rule_covers,
 };
 
 use crate::dto::{
-    ApprovalView, AuditEntryView, ConstraintsDto, DoctorAuditView, DoctorCheck, DoctorView,
-    EndpointDto, InboundListenerView, JobView, JobsResponse, MessageView, MessagesResponse,
-    PartDto, PeerView, PostboxOutboxDto, ProposalOriginDto, ProposalScopeLimitDto, ProposalView,
-    RuleView, RulesResponse, SetupSummaryView, StatusView, SuggestionView, UserMessageView,
+    ApprovalQuickReplyProvenanceView, ApprovalView, AuditEntryView, ConnectorDiagnosticsView,
+    ConstraintsDto, DoctorAuditView, DoctorCheck, DoctorView, EndpointDto, FlagLatchView,
+    InboundListenerView, JobView, JobsResponse, MessageView, MessagesResponse,
+    OutboundPolicyDetailView, PartDto, PeerView, PostboxOutboxDto, ProposalOriginDto,
+    ProposalScopeLimitDto, ProposalView, QuickReplyTemplateView, RuleView, RulesResponse,
+    SetupSummaryView, StatusView, SuggestionView, TemplatePreviewView, UserMessageView,
 };
 
 pub fn part_to_dto(part: &Part) -> PartDto {
@@ -191,7 +197,6 @@ pub fn proposal_view(
             &proposal.data_classes,
             now,
         ),
-        direct_mode: peer.relationship.mode == peergent_core::RelationshipMode::Direct,
         actionable,
         source_message,
     })
@@ -306,7 +311,97 @@ pub fn approval_view(
         resolved_at_ms: approval.resolved_at_ms,
         integrity_ok: approval.verify_integrity().is_ok(),
         blocked_reason: approval_blocked_reason(approval, current),
+        quick_reply_provenance: None,
     }
+}
+
+pub fn quick_reply_template_view(
+    template: &QuickReplyTemplate,
+    peer: Option<&StoredRelationship>,
+    peer_display_name: &str,
+    now: u64,
+) -> QuickReplyTemplateView {
+    let integrity_ok = template.verify_integrity().is_ok();
+    let status = template.status(now).as_str();
+    let relationship_can_chat = peer.is_some_and(|peer| {
+        peer.relationship.state == RelationshipState::Active
+            && peer
+                .relationship
+                .has_capability(peergent_core::Capability::ChatSend)
+    });
+    QuickReplyTemplateView {
+        choice_id: template.choice_id.clone(),
+        relationship_id: template.relationship_id.clone(),
+        peer_agent_id: template.peer_agent_id.clone(),
+        peer_display_name: peer_display_name.to_string(),
+        label: template.label.clone(),
+        text: template.text.clone(),
+        template_hash: template.template_hash.clone(),
+        draft_hash: template.draft_hash.clone(),
+        capability: template.capability().as_str().to_string(),
+        data_classes: derive_data_classes(&template.draft().parts),
+        max_uses: template.max_uses,
+        uses_count: template.uses_count,
+        remaining_uses: template.uses_remaining(),
+        created_at_ms: template.created_at_ms,
+        expires_at_ms: template.expires_at_ms,
+        revoked_at_ms: template.revoked_at_ms,
+        revoke_reason: template
+            .revoke_reason
+            .map(|reason| reason.as_str().to_string()),
+        integrity_ok,
+        status: status.to_string(),
+        usable: integrity_ok && relationship_can_chat && status == "active",
+    }
+}
+
+pub fn flag_latch_view(latch: &RelationshipFlagLatch) -> FlagLatchView {
+    FlagLatchView {
+        relationship_id: latch.relationship_id.clone(),
+        flagged_message_id: latch.flagged_message_id.clone(),
+        set_at_ms: latch.set_at_ms,
+    }
+}
+
+pub fn quick_reply_preview_view(
+    preview: &QuickReplyPreview,
+    expires_in_hours: u64,
+) -> TemplatePreviewView {
+    TemplatePreviewView {
+        label: preview.label.clone(),
+        text: preview.text.clone(),
+        label_chars: preview.label_chars,
+        text_chars: preview.text_chars,
+        data_classes: preview.data_classes.clone(),
+        max_uses: preview.max_uses,
+        expires_in_hours,
+        expires_at_ms: preview.expires_at_ms,
+        template_hash: preview.template_hash.clone(),
+        draft_hash: preview.draft_hash.clone(),
+    }
+}
+
+pub fn approval_quick_reply_provenance_view(
+    daemon: &Daemon,
+    approval_id: &str,
+    now: u64,
+) -> Option<ApprovalQuickReplyProvenanceView> {
+    let provenance: ApprovalQuickReplyProvenance =
+        daemon.approval_quick_reply_provenance(approval_id).ok()??;
+    let template = daemon
+        .quick_reply_template_by_id(&provenance.choice_id)
+        .ok()
+        .flatten();
+    let template_status = match template {
+        None => "missing".to_string(),
+        Some(template) if template.verify_integrity().is_err() => "integrity_failed".to_string(),
+        Some(template) => template.status(now).as_str().to_string(),
+    };
+    Some(ApprovalQuickReplyProvenanceView {
+        choice_id: provenance.choice_id,
+        template_hash: provenance.template_hash,
+        template_status,
+    })
 }
 
 pub fn approval_view_for(
@@ -318,7 +413,10 @@ pub fn approval_view_for(
         .as_ref()
         .map(|peer| peer.relationship.peer_display_name.clone())
         .unwrap_or_else(|| approval.peer_agent_id.clone());
-    Ok(approval_view(approval, current.as_ref(), &display))
+    let mut view = approval_view(approval, current.as_ref(), &display);
+    view.quick_reply_provenance =
+        approval_quick_reply_provenance_view(daemon, &approval.id, peergent::util::now_ms());
+    Ok(view)
 }
 
 #[allow(dead_code)]
@@ -371,8 +469,6 @@ pub fn peer_view(
         relationship_id: stored.relationship.id.clone(),
         state: state.as_str().to_string(),
         preset: stored.relationship.preset.as_str().to_string(),
-        mode: stored.relationship.mode.as_str().to_string(),
-        lower_security_tier: stored.relationship.mode == peergent_core::RelationshipMode::Direct,
         key_state: peergent::relationship_key_state(stored).to_string(),
         legacy_v2: peergent::relationship_key_state(stored) == "legacy_v2",
         peer_key_generation: stored.peer_key_generation,
@@ -523,7 +619,6 @@ pub fn rules_response(
             existing_rule_count,
             pending_approval_count,
             expired_pending_count,
-            direct_mode_warning: peer.relationship.mode == peergent_core::RelationshipMode::Direct,
         },
     })
 }
@@ -581,17 +676,6 @@ pub fn status_view(
     let pending_counts = scoped_pending_counts(daemon, &current)?;
     let global_pending = daemon.pending_approvals()?.len();
     let pending_approvals: usize = pending_counts.values().sum();
-    let direct_peers = current
-        .values()
-        .filter(|peer| {
-            peer.relationship.mode == peergent_core::RelationshipMode::Direct
-                && !matches!(
-                    peer.relationship.state,
-                    peergent_core::RelationshipState::Revoked
-                        | peergent_core::RelationshipState::Expired
-                )
-        })
-        .count();
     let active_peer_count = current
         .values()
         .filter(|peer| peer.relationship.state == peergent_core::RelationshipState::Active)
@@ -615,6 +699,7 @@ pub fn status_view(
             .count();
     }
     let keystore_version = daemon.keystore_version();
+    let policy = daemon.quick_reply_policy_status(now)?;
     Ok(StatusView {
         agent_id: daemon.agent_id().to_string(),
         display_name: daemon.display_name().to_string(),
@@ -630,6 +715,14 @@ pub fn status_view(
         legacy_root_keys: daemon.root_pq_origin() == "legacy_v1_derived",
         protocol_version: peergent::PROTOCOL_VERSION,
         version: env!("CARGO_PKG_VERSION").to_string(),
+        outbound_policy: policy.outbound_policy.to_string(),
+        outbound_policy_detail: OutboundPolicyDetailView {
+            free_text: policy.outbound_policy_detail.free_text.to_string(),
+            quick_replies: policy.outbound_policy_detail.quick_replies.to_string(),
+            flagged_inbound: policy.outbound_policy_detail.flagged_inbound.to_string(),
+            acp_quick_replies: policy.outbound_policy_detail.acp_quick_replies.to_string(),
+        },
+        quick_replies_active: policy.quick_replies_active,
         review_mode: if daemon.has_reviewer() {
             "reviewer"
         } else {
@@ -637,6 +730,8 @@ pub fn status_view(
         }
         .to_string(),
         broker_mode: daemon.broker_mode().to_string(),
+        connector_mode: daemon.connector_mode().to_string(),
+        connector_grants_active: daemon.connector_grants_active(now).unwrap_or(0),
         acp_mode: daemon.acp_agent().unwrap_or("off").to_string(),
         postbox_mode: if daemon.postbox_enabled() {
             "on"
@@ -649,7 +744,6 @@ pub fn status_view(
             deposited: outbox.deposited,
             withdraw_pending: outbox.withdraw_pending,
         },
-        direct_peers,
         peer_count: current.len(),
         active_peer_count,
         pending_approvals,
@@ -760,22 +854,10 @@ pub fn doctor_view(daemon: &Daemon, status: StatusView, now: u64) -> DoctorView 
         label: "Outbound review".to_string(),
         status: "ok".to_string(),
         detail: if status.review_mode == "reviewer" {
-            "Reviewer model configured; reviewer-allowed drafts can send without human hold.".to_string()
+            "Reviewer triage configured (tightening only: deny/ask); every free-text draft still waits for human approval."
+                .to_string()
         } else {
-            "Strict hold-all: no reviewer model configured; non-Direct drafts are held for human approval.".to_string()
-        },
-    });
-    checks.push(DoctorCheck {
-        id: "direct_peers".to_string(),
-        label: "Direct-mode peers".to_string(),
-        status: if status.direct_peers > 0 { "warn" } else { "ok" }.to_string(),
-        detail: if status.direct_peers > 0 {
-            format!(
-                "{} peer(s) use Direct mode (lower security tier: reviewer and hold/approval bypassed for benign turns).",
-                status.direct_peers
-            )
-        } else {
-            "No active Direct-mode peers.".to_string()
+            "No reviewer configured; every free-text draft is held for human approval.".to_string()
         },
     });
     checks.push(DoctorCheck {
@@ -796,6 +878,27 @@ pub fn doctor_view(daemon: &Daemon, status: StatusView, now: u64) -> DoctorView 
         label: "Broker runtime".to_string(),
         status: "ok".to_string(),
         detail: format!("Broker mode: {}.", status.broker_mode),
+    });
+    let connector_diag = daemon.connector_diagnostics();
+    let connector_ok = connector_diag.mode == "off"
+        || (connector_diag.vault_present
+            && connector_diag.vault_permissions_ok
+            && connector_diag.passphrase_present
+            && connector_diag.passphrase_permissions_ok
+            && connector_diag.catalog_state == "ok");
+    checks.push(DoctorCheck {
+        id: "connectors".to_string(),
+        label: "Connector vault".to_string(),
+        status: if connector_ok { "ok" } else { "warn" }.to_string(),
+        detail: format!(
+            "Connector mode: {}; vault present: {}, passphrase present: {}, catalog: {} ({} account(s)), active grants: {}.",
+            connector_diag.mode,
+            connector_diag.vault_present,
+            connector_diag.passphrase_present,
+            connector_diag.catalog_state,
+            connector_diag.catalog_accounts,
+            connector_diag.grants_active
+        ),
     });
     checks.push(DoctorCheck {
         id: "postbox".to_string(),
@@ -857,11 +960,56 @@ pub fn doctor_view(daemon: &Daemon, status: StatusView, now: u64) -> DoctorView 
             legacy_v2_peers
         ));
     }
-    if status.direct_peers > 0 {
+    if connector_diag.vault_present && !connector_diag.passphrase_present {
+        warnings.push(
+            "Connector vault is present but the passphrase file is missing; connector actions fail closed until it is restored."
+                .to_string(),
+        );
+    }
+    if connector_diag.passphrase_present && !connector_diag.vault_present {
+        warnings.push(
+            "Connector passphrase file is present but the vault is missing; link an account or remove the stray passphrase file."
+                .to_string(),
+        );
+    }
+    if connector_diag.vault_present && !connector_diag.vault_permissions_ok {
+        warnings.push(
+            "Connector vault permissions are too open or not owner-controlled; set them to 0600."
+                .to_string(),
+        );
+    }
+    if connector_diag.passphrase_present && !connector_diag.passphrase_permissions_ok {
+        warnings.push(
+            "Connector passphrase file permissions are too open or not owner-controlled; set them to 0600."
+                .to_string(),
+        );
+    }
+    if connector_diag.vault_present && connector_diag.catalog_state != "ok" {
         warnings.push(format!(
-            "Direct mode is enabled for {} peer(s); outbound drafts bypass reviewer and human approval for benign turns.",
-            status.direct_peers
+            "Connector catalog is {}; run `peergent connectors sync` to rebuild it from the vault.",
+            connector_diag.catalog_state
         ));
+    }
+    if connector_diag.grants_active > 0 && connector_diag.mode == "off" {
+        warnings.push(
+            "Connector action grants are active but connector mode is off; configure the vault/passphrase."
+                .to_string(),
+        );
+    }
+    if connector_diag.vault_present && !connector_diag.connector_configured {
+        warnings.push(
+            "Connector vault is present but connector mode is off; check passphrase/vault paths."
+                .to_string(),
+        );
+    }
+    if connector_diag.mode == "vault_worker"
+        && !connector_diag.vault_present
+        && !connector_diag.passphrase_present
+    {
+        warnings.push(
+            "Connector mode is vault_worker (configured by env override) but neither the vault nor passphrase file exists; connector actions fail closed until configured."
+                .to_string(),
+        );
     }
     let _ = now;
     DoctorView {
@@ -872,6 +1020,17 @@ pub fn doctor_view(daemon: &Daemon, status: StatusView, now: u64) -> DoctorView 
             error: audit_error,
         },
         keystore_exists,
+        connectors: ConnectorDiagnosticsView {
+            mode: connector_diag.mode,
+            connector_configured: connector_diag.connector_configured,
+            vault_present: connector_diag.vault_present,
+            vault_permissions_ok: connector_diag.vault_permissions_ok,
+            passphrase_present: connector_diag.passphrase_present,
+            passphrase_permissions_ok: connector_diag.passphrase_permissions_ok,
+            catalog_state: connector_diag.catalog_state,
+            catalog_accounts: connector_diag.catalog_accounts,
+            grants_active: connector_diag.grants_active,
+        },
         checks,
         warnings,
     }

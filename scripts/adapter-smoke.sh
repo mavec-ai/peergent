@@ -246,16 +246,18 @@ STATIC_STUB_DIR="$TMP_ROOT/static-stub"
 mkdir -p "$STATIC_STUB_DIR"
 cat >"$STATIC_STUB_DIR/peergent" <<'STUB'
 #!/bin/sh
-printf 'ARGS=%s\nPASS=%s\n' "$*" "${PEERGENT_PASSPHRASE:-unset}" >> "$STATIC_STUB_LOG"
+printf 'ARGS=%s\nPASS=%s\nCONNECTOR=%s\n' "$*" "${PEERGENT_PASSPHRASE:-unset}" "${PEERGENT_CONNECTOR_PASSPHRASE_FILE:-unset}" >> "$STATIC_STUB_LOG"
 STUB
 chmod +x "$STATIC_STUB_DIR/peergent"
 STATIC_STUB_LOG="$TMP_ROOT/static-stub.log"
 : >"$STATIC_STUB_LOG"
-PATH="$STATIC_STUB_DIR:/usr/bin:/bin" STATIC_STUB_LOG="$STATIC_STUB_LOG" PEERGENT_PASSPHRASE=leak-export \
+PATH="$STATIC_STUB_DIR:/usr/bin:/bin" STATIC_STUB_LOG="$STATIC_STUB_LOG" PEERGENT_PASSPHRASE=leak-export PEERGENT_CONNECTOR_PASSPHRASE_FILE=/canary/static-pass \
   "$ROOT/integrations/claude-code/peergent-plugin/hook.sh" SessionStart >"$TMP_ROOT/static-out.txt" 2>"$TMP_ROOT/static-err.txt"
 [ ! -s "$TMP_ROOT/static-out.txt" ] && [ ! -s "$TMP_ROOT/static-err.txt" ]
 grep -q "ARGS=hook --agent claude-code --event SessionStart" "$STATIC_STUB_LOG"
 grep -q "PASS=unset" "$STATIC_STUB_LOG"
+grep -q "CONNECTOR=unset" "$STATIC_STUB_LOG"
+if grep -q "/canary/static-pass" "$STATIC_STUB_LOG"; then echo "static hook leaked connector env canary" >&2; exit 1; fi
 
 # --- 8. Hook launchers: empty data dir -> silent exit 0 -----------------
 SAMPLE_STDIN='{"hookEventName":"SessionStart","sessionID":"s1"}'
@@ -381,15 +383,17 @@ STUB_LOG_BIN="$TMP_ROOT/env-log-stub"
 ENV_LOG="$TMP_ROOT/env-log.txt"
 cat >"$STUB_LOG_BIN" <<'STUB'
 #!/bin/sh
-printf 'ARGS=%s\nPASS=%s\n' "$*" "${PEERGENT_PASSPHRASE:-unset}" >> "$ENV_LOG"
+printf 'ARGS=%s\nPASS=%s\nCONNECTOR=%s\n' "$*" "${PEERGENT_PASSPHRASE:-unset}" "${PEERGENT_CONNECTOR_PASSPHRASE_FILE:-unset}" >> "$ENV_LOG"
 exit 0
 STUB
 chmod +x "$STUB_LOG_BIN"
 ENV_LOG="$ENV_LOG" "$BIN" setup claude-code --home "$H3" --data-dir "$FIXTURE" --binary "$STUB_LOG_BIN" --yes >/dev/null
 : >"$ENV_LOG"
-ENV_LOG="$ENV_LOG" PEERGENT_PASSPHRASE=leak-export "$H3/.claude/peergent/hook.sh" SessionStart >/dev/null
+ENV_LOG="$ENV_LOG" PEERGENT_PASSPHRASE=leak-export PEERGENT_CONNECTOR_PASSPHRASE_FILE=/canary/pass "$H3/.claude/peergent/hook.sh" SessionStart >/dev/null
 grep -q "ARGS=--data-dir $FIXTURE hook --agent claude-code --event SessionStart" "$ENV_LOG"
 grep -q "PASS=unset" "$ENV_LOG"
+grep -q "CONNECTOR=unset" "$ENV_LOG"
+if grep -q "/canary/pass" "$ENV_LOG"; then echo "hook leaked connector env canary" >&2; exit 1; fi
 
 # --- 11. PTY decline/confirm behavior ------------------------------------
 PTY_SCRIPT="$TMP_ROOT/pty_setup.py"

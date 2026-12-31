@@ -34,8 +34,18 @@ const CLEAR_ENV: &[&str] = &[
     "PEERGENT_ACP_AGENT",
     "PEERGENT_ACP_COMMAND",
     "PEERGENT_ACP_TIMEOUT_SECS",
+    "PEERGENT_ACP_ALLOWED_HOSTS",
+    "PEERGENT_ACP_AUTH_PROVIDERS",
+    "PEERGENT_ACP_MODEL",
+    "PEERGENT_ACP_CPU_PERCENT",
+    "PEERGENT_ACP_MEMORY_MIB",
+    "PEERGENT_ACP_TASKS_MAX",
+    "PEERGENT_ACP_WORKSPACE_MIB",
+    "PEERGENT_ACP_FILE_MIB",
     "PEERGENT_POSTBOX_URL",
     "PEERGENT_POSTBOX_POLL_SECS",
+    "PEERGENT_CONNECTOR_PASSPHRASE_FILE",
+    "PEERGENT_CONNECTOR_TIMEOUT_SECS",
 ];
 
 fn run_with_env(args: &[&str], envs: &[(&str, &str)]) -> Output {
@@ -163,7 +173,7 @@ impl DbFixture {
             peer_agent_id: peer.to_string(),
             draft_hash: draft_hash(rel, &draft),
             draft,
-            trigger: "no_reviewer".to_string(),
+            trigger: "human_approval_required".to_string(),
             status: ApprovalStatus::Pending,
             reason: None,
             created_at_ms: 100,

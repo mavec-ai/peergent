@@ -41,7 +41,7 @@ export function ApprovalsPage() {
     <div className="space-y-5">
       <PageHeader
         title="Approvals"
-        description="Held drafts wait here for a human decision. Review the complete draft and its hash, then approve with a daemon-verified citation from your own words, deny, or drop. Nothing is delivered automatically."
+        description="Held drafts wait here for a human decision. Review the complete draft and its hash, then approve this exact draft, deny, or drop. Nothing is delivered automatically."
         actions={
           peerFilter ? (
             <div className="flex items-center gap-2">
@@ -78,8 +78,8 @@ export function ApprovalsPage() {
           </span>
           <h2 className="font-serif text-[22px] text-ink">No drafts awaiting approval</h2>
           <p className="mt-1.5 max-w-md text-[13px] leading-5 text-muted">
-            Held drafts appear here as soon as the mediated pipeline holds one for this person. Strict hold-all mode
-            keeps every non-Direct draft here until you decide.
+            Held drafts appear here whenever a free-text draft needs your decision. Every draft waits here until you
+            approve, deny, or drop it.
           </p>
           {peerFilter ? (
             <Button asChild variant="secondary" className="mt-4">
@@ -130,7 +130,7 @@ export function ApprovalsPage() {
                       ) : null}
                       {!approval.integrityOk ? <Badge tone="danger">Integrity failed</Badge> : null}
                       {approval.blockedReason === "relationship_paused" ? null : (
-                        <Badge tone="outline">full draft · cite to approve</Badge>
+                        <Badge tone="outline">full draft · exact hash</Badge>
                       )}
                     </div>
                   </button>

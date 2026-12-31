@@ -17,6 +17,7 @@ pub mod keystore;
 pub mod postbox;
 pub mod recovery;
 pub mod sas;
+pub mod sealed;
 mod secrets;
 pub mod transcripts;
 
@@ -36,7 +37,7 @@ pub use identity::{
     ED25519_SIGNATURE_LEN, Identity, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN,
     ML_KEM_768_PUBLIC_KEY_LEN, PeerKeyState, PeerPublicKeys, PqKeyOrigin, PublicIdentity,
     RootPublicKeys, SignatureDomain, agent_id_for, classify_peer_pins, decode_root_public_keys,
-    ml_dsa_fingerprint, verify_hybrid_signature,
+    is_valid_agent_id, ml_dsa_fingerprint, verify_hybrid_signature,
 };
 pub use invite::{
     DecodedInvite, INVITE_PREFIX, INVITE_VERSION, InvitePayload, MAX_INVITE_CODE_BYTES,
@@ -50,6 +51,11 @@ pub use postbox::{
 };
 pub use recovery::RecoveryCode;
 pub use sas::{Sas, WORDLIST, derive_sas};
+pub use sealed::{
+    MAX_SEALED_PASSPHRASE_BYTES, MIN_SEALED_PASSPHRASE_BYTES, SEALED_FORMAT,
+    SEALED_MAX_DOMAIN_BYTES, SEALED_MAX_ENVELOPE_BYTES, SEALED_VERSION, open_secret, seal_secret,
+    validate_sealed_envelope,
+};
 pub use secrets::MAX_SECRET_BUNDLE_BYTES;
 pub use transcripts::{
     channel_auth_responder_bytes, device_enroll_complete_signing_bytes,

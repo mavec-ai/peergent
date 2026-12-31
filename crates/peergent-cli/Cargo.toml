@@ -14,8 +14,10 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 peergent.workspace = true
+peergent-connector.workspace = true
 peergent-core.workspace = true
 peergent-crypto.workspace = true
 peergent-transport.workspace = true
@@ -26,6 +28,9 @@ peergent-adapters.workspace = true
 tokio.workspace = true
 url.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "process"] }
 
 [dev-dependencies]
 argon2.workspace = true

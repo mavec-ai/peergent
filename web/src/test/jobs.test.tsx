@@ -1,7 +1,7 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
-import type { JobView, PeerView } from "@/lib/types";
+import type { JobView } from "@/lib/types";
 import { errorResponse, installFakeEventSource, jsonResponse, renderAppAt } from "./helpers";
 import { BASE_PEER, installSettingsBackend } from "./webFixtures";
 
@@ -165,18 +165,18 @@ describe("Connection Settings — Jobs", () => {
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
   });
 
-  it("explains that jobs are unavailable in Direct mode", async () => {
-    const direct: PeerView = { ...BASE_PEER, mode: "direct", lowerSecurityTier: true };
+  it("does not tie job availability to any mode control", async () => {
     installSettingsBackend({
-      peer: direct,
+      peer: BASE_PEER,
       status: { brokerMode: "on" },
       jobs: [],
-      rules: { rules: [], proposals: [], suggestions: [], setupSummary: { existingRuleCount: 0, pendingApprovalCount: 0, expiredPendingCount: 0, directModeWarning: false } },
+      rules: { rules: [], proposals: [], suggestions: [], setupSummary: { existingRuleCount: 0, pendingApprovalCount: 0, expiredPendingCount: 0 } },
     });
     renderAppAt("/connections/prg_bob?tab=settings");
     await screen.findByRole("heading", { name: /Ongoing jobs/ });
-    expect(await screen.findByText("Reply-watch jobs are disabled in Direct mode.")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Review & create job/ })).toBeDisabled();
+    expect(screen.queryByText(/Direct mode/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Mediated/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Review & create job/ })).toBeEnabled();
   });
 });
 

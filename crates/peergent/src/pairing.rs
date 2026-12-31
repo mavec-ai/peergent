@@ -1202,8 +1202,10 @@ mod tests {
             PASS,
             DaemonOptions {
                 reviewer: None,
+                reviewer_max_tokens: None,
                 transport: TransportOptions::with_iroh(cfg.clone()),
                 broker: None,
+                connector: None,
                 acp: None,
                 extra_inbound_detector: None,
                 postbox: None,
@@ -1216,8 +1218,10 @@ mod tests {
             PASS,
             DaemonOptions {
                 reviewer: None,
+                reviewer_max_tokens: None,
                 transport: TransportOptions::with_iroh(cfg.clone()),
                 broker: None,
+                connector: None,
                 acp: None,
                 extra_inbound_detector: None,
                 postbox: None,

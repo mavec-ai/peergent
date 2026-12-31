@@ -5,20 +5,22 @@ use axum::{
     extract::{Path, State, rejection::JsonRejection},
     http::StatusCode,
 };
-use peergent::{DaemonError, ResolveOutcome, StoredRelationship};
+use peergent::{DaemonError, RelationshipFlagLatch, ResolveOutcome, StoredRelationship};
 use peergent_core::{
-    ApprovalDecision, ApprovalStatus, JobValidationError, OngoingJobKind, RelationshipMode,
-    RelationshipState, RuleProposal, RuleProposalStatus, TrustPreset, UserMessageKind,
-    parse_rule_request, validate_user_message_text,
+    ApprovalDecision, ApprovalStatus, JobValidationError, MAX_QUICK_REPLY_TTL_HOURS,
+    MIN_QUICK_REPLY_TTL_HOURS, OngoingJobKind, QuickReplyValidationError, RelationshipState,
+    RuleProposal, RuleProposalStatus, TrustPreset, UserMessageKind, is_valid_choice_id,
+    parse_rule_request, validate_max_uses, validate_user_message_text,
 };
 use serde::Deserialize;
 
 use crate::{
     WebState,
     dto::{
-        ApproveResponse, ConfirmProposalResponse, JobResponse, OutcomeResponse, PeerResponse,
-        ProposalResponse, ResolveOutcomeView, RuleDeleteResponse, SetupOptionView, SetupResponse,
-        SetupView, UserMessageView,
+        ApproveResponse, ConfirmProposalResponse, FlagsClearResponse, JobResponse, OutcomeResponse,
+        PeerResponse, ProposalResponse, ResolveOutcomeView, RuleDeleteResponse, SetupOptionView,
+        SetupResponse, SetupView, TemplatePreviewResponse, TemplateResponse,
+        TemplateRevokeResponse,
     },
     error::{ApiError, parse_json},
     util::now_ms,
@@ -46,8 +48,6 @@ pub struct ConfirmRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApproveRequest {
     pub expected_draft_hash: String,
-    pub reply_text: Option<String>,
-    pub citation_ids: Option<Vec<String>>,
     pub reason: Option<String>,
 }
 
@@ -79,15 +79,42 @@ pub struct PresetRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModeRequest {
-    pub mode: String,
+pub struct RevokeRequest {
     pub confirm: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RevokeRequest {
-    pub confirm: String,
+pub struct TemplatePreviewRequest {
+    pub label: String,
+    pub text: String,
+    pub max_uses: u32,
+    pub expires_in_hours: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TemplateCreateRequest {
+    pub label: String,
+    pub text: String,
+    pub max_uses: u32,
+    pub expires_at_ms: u64,
+    pub expected_template_hash: String,
+    pub confirm: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmOnlyRequest {
+    pub confirm: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FlagsClearRequest {
+    pub confirm: bool,
+    pub expected_flagged_message_id: String,
+    pub expected_set_at_ms: u64,
 }
 
 fn check_id(value: &str, label: &str) -> Result<(), ApiError> {
@@ -399,10 +426,8 @@ pub async fn setup_create(
         peer_agent_id: view.peer_agent_id,
         peer_display_name: view.peer_display_name,
         preset: view.preset.as_str().to_string(),
-        mode: view.mode.as_str().to_string(),
         existing_rule_count: view.existing_rule_count,
         pending_approval_count: view.pending_approval_count,
-        direct_mode_warning: view.direct_mode_warning,
         expired_pending_count: view.expired_pending_count,
         options,
     };
@@ -485,51 +510,6 @@ pub async fn approval_approve(
         }
     }
     let reason = validate_reason(request.reason)?;
-    let reply_text = request
-        .reply_text
-        .map(|text| text.trim().to_string())
-        .filter(|text| !text.is_empty());
-    let citation_ids = request.citation_ids.unwrap_or_default();
-    let (citations, recorded_message): (Vec<String>, Option<UserMessageView>) =
-        match (reply_text, citation_ids.is_empty()) {
-            (Some(text), true) => {
-                let normalized = validate_user_message_text(&text).map_err(|err| {
-                    ApiError::new(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        err.code(),
-                        err.to_string(),
-                    )
-                })?;
-                let message = state.daemon.record_user_message(
-                    &approval.peer_agent_id,
-                    &normalized,
-                    UserMessageKind::ApprovalReply,
-                    Some(&approval.id),
-                    None,
-                    now,
-                )?;
-                let view = views::user_message_view(&message);
-                (vec![message.id], Some(view))
-            }
-            (None, false) => {
-                if citation_ids.len() > 3 {
-                    return Err(ApiError::bad_request(
-                        "invalid_request",
-                        "Select at most 3 citations.",
-                    ));
-                }
-                for citation in &citation_ids {
-                    check_id(citation, "citation")?;
-                }
-                (citation_ids, None)
-            }
-            _ => {
-                return Err(ApiError::bad_request(
-                    "invalid_request",
-                    "Provide exactly one of replyText or citationIds.",
-                ));
-            }
-        };
 
     // Server-owned task: a dropped client connection cannot cancel delivery or wedge
     // the approval in `sending`.
@@ -542,7 +522,6 @@ pub async fn approval_approve(
             .resolve_approval(
                 &approval_id,
                 ApprovalDecision::Approve,
-                &citations,
                 reason.as_deref(),
                 now,
             )
@@ -557,7 +536,6 @@ pub async fn approval_approve(
     };
     Ok(Json(ApproveResponse {
         outcome: resolve_outcome_view(outcome),
-        recorded_message,
     }))
 }
 
@@ -572,7 +550,7 @@ async fn resolve_without_citations(
     let now = now_ms();
     let outcome = state
         .daemon
-        .resolve_approval(id, decision, &[], reason.as_deref(), now)
+        .resolve_approval(id, decision, reason.as_deref(), now)
         .await?;
     state.events.notify();
     Ok(Json(OutcomeResponse {
@@ -686,34 +664,6 @@ pub async fn peer_preset(
     Ok(Json(peer_response(&state, &stored)?))
 }
 
-pub async fn peer_mode(
-    State(state): State<Arc<WebState>>,
-    Path(peer): Path<String>,
-    payload: Result<Json<ModeRequest>, JsonRejection>,
-) -> Result<Json<PeerResponse>, ApiError> {
-    check_id(&peer, "peer")?;
-    let request = parse_json(payload)?;
-    let (mode, required) = match request.mode.as_str() {
-        "mediated" => (RelationshipMode::Mediated, "MEDIATED"),
-        "direct" => (RelationshipMode::Direct, "DIRECT"),
-        _ => {
-            return Err(ApiError::bad_request(
-                "invalid_request",
-                "mode must be mediated or direct.",
-            ));
-        }
-    };
-    if request.confirm != required {
-        return Err(ApiError::bad_request(
-            "confirmation_required",
-            format!("Type {required} to confirm the mode change."),
-        ));
-    }
-    let stored = state.daemon.set_mode(&peer, mode, now_ms())?;
-    state.events.notify();
-    Ok(Json(peer_response(&state, &stored)?))
-}
-
 pub async fn peer_revoke(
     State(state): State<Arc<WebState>>,
     Path(peer): Path<String>,
@@ -731,4 +681,201 @@ pub async fn peer_revoke(
     state.pairing.housekeep();
     state.events.notify();
     Ok(Json(peer_response(&state, &stored)?))
+}
+
+fn validate_template_max_uses(max_uses: u32) -> Result<(), ApiError> {
+    validate_max_uses(max_uses).map_err(|err| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            err.code(),
+            "maxUses must be between 1 and 10.",
+        )
+    })
+}
+
+fn validate_template_hours(expires_in_hours: u64) -> Result<(), ApiError> {
+    if !(MIN_QUICK_REPLY_TTL_HOURS..=MAX_QUICK_REPLY_TTL_HOURS).contains(&expires_in_hours) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            QuickReplyValidationError::InvalidTtl.code(),
+            "expiresInHours must be between 1 and 168.",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn template_preview(
+    State(state): State<Arc<WebState>>,
+    Path(peer): Path<String>,
+    payload: Result<Json<TemplatePreviewRequest>, JsonRejection>,
+) -> Result<Json<TemplatePreviewResponse>, ApiError> {
+    check_id(&peer, "peer")?;
+    let request = parse_json(payload)?;
+    validate_template_max_uses(request.max_uses)?;
+    validate_template_hours(request.expires_in_hours)?;
+    let now = now_ms();
+    let expires_at_ms = now.saturating_add(request.expires_in_hours.saturating_mul(3_600_000));
+    let preview = state.daemon.preview_quick_reply_template(
+        &peer,
+        &request.label,
+        &request.text,
+        request.max_uses,
+        expires_at_ms,
+        now,
+    )?;
+    Ok(Json(TemplatePreviewResponse {
+        preview: views::quick_reply_preview_view(&preview, request.expires_in_hours),
+    }))
+}
+
+pub async fn template_create(
+    State(state): State<Arc<WebState>>,
+    Path(peer): Path<String>,
+    payload: Result<Json<TemplateCreateRequest>, JsonRejection>,
+) -> Result<Json<TemplateResponse>, ApiError> {
+    check_id(&peer, "peer")?;
+    let request = parse_json(payload)?;
+    require_confirmation(request.confirm)?;
+    validate_template_max_uses(request.max_uses)?;
+    let stored = state.daemon.peer(&peer)?;
+    let now = now_ms();
+    let remaining = request.expires_at_ms.saturating_sub(now);
+    if remaining < peergent_core::MIN_QUICK_REPLY_REMAINING_TTL_MS
+        || remaining > MAX_QUICK_REPLY_TTL_HOURS.saturating_mul(3_600_000)
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "template_stale",
+            "Quick reply preview is stale; refresh and confirm again.",
+        ));
+    }
+    let preview = match state.daemon.preview_quick_reply_template(
+        &peer,
+        &request.label,
+        &request.text,
+        request.max_uses,
+        request.expires_at_ms,
+        now,
+    ) {
+        Ok(preview) => preview,
+        Err(DaemonError::QuickReplyValidation(QuickReplyValidationError::InvalidTtl)) => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "template_stale",
+                "Quick reply preview is stale; refresh and confirm again.",
+            ));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if preview.template_hash != request.expected_template_hash
+        || preview.expires_at_ms != request.expires_at_ms
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "template_stale",
+            "Quick reply preview is stale; refresh and confirm again.",
+        ));
+    }
+    let created = match state.daemon.create_quick_reply_template(
+        &peer,
+        &request.label,
+        &request.text,
+        request.max_uses,
+        request.expires_at_ms,
+        &request.expected_template_hash,
+        now_ms(),
+    ) {
+        Ok(created) => created,
+        Err(DaemonError::QuickReplyValidation(QuickReplyValidationError::InvalidTtl)) => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "template_stale",
+                "Quick reply preview is stale; refresh and confirm again.",
+            ));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    state.events.notify();
+    let view = views::quick_reply_template_view(
+        &created,
+        Some(&stored),
+        &stored.relationship.peer_display_name,
+        now_ms(),
+    );
+    Ok(Json(TemplateResponse { template: view }))
+}
+
+pub async fn template_revoke(
+    State(state): State<Arc<WebState>>,
+    Path(choice_id): Path<String>,
+    payload: Result<Json<ConfirmOnlyRequest>, JsonRejection>,
+) -> Result<Json<TemplateRevokeResponse>, ApiError> {
+    if !is_valid_choice_id(&choice_id) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            QuickReplyValidationError::InvalidChoiceId.code(),
+            "choice_id must match tpl_ followed by 32 lowercase hex characters.",
+        ));
+    }
+    let request = parse_json(payload)?;
+    require_confirmation(request.confirm)?;
+    let result = state
+        .daemon
+        .revoke_quick_reply_template(&choice_id, now_ms())
+        .await?;
+    state.events.notify();
+    let peer = state.daemon.peer(&result.template.peer_agent_id).ok();
+    let display = peer
+        .as_ref()
+        .map(|peer| peer.relationship.peer_display_name.clone())
+        .unwrap_or_else(|| result.template.peer_agent_id.clone());
+    let view =
+        views::quick_reply_template_view(&result.template, peer.as_ref(), &display, now_ms());
+    Ok(Json(TemplateRevokeResponse {
+        template: view,
+        already_revoked: !result.newly_revoked,
+        cancelled_outbox: result.cancelled_outbox,
+        pending_holds: result.pending_holds,
+    }))
+}
+
+pub async fn flags_clear(
+    State(state): State<Arc<WebState>>,
+    Path(peer): Path<String>,
+    payload: Result<Json<FlagsClearRequest>, JsonRejection>,
+) -> Result<Json<FlagsClearResponse>, ApiError> {
+    check_id(&peer, "peer")?;
+    let request = parse_json(payload)?;
+    require_confirmation(request.confirm)?;
+    let stored = state.daemon.peer(&peer)?;
+    let Some(current) = state.daemon.quick_reply_flag_latch(&peer)? else {
+        return Ok(Json(FlagsClearResponse {
+            cleared: false,
+            latch: None,
+        }));
+    };
+    let expected = RelationshipFlagLatch {
+        relationship_id: stored.relationship.id,
+        flagged_message_id: request.expected_flagged_message_id,
+        set_at_ms: request.expected_set_at_ms,
+    };
+    match state
+        .daemon
+        .clear_quick_reply_flag_latch(&peer, &expected, now_ms())?
+    {
+        Some(cleared) => {
+            state.events.notify();
+            Ok(Json(FlagsClearResponse {
+                cleared: true,
+                latch: Some(views::flag_latch_view(&cleared)),
+            }))
+        }
+        None => {
+            let _ = current;
+            Ok(Json(FlagsClearResponse {
+                cleared: false,
+                latch: None,
+            }))
+        }
+    }
 }

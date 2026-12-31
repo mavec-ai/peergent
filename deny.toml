@@ -1,0 +1,51 @@
+# Supply-chain policy for the workspace Cargo.lock (Phase 4 M4 exit hardening).
+# Scope: workspace crates + their Cargo.lock dependencies. The workspace-excluded
+# untracked fuzz/Cargo.lock and web/bun.lock are documented separately in
+# docs/security/2026-12-30-m4-chaos-evidence.md and are not covered by cargo-deny here.
+[graph]
+targets = []
+all-features = false
+no-default-features = false
+
+[advisories]
+# No advisory ignores: fix or explicitly document rather than silence.
+ignore = []
+
+[licenses]
+# Explicit allowlist derived from the actual workspace dependency licenses; no
+# allow-all. OR expressions are satisfied when one listed license is allowed,
+# AND expressions require every listed part to be allowed.
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "Unlicense",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+    "MIT-0",
+    "BSD-1-Clause",
+]
+confidence-threshold = 0.8
+exceptions = []
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+deny = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

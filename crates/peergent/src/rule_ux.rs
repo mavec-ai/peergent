@@ -1,9 +1,9 @@
 use peergent_core::{
     Approval, ApprovalStatus, CitationError, ExpiryBasis, PROMOTION_RULE_TTL_MS, ParsedRuleRequest,
-    RULE_CONFIRMATION_MAX_AGE_MS, RelationshipMode, RelationshipState, Rule, RuleConstraints,
-    RuleEffect, RuleProposal, RuleProposalOrigin, RuleProposalStatus, RuleScopeLimit,
-    RuleValidationError, SetupCandidate, StandingRuleSuggestion, TrustPreset, UserMessage,
-    UserMessageKind, canonical_rule_text, origin_label, parse_rule_request, setup_rule_candidates,
+    RULE_CONFIRMATION_MAX_AGE_MS, RelationshipState, Rule, RuleConstraints, RuleEffect,
+    RuleProposal, RuleProposalOrigin, RuleProposalStatus, RuleScopeLimit, RuleValidationError,
+    SetupCandidate, StandingRuleSuggestion, TrustPreset, UserMessage, UserMessageKind,
+    canonical_rule_text, origin_label, parse_rule_request, setup_rule_candidates,
     standing_rule_suggestions as core_standing_rule_suggestions, validate_rule_proposal,
     validate_user_message_text, verify_rule_confirmation,
 };
@@ -29,10 +29,8 @@ pub struct SetupOptionsView {
     pub peer_agent_id: String,
     pub peer_display_name: String,
     pub preset: TrustPreset,
-    pub mode: RelationshipMode,
     pub existing_rule_count: usize,
     pub pending_approval_count: usize,
-    pub direct_mode_warning: bool,
     pub expired_pending_count: usize,
     pub options: Vec<SetupOptionView>,
 }
@@ -794,10 +792,8 @@ impl Daemon {
             peer_agent_id: peer.relationship.peer_agent_id.clone(),
             peer_display_name: peer.relationship.peer_display_name.clone(),
             preset: peer.relationship.preset,
-            mode: peer.relationship.mode,
             existing_rule_count: existing_rules.len(),
             pending_approval_count,
-            direct_mode_warning: peer.relationship.mode == RelationshipMode::Direct,
             expired_pending_count,
             options,
         })
@@ -824,7 +820,6 @@ impl Daemon {
             &peer.relationship.id,
             &peer.relationship.peer_agent_id,
             &peer.relationship.peer_display_name,
-            peer.relationship.mode,
             &approvals,
             &rules,
             now,

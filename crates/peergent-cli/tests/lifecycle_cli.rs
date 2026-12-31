@@ -21,8 +21,20 @@ fn run(data_dir: &Path, args: &[&str]) -> std::process::Output {
         .env_remove("PEERGENT_BROKER_MODEL")
         .env_remove("PEERGENT_BROKER_API_KEY")
         .env_remove("PEERGENT_ACP_AGENT")
+        .env_remove("PEERGENT_ACP_COMMAND")
+        .env_remove("PEERGENT_ACP_ALLOWED_HOSTS")
+        .env_remove("PEERGENT_ACP_AUTH_PROVIDERS")
+        .env_remove("PEERGENT_ACP_MODEL")
+        .env_remove("PEERGENT_ACP_CPU_PERCENT")
+        .env_remove("PEERGENT_ACP_MEMORY_MIB")
+        .env_remove("PEERGENT_ACP_TASKS_MAX")
+        .env_remove("PEERGENT_ACP_WORKSPACE_MIB")
+        .env_remove("PEERGENT_ACP_FILE_MIB")
+        .env_remove("PEERGENT_ACP_TIMEOUT_SECS")
         .env_remove("PEERGENT_POSTBOX_URL")
         .env_remove("PEERGENT_POSTBOX_POLL_SECS")
+        .env_remove("PEERGENT_CONNECTOR_PASSPHRASE_FILE")
+        .env_remove("PEERGENT_CONNECTOR_TIMEOUT_SECS")
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap()
@@ -110,10 +122,18 @@ fn non_tty_lifecycle_commands_fail_before_touching_keys_or_files() {
     }
 
     // Fresh target dirs: join and backup restore refuse before creating state.
+    let agent_id = init_json["agent_id"].as_str().unwrap();
     let join_dir = tempfile::tempdir().unwrap();
     let output = run(
         join_dir.path(),
-        &["devices", "join", "--name", "New Laptop"],
+        &[
+            "devices",
+            "join",
+            "--name",
+            "New Laptop",
+            "--expect-agent",
+            agent_id,
+        ],
     );
     assert_failed_with_tty(&output, "devices join");
     assert!(!join_dir.path().join("identity.json").exists());
@@ -312,4 +332,17 @@ fn v1_legacy_daemon_status_and_doctor_warn_end_to_end() {
         .to_lowercase();
     assert!(text.contains("rotate") && text.contains("pq"));
     assert!(text.contains("root") && text.contains("fresh identity"));
+}
+
+#[test]
+fn devices_join_requires_expect_agent_before_tty_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run(dir.path(), &["devices", "join", "--name", "New Laptop"]);
+    assert!(!output.status.success(), "missing --expect-agent must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--expect-agent"),
+        "expected clap required-arg error, got: {stderr}"
+    );
+    assert!(!dir.path().join("identity.json").exists());
 }

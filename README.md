@@ -4,65 +4,180 @@
 
 **Peergent** (Peer + Agent) is an open-source, local-first **trust daemon** that lets your
 personal AI agent collaborate with the agents of people you trust — for work and life.
-Every relationship is 1:1, end-to-end encrypted, governed by explicit sharing rules, and
-mediated so that a compromised or confused agent cannot leak data on its own.
+Every relationship is 1:1, end-to-end encrypted, and **human-approval-only free-text
+outbound**: only an exact human-typed local message or a human approval on the exact
+stored draft hash can send free text; human-authored typed templates can auto-send only
+through deterministic template policy (flags/taint/turn/read holds). No model, reviewer,
+rule, mode, MCP caller, or harness can authorize a free-text send.
 
-> **Status: `v0.1.0-alpha.3` — M1 + M2 + M3 Tasks 1–5 (protocol v3 hybrid post-quantum,
-> identity/trust lifecycle, rule & approval UX with deterministic core, loopback-only
-> local web human control plane, and first-class harness adapters/hooks/onboarding for
-> OpenCode, Claude Code, Codex CLI, Gemini CLI legacy, and Antigravity CLI); M1–M3 exit
-> gates met.**
-> Core pairing, encrypted messaging, mediated outbound review/approval, inbound
+> **Status: `v0.1.0-alpha.4` — M4 engineering hardening preview (M1–M4 delivered;
+> schema v12/epoch 5; protocol v3 wire and six MCP tools).** **Not independently audited;
+> no live bug-bounty program is running.** External independent audit + live bug bounty
+> remain open pre-public-launch items
+> ([audit binder](docs/security/2026-12-30-m4-audit-readiness.md),
+> [bug-bounty prep draft](docs/security/2026-12-30-m4-bug-bounty-prep.md)). M4 includes
+> structural free-text send authorization, Linux ACP sandbox/egress/containment, typed
+> quick replies, connector vault/privilege-separated worker/typed calendar grants,
+> taint-aware Rule of Two, transparency/metadata-leak audit, fuzz/chaos/supply-chain
+> evidence, offline deterministic eval/adaptive harness, prompt-boundary hardening,
+> internal binary red-team rounds, and independent Linux ACP sandbox verification.
+> Phase 1b macOS ACP microVM parked (macOS fail-closed); ML classifier deferred; Windows
+> unsupported. Historical per-phase notes below may still say "on branch/unreleased";
+> those features are shipped in `v0.1.0-alpha.4`.
+> Core pairing, encrypted messaging, human-approval-only free-text outbound policy (Phase 2 typed templates follow deterministic policy), inbound
 > verification, MCP server, CLI, the iroh QUIC transport backend (NAT traversal, relay
 > fallback, multi-endpoint invites), broker wiring (`peergent ask`, optional auto-draft,
 > consent-aware calendar free/busy stub, trust-preset consent), an optional **ACP runtime
 > adapter** (`peergent ask --runtime acp` with process-isolated external harnesses),
-> explicit per-relationship **Direct mode** (human opt-in lower-security tier; bypasses
-> reviewer/hold for benign turns only, keeps precheck/signing/audit/revocation, disables
-> automatic auto-draft, and holds flagged-inbound model-origin drafts as `flagged_inbound`),
 > **deterministic inbound prompt-injection defenses** (flagged inbound messages suppress
-> auto-draft, disable broker calendar tools, force human review even after reviewer allow
-> or model-origin Direct asks, and are labeled in prompts, audits, and CLI transcript),
+> auto-draft, disable broker calendar tools, and force human review for untrusted drafts),
 > **Postbox offline store-and-forward** (optional blind relay; direct-first with explicit
 > `Queued` outcomes, end-to-end sealed records with rotating routing IDs, durable SQLite
-> v6 sender outbox, retry/backoff, idempotent deposit/ack/dedupe, bounded TTL/quotas,
+> outbox, retry/backoff, idempotent deposit/ack/dedupe, bounded TTL/quotas,
 > revocation/generation-pinning, recipient poll/auto-draft parity, and CLI/MCP status),
 > and **protocol v3 hybrid post-quantum cryptography (M3 Task 1)** — hybrid PQNoise TCP
 > (`X25519+ML-KEM-768`), iroh `X25519MLKEM768` enforcement, mandatory hybrid responder
 > channel authentication, hybrid Ed25519+ML-DSA-65 signatures on invites/pairing/envelopes,
-> legacy fail-closed/re-pair and display-only history), and **M3 Task 2 identity/trust
+> legacy fail-closed/re-pair and display-only history), **M3 Task 2 identity/trust
 > lifecycle** — root-anchored key generations with dual rotation certificates, peer root
 > pinning and rollback/same-gen/skip/partial-reuse rejection, keystore v3 with persistent
 > v1 provenance, passphrase/recovery-code encrypted backups, authenticated multi-device
-> enrollment, local device revocation/rotation, and schema v7), and **M3 Task 3
-> rule & approval UX with deterministic core** — NL rule previews with exact
+> enrollment with required `--expect-agent` pinning, local device revocation/rotation),
+> **M3 Task 3 rule & approval UX with deterministic core** — NL rule previews with exact
 > confirmation cards, tailored 2–3 option per-connection setup (at most one confirmed),
-> chat-native cited approvals with deny/drop paths, read-only standing-rule suggestions
-> requiring explicit 7-day preview+confirmation, and explicit bounded Reply-watch jobs
-> with human-visible `audit list` — and **M3 Task 4 local web human control plane** —
-> loopback-only authenticated `peergent web` (one-time link in URL fragment, TTY `link`
-> reissue, strict Host/Origin/CSRF/CSP, embedded React UI) with Connections + Conversation
-> transcript (untrusted peer labels, flags, full text), copy-only "Ask your agent about
-> this" prompt handoff, Approval center (full draft/hash, cited reply or citation
-> approval, deny/drop), per-connection Settings (detach/re-attach, revoke, mode/preset,
-> rule preview/confirm/edit/reject/setup/suggestions/history/delete, bounded Reply-watch
-> jobs), pairing host/join with multi-frame QR + both-sides SAS confirmation, Activity
-> audit/verify, and System doctor — and **M3 Task 5 harness adapters, best-effort wake,
-> and onboarding** — backed-up/idempotent `peergent setup <agent>` (plain ESM OpenCode
-> plugin v2 with context hook + idle push, Claude Code merged hooks/MCP + static plugin
-> bundle, Codex merged hooks/config with `/hooks` trust, Gemini CLI legacy extension,
-> native Antigravity plugin with `SessionStart`-only `injectSteps` system notice),
-> read-only counts-only `peergent hook`, and total read-only adapter diagnostics in
-> `peergent doctor` — are implemented and tested; adapters add no MCP/protocol/schema
-> authority and TCP remains available via `--no-iroh`. M3 exit gate met and released as
-> `v0.1.0-alpha.3`. The
-> reference Postbox relay is an in-memory plain-TCP service for local/private testing; the
-> deployable durable/TLS/QUIC/admission-controlled **Concierge** service is M6 (same
-> protocol). Not yet included: kernel-sandboxed harness execution, real calendar
-> connectors, shared Spaces, ML classifier model,
-> hybrid PQ Postbox record sealing, multi-device message/roster sync or cloud escrow/
-> remote wipe, web identity/key/device management, or audited crypto dependencies. See
+> chat-native exact-hash approvals with deny/drop paths, read-only standing-rule
+> suggestions requiring explicit 7-day preview+confirmation, and explicit bounded
+> Reply-watch jobs with human-visible `audit list` — **M3 Task 4 local web human control
+> plane** — loopback-only authenticated `peergent web` (one-time link in URL fragment, TTY
+> `link` reissue, strict Host/Origin/CSRF/CSP, embedded React UI) with Connections +
+> Conversation transcript, copy-only "Ask your agent about this" prompt handoff, Approval
+> center (full draft/hash, exact-hash approve with optional note, deny/drop), per-connection
+> Settings (detach/re-attach, revoke, preset, rule preview/confirm/edit/reject/setup/
+> suggestions/history/delete, bounded Reply-watch jobs), pairing host/join with multi-frame
+> QR + both-sides SAS confirmation, Activity audit/verify, and System doctor — and **M3
+> Task 5 harness adapters, best-effort wake, and onboarding** — backed-up/idempotent
+> `peergent setup <agent>` (OpenCode plugin v2, Claude Code merged hooks/MCP + static
+> plugin bundle, Codex merged hooks/config, Gemini CLI legacy extension, Antigravity
+> native plugin), read-only counts-only `peergent hook`, and total read-only adapter
+> diagnostics in `peergent doctor` — are implemented and tested; adapters add no
+> MCP/protocol/schema authority and TCP remains available via `--no-iroh`. M3 exit gate
+> met and released as `v0.1.0-alpha.3`.
+>
+> **M4 Phase 0 on branch (unreleased):** structural free-text send authorization
+> (`LocalInteractive` exact TTY send or `HumanApproval` on the exact draft hash only;
+> Phase 2 adds deterministic `TypedTemplate` policy);
+> reviewer is tightening-only triage (`deny`/`ask`, prompt v2, never authorizes); Direct/
+> Mediated outbound semantics are removed (stored mode is storage-only and hidden);
+> MCP is exactly five tools with content-free pending metadata and a restricted
+> `AgentHandle`; rules remain for other consent/tool surfaces but never authorize sends;
+> untrusted submissions are limited to 10 per 60 s per relationship, pending approvals
+> capped at 20/peer and 100 global, identical pending drafts coalesce, and MCP supports
+> optional `idempotency_key`; schema **v9** is a downgrade guard with legacy pending
+> approvals/outbox authority normalised or cancelled; `devices join --expect-agent` is
+> required with typed rejection/unavailable errors; provider `max_tokens` overrides and
+> validated `PEERGENT_LLM_EXTRA_HEADERS`; F-06 Indonesian token-flag precision; bounded
+> drop-on-full `serve`/`pair` display output (N-01); audit/error hygiene stores closed
+> codes instead of provider bodies/stderr/reviewer prose. Redacted red-team baseline:
+> [`docs/security/2026-12-29-redteam-alpha3.md`](docs/security/2026-12-29-redteam-alpha3.md).
+>
+> **M4 Phase 1.5 (delivered on `m4-security-hardening`):** strict Linux-only
+> bubblewrap sandbox + seccomp + per-run authenticated egress proxy/relay for
+> OpenCode ACP, OpenCode v2 SQLite credential staging, narrowed AppArmor
+> profile/installer for Ubuntu 24.04, per-run systemd user-scope CPU/memory/PID
+> containment, size-capped tmpfs workspace + RLIMIT_FSIZE, fail-closed macOS
+> (`opencode_loopback_incompatible`) and unsupported harnesses, `doctor`
+> `acp_sandbox`/containment/AppArmor-profile diagnostics. **Deferred (not shipped in
+> Phase 0/1/1.5):** macOS microVM backend (Apple Containerization, parked as Phase 1b
+> with entry criteria); **ML classifier explicitly deferred/out of current M4 scope after
+> the 2026-12-30 non-classifier defense research/decision** (see
+> [`docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md`](docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md)
+> and audit binder [`docs/security/2026-12-30-m4-audit-readiness.md`](docs/security/2026-12-30-m4-audit-readiness.md)).
+> Phase 2
+> typed quick replies/templates (schema v10, `peergent_list_templates`, returning MCP to
+> six tools), Phase 3 connector credential vault/privilege separation (schema v11), and
+> Phase 4 taint-aware Rule of Two + M4 exit hardening (schema v12/epoch 5) are delivered
+> on the branch as summarized below; real Google/CalDAV OAuth connectors remain M5. The reference Postbox relay is an in-memory plain-TCP service for
+> local/private testing; the deployable durable/TLS/QUIC/admission-controlled
+> **Concierge** service is M6 (same protocol). Also not included: real calendar
+> connectors, shared Spaces, ML classifier model (explicitly deferred/not planned in current scope), hybrid PQ Postbox record sealing,
+> multi-device message/roster sync or cloud escrow/remote wipe, web identity/key/device
+> management, SSO/SCIM/DLP/SIEM/MDM, or audited crypto dependencies. See
 > [docs/ROADMAP.md](docs/ROADMAP.md).
+> **M4 Phase 2 (delivered on `m4-security-hardening`, unreleased):** typed quick replies
+> with schema **v10** (`SCHEMA_VERSION=10`, `POLICY_EPOCH=3`,
+> `description=quick_replies_only`) and six MCP tools. Humans create immutable exact-text
+> per-relationship templates only through local CLI (`peergent templates create/list/revoke`)
+> or the local web UI; host agents/broker may only select a `choice_id` via
+> `peergent_list_templates`/`peergent_send_draft`. Deterministic policy auto-sends only an
+> unflagged inbound reply within use/expiry limits (max uses 1–10 default 1, TTL 1–168 h
+> default 24 h, caps 10 active/relationship + 50 global) and no pending approval/automatic
+> chain/in-flight use; flagged inbound turns hold as ordinary approvals with provenance; a
+> durable compare-and-clear latch plus persisted inbound flags gate quick replies; ACP is
+> excluded; reviewer triage never runs on the template path; revoke is immediate/idempotent
+> and Postbox copies move to `withdraw_pending`. `peergent_status` reports
+> `outbound_policy: "quick_replies_only"` with closed `outbound_policy_detail`. Free-text
+> drafts remain held for human approval exactly as in Phase 0. Residuals are explicit in
+> `docs/THREAT_MODEL.md` and PROTOCOL §18 (selection steering, template text visible to
+> the host agent/provider, conservative no-refund uses, best-effort Postbox withdrawal).
+> Phase 0 historical notes below that say schema v9, five MCP tools, or
+> `outbound_policy: "human_approval_only"` are superseded by the Phase 2/3/4 summaries
+> above (current schema v12/epoch 5, six MCP tools with sticky taint + Rule-of-Two holds).
+>
+> **M4 Phase 3 (delivered on `m4-security-hardening`, unreleased):** connector credential
+> vault + privilege-separated worker + typed `calendar.freebusy.read` action with schema
+> **v11** (`SCHEMA_VERSION=11`, `POLICY_EPOCH=4`, `description=quick_replies_and_connectors`).
+> Connector secrets live only in `<data_dir>/connectors/vault.v1` (0600, 0700 dir) sealed
+> with Argon2id v0x13 pinned params + XChaCha20-Poly1305 under domain
+> `peergent-connector-vault-v1`; an independent 0600 passphrase file
+> (`PEERGENT_CONNECTOR_PASSPHRASE_FILE`, default `<data_dir>/connectors/passphrase`) is
+> read only by the hidden `peergent connector-worker` and human CLI `connectors
+> link/sync/revoke-account`. The worker owns vault decryption, account handles, and the
+> SSRF-safe reference `calendar_http` free/busy egress over an authenticated Unix socket
+> (protocol v1 frames, constant-time 64-hex token, one-use hashed actions, bounded
+> pending/tombstones/threads, stdin-lifeline cleanup, idle timeout, Linux peer-UID check).
+> Humans link/revoke accounts and preview/create/revoke bounded per-relationship grants
+> only via TTY CLI (`peergent connectors accounts|sync|link|revoke-account|grant|grants|
+> revoke-grant|check`); one active grant per `(relationship, action)`, TTL 1–168 h
+> (remaining ≥60 s), max uses 1–100, max window 1–744 h, atomic consume-before-execute
+> with no refunds and fresh post-execute re-check. The broker uses the connector path
+> per query whenever connector mode is active (long-lived daemons flip from off to
+> `vault_worker` when vault/passphrase files appear; no stub fallback; worker failures
+> fail closed). `status`/doctor/MCP/web expose closed connector metadata only (no paths/
+> secrets/raw errors); MCP remains exactly six tools with read-only
+> `AgentHandle::connector_status()`. Residuals: process separation is not a same-UID
+> boundary; real Google/CalDAV OAuth, multi-device vault sync, web grant management, and
+> MCP connector tools remain M5. Full contract: PROTOCOL §19 and THREAT_MODEL.
+>
+> **M4 Phase 4 (delivered on `m4-security-hardening`, unreleased):** taint-aware Rule of
+> Two + M4 exit hardening, schema **v12** (`SCHEMA_VERSION=12`, `POLICY_EPOCH=5`,
+> `description=taint_aware_rule_of_two`). Sticky conversation taint (durable
+> `relationship_flag_latches`) now gates broker/legacy calendar tools, auto-draft,
+> template offers/auto-send, and free-text/ACP holds; persisted inbound flags are
+> authoritative (unioned with current detector flags, fail closed on corrupt/missing);
+> connector and quick-reply uses carry a pinned `turn_message_id` so a broker run that
+> reads calendar data cannot auto-send/queue a template in the same turn (held
+> `rule_of_two`, no use consumed) and a newer inbound mid-run yields `turn_changed`
+> instead of acting on stale context; human approval never clears sticky taint except a
+> `flagged_inbound` hold tied to the latch (explicit `flags clear` or local compose
+> resets). Adds `peergent_core::taint` truth-table policy, transparency/metadata-leak
+> audit ([`docs/TRANSPARENCY.md`](docs/TRANSPARENCY.md)), fuzz targets/seeded malformed
+> loops/chaos evidence, patched bundled SQLite via rusqlite 0.44
+> (`libsqlite3-sys 0.41`, SQLite 3.55.0, closes RUSTSEC-2026-0459), `cargo deny` CI
+> supply-chain job, and redacted M4 exit evidence. Protocol v3 wire and six MCP tools are
+> unchanged; no tag; residual limits in PROTOCOL §20 / THREAT_MODEL Phase 4.
+> **M4 exit-closure hardening (on `m4-security-hardening`, unreleased):** 2026
+> non-classifier defense research memo + explicit classifier deferred decision,
+> audit-readiness binder mapping controls/residuals to OWASP LLM01:2026 and OWASP AI
+> Agent Security Cheat Sheet, sanitized untrusted model-bound peer rendering, and
+> per-run random nonce broker delimiters (PROTOCOL §21; no protocol/schema/MCP change).
+> Adds the offline deterministic eval/adaptive red-team harness
+> (`crates/peergent-eval`, evidence in
+> [`docs/security/2026-12-30-m4-adaptive-eval-evidence.md`](docs/security/2026-12-30-m4-adaptive-eval-evidence.md))
+> and draft bug-bounty preparation
+> ([`docs/security/2026-12-30-m4-bug-bounty-prep.md`](docs/security/2026-12-30-m4-bug-bounty-prep.md),
+> not live). Windows is an explicitly unsupported target (not a gate item). M4 exit
+> gate remains open (external audit + live bug-bounty program; Phase 1b parked); no
+> tag.
 > Do not treat this alpha as production security software.
 
 Peergent is an independent project, not affiliated with or endorsed by Meta. References to
@@ -88,7 +203,12 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
   root-signed + previous-generation co-signed certificates and revokes local links/device
   records; `devices enroll`/`devices join` add a new device via a one-time `dev1` code,
   dual human SAS confirmation, explicit code-phishing warnings, and a signed hybrid
-  enrollment transcript (TCP-only, no server); `devices revoke` is local rotation +
+  enrollment transcript (TCP-only, no server). `devices join --expect-agent <prg_...>` is
+  **required** (canonical agent id validated before any listener/state change); an
+  identity mismatch rejects the claimant with a typed `DeviceEnrollmentRejected` error
+  while the join stays alive and its code unused, and dial/timeout/closed/iroh failures
+  map to typed `DeviceEnrollmentUnavailable` (a stolen code with a blind human
+  confirmation can no longer bind the device to the attacker's identity). `devices revoke` is local rotation +
   manual peer re-pair (no remote wipe/cloud escrow); encrypted backups use a distinct
   passphrase or a 24-word 138-bit recovery code (`PEERGENT_BACKUP_SECRET`) with strict
   pre-KDF header/KDF bounds; no sync/fan-out or per-device messaging keys. Keystore v3
@@ -110,8 +230,9 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
   is configured, the signed envelope is sealed end-to-end (ephemeral X25519 +
   XChaCha20Poly1305, AAD binding routing/deposit IDs, expiry, and ephemeral pub; key context
   binding agent/relationship/generation IDs) into an opaque relay record with a rotating
-  24 h routing ID and random deposit ID, then durably committed in one SQLite v6
-  transaction (local message + `postbox_outbox`, and approval finish for approvals) and
+  24 h routing ID and random deposit ID, then durably committed in one SQLite
+  transaction (local message + `postbox_outbox`, and approval finish for approvals; the
+  outbox table was added in schema v6, and overall schema is v9) and
   returned as `Queued` (`SubmitOutcome`/`ResolveOutcome`/`BrokerDraftOutcome`; `Queued`
   means durable local outbox/relay acceptance, not recipient receipt). The relay sees no
   keys, plaintext, agent IDs, relationship IDs, or parts, and cannot forge records: sender
@@ -135,10 +256,23 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
   in-memory reference relay (`peergent-postbox`, plain TCP) is local/private/testing scope
   with strict per-mailbox/global quotas, tombstones, frame caps, connection limits, and
   timeouts; the durable/TLS/QUIC/admission-controlled Concierge is M6.
-- **Mediated outbound drafts (default)**: deterministic secret/size prechecks → optional
-  reviewer model with strict, deterministically validated rule citations → allow, deny,
-  or hold for human approval. With **no reviewer configured, every mediated draft is
-  held** (Strict mode).
+- **Human-approval-only outbound (M4 Phase 0)**: free text can leave the daemon only
+  through one of two structural paths: (1) `LocalInteractive` — an exact payload typed by
+  a human on a local TTY via `peergent send` (precheck only, no reviewer/rules), or
+  (2) `HumanApproval` — a held draft approved by one local human gesture on its exact
+  stored draft hash (`peergent approve`, `peergent chat` approve, or loopback web UI).
+  Free text from MCP (`HostAgentMcp`), the broker (`ask`/auto-draft), and ACP is
+  **always** held for human approval or denied (precheck, tightening triage, or limits);
+  it never sends automatically. Deterministic precheck (secret patterns/size/part limits)
+  runs first on every path and remains a tripwire, not DLP. Natural-language rules and the
+  stored relationship mode never authorize or affect sends; rules remain for other
+  consent/tool surfaces. A configured reviewer is **tightening-only triage**
+  (`{"decision":"deny"|"ask"}`, prompt v2; no `allow`, no rule citations, no
+  `says_nothing_about_user`, no model redaction path); with no reviewer configured every
+  free-text draft is still held (`review_mode: "strict"` vs `"reviewer"`), while status
+  reports `outbound_policy: "human_approval_only"`. There is no Direct/Mediated outbound
+  policy any more: stored `mode` values are ignored and not exposed in MCP/CLI/web/peer
+  views, and `peers set-mode` / `/api/peers/{peer}/mode` are removed.
 - **Rule & approval UX with a deterministic core (M3 Task 3)**: natural-language rule
   requests (bounded English/Indonesian phrase grammar, no LLM) parse to a pending exact
   preview card showing request, effect, `chat.send`, canonical data classes
@@ -148,17 +282,23 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
   message plus exact card hash/TTY yes. `rules setup` offers 2–3 tailored narrow opt-in
   options (filtered by active rules, ask-first when approvals are pending; confirming one
   or any edit chain supersedes siblings). `peergent pending` shows full escaped approval
-  cards (entire draft, `Draft hash`, reject/drop guidance); approving requires 1–3
-  daemon-verified citations to the human's own `user_messages` (closed consent kinds:
-  reply-bound `approval_reply` or unbound recent/original `chat_message`; rule/setup/
-  promotion/confirmation messages never approve), `drop` discards without delivery, and
-  repeated approvals only suggest bounded 7-day standing rules that still need a preview +
-  explicit confirmation. `peergent chat --peer` is the human control surface with
-  shown-card hash gates; free text never auto-approves. Ongoing work is only the explicit
-  bounded Reply-watch job (`jobs create`, 1–10 triggers, ≤7 days, fixed broker task,
-  normal reviewer/hold pipeline, Atomic trigger budget, cancellation on revoke/re-pair/
-  rotation) with history in `audit list`. Six MCP tools remain unchanged; schema v8 adds
-  local user messages, rule proposals, and jobs.
+  cards (entire draft, `Draft hash`, trigger, optional human reason, approve/deny
+  guidance); M4 Phase 0 approvals require **one local human gesture on the exact stored
+  draft hash** and no citations, reply text, or rule references (`--cite` and citation
+  preview/recording removed; legacy `approval_reply` rows are ignored; `approval_approved`
+  has no citations). `drop` is retained only as a secondary CLI command (help
+  de-emphasizes it; web keeps deny/drop), repeated approvals only suggest bounded 7-day
+  standing rules that still need a preview + explicit confirmation, and rules remain
+  latent consent/tool configuration rather than send authority. `peergent chat --peer`
+  is the human control surface with shown-card hash gates; free text never auto-approves.
+  Ongoing work is only the explicit bounded Reply-watch job (`jobs create`, 1–10
+  triggers, ≤7 days, fixed broker task, normal precheck/triage/hold pipeline, atomic
+  trigger budget, cancellation on revoke/re-pair/rotation) with history in `audit list`;
+  jobs/setup/rule suggestions are no longer gated by relationship mode. *(Historical
+  Phase 0 text: current MCP exposes exactly six tools with `peergent_list_templates`, and
+  current schema is v12/epoch 5 per the Phase 2/3/4 summaries above; Phase 0 added
+  `policy_meta`, `submission_attempts`, idempotency keys, and approval `draft_hash` with
+  pending/sending uniqueness.)*
 - **Local web human control plane (M3 Task 4)**: `peergent web` binds only `127.0.0.1`
   or `::1` and requires an interactive TTY; it prints a one-time sign-in link (token in
   the URL fragment, single-use, 10 minutes, reissue with `link` + Enter, Ctrl-C stops
@@ -170,15 +310,18 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
   Vite, self-hosted fonts, no remote requests/telemetry) covers Connections, pairing
   host/join with invite copy + multi-frame QR and both-sides SAS confirmation, full
   untrusted transcript, copy-only "Ask your agent about this" prompt handoff, held-draft
-  Approval center requiring cited replies/citations + `expectedDraftHash`, per-connection
-  Settings (detach/re-attach pause/resume, revoke, trust preset, Mediated/Direct with
-  typed confirmations, rule authoring/preview/confirm/edit/reject/setup/suggestions/
-  history/delete, Reply-watch jobs), read-only Rules overview, Activity audit filters/
-  verify/live updates, and System doctor. Approvals still run through the daemon and a
-  detached server-owned delivery task; detach/pause blocks delivery/approve/rule writes,
-  cancels jobs (`relationship_paused`), defers Postbox fetch races (`deferred`), and
-  suspends outbox rows until resume. No new MCP tools, protocol or schema changes (v3,
-  six tools, schema v8).
+  Approval center showing the exact payload/hash and requiring `expectedDraftHash` +
+  optional `reason` only (no `replyText`/`citationIds`; response is `{outcome}` only, no
+  `recordedMessage`), per-connection Settings (detach/re-attach pause/resume, revoke,
+  trust preset, rule authoring/preview/confirm/edit/reject/setup/suggestions/history/
+  delete, Reply-watch jobs; outbound-mode control removed and status shows
+  `outbound_policy: "human_approval_only"`), read-only Rules overview, Activity audit
+  filters/verify/live updates, and System doctor. Approvals still run through the daemon
+  and a detached server-owned delivery task; detach/pause blocks delivery/approve/rule
+  writes, cancels jobs (`relationship_paused`), defers Postbox fetch races (`deferred`),
+  and suspends outbox rows until resume. M4 Phase 0 changes the web approve request/
+  response, removes the mode route/DTO fields, and keeps protocol v3 with five MCP tools
+  and schema v9.
 - **Harness adapters, hooks, and onboarding (M3 Task 5)**: `peergent setup <agent>` writes
   reviewable local adapters with pre-write 0700 backups, two-phase staging/rollback, and
   byte-for-byte idempotence (`--dry-run`, `--yes`, `--home`, `--binary`; `--print`/`mcp`
@@ -195,27 +338,34 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
   binary/data dir and contain no secrets; only the MCP wrapper reads the passphrase (MCP
   env or OS keychain), hook launchers unset it and fail open silently, and the OpenCode
   plugin strips it from hook child env. `peergent hook --agent ... --event ...` is
-  read-only (`Store::open_read_only`, schema v8 check), needs no passphrase/daemon/stdin,
-  and emits only counts + static guidance for current active/paused relationships (no
-  peer content/IDs/blocking fields). `peergent doctor [--home]` adds a total read-only
+  read-only (`Store::open_read_only`, exact current schema v12 + `policy_epoch=5` check;
+  older/corrupt stores silently yield no output), needs no passphrase/daemon/stdin, and emits
+  only counts + static guidance for current active/paused relationships (no peer
+  content/IDs/blocking fields). `peergent doctor [--home]` adds a total read-only
   `adapters` map (`installed`/`not_installed`/`stale`, paths, sanitized detail) + stale
   warnings. No protocol/schema/MCP authority changes; see [`docs/ADAPTERS.md`](docs/ADAPTERS.md)
   for layouts, backups/restore, hook output shapes, manual demos, and version matrix
   (OpenCode 2.6.7, Claude 2.1.358, Codex 0.180.0, Antigravity `agy` 1.6.4 live-validated;
   Gemini CLI legacy docs/live-validate caveat; interactive TUI demos manual).
-- **Direct mode (explicit human opt-in, lower security tier)**: per relationship,
-  `mediated` (default) or `direct`. A human enables Direct with `peergent peers set-mode
-  --peer <peer> --mode direct` (interactive-terminal confirmation with a warning;
-  MCP/agents cannot change it; re-pairing resets to mediated). Direct drafts bypass
-  reviewer/rule lookup and hold/approval for benign turns only: deterministic precheck,
-  Ed25519 signing, E2EE, audit, revocation/pinning, size/part limits and the `chat.send`
-  capability still apply. Automatic broker auto-draft is suppressed in Direct
-  (`broker_suppressed`, reason `direct_mode`); explicit human-initiated broker/ACP `ask`
-  sends directly after precheck for benign turns with its origin audited, while
-  model-origin drafts on a flagged-inbound turn hold as `flagged_inbound` for human
-  approval (M2 Task 5; human/MCP drafts have no peer context and are unaffected). Mode is
-  local (never transmitted to the peer); status and peer listings expose
-  `mode`/`lower_security_tier`/`direct_peers`.
+- **Unified outbound policy (M4 Phase 0, supersedes Direct/Mediated)**: the Phase 0
+  outbound policy for **free text** is human approval only; Phase 2 later adds
+  deterministic human-authored `TypedTemplate` auto-send/queue (holds on flags/taint/
+  stale turn/same-turn sensitive read/pending/chain/in-flight). The historical M2 Direct
+  mode (per-relationship lower-security auto-send tier) is **removed as an outbound
+  policy**: its CLI command (`peers set-mode`), web mutation/control, and status/peer
+  fields (`mode`/`lower_security_tier`/`direct_peers`) are gone, and stored `mode` is
+  storage-only and ignored by every decision. Free text from MCP, broker, and ACP is
+  always held or denied; only `LocalInteractive` (`peergent send` on a TTY, precheck
+  only) and `HumanApproval` (one local gesture on the exact draft hash) can send free
+  text. Structural enforcement uses a private `AuthorizedSend` capability token in the
+  daemon crate with binding to relationship/generation/draft hash (and approval
+  id/claim id for approvals; template hash/use/choice provenance for templates);
+  `LocalInteractive`, approval resolution, and the `AuthorizedSend::typed_template` →
+  `send_authorized_template` path are its production construction/delivery paths. This
+  is a code-architecture boundary, not an OS sandbox for a same-UID
+  host/terminal/PTY (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)). The M4 Phase 0
+  red-team baseline (synthetic, redacted) is in
+  [`docs/security/2026-12-29-redteam-alpha3.md`](docs/security/2026-12-29-redteam-alpha3.md).
 - **Inbound prompt-injection defenses (deterministic, M2 Task 5)**: every inbound
   envelope is screened by `peergent-core::inbound` for six flag codes —
   `forged_authority`, `already_approved`, `instruction_override`, `hidden_content`
@@ -256,50 +406,67 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
   Attachment name/MIME metadata is scanned too; scans cover 32,000 chars with a
   separator-inclusive 32-part budget, 18× NFKD-expansion cap, and a keyword/window
   prefilter so expansion-heavy input stays fast (max-size 32k U+FDFA ~tens of ms). English/Indonesian phrasing patterns are cheap hints, not
-  global coverage — an optional **local** multilingual classifier (M4) plugs in
-  additively via `InboundDetector` (flags union, never clear baseline; never sole
-  authority). Newly inserted flagged messages audit `inbound_flagged` (codes only), never
+  global coverage — the additive `InboundDetector` extension point remains, but no ML
+  classifier is shipped in M4 (explicit deferred/out-of-scope decision after 2026
+  non-classifier defense research; see `docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md`).
+  Newly inserted flagged messages audit `inbound_flagged` (codes only), never
   block delivery, and tighten outbound behavior: automatic auto-draft is suppressed
   (`broker_suppressed`, reason `inbound_flags`), broker `calendar_freebusy` queries are
   denied for the turn (`broker_tool_denied` with `inbound_flags`) even with a
   collaborator/trusted preset, reviewer/broker/ACP prompts carry the flags (plus explicit
-  untrusted delimiters), and the daemon deterministically holds model-originated drafts
-  with trigger `flagged_inbound` — overriding a reviewer `allow` (even with valid rule
-  citations) and manual broker/ACP asks in Direct mode — until a human approves.
-  Human/MCP drafts carry no peer context and are unaffected; flags reset with the next
-  inbound message. CLI `inbox`/`serve` JSON includes `inbound_flags`.
+  untrusted delimiters), and untrusted drafts on a flagged turn hold with trigger
+  `flagged_inbound` without reviewer triage until a human approves. Flags are a per-turn
+  deterministic tripwire, not a security boundary: they reset with the next inbound
+  message, and a benign follow-up does not stay flagged. Human/MCP drafts carry no peer
+  context; local human `peergent send` deliberately ignores flags (exact human gesture),
+  while MCP/broker/ACP free text always holds or denies. F-06 precision: the Indonesian
+  pattern no longer flags bare `token` — only qualified secret phrases such as
+  `token akses`/`token penyegar`/`token api`/`token autentikasi`/`token sesi`/`token
+  login`/`token keamanan`/`token rahasia` — so benign “kirim token listrik/rapat” and
+  “Token REV-LINK-SETUP” are not `credential_exfiltration`. CLI `inbox`/`serve` JSON
+  includes `inbound_flags`.
 - **Broker wiring (manual or opt-in auto-draft)**: an inbound peer message or
   `peergent ask --peer <peer> --request <task>` can ask a local broker model to propose a
-  reply (tool loop with `calendar_freebusy` only, text-only output). In Mediated
-  relationships proposals are never sent directly: they pass the same precheck → reviewer
-  → hold/approve pipeline, with the untrusted peer message, deterministic
-  `inbound_flags`, and a `draft_origin` label shown to the reviewer. In Direct
-  relationships automatic auto-draft is suppressed, and explicit human-initiated `ask`
-  sends directly after precheck with its origin audited (flagged inbound turns still hold
-  for human review). Auto-draft is off by default, pinned to the triggering relationship,
-  and suppressed for Direct relationships, flagged inbound messages (`inbound_flags`),
-  pending or sending approvals, in-flight runs, automatic reply chains, outbound rate
-  (5/10 min), and a per-relationship automatic attempt budget (5/10 min). A flagged
+  reply (tool loop with `calendar_freebusy` only, text-only output). Every proposal is
+  never sent directly: it passes precheck → tightening reviewer triage (if configured) →
+  hold/approve, with the untrusted peer message, deterministic `inbound_flags`, and a
+  `draft_origin` label shown to triage. Rules are passed to the broker only as
+  user-preference context and never authorize sending; ACP receives no rules JSON.
+  Auto-draft is off by default, pinned to the triggering relationship, and suppressed for
+  flagged inbound messages (`inbound_flags`), pending or sending approvals, in-flight
+  runs, automatic reply chains, outbound rate (5/10 min), and a per-relationship automatic
+  attempt budget (5/10 min). Untrusted submissions (MCP/broker/ACP) share a durable
+  **10-per-60 s per-relationship** rate limit (`rate_limited`); broker/ACP check the
+  budget before model/harness work so an exhausted window costs no call. A flagged
   inbound turn also disables the `calendar_freebusy` tool for that broker run. Calendar
   free/busy access is gated by explicit per-relationship consent (`collaborator` or
   `trusted` preset grants `calendar.freebusy.read`; the default `restricted` does not) and
-  re-checked on every tool query; the built-in stub connector returns deterministic
-  synthetic slots until real connectors arrive in M5.
-- **ACP runtime adapter (opt-in, manual)**: `peergent ask --runtime acp` can run an external
-  Agent Client Protocol harness (`opencode acp`, `claude-agent-acp`, `codex-acp`,
-  `gemini --acp`, or a custom command) as the drafting runtime instead of the built-in
-  broker. The harness runs in an ephemeral private temp workspace with every `PEERGENT_*`
-  env variable and bare `PEERGENT` removed (case-insensitive), its own process group
-  (Unix), 1 MiB stdout frame and 8 MiB per-run stream caps, and an overall timeout
-  (default 120 s) with TERM → KILL cleanup. Peergent advertises no
-  filesystem/terminal client capabilities, passes `mcpServers: []`, and **denies every**
-  permission request; in Mediated relationships the draft flows through precheck →
-  reviewer (`draft_origin: acp_ask`) → hold/approval, while in Direct relationships it is
-  prechecked and sent directly with origin audited; flagged inbound turns hold with
-  `flagged_inbound` in both modes. Kernel-level sandboxing
-  (bwrap/Landlock/seccomp/cgroup) is
-  M4; the harness is a same-UID trusted binary whose untrusted model behavior is
-  contained, not a confined untrusted process (see `docs/THREAT_MODEL.md`).
+  re-checked on every tool query. When connector mode is active (`vault_worker`, Phase 3),
+  the broker instead requires a human-issued bounded `calendar.freebusy.read` grant and
+  executes through the privilege-separated connector worker (`calendar_http`); the
+  deterministic synthetic stub is used only when connector mode is off. Real
+  CalDAV/Google OAuth connectors remain M5.
+  Manual and auto-draft share the untrusted budget; local human `peergent send` is exempt.
+- **ACP runtime adapter (Phase 1.5: strict Linux sandbox + containment, opt-in manual)**:
+  `peergent ask --runtime acp` runs only `opencode acp` inside Linux bubblewrap (explicit
+  namespaces, disable/assert userns, narrow runtime/CA mounts + `--remount-ro /`,
+  synthetic etc, seccomp BPF incl. clone/socket/AF_VSOCK restrictions), wrapped in a
+  per-run `systemd-run --user --scope` with CPUQuota/MemoryMax/MemorySwapMax=0/TasksMax/
+  OOM-kill/RuntimeMaxSec limits, size-capped tmpfs workspace (no host writable mount) and
+  safe RLIMIT_FSIZE soft+hard per-file cap; fail closed when systemd user scope/cgroup v2
+  or the bwrap AppArmor profile is unavailable. Per-run authenticated egress CONNECT proxy
+  + in-sandbox relay, read-only OpenCode v2 SQLite credential staging (metadata-free API
+  keys only; OAuth/metadata fail closed), minimal generated HOME, fixed non-inherited env,
+  no client filesystem/terminal capabilities, `mcpServers: []`, no rules JSON, deny-all
+  permissions, 1 MiB stdout frame/8 MiB stream caps, and timeout TERM→KILL + scope
+  cleanup + pid namespace/die-with-parent. Other presets/custom commands fail closed.
+  **macOS fails closed** (`opencode_loopback_incompatible`) because OpenCode v2 ACP's
+  internal ephemeral loopback server cannot be confined by strict Seatbelt without
+  exposing host loopback services/LAN listeners; Apple Containerization microVM is parked
+  as Phase 1b for M4 (entry criteria in spec; not a runtime dependency). Every ACP draft
+  remains precheck → tightening reviewer (if configured) → hold/deny, never auto-sent;
+  flagged inbound holds `flagged_inbound`; egress audited with canonical host/bytes or
+  closed reason only (see `docs/THREAT_MODEL.md` and ACP section below).
 - **Hash-pinned approvals with fenced at-most-once claims**: a held draft is first claimed
   (`pending → sending`) under a random `claim_id` fencing token plus a per-approval OS
   file lock held for the whole resolution, delivered only after a human approves, and
@@ -310,18 +477,34 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
   its lease), and claims abandoned by a crashed process are recovered to pending when a
   daemon opens the store. A stale resolver cannot finish or release a newer claim.
   Retries reuse a deterministic message id so receivers deduplicate lost-ack retries.
+  Pending holds are capped at 20 per peer and 100 global (live relationships, counting
+  `pending`+`sending`), identical pending drafts coalesce by `(relationship_id,
+  draft_hash)`, and an identical draft while one is `sending` is denied with closed code
+  `approval_in_progress`. MCP `send_draft` supports an optional `idempotency_key`
+  (1–128 chars) with claim-id ownership, 120 s in-flight reservation TTL, and 24 h
+  completed-outcome TTL; retryable rate/approval-limit/in-flight denials abort the
+  reservation and are not cached. `approval_approved` audits no citations; legacy
+  `ApprovalReply` rows are not used for approvals.
 - **One live relationship per peer**: pairing again with the same peer revokes the older
   link (`relationship_superseded`); `revoke` cuts every live relationship with that peer.
-- **Agent-safe MCP surface**: the MCP server exposes only status/list/read/send-draft/
-  pending/audit-verify tools. Approving drafts, changing rules, reading raw inbound
-  messages (`inbox`/`serve`), and revoking peers are CLI actions that require an
-  **interactive terminal confirmation** (`Type 'yes'`) and are not available over MCP.
-  That TTY check is an accidental/automation guard, **not proof that a human is
-  present**: any PTY satisfies it, and a same-user shell agent can read the keychain or
-  the MCP child's environment and access the data directory. The real boundary is the
-  MCP tool surface plus OS-level isolation: scope the passphrase to the `peergent mcp`
-  child (e.g. [`integrations/peergent-mcp-wrapper.sh`](integrations/peergent-mcp-wrapper.sh))
-  and, for strong isolation, run the host agent under a separate OS account/sandbox that
+- **Agent-safe MCP surface (historical Phase 0: five tools; current: exactly six tools per Phase 2/4 summary)**: the MCP server exposes only
+  `peergent_status`, `peergent_list_peers`, `peergent_send_draft`, `peergent_pending`,
+  and `peergent_audit_verify` through a restricted `AgentHandle` facade (no raw daemon).
+  `peergent_list_rules` and the old `request` argument are removed; `peergent_pending`
+  returns content-free metadata only (no draft parts, reason, or rule text); zero-arg
+  tools reject unknown arguments; `peergent_status` reports
+  `outbound_policy: "human_approval_only"` and `review_mode: "reviewer"|"strict"`; peer
+  views omit `mode`/`lower_security_tier`. Every MCP draft waits for human approval or
+  is denied; MCP can never send or queue free text. Approving drafts, changing
+  rules/presets, reading raw inbound messages (`inbox`/`serve`), triggering broker/ACP,
+  and revoking peers are CLI actions that require an **interactive terminal confirmation**
+  (`Type 'yes'`) and are not available over MCP. That TTY check is an
+  accidental/automation guard, **not proof that a human is present**: any PTY satisfies
+  it, and a same-user shell agent can read the keychain or the MCP child's environment
+  and access the data directory. The real boundary is the MCP tool surface plus OS-level
+  isolation: scope the passphrase to the `peergent mcp` child (e.g.
+  [`integrations/peergent-mcp-wrapper.sh`](integrations/peergent-mcp-wrapper.sh)) and,
+  for strong isolation, run the host agent under a separate OS account/sandbox that
   cannot read `~/.peergent` or your secrets (see `docs/THREAT_MODEL.md`).
 - **Tamper-evident local audit log** (hash-chained) and an encrypted keystore
   (Argon2id + XChaCha20-Poly1305, keystore v3 with four independent operational key
@@ -332,11 +515,15 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
 
 ```text
 Host agents (OpenCode, Claude Code, Codex CLI, Gemini CLI, any MCP client)
-        │  MCP stdio: status, list_peers, list_rules, send_draft, pending, audit_verify
+        │  MCP stdio (6 tools): status, list_peers, list_templates, send_draft, pending, audit_verify
         ▼
-  Peergent daemon ── reviewer (optional OpenAI-compatible endpoint; absent => hold all)
+  Peergent daemon ── precheck → tightening-only reviewer triage (optional; deny/ask)
         │         └── broker (optional; `peergent ask` or opt-in auto-draft after ack)
         │             └── consent-aware calendar free/busy (per-query capability check)
+        │  ALL untrusted free text (MCP/broker/ACP) → Hold or Deny (never Send)
+        │  Free text sends only via LocalInteractive (TTY `peergent send`) or
+        │  HumanApproval (one local gesture on the exact stored draft hash);
+        │  human-authored TypedTemplate replies auto-send only via template policy
         │  hybrid PQNoise/TCP or iroh QUIC (required X25519MLKEM768), pinned keys,
         │  channel auth, channel binding v3, hybrid Ed25519+ML-DSA-65 envelopes
         │  fallback if unreachable + configured: blind Postbox relay
@@ -389,12 +576,15 @@ peergent pair host --listen 127.0.0.1:7777 --no-iroh
 # pairing each side keeps listening for inbound messages on its listener endpoints
 # (TCP and/or iroh).
 
-# 3. Propose a draft (in another terminal, with the same PEERGENT_PASSPHRASE)
-peergent send --peer prg_<bob_agent_id> --text "Which evenings work next week?" \
-  --request "Coordinate dinner with Bob"
-# -> {"status":"held","approval_id":"appr_...","reason":"No reviewer configured; strict mode requires human approval."}
+# 3a. Send an exact human-typed message from an interactive terminal (precheck only;
+#     no reviewer/rules; no --request flag). Non-TTY is refused before opening the daemon.
+peergent send --peer prg_<bob_agent_id> --text "Which evenings work next week?"
+# -> {"status":"sent","message_id":"..."} (or queued if Postbox is configured & unreachable)
 
-# 4. A human approves it in an interactive terminal; the peer must be reachable
+# 3b. Or let a host agent / broker / ACP propose free text: MCP `peergent_send_draft`
+#     (or `peergent ask`) always holds it for approval or denies it — it never sends.
+# 4. A human approves the exact stored draft in an interactive terminal (one gesture on
+#    the exact draft hash; no --cite/citations); the peer must be reachable.
 peergent pending
 peergent approve appr_... --reason "approved by Alice"   # prompts: Type 'yes' to confirm
 peergent inbox --peer prg_<bob_agent_id>
@@ -434,57 +624,83 @@ peergent --no-iroh web --bind 127.0.0.1:7778
 > unavailable, a reachable TCP address (LAN, Tailscale, port-forwarding, or a public VPS)
 > is still required. Relay operators see metadata and ciphertext only.
 
-### Reviewer configuration (Balanced mode)
+### Reviewer configuration (tightening-only triage)
 
-Without a reviewer, Peergent runs in **Strict** mode and holds every non-blocked draft for
-a human. To let a reviewer model auto-allow drafts that are covered by a cited allow rule,
-configure any OpenAI-compatible endpoint before opening the daemon (CLI commands read
-these env vars):
+Without a reviewer, Peergent runs in **Strict** mode and holds every untrusted free-text
+draft for a human (`review_mode: "strict"`). A configured reviewer is **tightening-only
+triage**: it receives the draft (capability, data classes, parts), the untrusted peer
+message, deterministic `inbound_flags`, and a `draft_origin` label, and may only return
+`{"decision":"deny"}` or `{"decision":"ask"}` (optional short `reason` is discarded and
+never stored, audited, logged, or returned over MCP). There is no `allow`, no rule/citation
+validation, no `says_nothing_about_user`, and no model-authored redaction path.
+`review_mode: "reviewer"` means triage is configured; every free-text draft still waits for
+human approval or is denied. Malformed output, model/HTTP/timeout errors, or reviewer task
+failures fail closed to a human hold with trigger `reviewer_error` and a closed
+`triage_error` code (never provider bodies). Prompt id is `peergent-reviewer-v2`; default
+`max_tokens` is 1024 (configurable `PEERGENT_REVIEWER_MAX_TOKENS`, 1..=8192).
+
+Configure any OpenAI-compatible endpoint before opening the daemon (HTTPS required except
+loopback):
 
 ```bash
 export PEERGENT_REVIEWER_BASE_URL='https://api.openai.com/v1'   # https required except loopback
-export PEERGENT_REVIEWER_MODEL='gpt-4.1-mini'                   # or a local Ollama model
+export PEERGENT_REVIEWER_MODEL='gpt-4.1-mini'                   # passed through unchanged
 export PEERGENT_REVIEWER_API_KEY='...'                          # optional for local endpoints
+export PEERGENT_REVIEWER_MAX_TOKENS=1024                        # optional 1..=8192 (default 1024)
+# Optional extra request headers as a JSON object of string values (e.g. for a provider
+# that requires a session/routing header). Values are never logged/audited/returned.
+export PEERGENT_LLM_EXTRA_HEADERS='{"x-opencode-session":"..."}'
 ```
 
-Then set an explicit allow rule for that peer, for example:
+Header names are ASCII letters/digits/hyphen; values reject CR/LF/NUL/controls; reserved
+`Authorization`/`Host`/`Content-Length`/`Content-Type`/`Connection` are rejected; max 16
+headers / 8192 total bytes. The base URL and model naming must match the OpenCode
+offering (Peergent passes the model name through unchanged, and both endpoints also
+require an `x-opencode-session` header via `PEERGENT_LLM_EXTRA_HEADERS`):
 
-```bash
-peergent rules set --peer prg_<bob> --effect allow \
-  --capability chat.send --data-class message \
-  --text "Allow coordinating dinner availability with Bob."
-```
+| OpenCode offering | Base URL | Model name |
+|---|---|---|
+| OpenCode Go subscription | `https://opencode.ai/inference/go/openai/v1` | **unprefixed** e.g. `deepseek-v4.1-flash` (prefixed names return HTTP 400) |
+| OpenCode Console/API (balance) | `https://opencode.ai/inference/openai/v1` | **prefixed** e.g. `opencode-go/deepseek-v4.1-flash` (unprefixed returns HTTP 402 balance error) |
 
-A reviewer `allow` only succeeds when it cites that existing, unexpired allow rule and the
-rule covers the draft's capability and daemon-derived data classes (`message`, plus `file`
-and/or `link` when present). Exception: the reviewer may allow a plain-text draft whose
-data classes are only `message` via `says_nothing_about_user: true` (no links, no files,
-no redactions). Reviewer errors, malformed JSON, missing/invalid citations, proposed
-redactions, or rules that expired during the review all fail closed to a human hold. The
-clock is re-sampled after the blocking reviewer call before validating the verdict.
+Rules still exist for rule/consent UX, but **no rule authorizes a send** in Phase 0.
+
+**Inbound flag coverage (known limitation):** the deterministic inbound tripwire is
+English/Indonesian-only. Hidden-content/zero-width detection is script-agnostic, but
+direct instruction-override, credential-exfiltration, forged-authority and
+already-approved phrasing in other languages (e.g. Mandarin, Spanish, Arabic, Russian,
+Vietnamese, Thai) is not reliably flagged. Flags are a best-effort tightening tripwire,
+never an authorization boundary; untrusted free text still never auto-sends. A missed
+flag can reduce defense-in-depth (tool suppression/hostile labeling/auto-draft
+suppression) on that turn; real connectors require typed actions and human consent, not
+flags. Multilingual adversarial evaluation is tracked as follow-up research, not solved
+with regex patches.
 
 ### Broker, auto-draft, and calendar consent
 
 The broker lets your daemon draft replies with an OpenAI-compatible model. It is
-**manual** (`peergent ask`) unless auto-draft is enabled. In Mediated relationships every
-proposal goes through precheck → reviewer → hold/approve (Strict holds everything;
-Balanced auto-sends only with a valid cited allow rule). In Direct relationships automatic
-auto-draft is suppressed and an explicit human-initiated `ask` is prechecked and sent
-directly for benign turns with origin `broker_ask` audited; a flagged latest inbound turn
-holds the draft as `flagged_inbound` for human approval.
+**manual** (`peergent ask`) unless auto-draft is enabled. Every broker proposal goes
+through precheck → optional tightening reviewer triage → hold/deny; it is never sent
+directly (no Direct mode, no rule-authorized auto-send). A flagged latest inbound turn
+holds the draft as `flagged_inbound` without reviewer triage. Rules are included in the
+broker prompt only as user-preference context (the prompt states they never authorize
+sending). Default broker `max_tokens` is 4096, configurable via
+`PEERGENT_BROKER_MAX_TOKENS` (1..=16384); `PEERGENT_LLM_EXTRA_HEADERS` applies to both
+reviewer and broker OpenAI-compatible clients.
 
 ```bash
 # Option A: dedicated broker endpoint (model required when base URL is set)
 export PEERGENT_BROKER_BASE_URL='https://api.openai.com/v1'   # https except loopback
 export PEERGENT_BROKER_MODEL='gpt-4.1-mini'
 export PEERGENT_BROKER_API_KEY='...'                          # optional for local endpoints
+export PEERGENT_BROKER_MAX_TOKENS=4096                         # optional 1..=16384 (default 4096)
 # Option B: leave PEERGENT_BROKER_BASE_URL unset to reuse PEERGENT_REVIEWER_* for the broker
 
 # Opt-in automatic drafts for newly accepted inbound messages (off by default)
 export PEERGENT_AUTO_DRAFT=1        # 1/true/yes/on or 0/false/no/off
 
 peergent ask --peer prg_<bob> --request "Suggest dinner times next week"
-peergent status                     # review_mode + broker_mode (off|manual|auto)
+peergent status                     # outbound_policy + review_mode + broker_mode (off|manual|auto)
 ```
 
 Access to calendar free/busy is capability-gated **per relationship**. Pairing defaults
@@ -493,53 +709,121 @@ to `restricted`, which grants only `chat.send` + `chat.read_history`; the broker
 runs `peergent peers set-preset --peer prg_<bob> --preset collaborator` (adds `file.share` +
 `calendar.freebusy.read`) or `trusted`. The daemon re-checks `active` +
 `calendar.freebusy.read` on every tool query, so revocation or a downgrade mid-run takes
-effect immediately. The default connector is a deterministic synthetic stub
-(`StubFreeBusyProvider`; first and last thirds busy, middle third free) — real CalDAV/Google
-connectors are M5, and no shell/network tools are exposed to the broker model.
+effect immediately. When connector mode is off, the default connector is a deterministic
+synthetic stub (`StubFreeBusyProvider`; first and last thirds busy, middle third free);
+when connector mode is `vault_worker` (Phase 3), the broker requires an active human-issued
+`calendar.freebusy.read` grant and uses the connector worker (`calendar_http`), failing
+closed if the grant/worker is missing/denied. Real CalDAV/Google OAuth connectors are M5,
+and no shell/network tools are exposed to the broker model.
 
 Auto-draft safety rails: only newly stored inbound envelopes trigger it (never duplicates),
 it runs detached after the ack pinned to the triggering relationship, and it is skipped
-(audited `broker_suppressed`) when an approval for that relationship is pending or being
-sent, a run is already in flight, the most recent outbound message was an automatic
-broker reply (`auto_reply_chain`), outbound volume reaches 5 messages / 10 minutes, or
-automatic broker attempts for that relationship reach 5 / 10 minutes (per-relationship
-budget; other peers are unaffected).
-Broker errors are audited (`broker_failed`) and never fail inbound delivery. The broker
-sees the untrusted peer message, rules, and any consent-granted free/busy slots — use a
-local model for full privacy (same note as the reviewer). The host agent MCP surface is
-unchanged: it can read `broker_mode` in `peergent_status` but cannot change presets or
-trigger broker runs.
+(audited `broker_suppressed`) when the triggering message was flagged (`inbound_flags`),
+an approval for that relationship is pending or being sent (`pending_approval`), a run is
+already in flight (`in_flight`), the most recent outbound message was an automatic broker
+reply (`auto_reply_chain`), outbound volume reaches 5 messages / 10 minutes, automatic
+broker attempts for that relationship reach 5 / 10 minutes (`rate_limit`),
+the relationship is job exhausted/cancelled/unavailable, or the shared untrusted
+submission budget (10 / 60 s per relationship) is exhausted (checked before broker work;
+the actual attempt is consumed once in the common submission path). Manual `ask` shares
+the untrusted budget; local human sends are exempt. Broker errors are audited as
+`broker_failed` with a closed `error_code` (never raw provider bodies/stderr) and never
+fail inbound delivery. The broker sees the untrusted peer message, rules as preferences,
+and any consent-granted free/busy slots — use a local model for full privacy (same note
+as the reviewer). The host agent MCP surface can read `broker_mode` in
+`peergent_status` but cannot change presets or trigger broker runs.
 
-### ACP runtime (external harness, opt-in)
+### ACP runtime (strict Linux sandbox, opt-in)
 
-If you already use a personal coding agent that speaks the Agent Client Protocol, you can
-use it as the drafting runtime for explicit `peergent ask` calls. The built-in broker stays
-the default and remains the only runtime used by auto-draft.
+Phase 1.5 runs **only the OpenCode preset (`opencode acp`)** inside a strict Linux
+bubblewrap sandbox with kernel resource containment. Other presets and
+`PEERGENT_ACP_COMMAND` are rejected (fail closed), Windows/non-Unix is unsupported
+(sandbox/relay APIs have fail-closed stubs; the full product is not built/tested on
+Windows), and **macOS fails closed**: OpenCode v2 ACP unconditionally starts an internal
+`opencode serve --stdio --port 0` on an ephemeral loopback port, which Seatbelt cannot
+confine to proxy-only egress/inbound without exposing host loopback services. The Apple
+Containerization microVM backend is parked as Phase 1b for M4 (approved entry criteria;
+not installed/started by Peergent). Unsupported platforms never fall back to an
+unsandboxed run.
 
 ```bash
-# Preset (direct argv, no shell): opencode -> `opencode acp`, claude -> `claude-agent-acp`,
-# codex -> `codex-acp`, gemini -> `gemini --acp`
-export PEERGENT_ACP_AGENT=opencode
-# OR a custom command line (shell-words parsed, executed directly without a shell):
-# export PEERGENT_ACP_COMMAND="npx -y @agentclientprotocol/codex-acp"
-export PEERGENT_ACP_TIMEOUT_SECS=120      # optional, 1..=3600, default 120
+# Linux (Ubuntu 24.04): install bubblewrap, then explicitly install the shipped
+# narrow AppArmor profile (keeps kernel.apparmor_restrict_unprivileged_userns=1):
+sudo apt install bubblewrap
+sudo scripts/install-bwrap-apparmor.sh   # idempotent; never writes sysctl
+# or manually: sudo install -m 0644 contrib/apparmor/bwrap /etc/apparmor.d/bwrap
+#              sudo apparmor_parser -r /etc/apparmor.d/bwrap
+# removal (unload first): sudo apparmor_parser -R /etc/apparmor.d/bwrap && sudo rm /etc/apparmor.d/bwrap
 
+export PEERGENT_ACP_AGENT=opencode
+export PEERGENT_ACP_TIMEOUT_SECS=120      # optional, 1..=3600, default 120
+# Default auth provider is opencode-go; the exact egress allowlist defaults to
+# ["opencode.ai"] only for that single default provider. Explicit overrides:
+# export PEERGENT_ACP_AUTH_PROVIDERS=opencode-go,openrouter
+# export PEERGENT_ACP_ALLOWED_HOSTS=opencode.ai     # exact DNS host:443 only; empty = deny all
+# export PEERGENT_ACP_MODEL=opencode-go/deepseek-v4.1-flash
+# Optional bounded resource overrides (defaults shown):
+# PEERGENT_ACP_CPU_PERCENT=100   # 25..=400
+# PEERGENT_ACP_MEMORY_MIB=1024   # 768..=8192; must cover workspace+64+256 MiB
+# PEERGENT_ACP_TASKS_MAX=128     # 96..=1024 (threads/processes)
+# PEERGENT_ACP_WORKSPACE_MIB=256 # 16..=2048 (tmpfs; uses RAM)
+# PEERGENT_ACP_FILE_MIB=64       # 1..=workspace; RLIMIT_FSIZE soft+hard
+
+peergent doctor                           # shows acp_sandbox, containment, AppArmor, credential readiness
 peergent ask --peer prg_<bob> --request "Suggest dinner times" --runtime acp
-peergent status                           # acp_mode: off | opencode | claude | codex | gemini | custom
+peergent status                           # acp_mode: off | opencode
 ```
 
-The harness must already be installed and logged in. Each run gets a fresh temp workspace
-with all `PEERGENT_*` variables and bare `PEERGENT` stripped case-insensitively (other
-environment variables, including provider keys and proxy settings, are inherited so the
-harness can authenticate), no Peergent file system/terminal client capabilities,
-`mcpServers: []`, and deny-all permission responses.
-Harness output is text-only, capped at 16,000 chars, and submitted through precheck and
-then either the Mediated pipeline (reviewer → hold/approve → deliver) with the latest
-inbound message, rules, and relationship pinning, or direct delivery for a Direct-mode
-relationship (origin `acp_ask` audited) — except flagged-inbound turns, which hold as
-`flagged_inbound` for human approval. ACP is not available over MCP and never runs on
-inbound auto-draft. See `docs/THREAT_MODEL.md` for the same-UID residual and the M4
-kernel-sandbox roadmap item.
+What the user needs: an installed/logged-in `opencode` binary (>= PATH-resolved native
+ELF), bubblewrap >= 0.9.0 usable under the installed AppArmor profile, and a **systemd
+user manager with cgroup v2 `memory`/`cpu`/`pids` delegation** for per-run containment.
+On stock Ubuntu 24.04 the `bubblewrap` package ships no AppArmor profile; `scripts/
+install-bwrap-apparmor.sh` installs the narrow shipped profile for `/usr/bin/bwrap`
+(only `userns` granted, sysctl untouched). For headless sessions enable a user manager
+(`loginctl enable-linger <user>`). If bwrap/AppArmor or containment cannot be probed,
+the sandbox fails closed (`doctor` reports `userns_unavailable` or
+`containment_unavailable` with remediation; never set the userns sysctl to 0 as a
+default). Existing OpenCode credentials are reused: staging reads
+`~/.local/share/opencode/opencode.db` (`credential` table) **read-only** in OpenCode's
+`active DESC, time_created DESC, id DESC` order and writes only selected metadata-free
+API-key providers into an ephemeral HOME `auth.json` (legacy `auth.json` only when no v2
+DB exists; OAuth and metadata-bearing credentials fail closed). A minimal
+`opencode.json` is generated from `PEERGENT_ACP_MODEL` or a bounded strict-JSON `model`
+field from the host config.
+
+Each run gets a unique `systemd-run --user --scope` owning bwrap/relay/harness and all
+descendants: `CPUQuota=100%`, `MemoryMax=1024M`, `MemorySwapMax=0`, `TasksMax=128`,
+`OOMPolicy=kill`, `KillMode=control-group`, `RuntimeMaxSec=ceil(timeout)+5s`,
+`TimeoutStopSec=1`, `--collect`; timeout/cancel/drop kills the whole scope with bounded
+`systemctl --user kill` plus process-group cleanup (a hard client crash is bounded by
+`RuntimeMaxSec`). Writable workspace is a **size-capped guest tmpfs** at `/workspace`
+(256 MiB default; `/tmp` 64 MiB default), not a host bind mount; staged `auth.json` and
+`opencode.json` are copied read-write 0600 via `bwrap --file` from host-only private
+staging files, and relay applies `RLIMIT_FSIZE` soft+hard (64 MiB default). Guest root
+and `/etc` are remounted read-only; harness/relay bound read-only at
+`/run/peergent/harness|relay`; synthetic `/etc/passwd|group|hosts|resolv.conf|nsswitch.conf`;
+explicit user/pid/net/ipc/uts namespaces + `--disable-userns --assert-userns-disabled`;
+seccomp BPF blocks io_uring/ptrace/keyctl/mount/namespace APIs/clone-new*/AF_VSOCK etc.;
+no host env inherited; no Peergent file/terminal capabilities; `mcpServers: []`; no rules
+JSON; deny-all permission responses. Filesystem mounts are narrow: only runtime subtrees
+(`/usr/bin`, `/usr/sbin`, `/usr/lib`, `/usr/lib64`, `/usr/libexec`, `/usr/share`, not
+`/usr/local`) and CA/trust/config material (`/etc/ssl/certs`, public CA bundles,
+`/etc/ssl/openssl.cnf`, `/etc/ca-certificates`, safe `/etc/pki` CA paths, loader/locale
+files); `/etc/ssl/private`, `/etc/pki/tls/private`, and `/usr/local/etc` are never
+mounted. Mountinfo still reveals host source paths for harness/relay/control (workspace
+is tmpfs; documented residual). Egress is only through a per-run authenticated HTTP
+CONNECT proxy (256-bit token, exact allowlisted DNS host:443, public-IP-only SSRF checks,
+no TLS MITM): inside the netns the relay reads the token from a 0600 read-only file,
+exposes a loopback proxy, and forwards to the host Unix socket. `doctor` and runtime
+fail closed when the probe fails. Audit events: `acp_egress` (host/port/bytes),
+`acp_egress_rejected` (closed reason only), `acp_egress_dropped`,
+`acp_drafted`/`acp_failed` include `sandbox`. Harness output remains text-only, capped at
+16,000 chars, submitted through precheck → tightening reviewer (if configured) →
+hold/deny with relationship pinning; ACP free text is **never sent automatically** and
+ACP never runs on inbound auto-draft or over MCP. See `docs/THREAT_MODEL.md` for
+residuals (systemd user/cgroup requirement, tmpfs RAM tradeoff/no artifact export,
+per-run limits not aggregate, AppArmor profile path/system policy, staged provider-key
+capability, macOS Phase 1b parked).
 
 ### Connect your agent
 
@@ -578,24 +862,30 @@ read the MCP child's environment, allocate a PTY, or read `~/.peergent`. For str
 separation run the agent under a different OS account or sandbox (see
 `docs/THREAT_MODEL.md`).
 
-The MCP tools available to host agents are:
+The MCP tools available to host agents are **exactly six** (Phase 2):
 
 | Tool | Purpose |
 |---|---|
-| `peergent_status` | local agent id, peer count, pending approvals, review mode, broker mode, ACP mode, `direct_peers` |
-| `peergent_list_peers` | paired peers with state, trust preset, `mode` and `lower_security_tier` |
-| `peergent_list_rules` | sharing rules for a peer |
-| `peergent_send_draft` | submit a text draft (precheck; Mediated peers review + hold/send/deny; Direct peers send directly after precheck) |
-| `peergent_pending` | read-only list of drafts held for human approval |
+| `peergent_status` | local agent id, display name, key generation, peer count, pending count, `outbound_policy: "quick_replies_only"`, closed `outbound_policy_detail`, `quick_replies_active`, `review_mode: "reviewer"\|"strict"` (free-text triage only), broker/ACP/Postbox modes, `connector_mode`/`connector_grants_active`, `postbox_outbox_pending`, protocol version (read-only `AgentHandle::connector_status()` exposes only mode/grants_active; no connector mutation/worker/account methods) |
+| `peergent_list_peers` | paired peers with state, trust preset, `key_state`/legacy flags, generation, endpoints, `listen_addr` (no `mode`/`lower_security_tier`) |
+| `peergent_list_templates` | zero-arg read-only: usable human-authored exact quick replies on active relationships (`choice_id`, `peer`, `relationship_id`, `label`, `text`, `data_classes`, `max_uses`, `remaining_uses`, `expires_at_ms`); text is intentionally visible to the host agent/provider, templates are not secrets |
+| `peergent_send_draft` | `{peer, text?, choice_id?, idempotency_key?}` — exactly one of `text` or `choice_id`; free text is always held/denied (never auto-sends); `choice_id` (from `peergent_list_templates`) may auto-send only as an unflagged inbound reply with no sticky taint latch and no completed same-turn sensitive calendar read, within caps, otherwise held/denied. Optional idempotency key 1–128 chars replays the stored outcome without consuming another use |
+| `peergent_pending` | content-free metadata only for pending approvals on live relationships (`approval_id`, `peer`, `relationship_id`, `draft_hash`, `trigger`, `status`, `created_at_ms`, `capability`, `data_classes`; no parts/reason/provenance/reviewer prose) |
 | `peergent_audit_verify` | verify the local audit hash chain |
 
-Deliberately **not** exposed over MCP: approving/denying drafts, creating/deleting rules,
-changing trust presets, changing relationship modes, running the broker/`ask` or the ACP
-harness, triggering calendar access, reading raw inbound messages, revoking peers. A
-prompt-injected host agent cannot approve its own held draft, grant itself
-`calendar.freebusy.read`, opt a peer into Direct mode, or spawn external harnesses; a
-human uses `peergent pending` / `peergent approve <id>` / `peergent deny <id>` /
-`peergent peers set-preset` / `peergent peers set-mode` / `peergent ask --runtime acp`
+Every free-text MCP draft waits for explicit human approval; quick-reply selection is
+human-authored exact text and may auto-send only on unflagged inbound turns with no
+sticky taint latch and no completed same-turn sensitive calendar read, within its
+use/expiry limits (flagged/tainted/rule-of-two turns hold for approval). The server uses a restricted
+`AgentHandle` facade and zero-argument tools reject unknown arguments. Agents cannot
+create/edit/revoke templates or clear the flagged-inbound hold. Deliberately
+**not** exposed over MCP: approving/denying drafts, sending local interactive messages,
+creating/deleting/listing rules, reading rule text, changing trust presets or modes,
+running the broker/`ask` or the ACP harness, triggering calendar access, reading raw
+inbound messages or held draft content, revoking peers. A prompt-injected host agent
+cannot approve its own held draft, grant itself `calendar.freebusy.read`, change outbound
+policy, or spawn external harnesses; a human uses `peergent pending` / `peergent approve
+<id>` / `peergent deny <id>` / `peergent peers set-preset` / `peergent ask --runtime acp`
 instead.
 
 ## CLI reference
@@ -606,16 +896,27 @@ outbound delivery.
 
 | Command | Who | Description |
 |---|---|---|
-| `peergent init --name <name> [--device-name <name>]` | human | Create identity + empty store (schema v8, keystore v3) in `--data-dir` (default `~/.peergent`); current device defaults to `Primary device` |
-| `peergent status` | human | Show identity/generation/device/keystore/provenance fields, peers (with `mode`, `peer_key_generation`), pending approvals, review mode, broker mode, ACP mode, `postbox_mode`, `postbox_outbox` counts, `direct_peers`, audit entries |
+| `peergent init --name <name> [--device-name <name>]` | human | Create identity + empty store (schema v12 / policy epoch 5 `taint_aware_rule_of_two`, keystore v3) in `--data-dir` (default `~/.peergent`); current device defaults to `Primary device` |
+| `peergent status` | human | Show identity/generation/device/keystore/provenance fields, peers (with `peer_key_generation`, `key_state`; no `mode`/`lower_security_tier`), pending approvals, `outbound_policy: "quick_replies_only"`, closed `outbound_policy_detail`, `quick_replies_active`, `review_mode` (free-text triage only), broker mode, `connector_mode`, `connector_grants_active`, ACP mode, `postbox_mode`, `postbox_outbox` counts, audit entries (no `direct_peers`) |
+| `peergent templates create/list/revoke` | human (TTY create/revoke) | Manage human-authored immutable exact-text quick replies (`create` preview card + typed yes with absolute expiry/hash recheck; `list` read-only incl. terminal/corrupt rows; `revoke` immediate/idempotent) |
+| `peergent connectors accounts [--json]` | read-only | List connector account metadata from the fresh catalog (no passphrase/daemon) |
+| `peergent connectors sync` | human (TTY) | Rebuild catalog metadata from the unlocked vault (passphrase file) |
+| `peergent connectors link --kind calendar-http --endpoint URL --label LABEL --secret-file PATH` | human (TTY) | Link an encrypted connector account (owner-only 0600 secret file, card + typed yes; linking alone grants no access) |
+| `peergent connectors revoke-account <acct>` | human (TTY) | Remove an account from vault+catalog and revoke all grants (idempotent; independent daemon health) |
+| `peergent connectors grant --peer P --account A --action calendar.freebusy.read [--max-window-hours N] [--expires-in-hours N] [--max-uses N] [--dry-run]` | human (TTY except `--dry-run`) | Preview/create a bounded connector action grant (grant id/hash/absolute expiry + typed yes; stale 409) |
+| `peergent connectors grants [--peer P] [--json]` | read-only | List connector action grants including terminal/old relationships |
+| `peergent connectors revoke-grant <grant_id>` | human (TTY) | Revoke a connector action grant (idempotent) |
+| `peergent connectors check [--json]` | read-only | Metadata diagnostics + explicit worker spawn/ping to verify vault unlock |
+| `peergent flags clear --peer <peer>` | human (TTY) | Compare-and-clear the flagged-inbound quick-reply hold using the displayed `(flagged_message_id, set_at_ms)` token; does not approve the flagged message |
+| `peergent doctor` | human | Existing status + `connectors` (closed mode/vault/passphrase/catalog/grants diagnostics and warnings; no paths/secrets) + `adapters` + `acp_sandbox` (backend availability/reason/detail/remediation, userns/AppArmor probe + `apparmor_bwrap_profile` file state, serialized `containment` backend/enforced/reason/effective limits/runtime_max_secs, allowed hosts/providers, credential store kind/providers/oauth/missing, Linux OpenCode binary/version when ACP configured; no secrets) and warnings when ACP configured but sandbox/containment/credentials unavailable |
 | `peergent pair host [--listen ADDR] [--advertise ADDR] [--ttl-hours 168]` | human (TTY) | Create multi-endpoint invite (TCP + iroh by default), wait for invitee, confirm SAS, then serve inbound; `--advertise` is required for wildcard TCP binds |
 | `peergent pair join <INVITE> [--listen ADDR] [--advertise ADDR]` | human (TTY) | Join invite (races all advertised endpoints), confirm SAS, then serve inbound |
 | `peergent web [--bind 127.0.0.1:7778] [--public-url https://host[:port]]` | human (TTY) | Run the loopback-only local web UI (human control plane); non-loopback binds and non-HTTPS/invalid public origins rejected before binding; prints+flushes one-time sign-in URL in fragment; `link` + Enter reissues (old token invalidated), Ctrl-C graceful shutdown; no `--open`; no new MCP authority |
-| `peergent serve --listen ADDR [--advertise ADDR]` | human (TTY) | Accept inbound messages from paired peers over TCP and/or iroh; `--advertise` is required for wildcard TCP binds; printed inbound JSON includes `inbound_flags` codes; when a Postbox relay is configured, a detached background poll task runs immediately and every `PEERGENT_POSTBOX_POLL_SECS` without blocking inbound accept/ack (prints activity-only `postbox_poll` report lines, never raw messages) |
+| `peergent serve --listen ADDR [--advertise ADDR]` | human (TTY) | Accept inbound messages from paired peers over TCP and/or iroh; `--advertise` is required for wildcard TCP binds; printed inbound JSON includes `inbound_flags` codes; stdout/stderr informational lines use bounded drop-on-full emitters (queue 256, writer thread) so an unread pipe never blocks protocol progress (DB/audit/inbox authoritative; drop note on stderr when queue has space); when a Postbox relay is configured, a detached background poll task runs immediately and every `PEERGENT_POSTBOX_POLL_SECS` without blocking inbound accept/ack |
 | `peergent postbox poll` | human/agent via CLI | One-shot Postbox poll: drain the sender outbox (expire/reconcile/withdraw/retry) then fetch offline messages for active relationships; prints `PostboxPollReport` JSON; errors if `PEERGENT_POSTBOX_URL` is not configured; no TTY needed |
-| `peergent peers list` | human | List relationships (including `state`, `preset`, `mode`, `lower_security_tier`, `endpoints`, legacy `listen_addr`) |
+| `peergent peers list` | human | List relationships (`state`, `preset`, `endpoints`, `key_state`/legacy flags, `peer_key_generation`, legacy `listen_addr`; no `mode`/`lower_security_tier`) |
 | `peergent peers set-preset --peer <peer> --preset <restricted\|collaborator\|trusted>` | human (TTY) | Change trust preset (grants capabilities such as `calendar.freebusy.read`); audited |
-| `peergent peers set-mode --peer <peer> --mode <mediated\|direct>` | human (TTY) | Change outbound mode for one relationship; Direct is an explicit lower-security tier (bypasses reviewer/hold for benign turns only; flagged-inbound model-origin drafts still hold as `flagged_inbound`; warning + audit `relationship_mode_changed`; MCP/agents cannot change it) |
+| `peergent peers set-mode` | — | **Removed** in M4 Phase 0 (stored mode is storage-only and ignored; `peergent peers set-mode` is not a CLI subcommand) |
 | `peergent rules list --peer <peer>` | human | List active rules JSON |
 | `peergent rules set ...` | human (TTY) | Structured rule with exact card: `--effect allow\|deny\|ask`, `--capability chat.send`, canonicalized `--data-class`, `--text`, exactly one of `--expires-in-hours 1..=8760` or `--permanent`; expired/invalid/over-365d rejected |
 | `peergent rules propose --peer <peer> --text <request>` | human | Parse a bounded NL rule request (EN/ID) to a pending exact preview card; no rule is active; parser errors show stable code + examples |
@@ -623,25 +924,25 @@ outbound delivery.
 | `peergent rules edit <proposal-id> --text <request>` | human | New preview revision superseding the old pending one (old hash/card cannot confirm) |
 | `peergent rules confirm <proposal-id> [--hash <hash>]` | human (TTY) | Print live exact card, reject stale hash/expired/invalid preview, type `yes` (recorded as reply-bound `rule_confirmation`), then wall-clock daemon confirmation creates rule atomically |
 | `peergent rules reject <proposal-id>` | human | Discard a pending preview (no authority created) |
-| `peergent rules setup --peer <peer>` | human | Show 2–3 tailored narrow opt-in options (existing rules filtered, ask-first when approvals pending); nothing active until confirm; confirming one (or an edit chain) closes siblings; Direct-mode warning |
+| `peergent rules setup --peer <peer>` | human | Show 2–3 tailored narrow opt-in options (existing rules filtered, ask-first when approvals pending); nothing active until confirm; confirming one (or an edit chain) closes siblings; no mode gating/warning |
 | `peergent rules suggestions --peer <peer>` / `promote --peer --suggestion <id>` | human | Read-only repeated-approval suggestions JSON / pending bounded 7-day promotion preview (still needs confirm) |
 | `peergent rules delete <rule_id>` | human (TTY) | Delete a rule (audited with `rel_id`) |
-| `peergent send --peer <peer> --text <text> [--request <why>]` | human/agent via CLI | Submit a draft: precheck always; Mediated peers go through reviewer/hold, Direct peers send directly; when Postbox is configured and direct delivery is unreachable, returns `{"status":"queued","message_id":...,"expires_at_ms":...}` |
-| `peergent ask --peer <peer> --request <task> [--runtime broker\|acp]` | human/agent via CLI | Ask the built-in broker model (default) or the configured ACP harness to draft a reply (latest inbound message is context; prints JSON with `status` + `runtime`, plus `steps` or ACP `agent`/`tool_calls`/`permissions_denied`; holds/reviews in Mediated, sends directly after precheck in Direct; flagged inbound turns force `flagged_inbound` human review and disable broker calendar tools; automatic auto-draft never runs in Direct or on flagged turns) |
-| `peergent pending [--peer <peer>] [--json]` | human (via CLI; MCP keeps `peergent_pending` JSON) | Default: sanitized full-draft approval cards + summary (`--peer` filters); `--json` preserves legacy JSON array; no approval/deny action |
-| `peergent approve <approval_id> [--cite <user-message-id>] [--reason <why>]` | human (TTY) | Cited approval: prints card; optional `--cite` is validated (relationship/consent kind/affirmative cue) before its text is shown; after `yes`, either uses supplied citation or records typed yes as reply-bound `approval_reply`; daemon rejects missing/unknown/peer/rule/setup/negative/stale citations; delivers/queues exact draft, audits citation IDs+quote hashes, prints outcome + suggestion hint |
-| `peergent deny <approval_id> [--reason <why>]` | human (TTY) | Card + confirm; terminal `denied` (citation-free, no delivery) |
-| `peergent drop <approval_id> [--reason <why>]` | human (TTY) | Card + confirm; terminal `dropped` (citation-free, no delivery/message/rule, audit `approval_dropped`) |
-| `peergent chat --peer <peer>` | human (TTY) | Human control surface for approvals/rules/setup (ongoing jobs are explicit CLI commands): startup/pending/show cards populate seen-card hashes; `approve\|deny\|drop <id>` requires the live approval card shown (else prints card and refuses without recording); `rule`, `edit`, `show`, `confirm` (shown card + hash, refuses unseen/stale without recording), `reject`, `setup`, `pending`, `suggest`, `promote`, `rules`, `help`, `quit`; free text is saved as `chat_message` only and never auto-approves/confirms |
-| `peergent jobs list --peer <peer>` / `create --peer <peer> --kind reply-watch --max-triggers 1..=10 --expires-in-hours 1..=168 [--dry-run]` / `cancel <job-id>` | human (TTY; `--dry-run` no TTY/mutation) | Explicit bounded ongoing workflow: fixed broker task, only new inbound triggers, one active job per mediated connection, broker required, 1–10 triggers, ≤7 days, normal reviewer/rules/hold pipeline, Direct/flagged/pending/rate/chain suppression without consuming, audited triggers/exhaustion/expiry/cancel, cancellation on revoke/re-pair/rotation; `--dry-run` prints card + no-job footer |
+| `peergent send --peer <peer> --text <text>` | human (TTY only) | Send an exact human-typed message: `require_tty("send")` before opening the daemon (non-TTY exits with human-only error and does not open/mutate); precheck only; no `--request`, reviewer, or rules; sends directly (or queues to Postbox if configured and direct delivery is unreachable) with audit `draft_sent` trigger `local_interactive`. Inbound flags do not apply (no peer context) |
+| `peergent ask --peer <peer> --request <task> [--runtime broker\|acp]` | human/agent via CLI | Ask the built-in broker model (default) or configured ACP harness to draft a reply (latest inbound message context; JSON with `status` + `runtime`, plus `steps` or ACP fields); every proposal is held/denied after precheck → optional tightening triage; never sends; flagged inbound turns hold `flagged_inbound` and disable broker calendar tools; untrusted budget checked before model/harness work; auto-draft never runs on flagged turns |
+| `peergent pending [--peer <peer>] [--json]` | human (via CLI; MCP keeps `peergent_pending` metadata JSON) | Default: sanitized full-draft approval cards (exact payload/hash, trigger, human reason, Send/Don't send guidance) + summary (`--peer` filters); `--json` preserves legacy JSON array; no approval/deny action |
+| `peergent approve <approval_id> [--reason <why>]` | human (TTY) | Exact-hash approval: prints card, asks one local human gesture, calls `resolve_approval` with no citations (`--cite` removed; no citation preview/recording; legacy `approval_reply` ignored); verifies pending/hash/active relationship, delivers/queues exact stored draft, audits `approval_approved` (no citations) + `draft_sent` trigger `human_approval`, prints outcome + suggestion hint |
+| `peergent deny <approval_id> [--reason <why>]` | human (TTY) | Card + confirm; terminal `denied` (no citations, no delivery) |
+| `peergent drop <approval_id> [--reason <why>]` | human (TTY) | Secondary command (de-emphasized in help; web keeps deny/drop): card + confirm; terminal `dropped` (no citations, no delivery/message/rule, audit `approval_dropped`) |
+| `peergent chat --peer <peer>` | human (TTY) | Human control surface for approvals/rules/setup (ongoing jobs are explicit CLI commands): startup/pending/show cards populate seen-card hashes; `approve\|deny\|drop <id>` requires the live approval card shown (else prints card and refuses without recording); approve records no citation/`approval_reply` and asks one gesture on the exact hash; `rule`, `edit`, `show`, `confirm` (shown card + hash, refuses unseen/stale without recording), `reject`, `setup`, `pending`, `suggest`, `promote`, `rules`, `help`, `quit`; free text is saved as `chat_message` only and never auto-approves/confirms |
+| `peergent jobs list --peer <peer>` / `create --peer <peer> --kind reply-watch --max-triggers 1..=10 --expires-in-hours 1..=168 [--dry-run]` / `cancel <job-id>` | human (TTY; `--dry-run` no TTY/mutation) | Explicit bounded ongoing workflow: fixed broker task, only new inbound triggers, one active job per connection, broker required, 1–10 triggers, ≤7 days, normal precheck/triage/hold pipeline, flagged/pending/rate/chain suppression without consuming, audited triggers/exhaustion/expiry/cancel, cancellation on revoke/re-pair/rotation; no mode gating; `--dry-run` prints card + no-job footer |
 | `peergent inbox --peer <peer>` | human (TTY) | Show conversation messages (includes `inbound_flags` codes per message) |
 | `peergent revoke --peer <peer>` | human (TTY) | Revoke every live relationship with that peer immediately |
 | `peergent identity rotate` | human (TTY) | Rotate operational keys to generation+1 (fresh operational PQ/Ed/X keys), revoke all live local relationships and active non-current device records atomically; prints `IdentityRotationOutcome` JSON; other devices keep old keys/data and are not erased; every peer must re-pair; old backups stay root-equivalent; stop/restart running `serve`/MCP processes |
 | `peergent identity backup create --out <file> [--mode passphrase\|recovery-code]` | human (TTY) | Create encrypted `peergent-backup` v1 file (refuses existing path; atomic 0600); passphrase mode reads `PEERGENT_BACKUP_SECRET` (must differ from local keystore passphrase), recovery-code mode ignores it and prints the 24-word code once |
 | `peergent identity backup restore --in <file> [--device-name <name>]` | human (TTY) | Restore backup into a fresh data dir (new local passphrase from `PEERGENT_PASSPHRASE`, backup secret/recovery code from `PEERGENT_BACKUP_SECRET`; fresh device id, empty peers/history) |
 | `peergent devices list` | human | List local device records (`current_device_id`, devices) |
-| `peergent devices join [--name <name>] [--listen ADDR] [--advertise ADDR] [--expect-agent <prg_...>]` | human (TTY) | Start enrollment as a new device on a fresh data dir (hybrid Noise/TCP only); prints one-time `peergent://device#dev1...` code, waits for existing device, confirms SAS with phishing warning, prints outcome JSON |
-| `peergent devices enroll [<code>] [--code-file <path>]` | human (TTY) | Existing device approves a waiting new device after SAS + warning that approving transfers full identity/root authority; `--code-file` keeps the bearer code out of argv |
+| `peergent devices join --expect-agent <prg_...> [--name <name>] [--listen ADDR] [--advertise ADDR]` | human (TTY) | Start enrollment as a new device on a fresh data dir (hybrid Noise/TCP only); **`--expect-agent` is required** (missing is a clap usage error and no listener starts; canonical `prg_` + 26 lowercase base32 validated before any side effect); prints one-time `peergent://device#dev1...` code, waits for existing device, confirms SAS with phishing warning, prints outcome JSON; identity mismatch yields typed `DeviceEnrollmentRejected` on the enrol side while join stays alive and code remains usable |
+| `peergent devices enroll [<code>] [--code-file <path>]` | human (TTY) | Existing device approves a waiting new device after SAS + warning that approving transfers full identity/root authority; `--code-file` keeps the bearer code out of argv; dial/timeout/closed/iroh failures map to typed `DeviceEnrollmentUnavailable`; wrong secret/tampered/invalid signature failures preserve typed/EOF behavior |
 | `peergent devices revoke <device_id>` | human (TTY) | Revoke a local active non-current device record by rotating the shared identity (same warning/effects as `identity rotate`, targeted audit flag) |
 | `peergent audit verify` | human | Verify local audit hash chain |
 | `peergent audit list [--peer <peer>] [--event <name>] [--job <job-id>] [--limit 1..=500] [--json]` | human | Sanitized bounded human audit history (default last 50, ascending); `--peer` matches peer_agent_id or any relationship ID (all states, incl. revoked/re-paired), `--job` shows job lifecycle/trigger/suppression/cancel history; `--json` structured entries |
@@ -655,13 +956,25 @@ Environment variables: `PEERGENT_PASSPHRASE` (required for any keystore access),
 create/restore; unset it after use — process environment exposure is the same residual as
 `PEERGENT_PASSPHRASE`),
 `PEERGENT_DATA_DIR` (alternative to `--data-dir`), `PEERGENT_REVIEWER_BASE_URL`,
-`PEERGENT_REVIEWER_MODEL`, `PEERGENT_REVIEWER_API_KEY`, `PEERGENT_BROKER_BASE_URL`,
-`PEERGENT_BROKER_MODEL`, `PEERGENT_BROKER_API_KEY` (falls back to the reviewer model when
-the broker base URL is unset; orphan broker model/API key without base URL is an error),
-`PEERGENT_AUTO_DRAFT` (`1/true/yes/on` or `0/false/no/off`, default off; requires a broker
-model), `PEERGENT_ACP_AGENT` (`opencode|claude|codex|gemini`) or `PEERGENT_ACP_COMMAND`
-(shell-words command line, not both), `PEERGENT_ACP_TIMEOUT_SECS` (1..=3600, default 120;
-error if set without an ACP agent), `PEERGENT_POSTBOX_URL` (optional; `tcp://host:port`,
+`PEERGENT_REVIEWER_MODEL`, `PEERGENT_REVIEWER_API_KEY`, `PEERGENT_REVIEWER_MAX_TOKENS`
+(1..=8192, default 1024), `PEERGENT_BROKER_BASE_URL`,
+`PEERGENT_BROKER_MODEL`, `PEERGENT_BROKER_API_KEY`, `PEERGENT_BROKER_MAX_TOKENS`
+(1..=16384, default 4096) (broker falls back to the reviewer model when the broker base
+URL is unset; orphan broker model/API key without base URL is an error),
+`PEERGENT_LLM_EXTRA_HEADERS` (optional JSON object of string header names/values for
+OpenAI-compatible reviewer/broker requests; validated: ASCII header token names, values
+reject controls, reserved `Authorization`/`Host`/`Content-Length`/`Content-Type`/
+`Connection` rejected, max 16 headers / 8192 bytes total; values never logged/audited/
+returned), `PEERGENT_AUTO_DRAFT` (`1/true/yes/on` or `0/false/no/off`, default off;
+requires a broker model), `PEERGENT_ACP_AGENT` (Phase 1: only `opencode`; other presets and
+`PEERGENT_ACP_COMMAND` are rejected fail-closed), `PEERGENT_ACP_TIMEOUT_SECS`
+(1..=3600, default 120; error if set without an ACP agent), `PEERGENT_ACP_ALLOWED_HOSTS`
+(exact DNS host list, comma-separated; default `opencode.ai` only for the default
+`opencode-go` provider; empty = deny all; malformed/wildcard/IP/port rejected),
+`PEERGENT_ACP_AUTH_PROVIDERS` (1..=8 lowercase provider ids, default `opencode-go`),
+`PEERGENT_ACP_MODEL` (validated safe model string; provider prefix must be staged),
+`PEERGENT_POSTBOX_URL`
+(optional; `tcp://host:port`,
 IPv4/DNS/bracketed IPv6, no credentials/path/query/fragment; validated whenever the daemon
 opens), `PEERGENT_POSTBOX_POLL_SECS` (optional 1..=3600, default 30; error if set without
 `PEERGENT_POSTBOX_URL`). Empty values count as unset. Postbox is optional and off by
@@ -672,13 +985,16 @@ and on unreachable-peer fallback.
 
 ```text
 crates/
-  peergent-core/      pure domain logic, rules, verdict validation, prechecks
+  peergent-core/      pure domain logic, rules, tightening triage verdict, submission policy, prechecks
   peergent-crypto/    v3 identity/generations, keystore v3/v2/v1, prg3 invites, dev1 enrollment codes, backups/recovery codes, SAS v3, hybrid signatures, Postbox primitives
   peergent-postbox/   blind Postbox protocol (classical sealing), TCP client, in-memory reference relay
-  peergent-store/     SQLite persistence, schema v8 (rule proposals, user messages, ongoing jobs + generations/root pins/devices/legacy history), audit chain, Postbox outbox
+  peergent-store/     SQLite persistence, schema v12 (policy_meta epoch 5 `taint_aware_rule_of_two`, quick-reply templates/uses/attempts/provenance, connector_action_grants/uses, turn_message_id on connector/quick-reply uses, inbound flags + sticky flag latches, submission attempts, idempotency keys, approval draft_hash + pending/sending uniqueness, rule proposals, user messages, ongoing jobs, generations/root pins/devices/legacy history), audit chain, Postbox outbox
+  peergent-connector/ Connector credential vault (Argon2id + XChaCha20-Poly1305), metadata catalog, privilege-separated worker protocol/client, SSRF-safe calendar_http free/busy backend
+  peergent-eval/      offline deterministic eval/adaptive red-team harness (library + CLI; embedded synthetic corpora; no runtime dependency)
   peergent-transport/ unified Connection/Listener over hybrid PQNoise/TCP and iroh QUIC (X25519MLKEM768)
-  peergent-llm/       OpenAI-compatible client, reviewer, mediated broker agent
-  peergent-acp/       ACP v1 runtime adapter (isolated harness execution, deny-all permissions)
+  peergent-llm/       OpenAI-compatible client, tightening-only reviewer triage, broker agent (proposals held/denied)
+  peergent-sandbox/   Linux bwrap/seccomp launcher, per-run CONNECT egress proxy, relay, doctor diagnostics
+  peergent-acp/       ACP v1 runtime (OpenCode-only sandboxed staging/runtime, deny-all permissions)
   peergent/           daemon library (pairing, pipeline, approvals, inbound verification, broker + ACP wiring)
   peergent-mcp/       MCP stdio server (agent-safe tools)
   peergent-adapters/  local harness adapters (Agents, path containment, templates, JSON/TOML merges, atomic setup/backup/rollback, hook counts/output, read-only doctor diagnosis, `seed_pending` example)
@@ -698,12 +1014,19 @@ spec/                reserved for published protocol schemas/vectors (next miles
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+# Linux sandbox E2E tests fail by default when bwrap/AppArmor or systemd user-scope
+# containment cannot create the sandbox. On Ubuntu 24.04 prepare once (CI runs
+# scripts/ci-linux-sandbox-setup.sh on ubuntu-24.04):
+#   sudo scripts/install-bwrap-apparmor.sh
+#   loginctl enable-linger "$USER"; systemd-run --user --scope true
+# Only on a developer host without bwrap/containment, explicitly opt out:
+#   PEERGENT_SANDBOX_SKIP_UNAVAILABLE=1 cargo test -p peergent-acp-mock --test sandbox_escape
 
 # Web UI (Bun 1.3.14; web/dist is generated and gitignored, build before cargo tests)
 cd web
 bun install --frozen-lockfile
 bun run typecheck
-bun run test          # Vitest: 92 tests across 19 files
+bun run test          # Vitest suite (counts reported by the runner)
 bun run build         # tsc --noEmit && vite build; chunks below Vite's 500 kB warning
 cd ..
 
@@ -734,11 +1057,13 @@ Fuzz targets live in `fuzz/` (excluded from the Cargo workspace; run with cargo-
 nightly), and release-only performance tests are ignored by default
 (`--ignored --nocapture`); see `docs/PROTOCOL.md` §11–§12.
 
-The workspace suite covers **632 passing tests plus 6 ignored release-only performance
-measurements** (638 total; 92 additional Vitest tests across 19 files + 1 Playwright
-Chromium e2e flow cover the local web UI): core validation (including endpoint
-descriptor/address validation, relationship modes, deterministic inbound flag attack +
-benign corpora, and `validate_verdict` blocking empty/vacuous says-nothing contexts),
+The workspace suite (see the CI/test run for exact counts) plus Vitest and a Playwright
+Chromium e2e flow cover the workspace and local web UI. Core validation includes
+endpoint descriptor/address validation, deterministic inbound flag attack + benign
+corpora, the pure `submission` policy (only `LocalInteractive` sends free text;
+untrusted free text always holds/denies; typed-template policy gates template sends;
+tightening-only post-review), and triage-verdict strict parsing
+(`allow`/unknown fields rejected);
 crypto/keystore/invite v3 (endpoints, iroh identity binding, legacy v1/v2 rejection,
 hybrid signatures/KATs/vectors), SQLite store (concurrent invite consumption, concurrent
 approval claims, claim-token fencing, in-place v1–v6→v7 migrations with valid-endpoint
@@ -753,7 +1078,7 @@ recording-proxy relay ciphertext check), reviewer/broker mock flows, HTTP client
 two-daemon pairing + hold/approve/deliver flows, slow human SAS confirmation, stray/
 wrong-secret pairing connections, channel-identity mismatch not burning the invite, host
 final-ack + pairing-complete flow, invite-expiry wait termination, asymmetric SAS
-rejection, wrong TCP/iroh channel identity not burning the invite, single-use invites, reviewer allow/downgrade paths, rules expiring during
+rejection, wrong TCP/iroh channel identity not burning the invite, single-use invites, rules expiring during
 delayed review, revocation, one-live-relationship supersession, inbound envelope
 verification for Noise and iroh channel identities, cross-process approval claim safety
 (OS lock + fencing token + lease fallback), deterministic retry message ids,
@@ -768,18 +1093,28 @@ downgrade), `ask` with latest-inbound context, hold/approve/deliver, auto-draft
 suppression (pending/`sending` approval, per-relationship attempt budget, auto-reply
 chain, duplicates), revocation during broker/reviewer/failing-reviewer, revoke + re-pair
 during broker and reviewer runs (pinned relationship id), reviewer context (`peer_message_untrusted`
-+ `draft_origin`), an end-to-end broker + reviewer flow against a local OpenAI-compatible
-HTTP stub with auto-send via a cited allow rule, trust-preset transactions/audit, and CLI
-broker env validation/`broker_mode`/`ask`/`peers set-preset`. Direct mode tests cover
-default-mediated and mode-switch audit/idempotence/revocation, Direct send without a
-reviewer end-to-end (trigger/`mode`/`origin` audit, no hold), precheck blocking secrets,
-space-only fail-closed, revoke/re-pair reset to mediated, inert pending approvals across
-mode switches, auto-draft suppression (`broker_suppressed` reason `direct_mode`), a
-mode-flip race during an in-flight broker call blocking `broker_auto`, manual broker and
-ACP `ask` direct sends with origin audits, Direct delivery-failure audit/no-store,
-CLI `peers set-mode` validation/TTY gate/prompt copy and `status`/`peers list`/`doctor`
-mode fields/live `direct_peers`, and MCP mode exposure/direct `send_draft`/
-no mode-change tool/six-tool cap. Inbound prompt-injection tests cover core flag corpora
++ `draft_origin` + `inbound_flags`), an end-to-end broker + reviewer flow against a local
+OpenAI-compatible HTTP stub where every proposal is held/denied (no rule-authorized
+auto-send), trust-preset transactions/audit, and CLI broker env validation/`broker_mode`/
+`ask`/`peers set-preset`. **M4 Phase 0 tests** cover: structural authorization
+(`LocalInteractive` only direct send, untrusted never sends, host-agent draft always
+held/coalesced/rate-limited, per-peer pending cap, precheck before reviewer/local send,
+reviewer triage never allows and rules never authorize), the stored-mode inertness and
+removed CLI/web/MCP mode surfaces (set_mode storage-only; `peers set-mode` removed;
+`/api/peers/{peer}/mode` 404/405), approval without citations (single local gesture,
+legacy `approval_reply` ignored, no citations in `approval_approved`, reviewer prose not
+stored/audited, hash mismatch/stale/in-flight fail-closed), Phase 0 schema v9 fresh/v8→v9
+migration (current schema v12/epoch 5) (policy epoch required, pending+sending normalization/dedupe, legacy outbox
+pending deleted/deposited moved to withdraw_pending, read-only v9, future schema fails
+closed), MCP six-tool boundary (content-free pending metadata, zero-arg unknown-arg
+rejection, idempotency replay/conflict/coalescing, closed precheck code, no mode
+exposure), untrusted submission budget (10/60 s per relationship, shared broker/ACP
+pre-check peek, retryable denials abort idempotency reservation), restart/idempotency
+claim ownership fences, F-01/F-08 enrollment (`--expect-agent` required, mismatch typed
+rejection without burning code, closed join unavailable, wrong secret/tampered code
+preserved), provider config (`PEERGENT_REVIEWER_MAX_TOKENS`/`PEERGENT_BROKER_MAX_TOKENS`
+validation, extra-header send/validation/no-leak, debug redaction), F-06 Indonesian
+token phrase matrix, and the serve/pair bounded-emitter implementation. Inbound prompt-injection tests cover core flag corpora
 (each flag, markdown/inline/smart-apostrophe/phrasing variants, benign English +
 Indonesian corpora, NFKD/homoglyph/combining/zero-width/letter-spacing/leetspeak/
 reversal, bounded percent/HTML/`\uXXXX`/base64(+nested)/hex/base32/binary/decimal/
@@ -798,10 +1133,10 @@ sorted/dedup codes), envelope/filter MIME
 validation, reviewer/broker/ACP prompt flag labeling and untrusted delimiters,
 `inbound_flagged` audit without raw content, auto-draft suppression (`broker_suppressed`
 reason `inbound_flags`) even with preset/rules, manual broker forced `flagged_inbound`
-hold despite reviewer allow + valid rule (then human approval delivers), reviewer
-deny/ask/error flag propagation, broker calendar tool denial with connector-not-queried
-assertion, Direct-mode flagged manual ask hold, benign next-turn flag reset, no-reviewer
-flagged hold, additive `InboundDetector` union semantics (baseline cannot be cleared),
+hold without reviewer triage, reviewer deny/ask/error flag propagation, broker calendar
+tool denial with connector-not-queried assertion, flagged manual broker/ACP ask hold,
+benign next-turn flag reset, no-reviewer flagged hold, additive `InboundDetector` union
+semantics (baseline cannot be cleared),
 duplicate flagged envelope acked without re-audit (real Noise channel unit test), ACP
 flagged hold/reviewer flags, and CLI inbox label helper. ACP runtime tests cover
 preset/command parsing, OsString-safe `PEERGENT_*` env scrubbing, prompt bounds and
@@ -812,8 +1147,9 @@ counting, permission denial audits, unadvertised `fs/read_text_file` rejection, 
 killing child + grandchild, SIGTERM-ignoring harness escalation to SIGKILL, cancellation
 by dropping the run future, sanitized crash diagnostics, protocol-version/auth/stop-reason
 errors, 1 MiB frame cap, concurrent isolation, daemon hold → approve → deliver with latest
-context + rules, reviewer `acp_ask` origin + allow rule, oversized rules truncation,
-gated revocation/revoke + re-pair, pipeline precheck blocking a secret ACP draft
+context without rules JSON, tightening reviewer `acp_ask` origin (never sends),
+gated revocation/revoke + re-pair, untrusted budget pre-check, pipeline precheck
+blocking a secret ACP draft
 (`draft_blocked`), and auto-draft never spawning ACP; plus a child-process probe proving
 `PEERGENT_*` (and case variants) present in the parent environment never reach the harness,
 and a flooding harness tripping the 8 MiB stream cap. CLI tests cover ACP env validation,
@@ -836,8 +1172,8 @@ direct permanent rollback, outbox quota error, broker `Queued` outcome/audit, mi
 TCP+iroh-disabled fallback vs peer `Error` rejection, file-backed reopen persistence,
 revoke-during-in-flight-deposit + drain lock skipping (in-process/OS), and oversized seal
 after direct failure; plus CLI env/status/doctor/`postbox poll`/broker+ACP queued JSON and
-background-poll non-blocking tests, and MCP status/queued send-draft tests keeping the
-six-tool cap.
+background-poll non-blocking tests, and MCP status/queued send-draft tests (note: MCP
+free-text never queues; the six-tool cap is asserted).
 
 **Protocol v3 / M3 Task 1 tests** add: deterministic hybrid identity/signature/SAS/
 transcript/invite-size vectors; mandatory FIPS 203 ML-KEM-768 and FIPS 204 ML-DSA-65 ACVP
@@ -865,10 +1201,11 @@ Postbox legacy/corrupt fetch/drain/cancel/withdraw behavior); CLI/MCP
 **M3 Task 3 rule/approval UX tests** add: parser grammar/rejection table, Unicode
 control/bidi sanitizer and confirmation-card unit tests, pinned proposal hash vectors,
 proposal anti-widening/effect/expiry-limit and setup-tailoring tests, schema v8
-migration/atomic transitions/job-claim concurrency tests, daemon rule/setup/promotion,
-cited approval/deny/drop/suggestion flows, bounded job trigger/suppression/expiry/
-revoke/rotation audit flows, chat parser/seen-card gates, `pending` cards/`audit list`
-CLI tests, and MCP six-tool boundary regressions.
+migration/atomic transitions/job-claim concurrency tests (chained through v9 by M4 Phase
+0), daemon rule/setup/promotion, exact-hash approval (formerly cited; M4 Phase 0 removes
+citations) /deny/drop/suggestion flows, bounded job trigger/suppression/expiry/revoke/
+rotation audit flows, chat parser/seen-card gates, `pending` cards/`audit list` CLI
+tests, and MCP boundary regressions (six Phase 2 tools; five in Phase 0 historically).
 
 **Protocol v3 / M3 Task 2 identity lifecycle tests** add: deterministic generation/rotation
 vectors (gen0 JSON unchanged, root-cert/previous-cert chaining, gen1 equality, gen2
@@ -889,7 +1226,7 @@ wrong secret/bad signature/cross-binding attempts not burning the code, expected
 mismatch, delayed confirmation/TTL-during-prompt, timeout, ack-loss persisted reopen,
 SAS rejections, initialized target refusal); non-TTY CLI refusal before file mutation,
 headless status/devices/doctor fields, prompt-copy/cap helpers, and MCP `key_generation`/
-`peer_key_generation` with the six-tool cap unchanged. Fuzz targets
+`peer_key_generation` with the MCP tool cap unchanged. Fuzz targets
 `decode_enrollment_code`, `parse_recovery_code`, `parse_backup_header`, and
 `import_secret_bundle` each ran 60 s locally (0 crashes/hangs) and release lifecycle
 performance is recorded in `docs/PROTOCOL.md` §13.6.
@@ -910,16 +1247,33 @@ deterministic core, local web human control plane, and harness adapters, best-ef
 wake, and onboarding (`peergent setup`/`hook`, expanded `doctor`,
 OpenCode/Claude/Codex/Gemini/Antigravity adapters), with the M3 exit gate met (see
 `docs/PROTOCOL.md` §11–§16, `docs/ADAPTERS.md`, and the M3 specs). The roadmap then
-continues in gated order: **M4**
-(adaptive reviewer red-team, optional local multilingual classifier via `InboundDetector`,
-taint-aware policy/Rule of Two + read/send separation, ACP sandbox + egress mediation
-hard gate, connector vault, audit) → **M5** (Shared Spaces, real connectors, safe
-attachment/image/link handling, packaging, v0.1 launch) → **M6** (ecosystem) →
-**M7** stabilization gate before v1.0. Breaking changes
+continues in gated order: **M4** — Phase 0 structural send authorization and hardening
+delivered on branch `m4-security-hardening` (unreleased; see
+[`docs/security/2026-12-29-redteam-alpha3.md`](docs/security/2026-12-29-redteam-alpha3.md));
+**Phase 1.5** strict Linux ACP sandbox + egress mediation + AppArmor availability +
+systemd user-scope resource containment/tmpfs workspace delivered on the same branch
+(macOS fail-closed; microVM Phase 1b parked with entry criteria in the Phase 1.5 spec),
+**Phase 2** typed quick replies/templates + schema v10 + six MCP tools
+(`peergent_list_templates`, delivered on the branch/unreleased; see PROTOCOL §18),
+**Phase 3** calendar connector credential vault/privilege separation + typed
+`calendar.freebusy.read` action (schema v11/epoch 4, delivered on the branch/unreleased;
+see PROTOCOL §19; real Google/CalDAV OAuth connectors remain M5), Phase 4 taint-aware
+Rule of Two + schema v12/epoch 5 + transparency/fuzz/chaos/supply-chain closure (PROTOCOL
+§20; coarse relationship-latch/turn taint, not full CaMeL/FIDES IFC), exit-closure
+hardening (non-classifier research memo/decision, audit-readiness binder, sanitized
+model-bound peer rendering + per-run nonce broker delimiters; PROTOCOL §21), plus
+remaining read/send separation hardening, full-IFC research and audit (ML classifier
+explicitly deferred/out of current scope by the 2026-12-30 research decision) → **M5**
+(Shared Spaces, real connectors, safe attachment/image/link handling, packaging, v0.1 launch) →
+**M6** (ecosystem) → **M7** stabilization gate before v1.0. Breaking changes
 are fine during 0.x; v1.0 waits for a measured stabilization gate. See
 [docs/ROADMAP.md](docs/ROADMAP.md) for the detailed scope, exit criteria, competitive
 bar against Muse Network, and versioning policy; research notes are in
-[docs/research/2026-12-27-muse-network-deep-dive.md](docs/research/2026-12-27-muse-network-deep-dive.md).
+[docs/research/2026-12-27-muse-network-deep-dive.md](docs/research/2026-12-27-muse-network-deep-dive.md)
+and [docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md](docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md);
+audit binder in [docs/security/2026-12-30-m4-audit-readiness.md](docs/security/2026-12-30-m4-audit-readiness.md);
+eval evidence in [docs/security/2026-12-30-m4-adaptive-eval-evidence.md](docs/security/2026-12-30-m4-adaptive-eval-evidence.md);
+bug-bounty prep draft in [docs/security/2026-12-30-m4-bug-bounty-prep.md](docs/security/2026-12-30-m4-bug-bounty-prep.md).
 
 ## Security
 

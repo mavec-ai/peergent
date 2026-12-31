@@ -12,7 +12,11 @@ use peergent_store::DeviceStatus;
 const PASS: &str = "existing-daemon-passphrase";
 const NEW_PASS: &str = "new-device-local-passphrase";
 
-fn join_options(data_dir: &std::path::Path, name: &str) -> DeviceJoinOptions {
+fn join_options(
+    data_dir: &std::path::Path,
+    name: &str,
+    expected_agent_id: &str,
+) -> DeviceJoinOptions {
     DeviceJoinOptions {
         data_dir: data_dir.to_path_buf(),
         passphrase: NEW_PASS.to_string(),
@@ -22,7 +26,7 @@ fn join_options(data_dir: &std::path::Path, name: &str) -> DeviceJoinOptions {
         advertise: None,
         ttl_ms: 600_000,
         now_ms: peergent::util::now_ms(),
-        expected_agent_id: None,
+        expected_agent_id: expected_agent_id.to_string(),
     }
 }
 
@@ -76,8 +80,7 @@ async fn gen0_enrollment_provisions_same_identity_and_device_records() {
             .unwrap();
     let existing_pub = existing.public_identity();
     let existing_device = existing.current_device().unwrap();
-    let mut options = join_options(new_dir.path(), "New Laptop");
-    options.expected_agent_id = Some(existing.agent_id().to_string());
+    let options = join_options(new_dir.path(), "New Laptop", existing.agent_id());
     let result = enroll_happy(options, &existing).await;
 
     assert_eq!(result.join.agent_id, existing.agent_id());
@@ -224,7 +227,11 @@ async fn rotated_gen2_identity_enrollment_preserves_certificates_and_origins() {
     let existing_pub = existing.public_identity();
     assert_eq!(existing_pub.key_generation, 2);
     assert!(existing_pub.previous_cert.is_some());
-    let result = enroll_happy(join_options(new_dir.path(), "Linked Device"), &existing).await;
+    let result = enroll_happy(
+        join_options(new_dir.path(), "Linked Device", existing.agent_id()),
+        &existing,
+    )
+    .await;
     assert_eq!(result.join.key_generation, 2);
     assert_eq!(result.enroll.key_generation, 2);
     assert_eq!(result.join_prompt.key_generation, 2);
@@ -271,9 +278,13 @@ async fn sas_rejections_persist_nothing_on_either_side() {
     let new_dir = tempfile::tempdir().unwrap();
     let existing =
         Daemon::init_with_device_name(existing_dir.path(), "Alice", "Existing", PASS).unwrap();
-    let host = DeviceJoinHost::start(join_options(new_dir.path(), "New Laptop"))
-        .await
-        .unwrap();
+    let host = DeviceJoinHost::start(join_options(
+        new_dir.path(),
+        "New Laptop",
+        existing.agent_id(),
+    ))
+    .await
+    .unwrap();
     let code = format!("{}{}", DEVICE_ENROLL_SCHEME_PREFIX, host.enrollment_code());
     let mut join_prompt_seen = false;
     let (host_result, existing_result) = tokio::join!(
@@ -297,9 +308,13 @@ async fn sas_rejections_persist_nothing_on_either_side() {
     let new_dir = tempfile::tempdir().unwrap();
     let existing =
         Daemon::init_with_device_name(existing_dir.path(), "Alice", "Existing", PASS).unwrap();
-    let host = DeviceJoinHost::start(join_options(new_dir.path(), "New Laptop"))
-        .await
-        .unwrap();
+    let host = DeviceJoinHost::start(join_options(
+        new_dir.path(),
+        "New Laptop",
+        existing.agent_id(),
+    ))
+    .await
+    .unwrap();
     let code = format!("{}{}", DEVICE_ENROLL_SCHEME_PREFIX, host.enrollment_code());
     let (host_result, existing_result) = tokio::join!(
         host.wait_for_existing_device(|_| true),
@@ -324,7 +339,12 @@ async fn enrollment_start_rejects_initialized_targets_and_invalid_inputs() {
     let target_pub = target.public_identity();
     drop(target);
     assert!(matches!(
-        DeviceJoinHost::start(join_options(target_dir.path(), "New Laptop")).await,
+        DeviceJoinHost::start(join_options(
+            target_dir.path(),
+            "New Laptop",
+            existing.agent_id()
+        ))
+        .await,
         Err(DaemonError::AlreadyInitialized(_))
     ));
     let reopened = Daemon::open(target_dir.path(), PASS).unwrap();
@@ -335,11 +355,11 @@ async fn enrollment_start_rejects_initialized_targets_and_invalid_inputs() {
     let invalid_dir = tempfile::tempdir().unwrap();
     for bad in ["", "   ", "line\nbreak", &"x".repeat(65)] {
         assert!(matches!(
-            DeviceJoinHost::start(join_options(invalid_dir.path(), bad)).await,
+            DeviceJoinHost::start(join_options(invalid_dir.path(), bad, existing.agent_id())).await,
             Err(DaemonError::InvalidRequest(_))
         ));
     }
-    let mut bad_id = join_options(invalid_dir.path(), "Laptop");
+    let mut bad_id = join_options(invalid_dir.path(), "Laptop", existing.agent_id());
     bad_id.device_id = Some("NOT-HEX".to_string());
     assert!(matches!(
         DeviceJoinHost::start(bad_id).await,
@@ -349,7 +369,7 @@ async fn enrollment_start_rejects_initialized_targets_and_invalid_inputs() {
 
     // Self device id in the code is rejected by the existing device before dialing.
     let self_dir = tempfile::tempdir().unwrap();
-    let mut options = join_options(self_dir.path(), "New Laptop");
+    let mut options = join_options(self_dir.path(), "New Laptop", existing.agent_id());
     options.device_id = Some(existing.current_device().unwrap().device_id);
     let host = DeviceJoinHost::start(options).await.unwrap();
     let code = format!("{}{}", DEVICE_ENROLL_SCHEME_PREFIX, host.enrollment_code());
@@ -365,7 +385,7 @@ async fn expired_enrollment_code_is_rejected_before_dial_and_host_expires() {
     let new_dir = tempfile::tempdir().unwrap();
     let existing =
         Daemon::init_with_device_name(existing_dir.path(), "Alice", "Existing", PASS).unwrap();
-    let mut options = join_options(new_dir.path(), "New Laptop");
+    let mut options = join_options(new_dir.path(), "New Laptop", existing.agent_id());
     options.ttl_ms = 80;
     options.now_ms = peergent::util::now_ms();
     let host = DeviceJoinHost::start(options).await.unwrap();
@@ -423,7 +443,11 @@ async fn legacy_v1_origin_identity_enrollment_preserves_provenance() {
     assert_eq!(existing.root_pq_origin(), "legacy_v1_derived");
     let existing_pub = existing.public_identity();
 
-    let result = enroll_happy(join_options(new_dir.path(), "New Laptop"), &existing).await;
+    let result = enroll_happy(
+        join_options(new_dir.path(), "New Laptop", existing.agent_id()),
+        &existing,
+    )
+    .await;
     assert_eq!(result.join.pq_key_origin, "legacy_v1_derived");
     assert_eq!(result.join.root_pq_origin, "legacy_v1_derived");
     assert_eq!(result.enroll.pq_key_origin, "legacy_v1_derived");

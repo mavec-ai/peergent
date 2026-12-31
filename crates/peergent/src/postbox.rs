@@ -17,6 +17,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 use std::sync::Arc;
 
+use peergent_core::DenyKind;
 use peergent_crypto::{PeerKeyState, classify_peer_pins};
 use peergent_postbox::{
     PostboxApi, PostboxError, PostboxErrorCode, PostboxRecord, open_record, routing_window,
@@ -24,7 +25,8 @@ use peergent_postbox::{
 };
 use peergent_store::{
     NewPostboxOutbox, PostboxCommitOutcome, PostboxCommitRejection, PostboxOutboxCounts,
-    PostboxOutboxState, StoredRelationship,
+    PostboxOutboxState, QuickReplyBlock, QuickReplyDispatchStatus, RelationshipFlagLatch,
+    StoredRelationship,
 };
 use peergent_transport::TransportError;
 use serde::Serialize;
@@ -34,6 +36,7 @@ use crate::daemon::{
     Daemon, DeliveryOutcome, InboundVerifyError, peer_keys_for_v3, verify_inbound_postbox_envelope,
 };
 use crate::error::DaemonError;
+use crate::util::now_ms;
 use crate::wire::decode_b64_32;
 
 const POSTBOX_DRAIN_LOCK_FILE: &str = "postbox-drain.lock";
@@ -141,6 +144,7 @@ fn postbox_rejection_code(rejection: PostboxCommitRejection) -> &'static str {
         PostboxCommitRejection::QuotaExceeded => "quota_exceeded",
         PostboxCommitRejection::ApprovalClaimLost => "approval_claim_lost",
         PostboxCommitRejection::ApprovalNotSending => "approval_not_sending",
+        PostboxCommitRejection::QuickReplyUnavailable(block) => block.code(),
     }
 }
 
@@ -169,6 +173,9 @@ fn postbox_rejection_error(
         PostboxCommitRejection::ApprovalNotSending => {
             DaemonError::ApprovalAlreadyResolved(approval_id.unwrap_or_default().to_string())
         }
+        PostboxCommitRejection::QuickReplyUnavailable(block) => {
+            DaemonError::QuickReplyBlocked(block)
+        }
     }
 }
 
@@ -192,6 +199,20 @@ fn try_os_postbox_drain_lock(data_dir: &Path) -> Result<Option<File>, DaemonErro
     }
 }
 
+/// Which authoritative send fence accompanies a Postbox delivery/commit.
+pub(crate) enum PostboxFence<'a> {
+    Local {
+        expected_latch: Option<&'a RelationshipFlagLatch>,
+    },
+    Approval {
+        approval_id: &'a str,
+        claim_id: &'a str,
+        reason: Option<&'a str>,
+        expected_latch: Option<&'a RelationshipFlagLatch>,
+    },
+    Template,
+}
+
 impl Daemon {
     /// Whether a Postbox relay client is configured.
     pub fn postbox_enabled(&self) -> bool {
@@ -205,33 +226,46 @@ impl Daemon {
 
     fn rollback_postbox_queue(
         &self,
-        approval: Option<(&str, &str)>,
+        fence: &PostboxFence<'_>,
         message_id: &str,
         delete_message: bool,
+        latch_cleared: Option<&RelationshipFlagLatch>,
+        now: u64,
     ) -> Result<bool, DaemonError> {
         let mut store = self.lock_store()?;
-        match approval {
-            Some((approval_id, _claim_id)) => Ok(store.rollback_queued_postbox_approval(
-                approval_id,
+        match fence {
+            PostboxFence::Approval { approval_id, .. } => Ok(store
+                .rollback_queued_postbox_approval_with_latch(
+                    approval_id,
+                    message_id,
+                    delete_message,
+                    latch_cleared,
+                )?),
+            PostboxFence::Local { .. } => Ok(store.rollback_queued_postbox_with_latch(
                 message_id,
                 delete_message,
+                latch_cleared,
             )?),
-            None => Ok(store.rollback_queued_postbox(message_id, delete_message)?),
+            PostboxFence::Template => {
+                Ok(store.rollback_queued_postbox_quick_reply(message_id, delete_message, now)?)
+            }
         }
     }
 
     /// Direct-first delivery with durable Postbox fallback.
     ///
-    /// On `Queued`, the outbound message row, outbox row, and (when resolving
-    /// an approval) approval finish were committed atomically; callers only
-    /// audit their pipeline outcome (`draft_queued` / approval audit) and return
-    /// `Queued`. On `Direct`, callers perform the existing storage/audit path.
+    /// On `Queued`, the outbound message row, outbox row, and the fence's
+    /// atomic companion state (approval finish, quick-reply use queued, or
+    /// conditional human latch clear) were committed in one transaction.
+    /// Template quick-reply commits are additionally re-checked against the
+    /// stored reservation inside the commit transaction; revocation/CAS races
+    /// leave the row in `withdraw_pending` and are never silently orphaned.
     pub(crate) async fn deliver_with_postbox(
         &self,
         peer: &StoredRelationship,
         envelope: &peergent_core::MessageEnvelope,
         now: u64,
-        approval: Option<(&str, &str)>,
+        fence: PostboxFence<'_>,
     ) -> Result<DeliveryOutcome, DaemonError> {
         // Legacy/corrupt pins fail closed before direct delivery or queueing.
         let _ = peer_keys_for_v3(peer)?;
@@ -253,16 +287,10 @@ impl Daemon {
             .clone()
             .expect("postbox presence checked above");
 
-        // Serialize commit + immediate deposit with drains. The in-process
-        // await serializes with our own poll task; the OS lock guards against a
-        // second process. If another process holds it, still commit durably and
-        // let that process/drain deposit later.
         let inner = Arc::clone(&self.inner);
         let _in_process = inner.postbox_drain_lock.lock().await;
         let os_lock = try_os_postbox_drain_lock(&self.inner.data_dir)?;
 
-        // Enqueue purges and audits expired rows before reuse/quota checks; the
-        // store commit still purges for direct store API callers.
         let expired_rows = { self.lock_store()?.expire_postbox_outbox(now)? };
         for expired in expired_rows {
             self.audit(
@@ -347,18 +375,32 @@ impl Daemon {
 
         let outcome = {
             let mut store = self.lock_store()?;
-            match approval {
-                Some((approval_id, claim_id)) => {
-                    store.commit_queued_postbox_approval(&item, approval_id, claim_id, now)?
+            match &fence {
+                PostboxFence::Approval {
+                    approval_id,
+                    claim_id,
+                    reason,
+                    expected_latch,
+                } => store.commit_queued_postbox_approval_with_reason_and_latch(
+                    &item,
+                    approval_id,
+                    claim_id,
+                    *reason,
+                    *expected_latch,
+                    now,
+                )?,
+                PostboxFence::Local { expected_latch } => {
+                    store.commit_queued_postbox_with_latch(&item, *expected_latch, now)?
                 }
-                None => store.commit_queued_postbox(&item, now)?,
+                PostboxFence::Template => store.commit_queued_postbox(&item, now)?,
             }
         };
-        let (row, message_inserted) = match outcome {
+        let (row, message_inserted, latch_cleared) = match outcome {
             PostboxCommitOutcome::Committed {
                 row,
                 message_inserted,
-            } => (row, message_inserted),
+                latch_cleared,
+            } => (row, message_inserted, latch_cleared),
             PostboxCommitOutcome::Rejected(rejection) => {
                 self.audit(
                     "postbox_queue_failed",
@@ -369,15 +411,29 @@ impl Daemon {
                     }),
                     now,
                 )?;
-                return Err(postbox_rejection_error(
-                    rejection,
-                    approval.map(|(id, _)| id),
-                ));
+                let approval_id = match &fence {
+                    PostboxFence::Approval { approval_id, .. } => Some(*approval_id),
+                    _ => None,
+                };
+                return Err(postbox_rejection_error(rejection, approval_id));
             }
         };
 
-        // Idempotent retry of a row that is already deposited/withdrawing: no
-        // new deposit attempt is needed; the queue outcome stands.
+        if matches!(fence, PostboxFence::Template) && row.state != PostboxOutboxState::Pending {
+            self.audit(
+                "postbox_outbox_cancelled",
+                json!({
+                    "rel_id": rel_id,
+                    "message_id": message_id,
+                    "reason": "quick_reply_unavailable",
+                }),
+                now,
+            )?;
+            return Err(DaemonError::QuickReplyBlocked(QuickReplyBlock::Denied(
+                peergent_core::DenyKind::DeliveryUnknown,
+            )));
+        }
+
         if row.state != PostboxOutboxState::Pending {
             self.audit(
                 "postbox_queued",
@@ -391,11 +447,18 @@ impl Daemon {
             return Ok(DeliveryOutcome::Queued {
                 message_id,
                 expires_at_ms: row.expires_at_ms,
+                latch_cleared,
             });
         }
 
         let Some(record) = record_to_deposit else {
-            let _ = self.rollback_postbox_queue(approval, &message_id, message_inserted)?;
+            let _ = self.rollback_postbox_queue(
+                &fence,
+                &message_id,
+                message_inserted,
+                latch_cleared.as_ref(),
+                now,
+            )?;
             self.audit(
                 "postbox_queue_failed",
                 json!({
@@ -423,16 +486,36 @@ impl Daemon {
             return Ok(DeliveryOutcome::Queued {
                 message_id,
                 expires_at_ms: row.expires_at_ms,
+                latch_cleared,
             });
         }
 
         match client.deposit(&record).await {
             Ok(_) => {
-                let _ = self.lock_store()?.mark_postbox_deposited(
+                let marked = self.lock_store()?.mark_postbox_deposited(
                     &row.message_id,
                     &row.deposit_id,
                     now,
                 )?;
+                if matches!(fence, PostboxFence::Template) && !marked {
+                    let current = { self.lock_store()?.get_postbox_outbox(&message_id)? };
+                    if let Some(current) = current
+                        && current.state == PostboxOutboxState::WithdrawPending
+                    {
+                        self.audit(
+                            "postbox_outbox_cancelled",
+                            json!({
+                                "rel_id": rel_id,
+                                "message_id": message_id,
+                                "reason": "quick_reply_unavailable",
+                            }),
+                            now,
+                        )?;
+                    }
+                    return Err(DaemonError::QuickReplyBlocked(QuickReplyBlock::Denied(
+                        DenyKind::DeliveryUnknown,
+                    )));
+                }
                 let attempts = row.attempts.saturating_add(1);
                 self.audit(
                     "postbox_queued",
@@ -455,12 +538,13 @@ impl Daemon {
                 Ok(DeliveryOutcome::Queued {
                     message_id,
                     expires_at_ms: row.expires_at_ms,
+                    latch_cleared,
                 })
             }
             Err(err) if err.is_retryable() => {
                 let attempts = row.attempts.saturating_add(1);
                 let next = now.saturating_add(postbox_backoff_ms(attempts));
-                let _ = self.lock_store()?.mark_postbox_deposit_failed(
+                let marked = self.lock_store()?.mark_postbox_deposit_failed(
                     &row.message_id,
                     &row.deposit_id,
                     now,
@@ -468,6 +552,20 @@ impl Daemon {
                     next,
                     postbox_error_storage_code(&err),
                 )?;
+                if matches!(fence, PostboxFence::Template) && !marked {
+                    self.audit(
+                        "postbox_outbox_cancelled",
+                        json!({
+                            "rel_id": rel_id,
+                            "message_id": message_id,
+                            "reason": "quick_reply_unavailable",
+                        }),
+                        now,
+                    )?;
+                    return Err(DaemonError::QuickReplyBlocked(QuickReplyBlock::Denied(
+                        DenyKind::DeliveryUnknown,
+                    )));
+                }
                 self.audit(
                     "postbox_queued",
                     json!({
@@ -489,12 +587,32 @@ impl Daemon {
                 Ok(DeliveryOutcome::Queued {
                     message_id,
                     expires_at_ms: row.expires_at_ms,
+                    latch_cleared,
                 })
             }
             Err(err) => {
-                let rolled_back =
-                    self.rollback_postbox_queue(approval, &message_id, message_inserted)?;
+                let rolled_back = self.rollback_postbox_queue(
+                    &fence,
+                    &message_id,
+                    message_inserted,
+                    latch_cleared.as_ref(),
+                    now,
+                )?;
                 if !rolled_back {
+                    if matches!(fence, PostboxFence::Template) {
+                        self.audit(
+                            "postbox_outbox_cancelled",
+                            json!({
+                                "rel_id": rel_id,
+                                "message_id": message_id,
+                                "reason": "quick_reply_unavailable",
+                            }),
+                            now,
+                        )?;
+                        return Err(DaemonError::QuickReplyBlocked(QuickReplyBlock::Denied(
+                            DenyKind::DeliveryUnknown,
+                        )));
+                    }
                     let current = { self.lock_store()?.get_postbox_outbox(&message_id)? };
                     if let Some(current) = current
                         && current.state != PostboxOutboxState::Pending
@@ -511,6 +629,7 @@ impl Daemon {
                         return Ok(DeliveryOutcome::Queued {
                             message_id,
                             expires_at_ms: current.expires_at_ms,
+                            latch_cleared,
                         });
                     }
                 }
@@ -685,9 +804,49 @@ impl Daemon {
                 if network_stopped {
                     break;
                 }
+                // Re-sample the wall clock per row so template/outbox expiry and
+                // latch checks are fresh even if an earlier deposit awaited.
+                let fresh_now = now_ms().max(now);
+                // Quick-reply queued rows re-evaluate fresh policy facts before
+                // every deposit attempt; disallowed rows move to withdraw_pending
+                // (never deleted) and mark the use failed.
+                let quick_reply_status = {
+                    self.lock_store()?.quick_reply_queued_dispatch_status(
+                        &row.message_id,
+                        row.generation,
+                        fresh_now,
+                    )?
+                };
+                if !matches!(quick_reply_status, QuickReplyDispatchStatus::Allowed) {
+                    let cancelled = {
+                        self.lock_store()?.cancel_queued_quick_reply_outbox(
+                            &row.message_id,
+                            fresh_now,
+                            fresh_now,
+                        )?
+                    };
+                    if cancelled {
+                        self.audit(
+                            "postbox_outbox_cancelled",
+                            json!({
+                                "rel_id": row.relationship_id,
+                                "message_id": row.message_id,
+                                "reason": "quick_reply_unavailable",
+                            }),
+                            fresh_now,
+                        )?;
+                        report.cancelled += 1;
+                    }
+                    continue;
+                }
+                let step_now = if self.lock_store()?.has_quick_reply_use(&row.message_id)? {
+                    fresh_now
+                } else {
+                    now
+                };
                 // Re-classify stored pins before depositing: a corrupt (or
-                // leftover legacy) pending row is deleted locally and counted
-                // as cancelled; unrelated due rows continue to process.
+                // leftover legacy) pending row is cancelled locally; template
+                // quick replies move to withdraw_pending instead of deletion.
                 let peer = { self.lock_store()?.get_relationship(&row.relationship_id)? };
                 let pin_state = peer.as_ref().map(|peer| {
                     classify_peer_pins(
@@ -703,19 +862,27 @@ impl Daemon {
                     } else {
                         "corrupt_peer_keys"
                     };
-                    let deleted = {
+                    let template_linked =
+                        { self.lock_store()?.has_quick_reply_use(&row.message_id)? };
+                    let removed = if template_linked {
+                        self.lock_store()?.cancel_queued_quick_reply_outbox(
+                            &row.message_id,
+                            step_now,
+                            step_now,
+                        )?
+                    } else {
                         self.lock_store()?
                             .cancel_pending_postbox_outbox(&row.message_id)?
                     };
-                    if deleted {
+                    if removed {
                         self.audit(
                             "postbox_outbox_cancelled",
                             json!({
                                 "rel_id": row.relationship_id,
                                 "message_id": row.message_id,
-                                "reason": reason,
+                                "reason": if template_linked { "quick_reply_unavailable" } else { reason },
                             }),
-                            now,
+                            step_now,
                         )?;
                         report.cancelled += 1;
                     }
@@ -724,21 +891,29 @@ impl Daemon {
                 let record: PostboxRecord = match serde_json::from_str(&row.record_json) {
                     Ok(record) => record,
                     Err(_) => {
-                        let deleted = {
+                        let template_linked =
+                            { self.lock_store()?.has_quick_reply_use(&row.message_id)? };
+                        let removed = if template_linked {
+                            self.lock_store()?.cancel_queued_quick_reply_outbox(
+                                &row.message_id,
+                                step_now,
+                                step_now,
+                            )?
+                        } else {
                             self.lock_store()?.delete_postbox_outbox(
                                 &row.message_id,
                                 PostboxOutboxState::Pending,
                             )?
                         };
-                        if deleted {
+                        if removed {
                             self.audit(
                                 "postbox_outbox_cancelled",
                                 json!({
                                     "rel_id": row.relationship_id,
                                     "message_id": row.message_id,
-                                    "reason": "permanent_rejection",
+                                    "reason": if template_linked { "quick_reply_unavailable" } else { "permanent_rejection" },
                                 }),
-                                now,
+                                step_now,
                             )?;
                             report.cancelled += 1;
                         }
@@ -747,29 +922,59 @@ impl Daemon {
                 };
                 match client.deposit(&record).await {
                     Ok(_) => {
-                        let _ = self.lock_store()?.mark_postbox_deposited(
+                        let marked = self.lock_store()?.mark_postbox_deposited(
                             &row.message_id,
                             &row.deposit_id,
-                            now,
+                            step_now,
                         )?;
-                        self.audit(
-                            "postbox_deposited",
-                            json!({
-                                "rel_id": row.relationship_id,
-                                "message_id": row.message_id,
-                                "attempts": row.attempts.saturating_add(1),
-                            }),
-                            now,
-                        )?;
-                        report.deposited += 1;
+                        if marked {
+                            self.audit(
+                                "postbox_deposited",
+                                json!({
+                                    "rel_id": row.relationship_id,
+                                    "message_id": row.message_id,
+                                    "attempts": row.attempts.saturating_add(1),
+                                }),
+                                step_now,
+                            )?;
+                            report.deposited += 1;
+                        } else {
+                            let template_linked =
+                                { self.lock_store()?.has_quick_reply_use(&row.message_id)? };
+                            if template_linked {
+                                // A concurrent revoke cancelled the row while the
+                                // deposit was in flight; leave it for withdrawal.
+                                self.audit(
+                                    "postbox_outbox_cancelled",
+                                    json!({
+                                        "rel_id": row.relationship_id,
+                                        "message_id": row.message_id,
+                                        "reason": "quick_reply_unavailable",
+                                    }),
+                                    step_now,
+                                )?;
+                                report.cancelled += 1;
+                            } else {
+                                self.audit(
+                                    "postbox_deposited",
+                                    json!({
+                                        "rel_id": row.relationship_id,
+                                        "message_id": row.message_id,
+                                        "attempts": row.attempts.saturating_add(1),
+                                    }),
+                                    step_now,
+                                )?;
+                                report.deposited += 1;
+                            }
+                        }
                     }
                     Err(err) if err.is_retryable() => {
                         let attempts = row.attempts.saturating_add(1);
-                        let next = now.saturating_add(postbox_backoff_ms(attempts));
+                        let next = step_now.saturating_add(postbox_backoff_ms(attempts));
                         let _ = self.lock_store()?.mark_postbox_deposit_failed(
                             &row.message_id,
                             &row.deposit_id,
-                            now,
+                            step_now,
                             attempts,
                             next,
                             postbox_error_storage_code(&err),
@@ -781,7 +986,7 @@ impl Daemon {
                                 "message_id": row.message_id,
                                 "attempt": attempts,
                             }),
-                            now,
+                            step_now,
                         )?;
                         report.deposit_failed += 1;
                         if is_transport_postbox_failure(&err) {
@@ -789,37 +994,53 @@ impl Daemon {
                         }
                     }
                     Err(err) if is_expired_postbox_error(&err) => {
-                        let deleted = {
+                        let template_linked =
+                            { self.lock_store()?.has_quick_reply_use(&row.message_id)? };
+                        let removed = if template_linked {
+                            self.lock_store()?.cancel_queued_quick_reply_outbox(
+                                &row.message_id,
+                                step_now,
+                                step_now,
+                            )?
+                        } else {
                             self.lock_store()?.delete_postbox_outbox(
                                 &row.message_id,
                                 PostboxOutboxState::Pending,
                             )?
                         };
-                        if deleted {
+                        if removed {
                             self.audit(
                                 "postbox_outbox_expired",
                                 json!({"rel_id": row.relationship_id, "message_id": row.message_id}),
-                                now,
+                                step_now,
                             )?;
                             report.expired += 1;
                         }
                     }
                     Err(_) => {
-                        let deleted = {
+                        let template_linked =
+                            { self.lock_store()?.has_quick_reply_use(&row.message_id)? };
+                        let removed = if template_linked {
+                            self.lock_store()?.cancel_queued_quick_reply_outbox(
+                                &row.message_id,
+                                step_now,
+                                step_now,
+                            )?
+                        } else {
                             self.lock_store()?.delete_postbox_outbox(
                                 &row.message_id,
                                 PostboxOutboxState::Pending,
                             )?
                         };
-                        if deleted {
+                        if removed {
                             self.audit(
                                 "postbox_outbox_cancelled",
                                 json!({
                                     "rel_id": row.relationship_id,
                                     "message_id": row.message_id,
-                                    "reason": "permanent_rejection",
+                                    "reason": if template_linked { "quick_reply_unavailable" } else { "permanent_rejection" },
                                 }),
-                                now,
+                                step_now,
                             )?;
                             report.cancelled += 1;
                         }
@@ -1034,8 +1255,27 @@ impl Daemon {
                     }
                 };
 
-                let (inserted, assessment) =
-                    self.ingest_verified_inbound(&fresh, &envelope, now)?;
+                let (ingest, assessment) = self.ingest_verified_inbound(&fresh, &envelope, now)?;
+                if ingest == peergent_store::InboundInsertOutcome::IdCollision {
+                    self.audit(
+                        "postbox_rejected",
+                        json!({"rel_id": rel_id, "reason": "message_id_collision"}),
+                        now,
+                    )?;
+                    report.rejected += 1;
+                    self.postbox_ack_record(
+                        &client,
+                        &record,
+                        &rel_id,
+                        None,
+                        now,
+                        &mut report,
+                        &mut network_stopped,
+                    )
+                    .await?;
+                    continue;
+                }
+                let inserted = ingest == peergent_store::InboundInsertOutcome::Inserted;
                 self.audit(
                     "postbox_received",
                     json!({
@@ -1224,7 +1464,14 @@ mod tests {
         );
 
         let err = daemon
-            .deliver_with_postbox(&stored, &envelope, 1_000, None)
+            .deliver_with_postbox(
+                &stored,
+                &envelope,
+                1_000,
+                PostboxFence::Local {
+                    expected_latch: None,
+                },
+            )
             .await
             .unwrap_err();
         assert!(

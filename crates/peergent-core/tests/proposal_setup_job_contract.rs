@@ -2,11 +2,10 @@ use peergent_core::{
     Approval, ApprovalStatus, Capability, DEFAULT_RULE_TTL_MS, Draft, JobPreview,
     JobValidationError, MAX_JOB_TRIGGERS, MAX_JOB_TTL_MS, MAX_RULE_TTL_MS, MIN_JOB_TTL_MS,
     ONGOING_JOB_TASK, OngoingJob, OngoingJobKind, OngoingJobStatus, PROMOTION_RULE_TTL_MS, Part,
-    RelationshipMode, Rule, RuleConstraints, RuleEffect, RuleProposal, RuleProposalOrigin,
-    RuleProposalStatus, RuleScopeLimit, RuleValidationError, StandingRuleSuggestion,
-    canonical_rule_text, existing_rule_covers, setup_rule_candidates, standing_rule_suggestions,
-    user_quote_hash, validate_job_creation, validate_rule_proposal,
-    validate_rule_scope_against_limit,
+    Rule, RuleConstraints, RuleEffect, RuleProposal, RuleProposalOrigin, RuleProposalStatus,
+    RuleScopeLimit, RuleValidationError, StandingRuleSuggestion, canonical_rule_text,
+    existing_rule_covers, setup_rule_candidates, standing_rule_suggestions, user_quote_hash,
+    validate_job_creation, validate_rule_proposal, validate_rule_scope_against_limit,
 };
 
 const NOW: u64 = 1_767_225_600_000;
@@ -726,15 +725,7 @@ fn standing_rule_suggestions_require_repeated_approved_scope_without_blockers() 
             ApprovalStatus::Approved,
         ),
     ];
-    let suggestions = standing_rule_suggestions(
-        REL,
-        PEER,
-        "Bob",
-        RelationshipMode::Mediated,
-        &approvals,
-        &[],
-        NOW,
-    );
+    let suggestions = standing_rule_suggestions(REL, PEER, "Bob", &approvals, &[], NOW);
     assert_eq!(suggestions.len(), 1);
     let suggestion = &suggestions[0];
     assert!(suggestion.id.starts_with("sug_"));
@@ -749,15 +740,7 @@ fn standing_rule_suggestions_require_repeated_approved_scope_without_blockers() 
     assert_eq!(suggestion.approval_ids, vec!["appr_1", "appr_2"]);
     assert_eq!(suggestion.max_expiry_ms, NOW + PROMOTION_RULE_TTL_MS);
     assert_eq!(suggestion.max_expiry_ms, NOW + 7 * DAY);
-    let again = standing_rule_suggestions(
-        REL,
-        PEER,
-        "Bob",
-        RelationshipMode::Mediated,
-        &approvals,
-        &[],
-        NOW,
-    );
+    let again = standing_rule_suggestions(REL, PEER, "Bob", &approvals, &[], NOW);
     assert_eq!(suggestion.id, again[0].id);
 
     // Only approved status counts; one approval is not enough; duplicate IDs count once.
@@ -775,43 +758,10 @@ fn standing_rule_suggestions_require_repeated_approved_scope_without_blockers() 
             ApprovalStatus::Approved,
         ),
     ];
-    assert!(
-        standing_rule_suggestions(
-            REL,
-            PEER,
-            "Bob",
-            RelationshipMode::Mediated,
-            &pending,
-            &[],
-            NOW
-        )
-        .is_empty()
-    );
-    assert!(
-        standing_rule_suggestions(
-            REL,
-            PEER,
-            "Bob",
-            RelationshipMode::Mediated,
-            &approvals[..1],
-            &[],
-            NOW
-        )
-        .is_empty()
-    );
+    assert!(standing_rule_suggestions(REL, PEER, "Bob", &pending, &[], NOW).is_empty());
+    assert!(standing_rule_suggestions(REL, PEER, "Bob", &approvals[..1], &[], NOW).is_empty());
     let duplicated = vec![approvals[0].clone(), approvals[0].clone()];
-    assert!(
-        standing_rule_suggestions(
-            REL,
-            PEER,
-            "Bob",
-            RelationshipMode::Mediated,
-            &duplicated,
-            &[],
-            NOW
-        )
-        .is_empty()
-    );
+    assert!(standing_rule_suggestions(REL, PEER, "Bob", &duplicated, &[], NOW).is_empty());
 
     // Safety holds are not consent patterns.
     for trigger in ["flagged_inbound", "reviewer_error"] {
@@ -819,32 +769,8 @@ fn standing_rule_suggestions_require_repeated_approved_scope_without_blockers() 
             approval("appr_1", trigger, &["message"], ApprovalStatus::Approved),
             approval("appr_2", trigger, &["message"], ApprovalStatus::Approved),
         ];
-        assert!(
-            standing_rule_suggestions(
-                REL,
-                PEER,
-                "Bob",
-                RelationshipMode::Mediated,
-                &safety,
-                &[],
-                NOW
-            )
-            .is_empty()
-        );
+        assert!(standing_rule_suggestions(REL, PEER, "Bob", &safety, &[], NOW).is_empty());
     }
-    // Direct mode never suggests.
-    assert!(
-        standing_rule_suggestions(
-            REL,
-            PEER,
-            "Bob",
-            RelationshipMode::Direct,
-            &approvals,
-            &[],
-            NOW
-        )
-        .is_empty()
-    );
 
     // Existing covering allow or deny rule suppresses; expired rules do not.
     let allow_rule = rule(
@@ -855,18 +781,7 @@ fn standing_rule_suggestions_require_repeated_approved_scope_without_blockers() 
         Some(NOW + DAY),
         NOW,
     );
-    assert!(
-        standing_rule_suggestions(
-            REL,
-            PEER,
-            "Bob",
-            RelationshipMode::Mediated,
-            &approvals,
-            &[allow_rule],
-            NOW
-        )
-        .is_empty()
-    );
+    assert!(standing_rule_suggestions(REL, PEER, "Bob", &approvals, &[allow_rule], NOW).is_empty());
     let deny_rule = rule(
         "r_deny",
         RuleEffect::Deny,
@@ -880,7 +795,6 @@ fn standing_rule_suggestions_require_repeated_approved_scope_without_blockers() 
             REL,
             PEER,
             "Bob",
-            RelationshipMode::Mediated,
             &approvals,
             std::slice::from_ref(&deny_rule),
             NOW
@@ -896,16 +810,7 @@ fn standing_rule_suggestions_require_repeated_approved_scope_without_blockers() 
         NOW,
     );
     assert_eq!(
-        standing_rule_suggestions(
-            REL,
-            PEER,
-            "Bob",
-            RelationshipMode::Mediated,
-            &approvals,
-            &[expired_deny],
-            NOW
-        )
-        .len(),
+        standing_rule_suggestions(REL, PEER, "Bob", &approvals, &[expired_deny], NOW).len(),
         1
     );
 
@@ -932,15 +837,7 @@ fn standing_rule_suggestions_require_repeated_approved_scope_without_blockers() 
         approval("b1", "no_reviewer", &["message"], ApprovalStatus::Approved),
         approval("b2", "no_reviewer", &["message"], ApprovalStatus::Approved),
     ];
-    let mixed_suggestions = standing_rule_suggestions(
-        REL,
-        PEER,
-        "Bob",
-        RelationshipMode::Mediated,
-        &mixed,
-        &[],
-        NOW,
-    );
+    let mixed_suggestions = standing_rule_suggestions(REL, PEER, "Bob", &mixed, &[], NOW);
     assert_eq!(mixed_suggestions.len(), 2);
     assert_eq!(mixed_suggestions[0].data_classes, vec!["message", "link"]);
     assert_eq!(mixed_suggestions[0].approved_count, 3);
@@ -963,15 +860,7 @@ fn standing_rule_suggestions_require_repeated_approved_scope_without_blockers() 
         approval("d1", "no_reviewer", &["message"], ApprovalStatus::Approved),
         approval("d2", "no_reviewer", &["message"], ApprovalStatus::Approved),
     ];
-    let equal_counts = standing_rule_suggestions(
-        REL,
-        PEER,
-        "Bob",
-        RelationshipMode::Mediated,
-        &equal_input,
-        &[],
-        NOW,
-    );
+    let equal_counts = standing_rule_suggestions(REL, PEER, "Bob", &equal_input, &[], NOW);
     assert_eq!(equal_counts.len(), 2);
     assert_eq!(equal_counts[0].data_classes, vec!["message"]);
     assert_eq!(equal_counts[1].data_classes, vec!["message", "link"]);

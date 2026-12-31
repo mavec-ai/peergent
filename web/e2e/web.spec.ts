@@ -302,12 +302,42 @@ test("pair, confirm a rule, approve a held draft, verify transcript/audit, scree
     await bobApprovalsPage.goto(`${bobWeb.origin}/approvals`);
 
     const outboundText = "Hi Alice - please confirm the quarterly plan before Friday.";
-    const sendOutput = execFileSync(
+    // MCP host-agent draft submission is untrusted free text, so it is always
+    // held for human approval (local CLI `send` now requires a TTY and sends directly).
+    const mcpInput = [
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "peergent-e2e", version: "1" },
+        },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "peergent_send_draft",
+          arguments: { peer: aliceAgentId, text: outboundText },
+        },
+      }),
+    ].join("\n") + "\n";
+    const mcpOutput = execFileSync(
       binary,
-      ["--no-iroh", "--data-dir", bobDir, "send", "--peer", aliceAgentId, "--text", outboundText],
-      { env: cliEnv(), encoding: "utf8" },
+      ["--no-iroh", "--data-dir", bobDir, "mcp"],
+      { env: cliEnv(), input: mcpInput, encoding: "utf8" },
     );
-    const sendJson = JSON.parse(sendOutput) as { status?: string; approval_id?: string };
+    const mcpResponses = mcpOutput
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { id?: number; result?: { content?: Array<{ text?: string }> } });
+    const draftResponse = mcpResponses.find((entry) => entry.id === 2);
+    const draftText = draftResponse?.result?.content?.[0]?.text ?? "";
+    const sendJson = JSON.parse(draftText) as { status?: string; approval_id?: string };
     expect(sendJson.status).toBe("held");
     expect(sendJson.approval_id).toBeTruthy();
 
@@ -318,12 +348,12 @@ test("pair, confirm a rule, approve a held draft, verify transcript/audit, scree
     await assertAxeClean(bobApprovalsPage, "Approvals light");
     await bobApprovalsPage.screenshot({ path: path.join(assetsDir, "web-approvals-light.png"), fullPage: true });
 
-    // Bob writes an explicit approval reply and approves through the confirmation AlertDialog.
-    await bobApprovalsPage.getByLabel(/Approval reply/).fill("Yes, approve and send it.");
+    // Bob approves the exact displayed draft through one confirmation AlertDialog (no citation/reply text).
+    await expect(bobApprovalsPage.getByLabel(/Approval reply/)).toHaveCount(0);
     await bobApprovalsPage.getByRole("button", { name: /Approve & send/ }).click();
     const approveDialog = bobApprovalsPage.getByRole("alertdialog");
     await expect(approveDialog.getByText("Approve and deliver this exact draft?")).toBeVisible();
-    await expect(approveDialog.getByText("Yes, approve and send it.")).toBeVisible();
+    await expect(approveDialog.getByText(outboundText)).toBeVisible();
     await approveDialog.getByRole("button", { name: "Approve & send", exact: true }).click();
     await expect(bobApprovalsPage.getByText("Draft sent.")).toBeVisible({ timeout: 20_000 });
 
@@ -363,6 +393,15 @@ test("pair, confirm a rule, approve a held draft, verify transcript/audit, scree
     await firstRow.getByRole("button", { name: /Show details/ }).click();
     await expect(firstRow.getByText("Detail JSON")).toBeVisible();
     await expect(firstRow.getByText("Prev hash")).toBeVisible();
+
+    // Quick replies page renders, lists connections, and is accessible.
+    await bobApprovalsPage.goto(`${bobWeb.origin}/templates`);
+    await expect(bobApprovalsPage.getByRole("heading", { name: "Quick replies", exact: true })).toBeVisible();
+    await expect(bobApprovalsPage.getByText("How quick replies work")).toBeVisible();
+    await expect(bobApprovalsPage.getByRole("heading", { name: "Alice", exact: true }).first()).toBeVisible({
+      timeout: 15_000,
+    });
+    await assertAxeClean(bobApprovalsPage, "Quick replies light");
 
     // 6. Connections overview light/dark/mobile + a11y.
     await alicePage.goto(`${aliceWeb.origin}/`);

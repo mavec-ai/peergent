@@ -73,7 +73,9 @@ fn safe_detail(input: &str, max_chars: usize) -> String {
     for ch in input.chars().take(max_chars) {
         match ch {
             '\n' | '\t' => out.push(' '),
-            c if c.is_control() => out.push_str(&format!("\\u{{{:X}}}", c as u32)),
+            c if c.is_control() || peergent_core::is_invisible_format_char(c) => {
+                out.push_str(&format!("\\u{{{:X}}}", c as u32));
+            }
             c => out.push(c),
         }
     }
@@ -185,6 +187,40 @@ impl From<DaemonError> for ApiError {
                     safe_detail(&err.to_string(), 300),
                 )
             }
+            DaemonError::QuickReplyValidation(err) => ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                err.code(),
+                safe_detail(&err.to_string(), 300),
+            ),
+            DaemonError::QuickReplyNotFound(_) => ApiError::new(
+                StatusCode::NOT_FOUND,
+                "quick_reply_not_found",
+                "Quick reply not found.",
+            ),
+            DaemonError::QuickReplyLimit(scope) => ApiError::new(
+                StatusCode::CONFLICT,
+                match scope {
+                    "per_relationship" => "quick_reply_limit_per_relationship",
+                    "global" => "quick_reply_limit_global",
+                    _ => "quick_reply_limit_stored",
+                },
+                "Quick reply limit reached.",
+            ),
+            DaemonError::QuickReplyStale => ApiError::new(
+                StatusCode::CONFLICT,
+                "template_stale",
+                "Quick reply preview is stale; refresh and confirm again.",
+            ),
+            DaemonError::FlagLatchChanged => ApiError::new(
+                StatusCode::CONFLICT,
+                "flag_latch_changed",
+                "The flagged-inbound hold changed; review the current flagged message and retry.",
+            ),
+            DaemonError::QuickReplyBlocked(_) => ApiError::new(
+                StatusCode::CONFLICT,
+                "quick_reply_blocked",
+                "Quick reply is blocked by the current outbound policy.",
+            ),
             DaemonError::InvalidRequest(message) => ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_request",
@@ -208,6 +244,51 @@ impl From<DaemonError> for ApiError {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_request",
                 "Postbox is not configured.",
+            ),
+            DaemonError::ConnectorValidation(err) => ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                err.code(),
+                "Connector request is invalid.",
+            ),
+            DaemonError::ConnectorGrantNotFound(_) => ApiError::new(
+                StatusCode::NOT_FOUND,
+                "connector_grant_not_found",
+                "Connector grant not found.",
+            ),
+            DaemonError::ConnectorGrantStale => ApiError::new(
+                StatusCode::CONFLICT,
+                "connector_grant_stale",
+                "Connector grant changed; refresh and confirm again.",
+            ),
+            DaemonError::ConnectorAccountNotFound => ApiError::new(
+                StatusCode::NOT_FOUND,
+                "account_not_found",
+                "Connector account not found.",
+            ),
+            DaemonError::ConnectorCapabilityNotGranted => ApiError::new(
+                StatusCode::FORBIDDEN,
+                "capability_not_granted",
+                "Relationship does not grant calendar.freebusy.read.",
+            ),
+            DaemonError::ConnectorGrantLimit(_) => ApiError::new(
+                StatusCode::CONFLICT,
+                "connector_grant_limit",
+                "Connector grant limit reached.",
+            ),
+            DaemonError::ConnectorCatalog(state) => ApiError::new(
+                StatusCode::CONFLICT,
+                "connector_catalog_unavailable",
+                format!("Connector catalog is {state}."),
+            ),
+            DaemonError::ConnectorVaultMissing => ApiError::new(
+                StatusCode::CONFLICT,
+                "connector_unavailable",
+                "Connector vault is not configured.",
+            ),
+            DaemonError::ConnectorUnavailable(_) => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "connector_unavailable",
+                "Connector is unavailable.",
             ),
             DaemonError::Store(_)
             | DaemonError::Crypto(_)

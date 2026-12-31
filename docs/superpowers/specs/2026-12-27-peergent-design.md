@@ -1,5 +1,12 @@
 # Peergent — Design Document
 
+> **Supersession note (2026-12-30):** the inbound ML/classifier model referenced as an
+> M4 deliverable in this historical design is **explicitly deferred/out of current M4
+> scope** after the 2026 non-classifier defense research/decision
+> (`docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md`); deterministic
+> and architectural controls remain the security boundary.
+
+
 - **Status:** Peergent `v0.1.0-alpha.3` (M1 + M2 Tasks 1–6 + M3 Tasks 1–5 delivered; M3 exit gate met and tagged `v0.1.0-alpha.3`): protocol v3 hybrid post-quantum cryptography, identity/trust lifecycle (root-anchored generations/dual rotation certificates, pinned peer roots, keystore v3/v1-v2 read, encrypted backups/recovery codes, authenticated device enrollment, local device revocation, schema v7; `2026-12-28-peergent-m3-identity-lifecycle-design.md`), rule & approval UX with deterministic core (bounded EN/ID NL rule previews + exact hash-pinned confirmation cards, tailored 2–3 option setup with at most one confirmed, closed-context cited approvals with full escaped cards + `Draft hash` + deny/drop, bounded standing-rule promotion, explicit Reply-watch jobs, human-visible `audit list`, schema v8; `2026-12-28-peergent-m3-rule-approval-ux-design.md`), local web human control plane (loopback axum server + embedded React UI, pairing workers/QR/SAS, approvals/rules/setup/jobs/audit/doctor, pause/resume, SSE; `2026-12-28-peergent-m3-local-web-ui-design.md`), and harness adapters/wake/onboarding (`peergent-adapters` crate, idempotent backed-up `peergent setup <agent>` for OpenCode/Claude Code/Codex/Gemini legacy/Antigravity native plugin, read-only counts-only `peergent hook`, expanded total read-only adapter diagnostics in `peergent doctor`, adapter smoke + CI; `2026-12-29-peergent-m3-adapters-wake-onboarding-design.md` rev 4.1). M4–M7 are planned/in progress.
 - **Project:** Peergent (Peer + Agent; independent open-source project, Apache-2.0)
 - **Org:** `mavec-ai`

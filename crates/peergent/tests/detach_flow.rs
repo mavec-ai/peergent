@@ -111,14 +111,14 @@ async fn pause_blocks_delivery_and_authority_actions_but_allows_safe_terminal_ac
     let guard = pair_simple(&a, &b).await;
     let base = base_time();
 
-    // Prepare one held approval, its citation, one rule, one proposal, and a job.
+    // Prepare held approvals, one rule, one proposal, and a job.
     let approval = match a
-        .submit_draft(
+        .submit_host_agent_draft(
             b.agent_id(),
             vec![Part::Text {
                 text: "hello".to_string(),
             }],
-            "test",
+            None,
             base,
         )
         .await
@@ -127,23 +127,13 @@ async fn pause_blocks_delivery_and_authority_actions_but_allows_safe_terminal_ac
         SubmitOutcome::Held { approval_id, .. } => approval_id,
         other => panic!("expected held, got {other:?}"),
     };
-    let citation = a
-        .record_user_message(
-            b.agent_id(),
-            "Yes, approve and send it.",
-            UserMessageKind::ApprovalReply,
-            Some(&approval),
-            None,
-            base + 1,
-        )
-        .unwrap();
     let denial = match a
-        .submit_draft(
+        .submit_host_agent_draft(
             b.agent_id(),
             vec![Part::Text {
                 text: "second".to_string(),
             }],
-            "test",
+            None,
             base + 2,
         )
         .await
@@ -153,12 +143,12 @@ async fn pause_blocks_delivery_and_authority_actions_but_allows_safe_terminal_ac
         other => panic!("expected held, got {other:?}"),
     };
     let drop_id = match a
-        .submit_draft(
+        .submit_host_agent_draft(
             b.agent_id(),
             vec![Part::Text {
                 text: "third".to_string(),
             }],
-            "test",
+            None,
             base + 3,
         )
         .await
@@ -205,28 +195,21 @@ async fn pause_blocks_delivery_and_authority_actions_but_allows_safe_terminal_ac
     a.pause_relationship(b.agent_id(), base + 11).unwrap();
     assert_eq!(audit_details(&a, "relationship_paused").len(), 1);
 
-    // Blocked while paused: new drafts, approve (even with a valid citation), new messages.
+    // Blocked while paused: new drafts, approving a held draft, new messages.
     assert!(matches!(
-        a.submit_draft(
+        a.submit_local_draft(
             b.agent_id(),
             vec![Part::Text {
                 text: "blocked".to_string(),
             }],
-            "test",
             base + 12,
         )
         .await,
         Err(DaemonError::RelationshipNotActive)
     ));
     assert!(matches!(
-        a.resolve_approval(
-            &approval,
-            ApprovalDecision::Approve,
-            std::slice::from_ref(&citation.id),
-            None,
-            base + 13,
-        )
-        .await,
+        a.resolve_approval(&approval, ApprovalDecision::Approve, None, base + 13,)
+            .await,
         Err(DaemonError::RelationshipNotActive)
     ));
     assert_eq!(
@@ -247,13 +230,13 @@ async fn pause_blocks_delivery_and_authority_actions_but_allows_safe_terminal_ac
 
     // Safe terminal/settings actions remain allowed while paused.
     assert_eq!(
-        a.resolve_approval(&denial, ApprovalDecision::Deny, &[], Some("no"), base + 15)
+        a.resolve_approval(&denial, ApprovalDecision::Deny, Some("no"), base + 15)
             .await
             .unwrap(),
         ResolveOutcome::Denied
     );
     assert_eq!(
-        a.resolve_approval(&drop_id, ApprovalDecision::Drop, &[], None, base + 16)
+        a.resolve_approval(&drop_id, ApprovalDecision::Drop, None, base + 16)
             .await
             .unwrap(),
         ResolveOutcome::Dropped
@@ -285,36 +268,30 @@ async fn pause_blocks_delivery_and_authority_actions_but_allows_safe_terminal_ac
     assert_eq!(resume_audit[0]["rel_id"], resumed.relationship.id);
     a.resume_relationship(b.agent_id(), base + 21).unwrap();
     assert_eq!(audit_details(&a, "relationship_resumed").len(), 1);
-    // Switched back to mediated so a new human draft is held again.
-    a.set_mode(b.agent_id(), RelationshipMode::Mediated, base + 22)
-        .unwrap();
+    // Stored mode is ignored: an untrusted draft is still held after resume.
     let after = a
-        .submit_draft(
+        .submit_host_agent_draft(
             b.agent_id(),
             vec![Part::Text {
                 text: "after resume".to_string(),
             }],
-            "test",
+            None,
             base + 23,
         )
         .await
         .unwrap();
     assert!(matches!(after, SubmitOutcome::Held { .. }));
 
-    // Pause/re-attach while Direct mode end-to-end over the listener blocks inbound.
+    // Pause/re-attach end-to-end over the listener blocks inbound.
     drop(guard);
     let (_da2, receiver) = init("Receiver");
     let (_db2, sender) = init("Sender");
     let (_host, listener) = pair_with_listener(&receiver, &sender).await;
-    sender
-        .set_mode(receiver.agent_id(), RelationshipMode::Direct, now_ms())
-        .unwrap();
-    let first = sender.submit_draft(
+    let first = sender.submit_local_draft(
         receiver.agent_id(),
         vec![Part::Text {
             text: "direct-1".to_string(),
         }],
-        "test",
         now_ms(),
     );
     let accept = receiver.accept_inbound(&listener, Duration::from_secs(5));
@@ -325,12 +302,11 @@ async fn pause_blocks_delivery_and_authority_actions_but_allows_safe_terminal_ac
     receiver
         .pause_relationship(sender.agent_id(), now_ms())
         .unwrap();
-    let blocked = sender.submit_draft(
+    let blocked = sender.submit_local_draft(
         receiver.agent_id(),
         vec![Part::Text {
             text: "direct-2".to_string(),
         }],
-        "test",
         now_ms(),
     );
     let reject = receiver.accept_inbound(&listener, Duration::from_secs(5));
@@ -341,12 +317,11 @@ async fn pause_blocks_delivery_and_authority_actions_but_allows_safe_terminal_ac
     receiver
         .resume_relationship(sender.agent_id(), now_ms())
         .unwrap();
-    let resumed_send = sender.submit_draft(
+    let resumed_send = sender.submit_local_draft(
         receiver.agent_id(),
         vec![Part::Text {
             text: "direct-3".to_string(),
         }],
-        "test",
         now_ms(),
     );
     let accept_again = receiver.accept_inbound(&listener, Duration::from_secs(5));
@@ -450,9 +425,6 @@ async fn in_flight_auto_draft_fails_closed_when_paused() {
         init_with_options("Receiver", DaemonOptions::tcp_only().with_broker(broker));
     let (_db, sender) = init("Sender");
     let (_host, listener) = pair_with_listener(&receiver, &sender).await;
-    sender
-        .set_mode(receiver.agent_id(), RelationshipMode::Direct, now_ms())
-        .unwrap();
     assert_eq!(
         receiver
             .set_preset(sender.agent_id(), TrustPreset::Collaborator, now_ms())
@@ -462,12 +434,11 @@ async fn in_flight_auto_draft_fails_closed_when_paused() {
         TrustPreset::Collaborator
     );
 
-    let send = sender.submit_draft(
+    let send = sender.submit_local_draft(
         receiver.agent_id(),
         vec![Part::Text {
             text: "trigger auto draft".to_string(),
         }],
-        "test",
         now_ms(),
     );
     let accept = receiver.accept_inbound(&listener, Duration::from_secs(5));
@@ -576,16 +547,12 @@ async fn paused_postbox_fetch_race_defers_without_ack_or_audit_and_resume_ingest
         DaemonOptions::tcp_only().with_postbox(capture.clone()),
     );
     drop(pair_simple(&receiver, &sender).await);
-    sender
-        .set_mode(receiver.agent_id(), RelationshipMode::Direct, now_ms())
-        .unwrap();
     let queued = sender
-        .submit_draft(
+        .submit_local_draft(
             receiver.agent_id(),
             vec![Part::Text {
                 text: "deferred postbox record".to_string(),
             }],
-            "test",
             now_ms(),
         )
         .await

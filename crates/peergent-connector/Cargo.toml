@@ -1,0 +1,33 @@
+[package]
+name = "peergent-connector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Credential vault, privilege-separated worker, and typed connector actions for Peergent"
+
+[dependencies]
+hex.workspace = true
+peergent-core.workspace = true
+peergent-crypto.workspace = true
+peergent-llm.workspace = true
+peergent-sandbox.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "process", "net"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

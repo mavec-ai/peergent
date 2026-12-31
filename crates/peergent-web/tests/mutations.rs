@@ -277,9 +277,9 @@ async fn rule_authoring_confirm_edit_reject_setup_and_delete_flow() {
     assert_eq!(status, 200, "{setup}");
     let view = &setup["view"];
     assert_eq!(view["existingRuleCount"], 1);
-    assert_eq!(view["directModeWarning"], false);
     assert_eq!(view["preset"], "restricted");
-    assert_eq!(view["mode"], "mediated");
+    assert!(view.get("directModeWarning").is_none());
+    assert!(view.get("mode").is_none());
     let options = view["options"].as_array().unwrap();
     assert!((2..=3).contains(&options.len()));
     for option in options {
@@ -537,65 +537,50 @@ async fn jobs_and_peer_lifecycle_mutations_enforce_bounds_and_confirmation_liter
     assert_eq!(status, 200);
     assert_eq!(preset["peer"]["preset"], "trusted");
 
-    // Direct-mode high-friction confirmation literal.
+    // Mode switching is gone: the old route is unmounted and views carry no
+    // mode / lower-security-tier fields. Outbound policy is always human-only.
     for body in [
-        json!({"mode": "direct", "confirm": "direct"}),
-        json!({"mode": "direct", "confirm": ""}),
-        json!({"mode": "direct", "confirm": "MEDIATED"}),
+        json!({"mode": "direct", "confirm": "DIRECT"}),
+        json!({"mode": "mediated", "confirm": "MEDIATED"}),
+        json!({"mode": "turbo", "confirm": "TURBO"}),
     ] {
-        let (status, error) =
-            post_json(&app, &session, &format!("/api/peers/{bob_id}/mode"), &body).await;
-        assert_eq!(status, 400, "{body}: {error}");
-        assert_eq!(error["error"]["code"], "confirmation_required");
+        let response = app
+            .send(
+                app.authed_req(&session, "POST", &format!("/api/peers/{bob_id}/mode"))
+                    .body_json(&body),
+            )
+            .await;
+        assert!(
+            matches!(response.status, 404 | 405),
+            "{body}: {} {}",
+            response.status,
+            response.body_text()
+        );
     }
-    let (status, error) = post_json(
-        &app,
-        &session,
-        &format!("/api/peers/{bob_id}/mode"),
-        &json!({"mode": "turbo", "confirm": "TURBO"}),
-    )
-    .await;
-    assert_eq!(status, 400);
-    assert_eq!(error["error"]["code"], "invalid_request");
-    let (status, direct) = post_json(
-        &app,
-        &session,
-        &format!("/api/peers/{bob_id}/mode"),
-        &json!({"mode": "direct", "confirm": "DIRECT"}),
-    )
-    .await;
-    assert_eq!(status, 200);
-    assert_eq!(direct["peer"]["mode"], "direct");
-    assert_eq!(direct["peer"]["lowerSecurityTier"], true);
+    let peer_view = get_json(&app, &session, &format!("/api/peers/{bob_id}")).await;
+    assert!(peer_view["peer"].get("mode").is_none());
+    assert!(peer_view["peer"].get("lowerSecurityTier").is_none());
     let status_view = get_json(&app, &session, "/api/status").await;
-    assert_eq!(status_view["directPeers"], 1);
+    assert_eq!(status_view["outboundPolicy"], "quick_replies_only");
+    assert!(status_view.get("directPeers").is_none());
+    assert_eq!(status_view["reviewMode"], "strict");
     let doctor = get_json(&app, &session, "/api/doctor").await;
+    let checks = doctor["checks"].as_array().unwrap();
+    assert!(checks.iter().all(|c| c["id"] != "direct_peers"));
+    let review_check = checks.iter().find(|c| c["id"] == "review_mode").unwrap();
     assert!(
-        doctor["warnings"]
+        review_check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("held for human approval")
+    );
+    assert!(
+        !doctor["warnings"]
             .as_array()
             .unwrap()
             .iter()
             .any(|w| w.as_str().unwrap().contains("Direct mode"))
     );
-    // Jobs are rejected in Direct mode.
-    let (status, error) = post_json(
-        &app,
-        &session,
-        &format!("/api/peers/{bob_id}/jobs"),
-        &json!({"maxTriggers": 2, "ttlHours": 1}),
-    )
-    .await;
-    assert_eq!(status, 422);
-    assert_eq!(error["error"]["code"], "invalid_request");
-    let (status, mediated) = post_json(
-        &app,
-        &session,
-        &format!("/api/peers/{bob_id}/mode"),
-        &json!({"mode": "mediated", "confirm": "MEDIATED"}),
-    )
-    .await;
-    assert_eq!(status, 200);
-    assert_eq!(mediated["peer"]["mode"], "mediated");
 
     // Revoke confirmation literal and terminal effects.
     for confirm in ["revoke", "", "REVOKE NOW"] {

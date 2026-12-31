@@ -1,6 +1,6 @@
-import { useIsFetching, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useIsFetching, useMutation, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, FileText, ShieldCheck } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { CopyButton } from "@/components/CopyButton";
 import { showToast } from "@/components/Toast";
 import {
@@ -15,14 +15,12 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Label, Textarea } from "@/components/ui/input";
 import { Notice } from "@/components/ui/notice";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ApiError, apiFetch, errorMessage } from "@/lib/api";
 import { displaySafeLine, displaySafeText } from "@/lib/display";
-import type { ApprovalView, ApproveResponse, OutcomeResponse, UserMessagesResponse } from "@/lib/types";
+import type { ApprovalView, ApproveResponse, OutcomeResponse } from "@/lib/types";
 import { formatRelative, formatUtc } from "@/lib/utils";
 import { useAuthenticatedSession } from "@/providers/SessionProvider";
 
@@ -48,35 +46,50 @@ function statusTone(status: ApprovalView["status"]): "warning" | "info" | "succe
   }
 }
 
+function ExactDraftParts({ approval }: { approval: ApprovalView }) {
+  return (
+    <div className="space-y-2 rounded-[10px] border border-border bg-surface px-3.5 py-3">
+      {approval.parts.map((part, index) =>
+        part.type === "text" ? (
+          <div key={index} className="text-[13px] leading-6 break-words whitespace-pre-wrap text-ink">
+            {displaySafeText(part.text)}
+          </div>
+        ) : (
+          <div key={index} className="flex items-start gap-2.5 rounded-[8px] border border-border bg-panel px-3 py-2">
+            <FileText className="mt-0.5 h-4 w-4 shrink-0 text-muted" />
+            <div className="min-w-0 text-[12px] leading-5">
+              <div className="font-medium break-all text-ink">{displaySafeText(part.name)}</div>
+              <div className="text-muted">
+                {displaySafeText(part.mime)} · {formatBytes(part.size)}
+              </div>
+              <div className="font-mono text-[10px] break-all text-muted">sha256 {displaySafeText(part.sha256)}</div>
+            </div>
+          </div>
+        ),
+      )}
+    </div>
+  );
+}
+
 export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
   const { csrf } = useAuthenticatedSession();
   const queryClient = useQueryClient();
   const approvalsRefetching = useIsFetching({ queryKey: ["approvals"] }) > 0;
-  const [mode, setMode] = useState<"reply" | "cite">("reply");
-  const [replyText, setReplyText] = useState("");
-  const [selectedCitations, setSelectedCitations] = useState<string[]>([]);
   const [approveOpen, setApproveOpen] = useState(false);
+  const [approveReason, setApproveReason] = useState("");
   const [denyOpen, setDenyOpen] = useState(false);
   const [dropOpen, setDropOpen] = useState(false);
   const [denyReason, setDenyReason] = useState("");
   const [dropReason, setDropReason] = useState("");
 
   useEffect(() => {
-    setMode("reply");
-    setReplyText("");
-    setSelectedCitations([]);
     setApproveOpen(false);
+    setApproveReason("");
     setDenyOpen(false);
     setDropOpen(false);
     setDenyReason("");
     setDropReason("");
   }, [approval.approvalId]);
-
-  const userMessagesQuery = useQuery({
-    queryKey: ["user-messages", approval.peerAgentId],
-    queryFn: () =>
-      apiFetch<UserMessagesResponse>(`/api/peers/${encodeURIComponent(approval.peerAgentId)}/user-messages`),
-  });
 
   const invalidateAll = () => {
     void queryClient.invalidateQueries({ queryKey: ["approvals"] });
@@ -87,11 +100,10 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
     void queryClient.invalidateQueries({ queryKey: ["messages", approval.peerAgentId] });
     void queryClient.invalidateQueries({ queryKey: ["audit"] });
     void queryClient.invalidateQueries({ queryKey: ["rules", approval.peerAgentId] });
-    void queryClient.invalidateQueries({ queryKey: ["user-messages", approval.peerAgentId] });
   };
 
   const approveMutation = useMutation({
-    mutationFn: (payload: { expectedDraftHash: string; replyText?: string; citationIds?: string[] }) =>
+    mutationFn: (payload: { expectedDraftHash: string; reason?: string }) =>
       apiFetch<ApproveResponse>(`/api/approvals/${encodeURIComponent(approval.approvalId)}/approve`, {
         method: "POST",
         body: payload,
@@ -99,8 +111,7 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
       }),
     onSuccess: (data) => {
       setApproveOpen(false);
-      setReplyText("");
-      setSelectedCitations([]);
+      setApproveReason("");
       showToast(
         data.outcome.status === "sent"
           ? "Draft sent."
@@ -142,20 +153,6 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
     },
   });
 
-  const eligibleMessages = useMemo(
-    () =>
-      (userMessagesQuery.data?.messages ?? [])
-        .filter(
-          (message) =>
-            (message.kind === "chat_message" &&
-              message.replyToApprovalId === null &&
-              message.replyToProposalId === null) ||
-            (message.kind === "approval_reply" && message.replyToApprovalId === approval.approvalId),
-        )
-        .sort((left, right) => right.createdAtMs - left.createdAtMs),
-    [userMessagesQuery.data, approval.approvalId],
-  );
-
   const isPending = approval.status === "pending";
   const blocked = approval.blockedReason !== null;
   const integrityBlocked = !approval.integrityOk;
@@ -165,9 +162,8 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
   const approveDisabled =
     !isPending || blocked || integrityBlocked || approveMutation.isPending || approvalsRefetching;
   const terminalDisabled = terminalMutation.isPending || approvalsRefetching;
-  const trimmedReply = replyText.trim();
-  const canSubmitApprove =
-    !approveDisabled && ((mode === "reply" && trimmedReply.length > 0) || (mode === "cite" && selectedCitations.length > 0));
+  const trimmedApproveReason = approveReason.trim();
+  const canSubmitApprove = !approveDisabled;
   const approveError = approveMutation.error;
   const staleError =
     approveError instanceof ApiError &&
@@ -181,14 +177,6 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
       ? "Draft remains pending"
       : "Approval was not sent";
   const denialError = terminalMutation.error;
-
-  const toggleCitation = (messageId: string) => {
-    setSelectedCitations((current) => {
-      if (current.includes(messageId)) return current.filter((id) => id !== messageId);
-      if (current.length >= 3) return current;
-      return [...current, messageId];
-    });
-  };
 
   const blockedNotice = (() => {
     switch (approval.blockedReason) {
@@ -257,6 +245,28 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
               </dd>
             </>
           ) : null}
+          {approval.quickReplyProvenance ? (
+            <>
+              <dt className="text-muted">Quick-reply provenance</dt>
+              <dd className="min-w-0 space-y-1 text-[12px] text-ink">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge tone={approval.quickReplyProvenance.templateStatus === "active" ? "success" : "warning"}>
+                    {displaySafeLine(approval.quickReplyProvenance.templateStatus, 40)}
+                  </Badge>
+                  <span className="font-mono text-[11px] break-all">
+                    {displaySafeLine(approval.quickReplyProvenance.choiceId, 80)}
+                  </span>
+                  <CopyButton
+                    value={approval.quickReplyProvenance.choiceId}
+                    label="Copy quick-reply choice ID"
+                  />
+                </div>
+                <div className="font-mono text-[11px] break-all text-muted">
+                  template hash {displaySafeLine(approval.quickReplyProvenance.templateHash, 200)}
+                </div>
+              </dd>
+            </>
+          ) : null}
         </dl>
         {blockedNotice ? (
           <div className="px-4 pb-4 sm:px-5">
@@ -269,6 +279,15 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
           <div className="px-4 pb-4 sm:px-5">
             <Notice tone="danger" title="Draft integrity check failed">
               The stored draft no longer matches its draft hash. Delivery is blocked.
+            </Notice>
+          </div>
+        ) : null}
+        {approval.quickReplyProvenance && approval.quickReplyProvenance.templateStatus !== "active" ? (
+          <div className="px-4 pb-4 sm:px-5">
+            <Notice tone="warning" title="Source quick reply is no longer active">
+              The quick-reply template used for this hold is now{" "}
+              <span className="font-mono">{displaySafeLine(approval.quickReplyProvenance.templateStatus, 40)}</span>. The
+              held draft is not dropped; it can still only be sent by explicit human approval of the exact text above.
             </Notice>
           </div>
         ) : null}
@@ -291,26 +310,7 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
               </Badge>
             ))}
           </div>
-          <div className="space-y-2 rounded-[10px] border border-border bg-surface px-3.5 py-3">
-            {approval.parts.map((part, index) =>
-              part.type === "text" ? (
-                <div key={index} className="text-[13px] leading-6 break-words whitespace-pre-wrap text-ink">
-                  {displaySafeText(part.text)}
-                </div>
-              ) : (
-                <div key={index} className="flex items-start gap-2.5 rounded-[8px] border border-border bg-panel px-3 py-2">
-                  <FileText className="mt-0.5 h-4 w-4 shrink-0 text-muted" />
-                  <div className="min-w-0 text-[12px] leading-5">
-                    <div className="font-medium break-all text-ink">{displaySafeText(part.name)}</div>
-                    <div className="text-muted">
-                      {displaySafeText(part.mime)} · {formatBytes(part.size)}
-                    </div>
-                    <div className="font-mono text-[10px] break-all text-muted">sha256 {displaySafeText(part.sha256)}</div>
-                  </div>
-                </div>
-              ),
-            )}
-          </div>
+          <ExactDraftParts approval={approval} />
         </div>
       </section>
 
@@ -324,9 +324,8 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
           <div className="border-b border-border px-4 py-3 sm:px-5">
             <h3 className="text-[14px] font-medium text-ink">Resolve this draft</h3>
             <p className="mt-0.5 text-[12px] leading-5 text-muted">
-              Approving requires a daemon-verified citation from your own words. Write an explicit approval reply or
-              cite an eligible local message; the daemon verifies kind, binding, recency, affirmative cue, and
-              negation.
+              Approving sends the exact stored draft above, unchanged. The daemon verifies the draft hash before
+              delivery; one confirmation is all that is needed, and you may add an optional reason for the audit note.
             </p>
           </div>
           <div className="space-y-4 px-4 py-4 sm:px-5">
@@ -340,105 +339,6 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
                 </div>
               </Notice>
             ) : null}
-            <Tabs
-              value={mode}
-              onValueChange={(value) => {
-                setMode(value as "reply" | "cite");
-                approveMutation.reset();
-              }}
-            >
-              <TabsList>
-                <TabsTrigger value="reply">Write approval reply</TabsTrigger>
-                <TabsTrigger value="cite">Cite a message</TabsTrigger>
-              </TabsList>
-              <TabsContent value="reply" className="mt-3 space-y-2">
-                <Label htmlFor="approval-reply">Approval reply (recorded as your local human message)</Label>
-                <Textarea
-                  id="approval-reply"
-                  value={replyText}
-                  maxLength={2000}
-                  rows={3}
-                  disabled={approveDisabled}
-                  placeholder="Yes, approve and send it."
-                  onChange={(event) => {
-                    setReplyText(event.target.value);
-                    approveMutation.reset();
-                  }}
-                />
-                <p className="text-[11px] leading-4 text-muted">
-                  Write your own explicit approval. The daemon checks your words: it must be affirmative and must not
-                  be negated. The exact text is shown in the confirmation dialog.
-                </p>
-              </TabsContent>
-              <TabsContent value="cite" className="mt-3 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="text-xs font-medium text-text">Eligible local human messages</div>
-                  <div className="font-mono text-[10px] text-muted">{selectedCitations.length}/3 selected</div>
-                </div>
-                <p className="text-[11px] leading-4 text-muted">
-                  Only unbound <code className="font-mono">chat_message</code> entries or{" "}
-                  <code className="font-mono">approval_reply</code> messages bound to this approval are eligible.
-                  Messages must be from the last 14 days with an affirmative cue and no negation.
-                </p>
-                {userMessagesQuery.isLoading ? (
-                  <div className="h-20 animate-pulse rounded-[8px] bg-surface" />
-                ) : userMessagesQuery.error ? (
-                  <Notice tone="danger">{errorMessage(userMessagesQuery.error)}</Notice>
-                ) : eligibleMessages.length === 0 ? (
-                  <Notice tone="info">
-                    No eligible local messages for this approval yet. Use “Write approval reply” to record one, or
-                    record a clear approval in chat first.
-                  </Notice>
-                ) : (
-                  <div className="max-h-64 divide-y divide-border overflow-y-auto rounded-[10px] border border-border">
-                    {eligibleMessages.map((message) => {
-                      const checked = selectedCitations.includes(message.id);
-                      const disabled = approveDisabled || (!checked && selectedCitations.length >= 3);
-                      const inputId = `cite-${message.id}`;
-                      return (
-                        <label
-                          key={message.id}
-                          htmlFor={inputId}
-                          className="flex cursor-pointer items-start gap-2.5 px-3 py-2.5 text-[12px] hover:bg-surface"
-                        >
-                          <Checkbox
-                            id={inputId}
-                            checked={checked}
-                            disabled={disabled}
-                            onCheckedChange={() => {
-                              toggleCitation(message.id);
-                              approveMutation.reset();
-                            }}
-                          />
-                          <span className="min-w-0 flex-1">
-                            <span className="flex flex-wrap items-center gap-2">
-                              <Badge tone="outline" className="font-mono">
-                                {message.kind}
-                              </Badge>
-                              <span className="font-mono text-[10px] text-muted">
-                                {formatUtc(message.createdAtMs)} · {formatRelative(message.createdAtMs)}
-                              </span>
-                            </span>
-                            <span className="mt-1 block break-words whitespace-pre-wrap text-ink">
-                              {displaySafeText(message.text)}
-                            </span>
-                            <span className="mt-1 flex items-center gap-1 font-mono text-[10px] break-all text-muted">
-                              id {displaySafeLine(message.id, 64)}
-                              <CopyButton value={message.id} label="Copy message ID" />
-                            </span>
-                            <span className="flex items-center gap-1 font-mono text-[10px] break-all text-muted">
-                              {displaySafeLine(message.quoteHash, 90)}
-                              <CopyButton value={message.quoteHash} label="Copy quote hash" />
-                            </span>
-                          </span>
-                        </label>
-                      );
-                    })}
-                  </div>
-                )}
-              </TabsContent>
-            </Tabs>
-
             <div className="flex flex-col-reverse gap-2 border-t border-border pt-4 sm:flex-row sm:items-center sm:justify-between">
               <div className="flex flex-wrap gap-2">
                 <Button
@@ -502,34 +402,27 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
                 {approval.draftHash}
               </div>
             </div>
-            {mode === "reply" ? (
-              <div>
-                <div className="mb-1 font-mono text-[10px] tracking-[0.1em] text-muted uppercase">
-                  Your approval reply (citation)
-                </div>
-                <div className="rounded-[8px] border border-border bg-surface px-2.5 py-2 break-words whitespace-pre-wrap text-ink">
-                  {displaySafeText(trimmedReply)}
-                </div>
+            <div>
+              <div className="mb-1 font-mono text-[10px] tracking-[0.1em] text-muted uppercase">Exact draft</div>
+              <div className="max-h-64 overflow-y-auto">
+                <ExactDraftParts approval={approval} />
               </div>
-            ) : (
-              <div>
-                <div className="mb-1 font-mono text-[10px] tracking-[0.1em] text-muted uppercase">
-                  Cited message(s)
-                </div>
-                <div className="space-y-1.5">
-                  {eligibleMessages
-                    .filter((message) => selectedCitations.includes(message.id))
-                    .map((message) => (
-                      <div
-                        key={message.id}
-                        className="rounded-[8px] border border-border bg-surface px-2.5 py-2 break-words whitespace-pre-wrap text-ink"
-                      >
-                        {displaySafeText(message.text)}
-                      </div>
-                    ))}
-                </div>
-              </div>
-            )}
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="approve-reason">Approval reason (optional, ≤500 characters)</Label>
+              <Textarea
+                id="approve-reason"
+                value={approveReason}
+                maxLength={500}
+                rows={2}
+                disabled={approveMutation.isPending}
+                placeholder="Optional note for the audit log"
+                onChange={(event) => {
+                  setApproveReason(event.target.value);
+                  approveMutation.reset();
+                }}
+              />
+            </div>
             {approveError ? (
               <Notice tone="danger" title={approveErrorTitle}>
                 <div className="space-y-1">
@@ -548,9 +441,9 @@ export function ApprovalDetail({ approval }: { approval: ApprovalView }) {
               onClick={(event) => {
                 event.preventDefault();
                 approveMutation.mutate(
-                  mode === "reply"
-                    ? { expectedDraftHash: approval.draftHash, replyText: trimmedReply }
-                    : { expectedDraftHash: approval.draftHash, citationIds: selectedCitations },
+                  trimmedApproveReason
+                    ? { expectedDraftHash: approval.draftHash, reason: trimmedApproveReason }
+                    : { expectedDraftHash: approval.draftHash },
                 );
               }}
             >

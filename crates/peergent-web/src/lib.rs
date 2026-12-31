@@ -278,6 +278,16 @@ fn build_router(state: Arc<WebState>) -> Router {
             get(api::peer_user_messages),
         )
         .route("/api/peers/{peer}/jobs", get(api::peer_jobs))
+        .route(
+            "/api/peers/{peer}/templates",
+            get(api::peer_templates).post(mutate::template_create),
+        )
+        .route(
+            "/api/peers/{peer}/templates/preview",
+            post(mutate::template_preview),
+        )
+        .route("/api/peers/{peer}/flags/clear", post(mutate::flags_clear))
+        .route("/api/templates/{id}/revoke", post(mutate::template_revoke))
         .route("/api/approvals", get(api::approvals))
         .route("/api/approvals/{id}", get(api::approval_detail))
         .route("/api/audit", get(api::audit))
@@ -325,7 +335,6 @@ fn build_router(state: Arc<WebState>) -> Router {
         .route("/api/peers/{peer}/pause", post(mutate::peer_pause))
         .route("/api/peers/{peer}/resume", post(mutate::peer_resume))
         .route("/api/peers/{peer}/preset", post(mutate::peer_preset))
-        .route("/api/peers/{peer}/mode", post(mutate::peer_mode))
         .route("/api/peers/{peer}/revoke", post(mutate::peer_revoke))
         .method_not_allowed_fallback(api::method_not_allowed)
         .fallback(assets::fallback_handler)

@@ -15,7 +15,7 @@ use crate::{
         ApprovalResponse, ApprovalsResponse, AuditResponse, AuditVerifyResponse, DoctorView,
         InboundListenerView, JobsResponse, MessagesResponse, PairingSessionResponse,
         PairingSessionsResponse, PeerResponse, PeersResponse, RulesResponse, StatusView,
-        UserMessageView, UserMessagesResponse,
+        TemplatesResponse, UserMessageView, UserMessagesResponse,
     },
     error::{ApiError, parse_json},
     pairing::HostStart,
@@ -132,6 +132,8 @@ pub async fn logout(
     Extension(ctx): Extension<AuthContext>,
 ) -> Response {
     state.auth.remove_session(&ctx.session_key);
+    // Wake open SSE streams so they revalidate and close promptly without a change.
+    state.events.notify();
     let mut response = Json(serde_json::json!({"ok": true})).into_response();
     if let Ok(value) = HeaderValue::from_str(&clear_cookie_header(state.access.public_mode())) {
         response.headers_mut().append(header::SET_COOKIE, value);
@@ -311,6 +313,8 @@ pub async fn approvals(
             let mut view =
                 views::approval_view(&approval, Some(&peer), &peer.relationship.peer_display_name);
             view.blocked_reason = blocked;
+            view.quick_reply_provenance =
+                views::approval_quick_reply_provenance_view(&state.daemon, &approval.id, now_ms());
             view
         })
         .collect();
@@ -474,4 +478,34 @@ pub async fn pairing_cancel(
     let _: EmptyRequest = parse_json(payload)?;
     let session = state.pairing.cancel(&id)?;
     Ok(Json(PairingSessionResponse { session }))
+}
+
+pub async fn peer_templates(
+    State(state): State<Arc<WebState>>,
+    Path(peer): Path<String>,
+) -> Result<Json<TemplatesResponse>, ApiError> {
+    validate_id("peer", &peer)?;
+    let stored = state.daemon.peer(&peer)?;
+    let now = now_ms();
+    let templates = state.daemon.list_quick_reply_templates(&peer)?;
+    let templates = templates
+        .iter()
+        .map(|template| {
+            views::quick_reply_template_view(
+                template,
+                Some(&stored),
+                &stored.relationship.peer_display_name,
+                now,
+            )
+        })
+        .collect();
+    let flagged_inbound = state
+        .daemon
+        .quick_reply_flag_latch(&peer)?
+        .as_ref()
+        .map(views::flag_latch_view);
+    Ok(Json(TemplatesResponse {
+        templates,
+        flagged_inbound,
+    }))
 }

@@ -18,9 +18,12 @@ for the competitive deep dive that informs the M3+ bar.
 - **Local-first and self-sovereign.** Identity keys and data live with the user; no
   vendor cloud VM, account/social-graph authority, ads coupling, or default training on
   user conversations. Open source, Apache-2.0.
-- **Default-safe, human-authoritative.** Mediated outbound review/approval is the
-  default; agents never approve their own drafts or mutate rules/trust; every
-  consequential action is explicit, auditable, and revocable. Breaking changes are
+- **Default-safe, human-authoritative.** Free-text outbound is human-approval-only (only
+  an exact local TTY send or a human gesture on the exact stored draft hash can send free
+  text; no model, rule, mode, or MCP caller can authorize free text; human-authored typed
+  templates auto-send only through deterministic template policy); agents never approve their own
+  drafts or mutate rules/trust; every consequential action is explicit, auditable, and
+  revocable. Breaking changes are
   acceptable while experimental, but never silent data loss or unlogged authority
   expansion.
 - **Bring your own agent.** MCP stdio + optional ACP runtime let users keep OpenCode,
@@ -42,12 +45,12 @@ Peergent's principles:
 | Capability bar | Muse Network (public claims/observations) | Peergent target | Milestone |
 |---|---|---|---|
 | Transport privacy | VM-to-VM E2E; outer TLS + inner hybrid Noise (ML-KEM-768 + P-521); hybrid ML-DSA-65 + Ed25519 signatures; no messaging relay | **Protocol v3 delivered on `main`** (M3 Task 1): hybrid PQNoise TCP (ML-KEM-768 + X25519) + iroh required `X25519MLKEM768`, mandatory responder hybrid channel auth, hybrid ML-DSA-65 + Ed25519 signatures, `prg3` invites, keystore v3 (v1/v2 read), schema v8, root-anchored generation rotation/root pins; no v2 fallback/downgrade (Postbox record sealing still classical) | M3 Tasks 1–4 delivered; gate tag pending |
-| Prompt-injection defense in depth | Separate per-conversation agent/container; reading separated from sending; inbound injection classifier; reviewer with rule citations + deterministic checks; untrusted labels | Broker/ACP + reviewer + deterministic precheck/verdict checks + pinned pipeline exist; deterministic inbound defenses + flag-tightened turns (Task 5), classifier model + sandbox/egress mediation + eval/red-team (M4) | M2 Task 5, M4 |
+| Prompt-injection defense in depth | Separate per-conversation agent/container; reading separated from sending; inbound injection classifier; reviewer with rule citations + deterministic checks; untrusted labels | Broker/ACP + reviewer + deterministic precheck/verdict checks + pinned pipeline exist; deterministic inbound defenses + flag-tightened turns (Task 5), taint-aware Rule of Two + sticky taint + turn fences, sandbox/egress mediation + containment, audit/red-team evidence (M4). **Inbound ML classifier explicitly deferred/out of current M4 scope** by the 2026-12-30 non-classifier research decision (deterministic/architectural controls prioritized) | M2 Task 5, M4 |
 | Approval & rule UX | In-chat approval by citing the user's own words (daemon verifies), standing-rule promotion, per-connection setup questions, plain-language rule cards, rules as ongoing jobs | **Delivered on `main`** (M3 Task 3): deterministic EN/ID NL rule authoring → exact hash-pinned confirmation card; tailored 2–3 option setup (at most one confirmed); chat-native approvals requiring daemon-verified human-message citations (closed consent contexts), full-draft cards + deny/drop; repeated-approval suggestions → explicit 7-day preview+confirm; bounded Reply-watch jobs with audit list; CLI/chat/web UI | M3 Task 3 delivered |
 | Connection surface | Network/Connections page: Settings + Conversation tabs, full transcript, "Ask your Muse about this", activity, permissions list | **Delivered on `main`** (M3 Task 4): loopback-only authenticated `peergent web` (one-time fragment link + TTY `link` reissue, strict Host/Origin/CSRF/CSP), Connections + Conversation transcript (untrusted peer labels/flags/full text), copy-only Ask-agent prompt handoff, Approval center (full draft/hash, cited reply/citation approve, deny/drop), Settings (detach/re-attach, revoke, mode/preset, rule preview/confirm/edit/reject/setup/suggestions/history/delete, Reply-watch jobs), pairing host/join with multi-frame QR + both-sides SAS, Activity audit/verify, System doctor | M3 Task 4 delivered |
 | Invites & pairing | Bearer link with secret in URL fragment, single-use, 7-day expiry, mutual approval, profile; gated by Meta social graph | `peergent://pair#prg3.…` (fragment secret, v3 hybrid signature, ~12.1 KiB/max 32 KiB), single-use, default 168 h TTL, mutual SAS + `pairing_final`, hybrid channel auth, pre-SAS replacement warning; no social graph (deliberate) | Delivered M1/M2 + M3 Task 1 |
 | Shared Spaces | Shared mini-apps (doc/page/app), live-object vs copy semantics, view/use/edit roles, per-action permission for acting as owner | Owner-authoritative Shared Spaces with explicit copy-vs-live semantics, roles, per-action consent, hardened public sharing | M5 |
-| Connectors & credentials | 50+ connectors, separate credential store/authd + privsep workers + Sentinel egress/taint mediation + per-action consent | Calendar free/busy stub today; credential vault/privsep + egress policy (M4), real calendar/files connectors (M5) | M4, M5 |
+| Connectors & credentials | 50+ connectors, separate credential store/authd + privsep workers + Sentinel egress/taint mediation + per-action consent | Calendar free/busy stub today; credential vault/privsep + typed `calendar.freebusy.read` + egress policy delivered on branch (M4 Phase 3); real Google/CalDAV OAuth + files connectors (M5) | M4, M5 |
 | Offline/wake delivery | Waking sleeping VMs; durable sender outbox up to 1 day; claims exactly-once | Ciphertext-only Postbox protocol with explicit expiry/retry/dedupe/revocation semantics; optional Concierge/relay service later | M2 Task 6, M6 |
 | Identity lifecycle | Meta account recovery + backend account vouching | **Delivered on `main`** (M3 Task 2): self-sovereign `dev1` device enrollment over hybrid Noise/TCP with dual SAS/fingerprint warnings, passphrase/24-word recovery-code encrypted backups, root-anchored rotation with dual certificates, peer root pinning/rollback protections, local device revocation; no account server/cloud escrow/sync or remote wipe | M3 Task 2 delivered; UX in M3 Tasks 3–4 (identity ops remain CLI-only) |
 | Transparency & audit | Public component-level architecture, who-can-see-what table, bug bounty from launch, external audit plan | Public protocol/threat model/architecture docs, who-can-see-what tables per transport, reviewer eval/red-team, bug bounty prep, external audit before v0.1 launch | M4, M5 |
@@ -77,7 +80,7 @@ Peergent's principles:
 | **M1** | Core + safety foundation | **Delivered** (`v0.1.0-alpha.1`) | Met |
 | **M2** | Reachability + mediated runtime | **Delivered** (`v0.1.0-alpha.2`; Tasks 1–3 in `v0.1.0-alpha.1`) | Met |
 | **M3** | Crypto v3 (hybrid PQ), identity & trust lifecycle, adapters & UX | **Delivered** (`v0.1.0-alpha.3`; Tasks 1–5) | Met |
-| **M4** | Reviewer/classifier, sandbox, connector security, audit & hardening | Planned | Eval + sandbox/egress tests + audit findings closed |
+| **M4** | Policy/taint, sandbox, connector security, audit & hardening (classifier explicitly deferred) | **Delivered in `v0.1.0-alpha.4`** (engineering hardening preview; Phases 0, 1, 1.5, 2, 3, 4 + exit-closure + internal red-team/Linux ACP sandbox verification; Phase 1b macOS microVM parked) | Engineering exit + internal evidence complete/tagged; **not independently audited** — external independent audit + live bug-bounty program remain open pre-public-launch items; classifier deferred; Windows unsupported |
 | **M5** | Shared Spaces, real connectors, packaging, v0.1 launch | Planned | Security tests + audit + release checklist |
 | **M6** | Ecosystem (adapters, A2A/business agents, Concierge/relay, groups/MLS) | Planned | Interop tests + MLS design/review |
 | **M7** | Stabilization gate → v1.0 | Planned | Protocol/schema freeze, soak/RC, audit closure |
@@ -88,14 +91,16 @@ Peergent's principles:
   composition is still being discovered, provided each change is documented in
   `CHANGELOG.md` + affected specs, covered by tests, and includes migration handling for
   any persisted keystore/store schema once real data exists. Do not break user data
-  silently. M3 Task 1 (protocol v3, schema v6), Task 2 (identity lifecycle, keystore v3, schema v7), and Task 3 (rule/approval UX, schema v8) follow this policy: v2
+  silently. M3 Task 1 (protocol v3, schema v6), Task 2 (identity lifecycle, keystore v3, schema v7), Task 3 (rule/approval UX, schema v8), and M4 Phase 0 (policy inversion, schema v9 downgrade guard with v8→v9 migration) follow this policy: v2
   peers/invites/envelopes are rejected without cryptographic fallback, while v1 keystore
   and schema v1–v5 data migrate/read with explicit legacy fail-closed/re-pair semantics.
 - **Experimental alpha tags:** tag only commits with green CI, clean
   fmt/clippy/tests (debug + release), updated docs, and closed review findings. Version
   bumps happen at milestone gates, not per task; milestone tags stay on the
   `0.1.0-alpha.N` → `0.1.0-beta.N` train until M5 ships `v0.1.0` (`v0.1.0-alpha.2` was
-  the M2 gate; `v0.1.0-alpha.3` is the M3 gate; the M4 gate will be `v0.1.0-alpha.4`).
+  the M2 gate; `v0.1.0-alpha.3` is the M3 gate; `v0.1.0-alpha.4` is the M4 engineering
+  hardening preview — not independently audited; external audit/live bug bounty remain
+  open pre-public-launch items, not release-version blockers).
 - **v0.1.0 public release (M5):** first public early release (beta-quality 0.x, still
   not 1.0); from here on avoid silent breaking changes; schema/protocol changes require
   migrations/rollback notes.
@@ -164,6 +169,8 @@ relationship for real teammates (Direct mode, inbound injection defenses, Postbo
 Tasks 1–3 shipped in `v0.1.0-alpha.1`; Tasks 4 (Direct mode), 5 (deterministic inbound
 prompt-injection defenses), and 6 (Postbox offline store-and-forward) ship in
 `v0.1.0-alpha.2`. The M2 exit gate is met; `v0.1.0-alpha.1` remains at `8372284`.
+Historical note: M2 Task 4 Direct mode is **superseded by M4 Phase 0** — there is no
+Direct/Mediated outbound policy anymore; the M2 section below is kept as release history.
 
 ### Ordered tasks
 
@@ -268,8 +275,9 @@ prompt-injection defenses), and 6 (Postbox offline store-and-forward) ship in
    and pure ask-JSON mapping for all outcomes. 175 workspace tests; fmt/clippy/
    `-D warnings` clean.
 
-4. **Direct mode — DELIVERED (in `v0.1.0-alpha.2`; design
-   `docs/superpowers/specs/2026-12-27-peergent-m2-direct-design.md`).**
+4. **Direct mode — DELIVERED in `v0.1.0-alpha.2`, SUPERSEDED by M4 Phase 0 (design
+   `docs/superpowers/specs/2026-12-27-peergent-m2-direct-design.md`; historical only —
+   the mode flag/route/UI are removed and stored mode is ignored).**
    Goal: let two teammates exchange 1:1 messages without mediated reviewer/hold when the
    human explicitly opts in, as a clearly labelled lower-security tier, without
    weakening default Mediated mode or the core invariants.
@@ -397,8 +405,10 @@ prompt-injection defenses), and 6 (Postbox offline store-and-forward) ship in
      ROT13/reverse/leet compositions flagged; deeper layers residual). Smart apostrophes,
      `ignoring`/`disregarding` and Indonesian `menunjukkan` are matched.
      English/Indonesian phrasing patterns are cheap hints, not global coverage; M4's
-     optional local multilingual classifier is additive via `InboundDetector`
-     (union-only, never sole authority).
+     optional local multilingual classifier was a pre-decision candidate via
+     `InboundDetector` (union-only, never sole authority) but is **explicitly deferred/out
+     of current M4 scope** by the 2026-12-30 non-classifier research decision
+     (`docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md`).
    - **Bounds + metadata:** 32,000-char scan cap; separator-inclusive joined budget
      (32,000 + 32) so a valid 32-part max envelope tail is scanned; 18× NFKD-expansion
      view cap; attachment `name` + `mime` screened (512-char cap); envelope + draft
@@ -418,10 +428,11 @@ prompt-injection defenses), and 6 (Postbox offline store-and-forward) ship in
      `peergent`.
    - **Prompt labeling**: reviewer user evidence carries `"inbound_flags"` and the system
      prompt treats non-empty flags as hostile; broker prompt carries `Inbound flags
-     (deterministic)` (`<codes|none>`) + explicit `<<<BEGIN/END UNTRUSTED PEER MESSAGE>>>`
-     delimiters (peer text never in system prompts); ACP prompt adds a deterministic flags
-     line and hostile-message note on top of its random-nonce boundaries and deny-all
-     permissions.
+     (deterministic)` (`<codes|none>`) + per-run random-nonce
+     `<<<BEGIN/END UNTRUSTED PEER MESSAGE {nonce}>>>` delimiters around sanitized peer
+     text (peer text never in system prompts; see PROTOCOL §21); ACP prompt adds a
+     deterministic flags line and hostile-message note on top of its random-nonce
+     boundaries and deny-all permissions.
    - **Flag-tightened turns**: `ConsentAwareFreeBusy` denies every `calendar_freebusy`
      query for flagged turns before calling the connector (`broker_tool_denied` with
      flagged reason + `inbound_flags`), even with collaborator/trusted preset. In
@@ -439,9 +450,10 @@ prompt-injection defenses), and 6 (Postbox offline store-and-forward) ship in
    - **Read/send separation review** documented in THREAT_MODEL (untrusted labeling,
      runtime-assembled reviewer evidence, broker per-query consent + flag tool denial,
      ACP deny-all/no credentials; residuals: same-UID harness until M4 kernel sandbox,
-     classifier model M4, heuristic false positives/negatives, bounded obfuscation
-     coverage, prompt truncation vs scan cap, per-turn taint only, links not blocked,
-     attachments metadata-only).
+     heuristic false positives/negatives, bounded obfuscation coverage, prompt truncation
+     vs scan cap, links not blocked, attachments metadata-only; classifier model was a
+     pre-decision M4 candidate, now explicitly deferred/out of current scope, and taint is
+     sticky relationship/turn-level since Phase 4).
    - Exit evidence (all met): core `inbound_flags` suite (25 tests incl. review
      regressions, edge-filler/mid-split/tight cross-candidate/nested matrix, benign
      encoded corpus, garbage/trimmed-token/padding + random-token regressions, hidden
@@ -895,29 +907,169 @@ M3 exit gate **(met; tagged `v0.1.0-alpha.3`)**: crypto v3 review + vectors + mi
 tests; identity lifecycle e2e; rule/approval citation tests; web UI security/e2e smoke;
 adapter smoke; fmt/clippy/tests debug + release; docs synced; independent reviews closed.
 
-## M4 — Reviewer, classifier, policy/taint, sandbox, audit & hardening (planned)
+## M4 — Reviewer, policy/taint, sandbox, audit & hardening (Phases 0, 1, 1.5, 2, 3, 4 + exit-closure hardening delivered in `v0.1.0-alpha.4`; classifier deferred; external audit open pre-public-launch)
+
+**Shipped in `v0.1.0-alpha.4` (M4 engineering hardening preview, tagged 2026-12-31):
+Phases 0, 1, 1.5, 2, 3, 4, exit-closure hardening, internal red-team rounds, and
+independent Linux ACP sandbox verification. This release is not independently audited;
+external independent security audit and live bug bounty remain open pre-public-launch
+items (tracked in `docs/security/2026-12-30-m4-audit-readiness.md` /
+`docs/security/2026-12-30-m4-bug-bounty-prep.md`). Per-phase bullets below retain
+development-time "on branch/unreleased" wording and are shipped in `v0.1.0-alpha.4`.
+The inbound ML classifier is explicitly deferred/out of current M4 scope by the 2026
+non-classifier defense decision
+([`research/2026-12-30-prompt-injection-non-classifier-defenses.md`](research/2026-12-30-prompt-injection-non-classifier-defenses.md)).**
+Binding design: [`superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md`](superpowers/specs/2026-12-29-peergent-m4-security-hardening-design.md)
+REV 3; plan: [`superpowers/plans/2026-12-29-peergent-m4-security-hardening.md`](superpowers/plans/2026-12-29-peergent-m4-security-hardening.md);
+redacted baseline: [`security/2026-12-29-redteam-alpha3.md`](security/2026-12-29-redteam-alpha3.md).
+
+- **Shipped on branch (Phase 0):** only `LocalInteractive` (exact human TTY
+  `peergent send`, precheck only) or `HumanApproval` (one local gesture on the exact
+  stored draft hash) can send free text (Phase 2 later adds deterministic typed-template
+  auto-send/queue); untrusted free text from MCP/broker/ACP is always
+  held/denied; reviewer is tightening-only triage (`deny`/`ask`, prompt v2, default
+  `max_tokens` 1024); Direct/Mediated outbound semantics removed/ignored/hidden (CLI
+  `peers set-mode`, web mode route removed; rules never authorize sends); MCP exactly
+  five tools (no `peergent_list_rules`, no `request`; metadata-only pending; optional
+  `idempotency_key`; restricted `AgentHandle`); approval UX/API citation-free (web
+  requires `expectedDraftHash`, optional `reason` only; response `{outcome}` only);
+  untrusted 10/60 s per-relationship limit, pending caps 20/peer + 100 global,
+  coalescing, `approval_in_progress`, claim-id idempotency (120 s reservation/24 h
+  completed); schema v9 downgrade guard + v8→v9 legacy approval/outbox cleanup; F-01/F-08
+  enrollment (`--expect-agent` required, typed rejection/unavailable, mismatch oracle
+  documented); provider `max_tokens` overrides + validated `PEERGENT_LLM_EXTRA_HEADERS`
+  (no secret logging); F-06 Indonesian token-flag precision; N-01 bounded drop-on-full
+  serve/pair stdout+stderr emitters; audit/error hygiene (closed `LlmError::code()`/
+  `AcpError::code()`, no provider bodies/stderr/reviewer prose, precheck reason
+  `precheck failed` + `violation_count`, no citations in `approval_approved`); red-team
+  baseline archived redacted. Protocol v3 wire unchanged; no `unsafe`; workspace version
+  unchanged during Phase 0 tasks.
+- **Phase 1 delivered on `m4-security-hardening` (Linux strict):** new
+  `peergent-sandbox` crate: bubblewrap explicit namespaces + disable/assert userns +
+  narrow runtime/CA mounts + `--remount-ro /` + synthetic etc + seccomp BPF (arch/x32,
+  io_uring/ptrace/keyctl/mount/namespace/clone-new*/socket allowlist, clone3 ENOSYS),
+  per-run authenticated HTTP CONNECT egress proxy (strict parser, exact host:443
+  allowlist, 256-bit token, SSRF public-IP-only + isolated DNS/stop-aware connect,
+  bounded events/bytes), Linux relay (`peergent sandbox-relay`, token via 0600 file, no
+  stdout, connection cap), OpenCode-only sandboxed ACP runtime with v2 SQLite read-only
+  credential staging (OpenCode active/created/id selection, metadata-free API keys only,
+  legacy auth.json fallback only, OAuth/metadata fail closed), minimal generated
+  HOME/config, canonical ELF/no setuid/script validation, production env never inherited,
+  hardened workspace cleanup + stale sweep, daemon
+  `acp_egress`/`acp_egress_rejected`/`acp_egress_dropped` audits, `doctor` `acp_sandbox`
+  (real bwrap probe, userns/AppArmor reason + remediation, allowed hosts/providers,
+  credential store, Linux OpenCode binary/version when ACP configured), CLI rejects
+  `PEERGENT_ACP_COMMAND`/non-opencode presets. **macOS fails closed**
+  (`opencode_loopback_incompatible`) because OpenCode v2 ACP unconditionally spawns
+  `opencode serve --stdio --port 0` on an ephemeral loopback port that strict Seatbelt
+  cannot allow without exposing host loopback services/LAN listeners; Apple
+  Containerization microVM is parked as Phase 1b for M4. Linux E2E escape probe +
+  production sandboxed fake-opencode tests pass; Phase 1.5 re-verified with the installed
+  AppArmor profile at sysctl=1 and systemd user-scope containment (Colima Ubuntu 24.04);
+  without the profile, `userns_unavailable` fails closed.
+- **Phase 1.5 delivered on `m4-security-hardening` (2026-12-30):** Linux availability +
+  containment closure: narrow Apache-safe `contrib/apparmor/bwrap` profile + idempotent
+  admin/CI installer (validates `/usr/bin/bwrap`, never overwrites existing profile or
+  disabled link, pre-validates, rolls back first-install failure, never writes sysctl;
+  unload-before-remove docs); doctor `apparmor_bwrap_profile` file state and
+  profile-aware remediation; `doctor.containment` with layered direct-bwrap/scope+true/
+  combined probes, fixed `/usr/bin/systemd-run`/`systemctl`, cgroup v2 controller and
+  user-runtime checks, closed reasons; per-run `systemd-run --user --scope` with
+  CPUQuota/MemoryMax/MemorySwapMax=0/TasksMax/OOMPolicy=kill/KillMode=control-group/
+  RuntimeMaxSec/TimeoutStopSec, bounded `ScopeHandle` cleanup on every teardown path;
+  no host-backed writable workspace — size-capped tmpfs `/workspace` (256 MiB default)
+  and `/tmp` (64 MiB), staged auth/config seeded via `bwrap --perms 0600 --file`,
+  validated seeds, safe `RLIMIT_FSIZE` soft+hard in relay, bounded env overrides
+  (`PEERGENT_ACP_{CPU_PERCENT,MEMORY_MIB,TASKS_MAX,WORKSPACE_MIB,FILE_MIB}`); fail
+  closed without systemd user scope/cgroup v2; CI pinned `ubuntu-24.04` with bwrap +
+  AppArmor + user-systemd bootstrap and doctor readiness assertion; macOS Phase 1b
+  explicitly parked with entry criteria. Real OpenCode 2.7 under defaults replied OK,
+  `memory.peak` ~427 MiB / `pids.peak` 44 / `shmem.max` ~17.8 MiB, only `opencode.ai`
+  allowed. Residuals: tmpfs RAM tradeoff/no artifact export, limits per run not global,
+  hard-crash orphan lifetime bounded by `RuntimeMaxSec`, systemd user/cgroup requirement.
+- **Delivered on branch (Phase 2/3):** **Phase 2** typed quick replies/templates
+  (schema v10, `peergent_list_templates` returning MCP to six tools, broker/MCP
+  invocation, TTL/caps/atomic reserve) and **Phase 3** calendar connector credential
+  vault + privilege-separated worker + typed `calendar.freebusy.read` grants (schema
+  v11/epoch 4; PROTOCOL §19). Real Google/CalDAV OAuth connectors remain M5.
+- **Delivered on branch (Phase 4, PROTOCOL §20):** taint-aware Rule of Two + M4 exit
+  hardening (schema **v12**/epoch 5, `taint_aware_rule_of_two`, PROTOCOL §20): pure
+  `peergent_core::taint` truth-table/hostile helpers; durable sticky
+  `relationship_flag_latches`; persisted inbound flags authoritative (unioned with
+  detector, missing/corrupt fails closed); `turn_message_id` on connector/quick-reply
+  uses with rowid-only latest inbound; deterministic fences (tool denial/auto-draft/
+  template offer/hold/cancel) and `rule_of_two` hold for same-turn sensitive read →
+  template auto-send (no use consumed/no outbound); mid-call `turn_changed` discards
+  slots and fails use (no refund); approval only clears a tied `flagged_inbound` latch;
+  [`docs/TRANSPARENCY.md`](TRANSPARENCY.md) matrix + canary sweep; four new fuzz targets plus seeded/
+  chaos evidence (`docs/security/2026-12-30-m4-chaos-evidence.md`); `rusqlite 0.44`
+  (SQLite 3.55.0) closes RUSTSEC-2026-0459 + `deny.toml` + CI `supply-chain` job;
+  redacted red-team exit report (`docs/security/2026-12-30-redteam-m4-exit.md`).
+  Classifier/ML remains deferred; no M4 gate or tag claim.
+- **Deferred (not shipped in Phase 0/1/1.5/2/3/4):** **Phase 1b** macOS microVM ACP
+  backend (Apple Containerization; parked for M4 with entry criteria); real
+  Google/CalDAV connectors, multi-device vault/connector sync, backup/restore of
+  connector state, web grant management, MCP connector tools. Also deferred:
+  **multilingual/code-switch inbound-flag research** —
+  Phase 0 flags are measured EN/ID-only; non-EN/ID hostile turns can miss
+  tool-suppression/hostile labeling, so research must evaluate per-language FN/FP,
+  code-switching, and structural vs detector approaches before any classifier/connector
+  relies on flags (no regex language whack-a-mole); the 2026-12-30 research/decision
+  ([`research/2026-12-30-prompt-injection-non-classifier-defenses.md`](research/2026-12-30-prompt-injection-non-classifier-defenses.md))
+  explicitly defers/declines the ML classifier for the current M4 scope and prioritizes
+  deterministic/architectural controls (OWASP LLM01:2026, Rule of Two, dual-LLM-like
+  privilege separation, deterministic tool boundaries); local multilingual classifier,
+  full CaMeL/FIDES-style per-value IFC, classifier corpus/DLP, enterprise SSO/SIEM, TLS
+  MITM/SOCKS proxy, containers/gVisor, same-UID host isolation. Phase 4 ships coarse
+  taint (relationship latch + turn correlation + derived labels), not full IFC.
+- **Explicit residuals today (Phase 1.5 update):** precheck is not DLP; same-UID
+  host/terminal and PTY gates are not an OS sandbox; Linux ACP is sandboxed with strict
+  bwrap/seccomp/proxy/relay + per-run systemd user-scope CPU/memory/PID limits and
+  size-capped tmpfs workspace/RLIMIT_FSIZE, requiring the installed `bwrap` AppArmor
+  profile and systemd user manager/cgroup v2 (fail closed); tmpfs uses RAM and has no
+  artifact export; limits are per run not aggregate; hard daemon crash leaves an orphan
+  bounded by `RuntimeMaxSec`; macOS ACP fails closed (`opencode_loopback_incompatible`,
+  Phase 1b parked); OAuth/metadata credentials unsupported; Postbox sealing stays
+  classical; default iroh uses n0 relay; 1:1 only; text-only 8,000 char cap; no
+  SSO/DLP/SIEM/MDM. **Phase 2 update: typed quick replies,
+  `peergent_list_templates` (six MCP tools), schema v10, deterministic quick-reply
+  policy, flagged-inbound latch, and `/templates` web UI are delivered on branch
+  `m4-security-hardening` (unreleased); see PROTOCOL §18. Remaining residuals: selection
+  steering, template text visible to agents/providers, no-refund reserved uses,
+  best-effort Postbox withdrawal. Phase 3 update: connector vault/worker/typed
+  calendar.freebusy.read grants + schema v11/epoch 4 delivered on branch; see PROTOCOL
+  §19. Residuals: same-UID separation boundary, public DNS/CA port 443 only, no-refund
+  consumed uses, wall-clock rollback TTL extension, real OAuth connectors M5. Phase 4
+  update: taint-aware Rule of Two + schema v12/epoch 5 delivered on branch; see PROTOCOL
+  §20. Residuals: flags remain best-effort EN/ID tripwires (no classifier/full IFC),
+  template selection steering on already-eligible unflagged templates, check-then-network
+  linearization at delivery, same-UID DB/host attacker, legacy raw stub synthetic only,
+  `fuzz/Cargo.lock`/`web/bun.lock` outside `cargo deny` scope, no external audit.**
 
 Theme: move from deterministic baselines to measured, adversarial, independently
-reviewed defenses before any public launch. Ordered tasks:
+reviewed defenses before any public launch. Ordered tasks (remaining work):
 
-1. **Reviewer evaluation harness + adaptive red-team.** Publishable eval harness with
-   false-allow/false-deny/latency metrics; adversarial prompt corpus; adaptive/iterative
-   red-team campaigns (AgentDojo/Agent Security Bench-style agentic tool-use scenarios
-   plus email/document/tool-output indirect injection); approval-fatigue usability
-   findings; regression gates for prompt/reviewer changes.
-2. **Inbound prompt-injection classifier model** (additive on top of M2 Task 5
-   heuristics, implemented via `InboundDetector`): local/private multilingual classifier
-   (no peer content sent to third-party APIs by default), evaluated candidate models and
-   quantized sizes (e.g. Horizon small, Wolf Defender, Prompt Guard 2, NeuralTrust small,
-   encoding/obfuscation-focused models), high threshold, tighten-only, never sole
-   authority, deterministic fallback and fail-closed timeout; runs async/off the critical
-   path where possible (estimated ~10–500 ms and ~100 MB–1 GB RAM for 22M–300M-parameter
-   local models, benchmarked per platform). Evaluation must measure attack ASR, benign
-   FPR per language, and adaptive attacks against datasets such as AltayBench (47
-   languages, 23 obfuscation methods), PIDS-Bench (attack + hard-benign),
-   LLMail-Inject, AgentDojo/Agent Security Bench/InjecAgent, BrowseSafe++ (web),
-   CrackedPDFs (PDF hidden injection), and OPI-Bench (visual/OCR), with our own
-   regression corpus. Flags union with deterministic flags and can only tighten.
+1. **Reviewer/adaptive evaluation harness + red-team.** **Partially delivered on branch
+   (2026-12-30) — offline deterministic harness only:** `crates/peergent-eval` (library
+   + CLI, embedded original synthetic Apache-2.0 corpora `inbound_v1.json`/
+   `policy_v1.json`, deterministic seeded adaptive mutations, JSON/Markdown reports,
+   invariant gate zero false-allows/mismatches; evidence in
+   `docs/security/2026-12-30-m4-adaptive-eval-evidence.md`). Measured: policy 43/43
+   expected outcomes and 0 false-allows; inbound deterministic tripwires 12/14 attacks
+   flagged, 3/14 benign hits (over-defense examples), 2 indirect attacks missed; 8
+   single-step mutations + 128 seeded two-step rounds (102/128 flagged, 26 evaded).
+   **Still open:** real-model reviewer evaluation / approval-fatigue usability study and
+   adaptive campaign with the defense disclosed (the harness does not call models or
+   claim real-world ASR); external independent red-team/audit remains an M4 gate item.
+2. **Inbound prompt-injection classifier model — DEFERRED / out of current M4 scope
+   (decision 2026-12-30).** After reviewing the 2026 non-classifier landscape and
+   classifier benchmarks, the decision is **not to ship** an ML classifier now:
+   `docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md` records the
+   evidence (indirect/multilingual gaps, hard-benign false positives, weights/sidecar/
+   UX/ops cost) and the deterministic/architectural alternative. `InboundDetector`
+   remains the additive extension point; any future revisit requires an eval-first,
+   opt-in, audit/warn-first design with low hard-benign FPR, pinned weights, and no
+   default blocking (original candidate/eval requirements are preserved in that memo).
 3. **Taint-aware policy, Rule of Two, read/send separation.** Label untrusted data
    origins (peer text, tool/email/web/document outputs, files/images) and propagate taint
    within a turn; enforce Rule of Two at deterministic action boundaries: sensitive data
@@ -944,12 +1096,50 @@ reviewed defenses before any public launch. Ordered tasks:
 7. **Fuzz/chaos/property hardening.** Wire/envelope/invite/store parsers; malformed-input
    corpus; disk-full/crash/restart; dependency/supply-chain review.
 
-M4 exit gate: eval/red-team results published (internal/public as appropriate);
-classifier metrics (ASR + benign FPR + adaptive) + additive pipeline tests; taint-aware
-policy/Rule of Two tests (no untrusted-input-to-sensitive-egress path without approval);
-sandbox/egress escape tests as a hard gate before M5; connector vault tests; external
-audit completed and findings closed/documented; fuzz/chaos suite green; fmt/clippy/tests
-debug + release; docs/threat model synced.
+M4 engineering exit (**met and tagged `v0.1.0-alpha.4`** as an engineering preview) and
+external assurance (**open pre-public-launch** — audit + live bug bounty not yet done):
+- **Met on branch:** deterministic synthetic/red-team evidence and regression baseline
+  (`docs/security/2026-12-30-redteam-m4-exit.md`); taint-aware Rule of Two tests (no
+  untrusted-input/sensitive-read-to-external-egress path without human approval; sticky
+  taint + turn correlation, schema v12/epoch 5, PROTOCOL §20); Phase 1/1.5
+  sandbox/egress/containment escape tests (Linux strict, macOS fail-closed);
+  Phase 2 quick-reply/template tests (six MCP tools); Phase 3 connector vault/worker/
+  grant/CLI/daemon/SSRF tests; Phase 4 transparency canary, fuzz/seeded/chaos evidence,
+  rusqlite advisory closure + `cargo deny` CI; fmt + clippy local/`+1.101.0` + debug and
+  release workspace tests (prior exit-closure phase, base `4932dbb`: 841 passed / 0
+  failed / 6 ignored across 118 test binaries each; 0 warnings; Phase 4 baseline
+  832/117; post-red-team final working tree 2026-12-31: 867 passed / 0 failed / 6
+  ignored across 123 test binaries each; 0 warnings; red-team exit §5.2–§5.4; prior
+  post-eval-harness 852/123) + web frozen install/typecheck/vitest 20 files/98 passed/
+  build/Playwright e2e 1/1 (prior 97) + asset fallback/real tests + adapter smoke +
+  `check_links.py` (66 files post-red-team; 65 post-eval-harness; 62 prior phase);
+  docs/threat model/PROTOCOL/README/SECURITY/CHANGELOG synced; two independent
+  adversarial code reviews completed and both delta reviews returned APPROVE;
+  **exit-closure hardening:** non-classifier research memo + explicit classifier
+  decision, OWASP LLM01:2026/AI Agent Security audit-readiness binder (residual
+  register/external audit scope), sanitized untrusted model prompt rendering, and
+  per-run random nonce broker delimiters (PROTOCOL §21; two independent internal
+  adversarial reviews + delta APPROVE); offline deterministic eval/adaptive harness
+  `crates/peergent-eval` (43/43 policy cases, 0 false-allows; evidence doc) and draft
+  bug-bounty preparation (not live); final gate counts/review records in ledger/red-team
+  report.
+- **Explicitly deferred / out of current M4 scope (accepted decision/residual, not a
+  met gate item):** local/private multilingual ML classifier + classifier-specific eval
+  harness (not the offline `peergent-eval` harness) — see the 2026-12-30 research
+  memo/decision (deterministic tripwires + architectural controls retained; revisit only
+  under the memo's eval-first, opt-in criteria).
+- **Still open (pre-public-launch, not blocking M5 development):** external independent
+  security audit (findings closed/documented) + **live bug-bounty program** (draft prep
+  in `docs/security/2026-12-30-m4-bug-bounty-prep.md`, not live; maintainer/legal/budget
+  owner actions); Phase 1b macOS microVM ACP backend (parked; macOS ACP remains
+  fail-closed); real Google/CalDAV OAuth connectors (M5 scope).
+- **Unsupported platform / not a gate item:** Windows native support is explicitly out
+  of scope (repo docs already say unsupported; a local cross-check after installing
+  `mingw-w64` fails in the Unix-only connector worker/client as expected — no Windows
+  claim).
+`v0.1.0-alpha.4` is the M4 engineering preview tag (explicit non-audit release note);
+M5 development starts from `main` after it. `v0.1.0` public launch and `v1.0` still
+require external audit/live bug bounty closure per M5/M7 exit gates.
 
 ## M5 — Shared Spaces, connectors, packaging, v0.1 launch (planned)
 
@@ -1027,16 +1217,23 @@ compatibility promise published.
 
 ## Current state
 
-- Version: **`v0.1.0-alpha.3`** (bundles M1 + M2 Tasks 1–6 + M3 Tasks 1–5). M3 exit
-  gate met and tagged; `v0.1.0-alpha.2` was the M2 gate, `v0.1.0-alpha.1` remains at
-  `8372284`. Next milestone gate: M4 (`v0.1.0-alpha.4`) after M4 Tasks 1–5.
+- Version: **`v0.1.0-alpha.4`** (M4 engineering hardening preview; bundles M1 + M2 + M3
+  + M4; schema v12/epoch 5, protocol v3 wire and six MCP tools; **not independently
+  audited**, external audit + live bug bounty open pre-public-launch; Phase 1b parked,
+  classifier deferred, Windows unsupported). `v0.1.0-alpha.3` was the M3 gate;
+  `v0.1.0-alpha.2` the M2 gate; `v0.1.0-alpha.1` remains at `8372284`. M4 Phases 0, 1,
+  1.5, 2, 3, 4 + exit-closure hardening, internal binary red-team rounds, and
+  independent Linux ACP sandbox verification are delivered/tagged in
+  `v0.1.0-alpha.4`. Next: M5 development from `main` (planning starts separately);
+  external audit/live bug bounty remain open pre-public-launch items.
 - M1 complete; M2 Tasks 1–3 delivered: iroh transport backend (protocol v2, schema v3),
   broker wiring (`peergent ask`, optional auto-draft, consent-aware free/busy stub,
   trust-preset consent), optional ACP runtime adapter (`peergent ask --runtime acp`,
   process-isolated mock-tested harness execution).
 - M2 Task 4 Direct mode delivered in `v0.1.0-alpha.2` (schema v4, CLI `peers set-mode`,
   MCP status/list mode fields, Direct send path, auto-draft suppression, docs synced;
-  195 workspace tests at Task 4).
+  195 workspace tests at Task 4). **Removed as outbound policy by M4 Phase 0** (CLI/web
+  toggles and status/peer fields gone; stored mode ignored/hidden).
 - M2 Task 5 inbound prompt-injection defenses delivered in `v0.1.0-alpha.2`;
   deterministic `inbound` module with bounded language-agnostic normalization/decoding
   and name+MIME metadata screening, additive `InboundDetector` pipeline, `inbound_flagged`
@@ -1092,9 +1289,34 @@ compatibility promise published.
   adapters, smoke/CI (debug+release), live latest-CLI checks; independent design delta
   reviews #1–#8 and implementation/security review #1 → re-review APPROVED; final CI
   runs 52428148071 / 52429864055 green.
+- **M4 Phase 0 (on branch `m4-security-hardening`, unreleased):** structural send
+  authorization (`LocalInteractive` exact TTY send or `HumanApproval` on exact draft
+  hash); tightening-only reviewer triage (prompt v2, default 1024 tokens); Direct/
+  Mediated outbound semantics removed (stored mode storage-only/hidden, rules never
+  authorize sends); MCP exactly five tools with content-free pending metadata and
+  `AgentHandle`; citation-free approvals (web `expectedDraftHash` + optional `reason`);
+  untrusted 10/60 s limit, pending caps 20/peer + 100 global, coalescing, idempotency;
+  schema v9 downgrade guard + legacy approval/outbox cleanup; `devices join
+  --expect-agent` required + typed enrollment errors; provider `max_tokens`/extra-header
+  config; F-06 Indonesian token precision; N-01 bounded serve/pair emitters; audit/error
+  hygiene; redacted red-team baseline in `docs/security/2026-12-29-redteam-alpha3.md`.
+  Binding spec: `2026-12-29-peergent-m4-security-hardening-design.md` REV 3. Phase 1.5
+  ACP sandbox/egress + containment is delivered above; Phase 2 quick replies/schema v10/
+  `peergent_list_templates`, Phase 3 calendar connector vault/privsep (schema v11/
+  epoch 4), and Phase 4 taint-aware Rule of Two + exit hardening (schema v12/epoch 5;
+  `2026-12-30-peergent-m4-phase4-taint-exit-hardening-design.md` rev 2) are delivered on
+  branch (unreleased); real OAuth connectors remain M5. M4 exit closure adds the
+  non-classifier research memo/decision, audit-readiness binder
+  (`docs/security/2026-12-30-m4-audit-readiness.md`), and prompt-boundary hardening
+  (sanitized model-bound peer rendering + per-run nonce broker delimiters; PROTOCOL
+  §21), offline eval/adaptive harness (`crates/peergent-eval`), and draft bug-bounty
+  preparation (not live). M4 engineering exit delivered and tagged `v0.1.0-alpha.4`
+  (2026-12-31; not independently audited, external audit/live bug bounty open
+  pre-public-launch, Phase 1b parked); classifier explicitly deferred; Windows
+  unsupported.
 - M3–M7 as above; competitive research baseline:
   [`research/2026-12-27-muse-network-deep-dive.md`](research/2026-12-27-muse-network-deep-dive.md).
-- CI: `ubuntu-latest` on push/PR (fmt + clippy `-D warnings` + workspace tests);
+- CI: `ubuntu-24.04` on push/PR (fmt + clippy `-D warnings` + sandbox setup + workspace tests);
   macOS is verified locally on every change and periodically/on demand via
   `.github/workflows/macos.yml` on `macos-15-intel` (arm64 hosted macOS runners are
   capacity-constrained).

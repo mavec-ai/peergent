@@ -1,5 +1,12 @@
 # Peergent M2 Task 5 — Inbound prompt-injection defenses (design)
 
+> **Supersession note (2026-12-30):** the inbound ML/classifier model referenced as an
+> M4 deliverable in this historical design is **explicitly deferred/out of current M4
+> scope** after the 2026 non-classifier defense research/decision
+> (`docs/research/2026-12-30-prompt-injection-non-classifier-defenses.md`); deterministic
+> and architectural controls remain the security boundary.
+
+
 Status: **implemented** (see §7 As-built notes and the reviewed implementation in
 `docs/superpowers/plans/2026-12-27-peergent-m2-inbound-defense.md`). This is the binding
 design for M2 Task 5 and builds on `2026-12-27-peergent-design.md`,

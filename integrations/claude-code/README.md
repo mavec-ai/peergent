@@ -35,6 +35,9 @@ or run `claude mcp add peergent -- peergent mcp`; ensure the MCP process obtains
 passphrase via a wrapper or its `env` block. `peergent setup claude-code --print` prints
 the current snippet.
 
-Available tools: the six agent-safe tools (`peergent_status`, `peergent_list_peers`,
-`peergent_list_rules`, `peergent_send_draft`, `peergent_pending`,
-`peergent_audit_verify`). Human approval stays in `peergent pending` / `peergent web`.
+Available tools: exactly six agent-safe tools (`peergent_status`, `peergent_list_peers`,
+`peergent_list_templates`, `peergent_send_draft`, `peergent_pending`,
+`peergent_audit_verify`). `peergent_send_draft` takes exactly one of `text` or
+`choice_id`; template text is visible to the agent/provider, and agents cannot
+create/edit/revoke templates or clear flagged holds. Human approval stays in
+`peergent pending` / `peergent web`. Store schema v12 (`policy_epoch=5`).

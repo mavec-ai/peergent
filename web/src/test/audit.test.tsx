@@ -222,18 +222,30 @@ describe("Activity audit page", () => {
       seq: 9,
       tsMs: 0,
       actor: "human",
-      event: "relationship_mode_changed",
-      detailJson: '{"mode":"direct","reason":"user chose direct"}',
-      detail: { mode: "direct", reason: "user chose direct" },
+      event: "relationship_preset_changed",
+      detailJson: '{"preset":"collaborator","reason":"user chose collaborator"}',
+      detail: { preset: "collaborator", reason: "user chose collaborator" },
       prevHash: "p",
       hash: "h",
     };
     expect(humanizeAuditEntry(entry)).toBe(
-      "Outbound mode changed — mode direct · reason user chose direct",
+      "Trust preset changed — preset collaborator · reason user chose collaborator",
     );
     expect(humanizeAuditEntry({ ...entry, event: "brand_new_event", detail: null })).toBe("brand_new_event");
     expect(
       humanizeAuditEntry({ ...entry, event: "relationship_paused", detail: ["not", "an", "object"] }),
     ).toBe("Connection detached (paused)");
+    for (const [event, label] of [
+      ["connector_account_linked", "Connector account linked"],
+      ["connector_account_revoked", "Connector account revoked"],
+      ["connector_grant_created", "Connector action grant created"],
+      ["connector_grant_superseded", "Connector action grant superseded"],
+      ["connector_grant_revoked", "Connector action grant revoked"],
+      ["connector_action_used", "Connector action executed"],
+      ["connector_action_denied", "Connector action denied"],
+      ["connector_action_failed", "Connector action failed"],
+    ]) {
+      expect(humanizeAuditEntry({ ...entry, event, detail: null })).toBe(label);
+    }
   });
 });

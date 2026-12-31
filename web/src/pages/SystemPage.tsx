@@ -44,14 +44,22 @@ function CheckIcon({ status }: { status: DoctorCheck["status"] }) {
 
 function reviewModeMeaning(mode: string): string {
   if (mode === "reviewer") {
-    return "Reviewer model configured; reviewer-allowed drafts can send without human hold. Strict hold-all still applies to drafts that do not match an active rule.";
+    return "Reviewer triage configured (tightening only) for free-text drafts: it can deny or hold drafts, but every free-text draft still waits for human approval. Reviewer triage never auto-sends and never influences quick replies.";
   }
-  return "Strict hold-all: no reviewer model configured; non-Direct drafts are held for human approval unless a narrow rule allows them.";
+  return "No reviewer configured: free-text drafts are always held for human approval. Quick-reply policy is deterministic and never uses a reviewer.";
+}
+
+function outboundPolicyMeaning(value: string): string {
+  if (value === "quick_replies_only") {
+    return "Free-text drafts always wait for your explicit approval on the exact displayed draft and hash. Human-authored quick replies may auto-send only as a reply to an unflagged inbound turn within their use and expiry limits; flagged inbound turns hold quick replies for human approval. ACP agents cannot use quick replies.";
+  }
+  return "Outbound policy reported by the daemon; no automatic sending is permitted in this build.";
 }
 
 function modeLabel(value: string): string {
   if (value === "off") return "Off";
   if (value === "on") return "On";
+  if (value === "vault_worker") return "Vault worker";
   return value.charAt(0).toUpperCase() + value.slice(1);
 }
 
@@ -177,6 +185,38 @@ export function SystemPage() {
                 </h2>
               </div>
               <dl className="grid gap-x-5 gap-y-3 px-4 py-4 text-[13px] sm:grid-cols-[170px_1fr] sm:px-5">
+                <dt className="text-muted">Outbound policy</dt>
+                <dd>
+                  <Badge tone="info">{displaySafeLine(status.outboundPolicy, 48)}</Badge>
+                  <p className="mt-1.5 text-[12px] leading-5 text-muted">
+                    {outboundPolicyMeaning(status.outboundPolicy)}
+                  </p>
+                  <ul className="mt-2 space-y-1 font-mono text-[11px] leading-5 text-muted">
+                    <li>
+                      free text: <span className="text-ink">{displaySafeLine(status.outboundPolicyDetail.freeText, 64)}</span>
+                    </li>
+                    <li>
+                      quick replies:{" "}
+                      <span className="text-ink">{displaySafeLine(status.outboundPolicyDetail.quickReplies, 64)}</span>
+                    </li>
+                    <li>
+                      flagged inbound:{" "}
+                      <span className="text-ink">
+                        {displaySafeLine(status.outboundPolicyDetail.flaggedInbound, 64)}
+                      </span>
+                    </li>
+                    <li>
+                      ACP quick replies:{" "}
+                      <span className="text-ink">
+                        {displaySafeLine(status.outboundPolicyDetail.acpQuickReplies, 64)}
+                      </span>
+                    </li>
+                  </ul>
+                  <p className="mt-2 text-[12px] leading-5 text-muted">
+                    Active quick replies: <span className="font-mono text-ink">{status.quickRepliesActive}</span>. Manage
+                    them on the Quick replies page (human-only create, revoke, and flagged-hold clear).
+                  </p>
+                </dd>
                 <dt className="text-muted">Review mode</dt>
                 <dd>
                   <Badge tone={status.reviewMode === "strict" ? "warning" : "info"}>
@@ -188,6 +228,15 @@ export function SystemPage() {
                 <dd className="flex flex-wrap items-center gap-2">
                   <Badge tone={status.brokerMode === "off" ? "neutral" : "success"}>{modeLabel(status.brokerMode)}</Badge>
                   <span className="font-mono text-[11px] text-muted">{displaySafeLine(status.brokerMode, 32)}</span>
+                </dd>
+                <dt className="text-muted">Connector vault</dt>
+                <dd className="flex flex-wrap items-center gap-2">
+                  <Badge tone={status.connectorMode === "off" ? "neutral" : "success"}>
+                    {modeLabel(status.connectorMode)}
+                  </Badge>
+                  <span className="font-mono text-[11px] text-muted">
+                    {displaySafeLine(status.connectorMode, 32)} · active grants {status.connectorGrantsActive}
+                  </span>
                 </dd>
                 <dt className="text-muted">ACP mode</dt>
                 <dd className="flex flex-wrap items-center gap-2">
@@ -204,8 +253,6 @@ export function SystemPage() {
                     pending {status.postboxOutbox.withdrawPending}
                   </span>
                 </dd>
-                <dt className="text-muted">Direct peers</dt>
-                <dd className="font-mono text-[12px] text-ink">{status.directPeers}</dd>
                 <dt className="text-muted">Server time</dt>
                 <dd className="font-mono text-[12px] text-ink">
                   {formatUtc(status.serverTimeMs)}{" "}
@@ -281,7 +328,11 @@ export function SystemPage() {
                 </h2>
                 <p className="mt-0.5 text-[12px] text-muted">
                   Read-only diagnostics. {doctor.checks.length} check(s); keystore{" "}
-                  {doctor.keystoreExists ? "present" : "missing"}.
+                  {doctor.keystoreExists ? "present" : "missing"}. Connector vault{" "}
+                  {displaySafeLine(doctor.connectors.mode, 32)} (vault {doctor.connectors.vaultPresent ? "present" : "missing"},
+                  passphrase {doctor.connectors.passphrasePresent ? "present" : "missing"}, catalog{" "}
+                  {displaySafeLine(doctor.connectors.catalogState, 24)}, {doctor.connectors.catalogAccounts} account(s),{" "}
+                  {doctor.connectors.grantsActive} active grant(s)).
                 </p>
               </div>
               <Button variant="secondary" size="sm" onClick={() => void verify()} disabled={verifying}>

@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { ArrowRight, Plus, Waypoints } from "lucide-react";
 import { Link } from "react-router-dom";
-import { InboundListenerBadge, ModeBadge, PeerStateBadge, PresetBadge } from "@/components/ConnectionBadges";
+import { InboundListenerBadge, PeerStateBadge, PresetBadge } from "@/components/ConnectionBadges";
 import { CopyButton } from "@/components/CopyButton";
 import { PageHeader } from "@/components/PageHeader";
 import { Badge } from "@/components/ui/badge";
@@ -58,7 +58,6 @@ function PeerRow({ peer }: { peer: PeerView }) {
         <div className="flex flex-wrap items-center gap-2">
           <span className="truncate text-[14px] font-medium text-ink">{safeName}</span>
           <PeerStateBadge state={peer.state} />
-          <ModeBadge mode={peer.mode} />
           <PresetBadge preset={peer.preset} />
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-muted">
@@ -147,7 +146,7 @@ export function ConnectionsPage() {
         </Notice>
       ) : null}
 
-      <div className="grid grid-cols-2 divide-border overflow-hidden rounded-[12px] border border-border bg-panel sm:grid-cols-4 sm:divide-x">
+      <div className="grid grid-cols-2 divide-border overflow-hidden rounded-[12px] border border-border bg-panel sm:grid-cols-3 sm:divide-x">
         <SummaryCell
           label="Pending approvals"
           value={status?.pendingApprovals ?? "—"}
@@ -161,10 +160,9 @@ export function ConnectionsPage() {
           tone={status && status.activePeerCount > 0 ? "success" : "neutral"}
         />
         <SummaryCell
-          label="Direct peers"
-          value={status?.directPeers ?? "—"}
-          hint={status && status.directPeers > 0 ? "Lower security tier" : "None — all mediated"}
-          tone={status && status.directPeers > 0 ? "warning" : "neutral"}
+          label="Outbound policy"
+          value="Quick replies only"
+          hint="Free text waits for you · quick replies auto-send only unflagged inbound within limits"
         />
         <SummaryCell
           label="Inbound listeners"
