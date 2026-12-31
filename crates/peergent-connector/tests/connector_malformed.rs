@@ -3,9 +3,9 @@ use std::io::Cursor;
 use peergent_connector::{
     ConnectorErrorCode,
     backend::parse_freebusy_response_body,
-    build_caldav_freebusy_query, parse_caldav_freebusy_body,
+    build_caldav_freebusy_query, parse_caldav_freebusy_body, parse_switch_state_bytes,
     protocol::{Request, Response, read_frame},
-    parse_switch_state_bytes, validate_endpoint_url,
+    validate_endpoint_url,
 };
 use serde_json::{Value, json};
 
@@ -246,7 +246,6 @@ fn seeded_malformed_caldav_bodies_and_windows_are_closed() {
     }
     assert!(build_caldav_freebusy_query(0, 253_402_300_799_000).is_ok());
 }
-
 
 #[test]
 fn seeded_malformed_switch_state_bytes_never_panic() {

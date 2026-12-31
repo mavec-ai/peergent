@@ -6,9 +6,9 @@ use clap::Subcommand;
 use peergent::ConnectorGrantPreviewView;
 use peergent_connector::{
     CALENDAR_CALDAV_KIND, CALENDAR_HTTP_KIND, ConnectorErrorCode, ConnectorSwitchState,
-    StopExclusive, connector_path_present, default_passphrase_path, link_account, link_blocked,
-    read_catalog, read_passphrase_file, read_switch_state, revoke_account, sync_catalog,
-    validate_calendar_secret, vault_path,
+    StopExclusive, connector_presence_configured, default_passphrase_path, link_account,
+    link_blocked, read_catalog, read_passphrase_file, read_switch_state, revoke_account,
+    sync_catalog, validate_calendar_secret, vault_path,
 };
 use peergent_core::{
     CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ, MAX_CONNECTOR_GRANT_USES, MIN_CONNECTOR_GRANT_USES,
@@ -200,9 +200,11 @@ fn effective_connector_policy(
     dir: &Path,
 ) -> (ConnectorSwitchState, bool, bool, bool, &'static str) {
     let presence = best_effort_connector_presence(dir);
-    let configured = presence.force_configured
-        || connector_path_present(&presence.vault_path)
-        || connector_path_present(&presence.passphrase_file);
+    let configured = connector_presence_configured(
+        &presence.vault_path,
+        &presence.passphrase_file,
+        presence.force_configured,
+    );
     let state = read_switch_state(&presence.vault_path);
     let blocked = state.is_blocked(configured);
     let mode = if blocked {
@@ -498,6 +500,19 @@ fn normalize_kind(raw: &str) -> Result<&'static str, Box<dyn std::error::Error>>
     }
 }
 
+fn map_link_error(
+    fresh_link: bool,
+    err: peergent_connector::ConnectorError,
+) -> Box<dyn std::error::Error> {
+    if fresh_link {
+        return Box::new(CliError(format!(
+            "fresh link failed after capturing pre-sealed vault/state ({}); inspect `peergent connectors accounts` and run `peergent connectors sync` before retrying (a retry can append a duplicate account); if the switch remains uninitialized/blocked, run `peergent connectors enable`",
+            err.code_str()
+        )));
+    }
+    connector_err(err)
+}
+
 fn run_link(
     dir: &Path,
     no_iroh: bool,
@@ -529,6 +544,9 @@ fn run_link(
     if link_blocked(&vault_precheck, &state) {
         return Err(stop_cli_error());
     }
+    let fresh_link = matches!(state, ConnectorSwitchState::Uninitialized)
+        && std::fs::symlink_metadata(&vault_precheck)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
     let env = resolve_connector_env(dir)?;
     let pass = read_cli_passphrase(&env.passphrase_file)?;
     require_tty("connectors link (human-only credential vault)")?;
@@ -561,8 +579,15 @@ fn run_link(
     );
     confirm_human_line("Link this connector account")?;
     let now = now_ms();
-    let meta = link_account(&vault, &pass, kind, label_trimmed, endpoint, &secret, now)
-        .map_err(connector_err)?;
+    let meta = match link_account(&vault, &pass, kind, label_trimmed, endpoint, &secret, now) {
+        Ok(meta) => meta,
+        Err(err) => {
+            if fresh_link {
+                return Err(map_link_error(true, err));
+            }
+            return Err(map_link_error(false, err));
+        }
+    };
     drop(secret);
     match crate::open_daemon(dir, no_iroh) {
         Ok(daemon) => {
@@ -1112,10 +1137,18 @@ fn run_disable(dir: &Path, no_iroh: bool) -> Result<(), Box<dyn std::error::Erro
     // Host-only daemon open performs host keystore KDF BEFORE the stop lock.
     let host = crate::open_host_daemon(dir, no_iroh);
     let (exclusive, repair) = StopExclusive::lock_for_transition(&vault).map_err(|err| {
-        Box::new(CliError(format!(
-            "connector emergency stop could not acquire the transition lock ({}); no grants were revoked",
-            err.code_str()
-        )))
+        let msg = if err.code() == ConnectorErrorCode::Timeout {
+            format!(
+                "connector emergency stop could not acquire the transition lock within the deadline ({}); no grants were revoked. Another worker or transition may be active or stuck: remove or rename the connector passphrase file and kill worker/daemon processes (old binaries ignore state.v1 and may still use active grants), then rerun `peergent connectors disable`.",
+                err.code_str()
+            )
+        } else {
+            format!(
+                "connector emergency stop transition lock/path is unsafe or obstructed ({}); no grants were revoked. The parent directory must be an owner real directory not group/world writable; wrong-owner/directory/FIFO/special/symlink lock or parent paths require manual removal/repair (never replaced automatically); fix it and rerun `peergent connectors disable`.",
+                err.code_str()
+            )
+        };
+        Box::new(CliError(msg)) as Box<dyn std::error::Error>
     })?;
     let repaired_corrupt_state = matches!(prior_state, ConnectorSwitchState::Corrupt)
         || repair.dir_tightened
@@ -1129,7 +1162,16 @@ fn run_disable(dir: &Path, no_iroh: bool) -> Result<(), Box<dyn std::error::Erro
             err.code_str()
         ))));
     }
-    let generation = exclusive.read_state(&vault).generation().unwrap_or(0);
+    let generation = match exclusive.read_state(&vault) {
+        ConnectorSwitchState::Disabled { generation, .. } => generation,
+        _ => {
+            drop(exclusive);
+            return Err(Box::new(CliError(
+                "connector emergency stop state did not read back as disabled after write (unsafe ancestor/lock or concurrent modification); no grants were revoked; inspect and rerun `peergent connectors disable`"
+                    .to_string(),
+            )));
+        }
+    };
     let daemon = match host {
         Ok(daemon) => daemon,
         Err(err) => {
@@ -1196,10 +1238,18 @@ fn run_enable(dir: &Path, no_iroh: bool) -> Result<(), Box<dyn std::error::Error
         }
     };
     let (exclusive, repair) = StopExclusive::lock_for_transition(&vault).map_err(|err| {
-        Box::new(CliError(format!(
-            "connector enable could not acquire the transition lock ({}); state unchanged",
-            err.code_str()
-        )))
+        let msg = if err.code() == ConnectorErrorCode::Timeout {
+            format!(
+                "connector enable could not acquire the transition lock within the deadline ({}); state unchanged. Another worker or transition may be active or stuck: remove or rename the connector passphrase file and kill worker/daemon processes (old binaries ignore state.v1 and may still use active grants), then rerun `peergent connectors enable`.",
+                err.code_str()
+            )
+        } else {
+            format!(
+                "connector enable transition lock/path is unsafe or obstructed ({}); state unchanged. The parent directory must be an owner real directory not group/world writable; wrong-owner/directory/FIFO/special/symlink lock or parent paths require manual removal/repair (never replaced automatically); fix it and rerun `peergent connectors enable`.",
+                err.code_str()
+            )
+        };
+        Box::new(CliError(msg)) as Box<dyn std::error::Error>
     })?;
     let repaired_corrupt_state = matches!(prior_state, ConnectorSwitchState::Corrupt)
         || repair.dir_tightened
@@ -1250,7 +1300,15 @@ fn run_enable(dir: &Path, no_iroh: bool) -> Result<(), Box<dyn std::error::Error
                     err.code_str()
                 ))));
             }
-            let generation = exclusive.read_state(&vault).generation().unwrap_or(1);
+            let generation = match exclusive.read_state(&vault) {
+                ConnectorSwitchState::Enabled { generation, .. } => generation,
+                _ => {
+                    drop(exclusive);
+                    return Err(Box::new(CliError(format!(
+                        "connector enable state did not read back as enabled after write (unsafe ancestor/lock or concurrent modification); {grants_revoked} residual grant(s) were revoked; inspect and rerun `peergent connectors enable`"
+                    ))));
+                }
+            };
             if let Err(err) = daemon.audit_connector_switch_enabled(
                 generation,
                 grants_revoked,
@@ -1275,5 +1333,27 @@ fn run_enable(dir: &Path, no_iroh: bool) -> Result<(), Box<dyn std::error::Error
             println!("{}", serde_json::to_string_pretty(&value)?);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_link_failure_copy_guides_inspect_sync_and_enable() {
+        let err = peergent_connector::ConnectorError::new(ConnectorErrorCode::VaultCorrupt);
+        let fresh = map_link_error(true, err).to_string();
+        assert!(fresh.contains("peergent connectors accounts"));
+        assert!(fresh.contains("peergent connectors sync"));
+        assert!(fresh.contains("duplicate account"));
+        assert!(fresh.contains("peergent connectors enable"));
+        let non_fresh = map_link_error(
+            false,
+            peergent_connector::ConnectorError::new(ConnectorErrorCode::VaultCorrupt),
+        )
+        .to_string();
+        assert!(non_fresh.contains("vault_corrupt"));
+        assert!(!non_fresh.contains("duplicate account"));
     }
 }

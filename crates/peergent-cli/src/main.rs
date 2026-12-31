@@ -1082,13 +1082,13 @@ pub(crate) fn open_host_daemon_with_presence(
 }
 
 fn host_daemon_options(
-    no_iroh: bool,
+    _no_iroh: bool,
     presence: Option<peergent::ConnectorPresence>,
 ) -> DaemonOptions {
     DaemonOptions {
         reviewer: None,
         reviewer_max_tokens: None,
-        transport: cli_transport_options(no_iroh),
+        transport: TransportOptions::tcp_only(),
         broker: None,
         connector: None,
         connector_presence: presence,
