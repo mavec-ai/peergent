@@ -9,9 +9,9 @@ use std::{
 };
 
 use peergent_connector::{
-    CALENDAR_HTTP_KIND, CalendarBackend, ConnectorErrorCode, Request, Response, WorkerConfig,
-    link_account, list_accounts, read_catalog, revoke_account, run_worker_with_backend_until,
-    sync_catalog, vault_path,
+    CALENDAR_CALDAV_KIND, CALENDAR_HTTP_KIND, CalendarBackend, ConnectorErrorCode, Request,
+    Response, WorkerConfig, link_account, list_accounts, read_catalog, revoke_account,
+    run_worker_with_backend_until, sync_catalog, vault_path,
 };
 use peergent_core::ConnectorAction;
 use peergent_llm::FreeBusySlot;
@@ -117,6 +117,88 @@ fn vault_link_list_catalog_tamper_sync_revoke() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn vault_links_lists_syncs_and_revokes_mixed_caldav_and_http_accounts() {
+    let (_dir, vault, _passphrase) = setup();
+    let http = link_account(
+        &vault,
+        PASS,
+        CALENDAR_HTTP_KIND,
+        "HTTP calendar",
+        "https://calendar.example.com/freebusy",
+        "http-secret-token-123",
+        10,
+    )
+    .unwrap();
+    let caldav_secret = "caldav-user-canary-7f3a:caldav-pass-canary-9b2c";
+    let caldav = link_account(
+        &vault,
+        PASS,
+        CALENDAR_CALDAV_KIND,
+        "Work CalDAV",
+        "https://dav.example.com/calendars/work/",
+        caldav_secret,
+        20,
+    )
+    .unwrap();
+    assert_eq!(caldav.kind, CALENDAR_CALDAV_KIND);
+    assert_eq!(caldav.endpoint_host, "dav.example.com");
+    assert_eq!(caldav.label, "Work CalDAV");
+    let rendered_meta = format!("{caldav:?} {}", serde_json::to_string(&caldav).unwrap());
+    assert!(!rendered_meta.contains("caldav-user-canary-7f3a"));
+    assert!(!rendered_meta.contains("caldav-pass-canary-9b2c"));
+
+    assert_eq!(
+        list_accounts(&vault, PASS).unwrap(),
+        vec![http.clone(), caldav.clone()]
+    );
+    assert_eq!(
+        read_catalog(&vault).unwrap(),
+        vec![http.clone(), caldav.clone()]
+    );
+    assert_eq!(
+        sync_catalog(&vault, PASS).unwrap(),
+        vec![http.clone(), caldav.clone()]
+    );
+
+    // Malformed CalDAV credentials and unknown kinds fail closed without mutating the vault.
+    let bad = link_account(
+        &vault,
+        PASS,
+        CALENDAR_CALDAV_KIND,
+        "Bad",
+        "https://dav.example.com/calendars/work/",
+        "canary-only-no-colon-91bc",
+        30,
+    )
+    .unwrap_err();
+    assert_eq!(bad.code(), ConnectorErrorCode::Internal);
+    let rendered = format!("{bad} {bad:?}");
+    assert!(!rendered.contains("canary-only-no-colon-91bc"));
+    let unknown = link_account(
+        &vault,
+        PASS,
+        "caldav",
+        "Unknown",
+        "https://dav.example.com/calendars/work/",
+        "alice:app-pass",
+        31,
+    )
+    .unwrap_err();
+    assert_eq!(unknown.code(), ConnectorErrorCode::InvalidAction);
+    assert_eq!(
+        list_accounts(&vault, PASS).unwrap(),
+        vec![http.clone(), caldav.clone()]
+    );
+
+    assert!(revoke_account(&vault, PASS, &caldav.account_handle).unwrap());
+    assert_eq!(list_accounts(&vault, PASS).unwrap(), vec![http.clone()]);
+    assert_eq!(read_catalog(&vault).unwrap(), vec![http.clone()]);
+    assert!(revoke_account(&vault, PASS, &http.account_handle).unwrap());
+    assert!(list_accounts(&vault, PASS).unwrap().is_empty());
+    assert!(read_catalog(&vault).unwrap().is_empty());
 }
 
 #[derive(Debug)]

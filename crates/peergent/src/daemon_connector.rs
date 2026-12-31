@@ -314,7 +314,7 @@ impl Daemon {
             .into_iter()
             .find(|account| account.account_handle == account_handle)
             .ok_or(DaemonError::ConnectorAccountNotFound)?;
-        if account.kind != peergent_connector::CALENDAR_HTTP_KIND
+        if !peergent_connector::is_supported_calendar_kind(&account.kind)
             || !account.scopes.iter().any(|scope| scope == action_id)
         {
             return Err(DaemonError::ConnectorAccountNotFound);

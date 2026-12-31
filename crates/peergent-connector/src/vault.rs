@@ -2,7 +2,8 @@
 //!
 //! Vault is the sole authority; catalog.json carries the vault ciphertext hash
 //! and is regenerated after every vault mutation. Secrets never leave this
-//! module except as zeroized strings handed to the worker HTTP backend.
+//! module except as zeroized strings handed to the worker calendar backends
+//! (`calendar_http` and `calendar_caldav`).
 
 use std::{
     fmt,
@@ -36,6 +37,8 @@ pub const VAULT_DOMAIN: &str = "peergent-connector-vault-v1";
 pub const VAULT_VERSION: u8 = 1;
 pub const CATALOG_VERSION: u8 = 1;
 pub const CALENDAR_HTTP_KIND: &str = "calendar_http";
+pub const CALENDAR_CALDAV_KIND: &str = "calendar_caldav";
+const MAX_BASIC_USERNAME_BYTES: usize = 256;
 pub const MAX_VAULT_FILE_BYTES: usize = 64 * 1024;
 pub const MAX_VAULT_PLAINTEXT_BYTES: usize = 48 * 1024;
 pub const MAX_CATALOG_FILE_BYTES: usize = 32 * 1024;
@@ -43,6 +46,36 @@ pub const MAX_PASSPHRASE_FILE_BYTES: usize = 1026;
 pub const MIN_PASSPHRASE_BYTES: usize = 12;
 pub const MAX_PASSPHRASE_BYTES: usize = 1024;
 const LOCK_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Calendar connector kinds accepted by the vault, catalog, and daemon.
+pub fn is_supported_calendar_kind(kind: &str) -> bool {
+    matches!(kind, CALENDAR_HTTP_KIND | CALENDAR_CALDAV_KIND)
+}
+
+/// Split and validate a `calendar_caldav` secret (`username:password`) at the
+/// first colon. All failures map to `InvalidAction` without echoing the secret.
+pub fn split_basic_credential(secret: &str) -> ConnectorResult<(&str, &str)> {
+    validate_connector_secret(secret)
+        .map_err(|_| ConnectorError::new(ConnectorErrorCode::InvalidAction))?;
+    let Some((username, password)) = secret.split_once(':') else {
+        return Err(ConnectorError::new(ConnectorErrorCode::InvalidAction));
+    };
+    if username.is_empty() || username.len() > MAX_BASIC_USERNAME_BYTES || password.is_empty() {
+        return Err(ConnectorError::new(ConnectorErrorCode::InvalidAction));
+    }
+    Ok((username, password))
+}
+
+/// Validate a connector secret for a known kind. Failures map to `InvalidAction`
+/// without echoing the secret.
+pub fn validate_calendar_secret(kind: &str, secret: &str) -> ConnectorResult<()> {
+    match kind {
+        CALENDAR_HTTP_KIND => validate_connector_secret(secret)
+            .map_err(|_| ConnectorError::new(ConnectorErrorCode::InvalidAction)),
+        CALENDAR_CALDAV_KIND => split_basic_credential(secret).map(|_| ()),
+        _ => Err(ConnectorError::new(ConnectorErrorCode::InvalidAction)),
+    }
+}
 
 pub fn connector_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(VAULT_DIR_NAME)
@@ -432,11 +465,11 @@ fn validate_vault(vault: &VaultPlaintext) -> ConnectorResult<()> {
     }
     let mut seen = std::collections::HashSet::new();
     for account in &vault.accounts {
-        if account.kind != CALENDAR_HTTP_KIND
+        if !is_supported_calendar_kind(&account.kind)
+            || validate_calendar_secret(&account.kind, &account.secret).is_err()
             || !peergent_core::is_valid_account_handle(&account.account_handle)
             || !seen.insert(account.account_handle.as_str())
             || validate_connector_label(&account.label).is_err()
-            || validate_connector_secret(&account.secret).is_err()
             || account.scopes != vec![CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ.to_string()]
             || account.endpoint_url.len() > MAX_CONNECTOR_ENDPOINT_LEN
             || account.revision == 0
@@ -500,8 +533,9 @@ fn write_catalog_for_vault(vault_path: &Path, vault: &VaultPlaintext) -> Connect
     )
 }
 
-/// Link a new calendar_http account into the vault (vault written first, then
-/// catalog). Returns metadata only; the secret never leaves the vault/CLI.
+/// Link a new `calendar_http` or `calendar_caldav` account into the vault
+/// (vault written first, then catalog). Returns metadata only; the secret never
+/// leaves the vault/CLI.
 pub fn link_account(
     vault_path: &Path,
     passphrase: &str,
@@ -511,14 +545,14 @@ pub fn link_account(
     secret: &str,
     now_ms: u64,
 ) -> ConnectorResult<AccountMetadata> {
-    if kind != CALENDAR_HTTP_KIND {
+    if !is_supported_calendar_kind(kind) {
         return Err(ConnectorError::new(ConnectorErrorCode::InvalidAction));
     }
     let label = label.trim();
     validate_connector_label(label)
         .map_err(|_| ConnectorError::new(ConnectorErrorCode::Internal))?;
     let target = validate_endpoint_url(endpoint_url)?;
-    validate_connector_secret(secret)
+    validate_calendar_secret(kind, secret)
         .map_err(|_| ConnectorError::new(ConnectorErrorCode::Internal))?;
     let _lock = acquire_lock(vault_path)?;
     let mut vault = match load_vault_locked(vault_path, passphrase) {
@@ -607,7 +641,7 @@ fn validate_catalog_accounts(accounts: &[AccountMetadata]) -> ConnectorResult<()
     }
     let mut seen = std::collections::HashSet::new();
     for account in accounts {
-        if account.kind != CALENDAR_HTTP_KIND
+        if !is_supported_calendar_kind(&account.kind)
             || !peergent_core::is_valid_account_handle(&account.account_handle)
             || !seen.insert(account.account_handle.as_str())
             || account.label.is_empty()
@@ -694,4 +728,154 @@ pub(crate) fn find_account<'a>(
 
 pub(crate) fn vault_account_count(vault: &VaultPlaintext) -> usize {
     vault.accounts.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_account(kind: &str, secret: &str) -> VaultAccount {
+        VaultAccount {
+            account_handle: peergent_core::new_account_handle(),
+            kind: kind.to_string(),
+            label: "Test".to_string(),
+            endpoint_url: "https://calendar.example.com/freebusy".to_string(),
+            secret: secret.to_string(),
+            scopes: vec![CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ.to_string()],
+            created_at_ms: 1,
+            revision: 1,
+        }
+    }
+
+    fn metadata(kind: &str) -> AccountMetadata {
+        let account = valid_account(kind, "secret-token");
+        account_metadata(&account)
+    }
+
+    #[test]
+    fn supported_and_unknown_calendar_kinds() {
+        assert!(is_supported_calendar_kind(CALENDAR_HTTP_KIND));
+        assert!(is_supported_calendar_kind(CALENDAR_CALDAV_KIND));
+        assert!(!is_supported_calendar_kind("caldav"));
+        assert!(!is_supported_calendar_kind("calendar_google"));
+        assert!(!is_supported_calendar_kind(""));
+    }
+
+    #[test]
+    fn split_basic_credential_accepts_first_colon_and_visible_ascii() {
+        assert_eq!(
+            split_basic_credential("alice:app-pass").unwrap(),
+            ("alice", "app-pass")
+        );
+        assert_eq!(
+            split_basic_credential("alice:p:a:s:s").unwrap(),
+            ("alice", "p:a:s:s")
+        );
+        assert_eq!(
+            split_basic_credential("a+b@example.com:p+a/s=s@word").unwrap(),
+            ("a+b@example.com", "p+a/s=s@word")
+        );
+        let long_user = "u".repeat(256);
+        let secret = format!("{long_user}:pw");
+        assert_eq!(
+            split_basic_credential(&secret).unwrap(),
+            (long_user.as_str(), "pw")
+        );
+    }
+
+    #[test]
+    fn split_basic_credential_rejects_malformed_shapes_without_leaking() {
+        let long_user = format!("{}:pw", "u".repeat(257));
+        let too_long = format!("{}:pw", "x".repeat(4094));
+        let bad_cases = [
+            ("", "empty-canary"),
+            ("no-colon-canary", "no-colon-canary"),
+            (":pass-canary", ":pass-canary"),
+            ("user-canary:", "user-canary:"),
+            (long_user.as_str(), "uuuuuuuuuuuuuuuu"),
+            (too_long.as_str(), "xxxxxxxxxxxxxxxx"),
+            ("bad space-canary:pw", "bad space-canary"),
+            ("bad\ttab:pw", "bad\ttab"),
+            ("bad\x7fdel:pw", "bad\x7fdel"),
+            ("bad\u{7f}:pw", "bad\u{7f}"),
+            ("usér:pw", "usér"),
+            ("user:pass word", "pass word"),
+        ];
+        for (secret, canary) in bad_cases {
+            if secret.is_empty() {
+                // Empty is covered by validate_connector_secret; guard against
+                // substring checks accidentally matching the empty canary.
+                let err = split_basic_credential(secret).unwrap_err();
+                assert_eq!(err.code(), ConnectorErrorCode::InvalidAction);
+                continue;
+            }
+            let err = split_basic_credential(secret).unwrap_err();
+            assert_eq!(err.code(), ConnectorErrorCode::InvalidAction, "{secret:?}");
+            let rendered = format!("{err} {err:?}");
+            assert!(
+                !rendered.contains(canary),
+                "leaked {canary:?} in {rendered:?}"
+            );
+            assert!(!rendered.contains("pw"), "leaked password in {rendered:?}");
+        }
+    }
+
+    #[test]
+    fn validate_calendar_secret_maps_known_and_unknown_kinds_to_invalid_action() {
+        assert!(validate_calendar_secret(CALENDAR_HTTP_KIND, "secret-token-123").is_ok());
+        assert!(validate_calendar_secret(CALENDAR_CALDAV_KIND, "alice:app-pass").is_ok());
+        for (kind, secret, canary) in [
+            (CALENDAR_HTTP_KIND, "bad token", "bad token"),
+            (CALENDAR_HTTP_KIND, "", "empty"),
+            (CALENDAR_CALDAV_KIND, "no-colon-canary", "no-colon-canary"),
+            (CALENDAR_CALDAV_KIND, ":pass-canary", "pass-canary"),
+            (CALENDAR_CALDAV_KIND, "user-canary:", "user-canary"),
+            ("unknown-kind", "unknown-canary", "unknown-canary"),
+        ] {
+            let err = validate_calendar_secret(kind, secret).unwrap_err();
+            assert_eq!(err.code(), ConnectorErrorCode::InvalidAction, "{kind}");
+            let rendered = format!("{err} {err:?}");
+            assert!(!rendered.contains(canary));
+        }
+    }
+
+    #[test]
+    fn validate_vault_accepts_mixed_supported_kinds_and_rejects_bad_accounts() {
+        let http = valid_account(CALENDAR_HTTP_KIND, "secret-token-123");
+        let caldav = valid_account(CALENDAR_CALDAV_KIND, "alice:app-pass");
+        let mixed = VaultPlaintext {
+            version: VAULT_VERSION,
+            accounts: vec![http, caldav],
+        };
+        assert!(validate_vault(&mixed).is_ok());
+
+        for bad in [
+            valid_account("unknown_kind", "secret-token-123"),
+            valid_account(CALENDAR_CALDAV_KIND, "missing-colon"),
+            valid_account(CALENDAR_CALDAV_KIND, ":no-user"),
+            valid_account(CALENDAR_CALDAV_KIND, "no-pass:"),
+            valid_account(CALENDAR_CALDAV_KIND, &format!("{}:pw", "u".repeat(257))),
+            valid_account(CALENDAR_CALDAV_KIND, "bad space:pass"),
+        ] {
+            let vault = VaultPlaintext {
+                version: VAULT_VERSION,
+                accounts: vec![bad],
+            };
+            let err = validate_vault(&vault).unwrap_err();
+            assert_eq!(err.code(), ConnectorErrorCode::VaultCorrupt);
+        }
+    }
+
+    #[test]
+    fn validate_catalog_accepts_both_kinds_and_rejects_unknown() {
+        assert!(
+            validate_catalog_accounts(&[
+                metadata(CALENDAR_HTTP_KIND),
+                metadata(CALENDAR_CALDAV_KIND)
+            ])
+            .is_ok()
+        );
+        let err = validate_catalog_accounts(&[metadata("caldav")]).unwrap_err();
+        assert_eq!(err.code(), ConnectorErrorCode::CatalogCorrupt);
+    }
 }
