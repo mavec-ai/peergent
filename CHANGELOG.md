@@ -6,11 +6,20 @@ versioning once 1.0 is reached.
 
 ## [Unreleased]
 
-M5A1 development on branch `m5a1-caldav-connector` (base `main` `v0.1.0-alpha.4`;
-**unreleased, untagged, not merged**). This is an engineering preview, **not independently
+M5A1 merged to `main` (`6581cb8`); M5A1b development on branch
+`m5a1b-connector-emergency-stop` (base `main` `6581cb8`, unreleased/untagged, not merged). This is an engineering preview, **not independently
 audited**; no live bug-bounty program is running. External independent security audit and
 live bug bounty remain **open pre-public-launch items**. M5 is not complete and no
 production readiness or provider compatibility is claimed.
+
+### Added — M5A1b connector emergency stop & revocation hardening (branch `m5a1b-connector-emergency-stop`, unreleased)
+
+- Fail-closed global switch beside vault (`connectors/state.v1` strict JSON with generation/nonce, `connectors/stop.lock`), effective/read/link policy (`Disabled`/`Corrupt` always block; configured `Uninitialized` blocks until human enable; fresh unconfigured off; Enabled without config off; Enabled+configured vault_worker); fresh link auto-inits Enabled gen 1; Enabled link works with vault absent preserving state; pre-existing vaults without state block until enable; owner-mode/no-follow/strict atomic repair (dir-fsync propagation; owner 0755→0700 only in transition guard; 0400 in-place chmod; manual-removal copy for dir/special/wrong-owner); nonce redacted.
+- Human-only `connectors disable` (alias `emergency-stop`) and `enable` (alias `resume`): TTY+card+typed yes; host-only daemon before stop lock (no KDF/network under stop lock); permanent atomic audited revocation of every `revoked_at_ms IS NULL` grant on disable; residual revocation before enable (never restores grants); already-enabled no-op audit; corrupt/dir/lock repair flags (`prior Corrupt || dir_tightened || lock_repaired`); switch audit events `connector_switch_disabled`/`connector_switch_enabled` closed keys; host-unavailable partial disable fallback and abort-unchanged enable.
+- Worker/daemon/broker/CLI enforcement: worker startup/request/plan/post-backend Ok+Err gates, nonce binding, tombstones, slot-size inside post gate, 250ms idle poll; broker entry/plan/consume/execute/post-execute checkpoints with stop dominating taint/grant, pre/post lock identity check; grant create entire-decision shared gate with epoch `(generation,nonce)` revalidation, atomic `create_connector_grant_audited` superseded audit, atomic `finalize_connector_grant_created_audited` active-check+created audit from queried row, rollback + `ConnectorRollbackFailed` CLI/web mapping; audited single/account/all revocation store transactions; CLI check no-spawn effective predicate JSON, link/grant fail-closed pre-TTY/env, grants/revoke-grant host-only best-effort presence, revoke-account grants-first + lazy env + always-second audited pass, revoke-grant retry copy, status/doctor additive fields/warnings.
+- Read-only surfaces: MCP `peergent_status` and web status/doctor additive `connector_enabled`/`connector_switch_state` fields; System page danger “Stopped” badge + switch/enabled line/doctor detail; AuditSummary switch labels; six MCP tools and no web mutation unchanged.
+- Preserved schema v12/`POLICY_EPOCH=5`, protocol v3, worker v1, vault/catalog versions, frozen `ConnectorErrorCode`/`ConnectorDenyKind`/`ConnectorGrantRevokeReason`, `calendar_http`/`calendar_caldav` behavior; no new external crates (CLI dev-only workspace `rusqlite` for failure-injection tests); no `unsafe`.
+- Residuals: old binaries ignore `state.v1`; local disable/revoke does not revoke provider credentials (remote revocation deferred to Google OAuth slice local-first contract); in-flight egress may reach provider before post-gate discard; same-UID filesystem boundary unexplained; rollback-failure residual may remain usable if Enabled+account+lock valid; backup/restore can restore pre-disable state. External audit/live bug bounty open; M5 incomplete; no tag/merge.
 
 ### Added — M5A1 CalDAV free/busy connector
 

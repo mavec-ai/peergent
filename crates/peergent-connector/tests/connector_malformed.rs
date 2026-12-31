@@ -5,7 +5,7 @@ use peergent_connector::{
     backend::parse_freebusy_response_body,
     build_caldav_freebusy_query, parse_caldav_freebusy_body,
     protocol::{Request, Response, read_frame},
-    validate_endpoint_url,
+    parse_switch_state_bytes, validate_endpoint_url,
 };
 use serde_json::{Value, json};
 
@@ -245,4 +245,34 @@ fn seeded_malformed_caldav_bodies_and_windows_are_closed() {
         );
     }
     assert!(build_caldav_freebusy_query(0, 253_402_300_799_000).is_ok());
+}
+
+
+#[test]
+fn seeded_malformed_switch_state_bytes_never_panic() {
+    let mut rng = XorShift64(0x5EED_C0DE_1234_ABCD);
+    for _ in 0..512 {
+        let len = (rng.next() % 640) as usize;
+        let bytes: Vec<u8> = (0..len).map(|_| rng.byte()).collect();
+        let _ = parse_switch_state_bytes(&bytes);
+    }
+    // Valid shape parses; any single invalid field/byte fails closed.
+    let nonce = "a".repeat(64);
+    let valid = format!(
+        "{{\"version\":1,\"enabled\":true,\"generation\":7,\"nonce\":\"{nonce}\",\"changed_at_ms\":9}}"
+    );
+    assert!(parse_switch_state_bytes(valid.as_bytes()).is_ok());
+    for bad in [
+        valid.replace("\"version\":1", "\"version\":2"),
+        valid.replace("\"generation\":7", "\"generation\":0"),
+        valid.replace("\"changed_at_ms\":9", "\"changed_at_ms\":0"),
+        valid.replace(&nonce, &"A".repeat(64)),
+        valid.replace("\"enabled\":true", "\"enabled\":\"yes\""),
+        format!("{valid},\"extra\":1"),
+        format!("{valid} trailing"),
+        valid.bytes().take(10).map(char::from).collect::<String>(),
+    ] {
+        assert!(parse_switch_state_bytes(bad.as_bytes()).is_err());
+    }
+    assert!(parse_switch_state_bytes(&vec![b'x'; 513]).is_err());
 }
