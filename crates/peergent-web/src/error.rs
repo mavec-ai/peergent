@@ -290,6 +290,7 @@ impl From<DaemonError> for ApiError {
                 "connector_unavailable",
                 "Connector is unavailable.",
             ),
+            DaemonError::ConnectorRollbackFailed => ApiError::internal(),
             DaemonError::Store(_)
             | DaemonError::Crypto(_)
             | DaemonError::Core(_)
@@ -359,4 +360,19 @@ pub enum WebError {
     Bind(#[from] std::io::Error),
     #[error("daemon error: {0}")]
     Daemon(#[from] DaemonError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connector_rollback_failed_maps_to_closed_internal_500() {
+        let err = ApiError::from(DaemonError::ConnectorRollbackFailed);
+        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(err.code, "internal_error");
+        assert_eq!(err.message, "Internal error");
+        assert!(!err.message.contains("connector"));
+        assert!(!err.message.contains("rollback"));
+    }
 }

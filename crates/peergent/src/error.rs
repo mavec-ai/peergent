@@ -136,6 +136,8 @@ pub enum DaemonError {
     ConnectorVaultMissing,
     #[error("connector is unavailable: {0}")]
     ConnectorUnavailable(&'static str),
+    #[error("connector grant rollback failed")]
+    ConnectorRollbackFailed,
     #[error("daemon lock poisoned")]
     LockPoisoned,
 }
