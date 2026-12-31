@@ -4,6 +4,7 @@
 //! reference `calendar_http` free/busy backend.
 
 pub mod backend;
+pub mod caldav;
 pub mod client;
 pub mod egress;
 pub mod error;
@@ -12,6 +13,9 @@ pub mod vault;
 pub mod worker;
 
 pub use backend::{CalendarBackend, HttpCalendarBackend};
+pub use caldav::{
+    MAX_CALDAV_RESPONSE_BYTES, build_caldav_freebusy_query, parse_caldav_freebusy_body,
+};
 pub use client::{
     ConnectorActionClient, DEFAULT_CLIENT_TIMEOUT, MAX_CLIENT_TIMEOUT_SECS,
     MIN_CLIENT_TIMEOUT_SECS, PlannedConnectorAction, WorkerCalendar, WorkerCalendarConfig,
