@@ -86,8 +86,12 @@ implemented here).
   CLI dev-dependency only (test failure injection, already in workspace lockfile). Use
   a new strict atomic helper (stop-local or `pub(crate)` in vault.rs) that propagates dir
   fsync errors and cleans temp, for state file and link pre-sealed raw vault/catalog
-  writes; do not blindly reuse `write_private_atomic` (it ignores dir fsync errors). All
-  new code no `unsafe`.
+  writes; do not blindly reuse `write_private_atomic` (it ignores dir fsync errors).
+  Pre-rename failures leave the old file/state intact; **post-rename dir-fsync failures
+  return an error while the new file/state may already be visible** — caller copy says
+  inspect/retry accordingly (fresh link: inspect accounts or run `connectors sync`
+  before retry to avoid duplicate account), and a cfg(test) injectable post-rename
+  fsync-failure test documents observed behavior. All new code no `unsafe`.
 - State and lock live beside vault, derived from `vault_path.parent()`: `<connector_dir>/
   state.v1` and `<connector_dir>/stop.lock`; independent of
   `PEERGENT_CONNECTOR_PASSPHRASE_FILE`. Parent dir must be real owner dir not group/other
@@ -196,9 +200,12 @@ implemented here).
       nonce) via strict raw atomic writes (no KDF/network), release; if recheck now finds
       `Enabled` + vault absent (concurrent human enable won), write pre-sealed vault/
       catalog bytes without touching state/generation/nonce, release; otherwise abort
-      `ActionUnavailable` with files unchanged. If state write fails after vault/catalog,
-      return error leaving `Uninitialized`+vault fail-closed (human enable required;
-      retry link blocked).
+      `ActionUnavailable` with files unchanged. If the state write fails before rename
+      after vault/catalog, return error leaving `Uninitialized`+vault fail-closed (human
+      enable required; retry link blocked). If rename succeeded but dir fsync failed,
+      return error noting state may already be Enabled: caller must inspect accounts or
+      run `connectors sync` before retrying link (retry could append a duplicate account);
+      cfg(test) post-rename fsync-failure hook test covers both behaviors.
     - **0755 connectors dir:** `connectors.lock`/vault ops require 0700 and run before any
       stop gate; both fresh and existing link fail on 0755 until human `connectors
       disable`/`enable` repairs to 0700 (or chmod), documented/tested. Lock order
@@ -265,8 +272,10 @@ implemented here).
   create holds shared gate across the entire decision (insert/revalidation/audit). No
   path holds store then acquires stop lock. Worker startup/entry drops gate before vault
   KDF and reacquires+rechecks before bind/egress. Therefore no Argon2id/network runs
-  under any stop lock. Vault ops still require 0700 connectors dir; dir/lock repair
-  applies only to stop disable/enable guard (link precheck runs before it).
+  under any stop lock. Vault ops still require 0700 connectors dir; directory 0755→0700
+  repair occurs only in stop disable/enable transition guard (link precheck runs before
+  it and fails 0755), while lock creation/repair can also occur during fresh-link
+  `StopExclusive` initialization (dir already required 0700 by `connectors.lock`).
 
 ### 3.3 CLI commands and authority
 
@@ -294,8 +303,11 @@ implemented here).
     If already Disabled: still revoke residual active grants and audit switch with
     already_disabled=true; generation unchanged; repaired flag accurate.
   - Outcomes/exit:
-    * state write fails → error nonzero, no DB/audit mutation, exact fallback copy
-      instructing remove/rename passphrase and kill worker/daemon processes.
+    * state write fails → error nonzero, no DB/audit mutation claimed: pre-rename
+      failure leaves prior state intact and prints exact fallback copy instructing
+      remove/rename passphrase and kill worker/daemon processes; post-rename dir-fsync
+      failure prints copy that state may already be Disabled and to rerun inspect/disable
+      (still nonzero, no DB/audit success claim).
     * state written but daemon open/DB/audit fails → keep state disabled; release lock;
       return nonzero partial copy: state is disabled for new binaries, local grant
       revocation/audit incomplete, rerun `peergent connectors disable`; if DB revocation
@@ -421,10 +433,12 @@ implemented here).
 - Host-only daemon presence: additive `ConnectorPresence { vault_path, passphrase_file,
   force_configured }` + `DaemonOptions::with_connector_presence` (default None);
   `Daemon::connector_paths()` prefers `ConnectorRuntime`, then presence, else default
-  vault/default passphrase/force=false. `open_host_daemon` (disable/enable/revoke-*)
-  sets no presence (no connector env parsing); `grants` listing uses a host-only daemon
-  with best-effort resolved presence (valid env override path/force passed; invalid env
-  falls back to default presence and still lists). No connector client/worker built.
+  vault/default passphrase/force=false. `open_host_daemon` for disable/enable/
+  revoke-account sets no presence (no connector env parsing); `grants` listing **and
+  `revoke-grant` card/listing** use a host-only daemon with best-effort resolved
+  presence (valid env override path/force passed so env-override-only config reports
+  `vault_worker`/usable accurately; invalid env falls back default presence and still
+  lists; revocation succeeds regardless). No connector client/worker built.
 - `connector_configured()` unchanged formula using shared presence helper; fresh read
   `connector_switch_state()` (returns Corrupt if lock unsafe/missing); `connector_blocked
   = state.is_blocked(configured)`; `connector_mode()` as §3.1; `connector_enabled()` =
@@ -554,10 +568,12 @@ implemented here).
     append `connector_grant_superseded` audit for the old grant inside the same tx before
     commit; audit failure rolls back create/supersede; no created audit here.
   * `finalize_connector_grant_created_audited(&mut self, actor, grant, now, audit_now)
-    -> Result<bool, StoreError>`: one immediate tx; if row exists and `revoked_at_ms IS
-    NULL`, append `connector_grant_created` audit (existing keys from grant) inside the
-    tx and return true; if missing or already revoked return false/no audit; audit
-    failure rolls back the tx and returns Err (no row change).
+    -> Result<bool, StoreError>`: one immediate tx; query active row; if exists and
+    `revoked_at_ms IS NULL`, append `connector_grant_created` audit inside tx with
+    existing keys **built from the queried committed row** (assert/ignore passed grant
+    only as identity; audit reflects DB truth) and return true; if missing or already
+    revoked return false/no audit; audit failure rolls back tx and returns Err (no row
+    change).
   * `revoke_connector_grant_audited(&mut self, actor, grant_id, now, audit_now) ->
     Result<Option<(ConnectorActionGrant,bool)>, StoreError>`: update+audit same tx
     (`human_revoked`, newly_revoked flag). If grant exists and is already revoked, still
@@ -628,7 +644,9 @@ implemented here).
   {account_handle, grants_revoked: total}`; if audit fails return retry error (rerun
   audits 0); success print existing 4-key JSON `{revoked, already_revoked,
   account_handle, grants_revoked}`. Revoke allowed while blocked.
-- `revoke-grant`: host-only daemon (never `resolve_connector_env`); store single-grant
+- `revoke-grant`: host-only daemon with best-effort resolved presence for card/listing
+  (never `resolve_connector_env` eagerly; invalid env fallback default, no hard fail);
+  store single-grant
   update+audit is one immediate transaction (audit failure rolls back update; no partial
   audit); daemon uses audited method (existing
   idempotent rerun emits `newly_revoked:false, reason:null`); CLI post-confirm daemon
@@ -699,7 +717,8 @@ implemented here).
   (no create); Enabled/Disabled with missing/unsafe lock → Corrupt; parent 0755 reader
   accepts, writer tightens owner 0755/0750/0500→0700 (0700 unchanged dir_tightened=false);
   group-writable parent refused; in-place chmod 0600 preserves inode for 0000/0400;
-  atomic temp
+  cfg(test) injectable post-rename dir-fsync failure returns error while new state may
+  be visible; atomic temp
   cleanup/rename/fsync failure old state intact; generation+nonce change, overflow error;
   exclusive lock waits bounded on held shared gate/timeout; shared gate WouldBlock/busy;
   corrupt regular/symlink repair; dir refusal; nonce absent from Debug/errors.
@@ -707,7 +726,9 @@ implemented here).
   pre-existing vault no state link blocked action_unavailable before decrypt; deleted
   state after link => daemon mode disabled/blocked; dangling vault symlink not fresh;
   concurrent disable vs link (barrier) cannot re-enable; state write failure leaves
-  Uninitialized+vault blocked; human enable with no vault then link succeeds keeping
+  Uninitialized+vault blocked (pre-rename state failure) and post-rename dir-fsync
+  failure returns error with state possibly Enabled (inspect/sync before retry);
+  human enable with no vault then link succeeds keeping
   generation/nonce; concurrent enable vs fresh link recheck writes without state change
   or fails ActionUnavailable with retry succeeding; 0755 dir fresh+existing link fail
   until stop repair/chmod; existing link/revoke/mixed tests pass; catalog/audit/CLI JSON
@@ -761,8 +782,8 @@ implemented here).
   account grant-first/daemon unavailable fallback/grants failure still removes vault/
   second revoke pass (including vault-removal-failure path)/idempotent JSON; invalid
   connector env revoke-account still revokes grants (partial if vault remains; success if
-  vault absent); revoke-grant retry copy/host-only; status/doctor fields/warnings; no
-  canary/nonce/path leaks.
+  vault absent); revoke-grant retry copy/host-only + env-override presence card;
+  status/doctor fields/warnings; no canary/nonce/path leaks.
 - **MCP/web/frontend:** status/doctor additive fields, warnings, badge/audit labels,
   types/fixtures/a11y/e2e, six tools unchanged, no mutation route, canary/path leaks.
 - **Gates:** fmt; clippy workspace local + `+1.101.0`; debug+release workspace tests;
