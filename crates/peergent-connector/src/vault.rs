@@ -26,7 +26,42 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::{
     egress::validate_endpoint_url,
     error::{ConnectorError, ConnectorErrorCode, ConnectorResult},
+    stop::{
+        ConnectorSwitchState, StopExclusive, StopGate, connector_dir_for_vault, link_blocked,
+        read_switch_state, write_atomic_strict,
+    },
 };
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum LinkTestPhase {
+    PreSealDone,
+    WithinGate,
+    BeforeStateWrite,
+}
+
+#[cfg(test)]
+type LinkTestHook = Box<dyn Fn(LinkTestPhase, &Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static LINK_TEST_HOOK: std::cell::RefCell<Option<LinkTestHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn call_link_test_hook(phase: LinkTestPhase, vault_path: &Path) {
+    LINK_TEST_HOOK.with(|hook| {
+        if let Some(callback) = hook.borrow().as_ref() {
+            callback(phase, vault_path);
+        }
+    });
+}
+
+#[cfg(test)]
+fn set_link_test_hook(hook: Option<LinkTestHook>) {
+    LINK_TEST_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
 
 pub const VAULT_DIR_NAME: &str = "connectors";
 pub const VAULT_FILE_NAME: &str = "vault.v1";
@@ -513,6 +548,26 @@ fn serialize_and_seal_vault(vault: &VaultPlaintext, passphrase: &str) -> Connect
     .map_err(|_| ConnectorError::new(ConnectorErrorCode::VaultCorrupt))
 }
 
+fn build_catalog_bytes_for_sealed(
+    vault: &VaultPlaintext,
+    sealed_vault_bytes: &[u8],
+) -> ConnectorResult<Vec<u8>> {
+    if sealed_vault_bytes.is_empty() || sealed_vault_bytes.len() > MAX_VAULT_FILE_BYTES {
+        return Err(ConnectorError::new(ConnectorErrorCode::VaultCorrupt));
+    }
+    let catalog = CatalogFile {
+        version: CATALOG_VERSION,
+        vault_sha256: sha256_hex(sealed_vault_bytes),
+        accounts: vault.accounts.iter().map(account_metadata).collect(),
+    };
+    let bytes = serde_json::to_vec(&catalog)
+        .map_err(|_| ConnectorError::new(ConnectorErrorCode::CatalogCorrupt))?;
+    if bytes.is_empty() || bytes.len() > MAX_CATALOG_FILE_BYTES {
+        return Err(ConnectorError::new(ConnectorErrorCode::CatalogCorrupt));
+    }
+    Ok(bytes)
+}
+
 fn write_catalog_for_vault(vault_path: &Path, vault: &VaultPlaintext) -> ConnectorResult<()> {
     let vault_bytes = read_private_file(
         vault_path,
@@ -554,7 +609,17 @@ pub fn link_account(
     let target = validate_endpoint_url(endpoint_url)?;
     validate_calendar_secret(kind, secret)
         .map_err(|_| ConnectorError::new(ConnectorErrorCode::Internal))?;
+    let initial_state = read_switch_state(vault_path);
+    if link_blocked(vault_path, &initial_state) {
+        return Err(ConnectorError::new(ConnectorErrorCode::ActionUnavailable));
+    }
+    // Lock order invariant: connectors.lock is acquired before any stop gate
+    // and no stop gate is held across vault decrypt/seal (Argon2id KDF).
     let _lock = acquire_lock(vault_path)?;
+    let state = read_switch_state(vault_path);
+    if link_blocked(vault_path, &state) {
+        return Err(ConnectorError::new(ConnectorErrorCode::ActionUnavailable));
+    }
     let mut vault = match load_vault_locked(vault_path, passphrase) {
         Ok(vault) => vault,
         Err(err) if err.code() == ConnectorErrorCode::VaultMissing => VaultPlaintext {
@@ -579,8 +644,76 @@ pub fn link_account(
     let metadata = account_metadata(&account);
     vault.accounts.push(account);
     let sealed = serialize_and_seal_vault(&vault, passphrase)?;
-    write_private_atomic(vault_path, sealed.as_bytes(), MAX_VAULT_FILE_BYTES)?;
-    write_catalog_for_vault(vault_path, &vault)?;
+    if sealed.is_empty() || sealed.len() > MAX_VAULT_FILE_BYTES {
+        return Err(ConnectorError::new(ConnectorErrorCode::VaultCorrupt));
+    }
+    let catalog_bytes = build_catalog_bytes_for_sealed(&vault, sealed.as_bytes())?;
+    #[cfg(test)]
+    call_link_test_hook(LinkTestPhase::PreSealDone, vault_path);
+    let parent = connector_dir_for_vault(vault_path);
+    let catalog_path = catalog_path_for_vault(vault_path);
+    match state {
+        ConnectorSwitchState::Uninitialized => {
+            // Fresh auto-init path: take the exclusive transition guard only
+            // for the pre-sealed raw writes + Enabled state write (no KDF).
+            let (exclusive, _repair) = StopExclusive::lock_for_transition(vault_path)?;
+            exclusive.verify_path(vault_path)?;
+            match exclusive.read_state(vault_path) {
+                ConnectorSwitchState::Uninitialized => {
+                    match std::fs::symlink_metadata(vault_path) {
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        _ => {
+                            return Err(ConnectorError::new(ConnectorErrorCode::ActionUnavailable));
+                        }
+                    }
+                    #[cfg(test)]
+                    call_link_test_hook(LinkTestPhase::WithinGate, vault_path);
+                    write_atomic_strict(&parent, vault_path, sealed.as_bytes())?;
+                    write_atomic_strict(&parent, &catalog_path, &catalog_bytes)?;
+                    #[cfg(test)]
+                    call_link_test_hook(LinkTestPhase::BeforeStateWrite, vault_path);
+                    exclusive.init_enabled_if_uninitialized(vault_path, now_ms)?;
+                }
+                ConnectorSwitchState::Enabled { .. } => {
+                    // A concurrent human enable won while link was sealing.
+                    // Write the pre-sealed bytes without touching state/gen/nonce.
+                    match std::fs::symlink_metadata(vault_path) {
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        _ => {
+                            return Err(ConnectorError::new(ConnectorErrorCode::ActionUnavailable));
+                        }
+                    }
+                    #[cfg(test)]
+                    call_link_test_hook(LinkTestPhase::WithinGate, vault_path);
+                    write_atomic_strict(&parent, vault_path, sealed.as_bytes())?;
+                    write_atomic_strict(&parent, &catalog_path, &catalog_bytes)?;
+                }
+                ConnectorSwitchState::Disabled { .. } | ConnectorSwitchState::Corrupt => {
+                    return Err(ConnectorError::new(ConnectorErrorCode::ActionUnavailable));
+                }
+            }
+        }
+        ConnectorSwitchState::Enabled { .. } => {
+            // Enabled path (vault present or absent): shared gate only for the
+            // pre-sealed raw writes; state/gen/nonce untouched.
+            let gate = StopGate::try_shared(vault_path)?;
+            gate.verify_path(vault_path)?;
+            if !matches!(
+                read_switch_state(vault_path),
+                ConnectorSwitchState::Enabled { .. }
+            ) {
+                return Err(ConnectorError::new(ConnectorErrorCode::ActionUnavailable));
+            }
+            #[cfg(test)]
+            call_link_test_hook(LinkTestPhase::WithinGate, vault_path);
+            write_atomic_strict(&parent, vault_path, sealed.as_bytes())?;
+            write_atomic_strict(&parent, &catalog_path, &catalog_bytes)?;
+            drop(gate);
+        }
+        ConnectorSwitchState::Disabled { .. } | ConnectorSwitchState::Corrupt => {
+            return Err(ConnectorError::new(ConnectorErrorCode::ActionUnavailable));
+        }
+    }
     Ok(metadata)
 }
 
@@ -877,5 +1010,185 @@ mod tests {
         );
         let err = validate_catalog_accounts(&[metadata("caldav")]).unwrap_err();
         assert_eq!(err.code(), ConnectorErrorCode::CatalogCorrupt);
+    }
+    #[test]
+    fn link_pre_seal_runs_without_stop_gate_and_fresh_init_holds_exclusive() {
+        use crate::stop::{
+            ConnectorSwitchState, StopExclusive, StopGate, read_switch_state, switch_state_path,
+        };
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let connectors = dir.path().join("connectors");
+        std::fs::create_dir(&connectors).unwrap();
+        std::fs::set_permissions(
+            &connectors,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let vault = vault_path(dir.path());
+        let phases = Rc::new(RefCell::new(Vec::new()));
+        let phases_hook = Rc::clone(&phases);
+        set_link_test_hook(Some(Box::new(move |phase, vault_path| {
+            phases_hook.borrow_mut().push(match phase {
+                LinkTestPhase::PreSealDone => "pre-seal-done",
+                LinkTestPhase::WithinGate => "within-gate",
+                LinkTestPhase::BeforeStateWrite => "before-state-write",
+            });
+            match phase {
+                LinkTestPhase::PreSealDone => {
+                    assert!(matches!(
+                        read_switch_state(vault_path),
+                        ConnectorSwitchState::Uninitialized
+                    ));
+                    // No stop lock is held while Argon2id sealing ran: an
+                    // exclusive transition guard can still be acquired.
+                    let (exclusive, _) = StopExclusive::lock_for_transition(vault_path).unwrap();
+                    drop(exclusive);
+                }
+                LinkTestPhase::WithinGate => {
+                    assert!(matches!(
+                        read_switch_state(vault_path),
+                        ConnectorSwitchState::Uninitialized
+                    ));
+                    // Fresh link holds StopExclusive across its raw writes:
+                    // a concurrent shared gate is rejected.
+                    assert!(StopGate::try_shared(vault_path).is_err());
+                }
+                LinkTestPhase::BeforeStateWrite => {
+                    // Force the state write after vault/catalog to fail closed.
+                    std::fs::create_dir(switch_state_path(vault_path)).unwrap();
+                }
+            }
+        })));
+        let result = link_account(
+            &vault,
+            "connector vault passphrase 123",
+            CALENDAR_HTTP_KIND,
+            "Work",
+            "https://calendar.example.com/freebusy",
+            "secret-token-123",
+            100,
+        );
+        set_link_test_hook(None);
+        assert!(result.is_err());
+        assert_eq!(
+            *phases.borrow(),
+            vec!["pre-seal-done", "within-gate", "before-state-write"]
+        );
+        assert!(vault.exists());
+        assert!(catalog_path_for_vault(&vault).exists());
+        assert_eq!(read_switch_state(&vault), ConnectorSwitchState::Corrupt);
+        // A retry is blocked before decrypt/no new state can be enabled.
+        let retry = link_account(
+            &vault,
+            "connector vault passphrase 123",
+            CALENDAR_HTTP_KIND,
+            "Work",
+            "https://calendar.example.com/freebusy",
+            "secret-token-123",
+            101,
+        );
+        assert_eq!(
+            retry.unwrap_err().code(),
+            ConnectorErrorCode::ActionUnavailable
+        );
+        assert_eq!(read_actual_account_count_for_test(&vault), 1);
+    }
+
+    #[test]
+    fn link_concurrent_human_enable_before_gate_keeps_state_and_writes_vault() {
+        use crate::stop::{ConnectorSwitchState, read_switch_state, write_switch_state};
+        let dir = tempfile::tempdir().unwrap();
+        let connectors = dir.path().join("connectors");
+        std::fs::create_dir(&connectors).unwrap();
+        std::fs::set_permissions(
+            &connectors,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let vault = vault_path(dir.path());
+        let vault_hook = vault.clone();
+        set_link_test_hook(Some(Box::new(move |phase, vault_path| {
+            if matches!(phase, LinkTestPhase::PreSealDone) {
+                assert_eq!(vault_path, vault_hook);
+                // Simulate a human enable winning after link's under-lock
+                // precheck but before link acquires the stop guard.
+                write_switch_state(vault_path, true, 777).unwrap();
+            }
+        })));
+        let meta = link_account(
+            &vault,
+            "connector vault passphrase 123",
+            CALENDAR_HTTP_KIND,
+            "Work",
+            "https://calendar.example.com/freebusy",
+            "secret-token-123",
+            100,
+        )
+        .unwrap();
+        set_link_test_hook(None);
+        let state = read_switch_state(&vault);
+        let ConnectorSwitchState::Enabled { generation, nonce } = &state else {
+            panic!("expected enabled, got {state:?}");
+        };
+        assert_eq!(*generation, 1);
+        let parsed = crate::stop::parse_switch_state_bytes(
+            &std::fs::read(crate::stop::switch_state_path(&vault)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(&parsed.nonce, nonce);
+        assert_eq!(
+            list_accounts(&vault, "connector vault passphrase 123").unwrap(),
+            vec![meta]
+        );
+    }
+
+    #[test]
+    fn link_fresh_post_rename_state_fsync_failure_returns_error_with_state_visible() {
+        use crate::stop::{ConnectorSwitchState, read_switch_state};
+        let dir = tempfile::tempdir().unwrap();
+        let connectors = dir.path().join("connectors");
+        std::fs::create_dir(&connectors).unwrap();
+        std::fs::set_permissions(
+            &connectors,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let vault = vault_path(dir.path());
+        set_link_test_hook(Some(Box::new(|phase, _vault_path| {
+            if matches!(phase, LinkTestPhase::BeforeStateWrite) {
+                crate::stop::testing_set_post_rename_fsync_failure(true);
+            }
+        })));
+        let result = link_account(
+            &vault,
+            "connector vault passphrase 123",
+            CALENDAR_HTTP_KIND,
+            "Work",
+            "https://calendar.example.com/freebusy",
+            "secret-token-123",
+            100,
+        );
+        set_link_test_hook(None);
+        crate::stop::testing_set_post_rename_fsync_failure(false);
+        assert!(result.is_err());
+        assert!(matches!(
+            read_switch_state(&vault),
+            ConnectorSwitchState::Enabled { generation: 1, .. }
+        ));
+        assert_eq!(
+            list_accounts(&vault, "connector vault passphrase 123")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    fn read_actual_account_count_for_test(vault_path: &Path) -> usize {
+        // Vault may be present while state is blocked; inspect ciphertext-free
+        // catalog count if readable, else fall back to zero accounts listed.
+        read_catalog(vault_path).map(|a| a.len()).unwrap_or(0)
     }
 }

@@ -38,6 +38,11 @@ fn set_post_rename_fsync_failure(value: bool) {
     POST_RENAME_FSYNC_FAILURE.with(|cell| cell.set(value));
 }
 
+#[cfg(test)]
+pub(crate) fn testing_set_post_rename_fsync_failure(value: bool) {
+    set_post_rename_fsync_failure(value);
+}
+
 fn lock_deadline() -> Duration {
     #[cfg(test)]
     {
