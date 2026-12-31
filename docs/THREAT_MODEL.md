@@ -1668,8 +1668,9 @@ client paths/config and grant authority in SQLite.
 same-user process can read the 0600 vault/passphrase file, attempt offline KDF guessing
 (vault Argon2id is memory-hard; passphrase file strength matters), or ptrace/manipulate
 the worker/daemon; root/OS compromise, keyloggers, and CLI/web session theft defeat the
-controls. `calendar_http` requires a public DNS name + public CA on port 443 (private
-CA/self-hosted/intranet providers fail closed). Wall-clock rollback can extend pending/
+controls. HTTP/CalDAV adapters require a public DNS name + public CA on port 443;
+private-CA, private-IP, and intranet providers fail closed, while self-hosted servers
+must use a public DNS name and public CA on port 443. Wall-clock rollback can extend pending/
 grant TTLs; slow/failing providers consume a use before execute (never refunded);
 linking alone grants no access until a human creates a grant; real Google/CalDAV OAuth/
 refresh/revocation flows, multi-device vault/connector sync, backup/restore of connector
@@ -1722,7 +1723,7 @@ MCP tools, worker protocol v1, frozen error vocabulary, vault/catalog versions, 
   local-only** and does not revoke the provider-side app password (revoke/rotate it
   manually at the provider). Credentials are visible ASCII only; no OAuth/ICS
   subscription/Google Calendar API, no discovery/PROPFIND/multistatus handling, no web/
-  MCP grant management, and no new global connector enable/disable toggle exist in
+  MCP grant management, and no new global connector enable/disable toggle exists in
   M5A1. Live providers were not tested (local fake loopback servers only); expected
   families (Nextcloud/Radicale/SabreDAV/Baikal/Fastmail) are not compatibility claims,
   Google CalDAV free-busy is unsupported, iCloud needs a concrete collection URL, and
@@ -1796,7 +1797,9 @@ calendar free/busy slots from the connector path only after a valid grant (legac
 capability/taint/turn/span, not a grant; PROTOCOL §20). Slots can never flow into automatic
 template egress after a same-turn read (`rule_of_two` forces human approval of the
 exact held template); approved free text/templates sent by a human remain permitted.
-The `calendar_http` provider sees only the bearer secret and requested time window.
+The `calendar_http` provider sees only the bearer secret and requested time window;
+for M5A1 `calendar_caldav`, the provider receives the reusable Basic credential and the
+fixed XML time-range request (see the M5A1 addition above).
 Audit events and connector diagnostics carry closed codes/ids/counts and
 `turn_message_id` only — never peer text, draft/template text, calendar slot contents
 (only window bounds and slot count), secrets, passphrases, provider bodies, or paths.

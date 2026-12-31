@@ -167,13 +167,14 @@ rule, mode, MCP caller, or harness can authorize a free-text send.
 > `revoke-account` does **not** revoke provider-side access, so revoke/rotate it manually
 > at the provider. Credentials are visible ASCII only; live providers were **not** tested
 > (local fake servers only); expected-compatible families include Nextcloud, Radicale,
-> SabreDAV/Baikal, Fastmail and similar self-hosted servers (no compatibility
+> SabreDAV/Baikal, Fastmail and similar hosted or self-hosted servers (no compatibility
 > guarantee); Google CalDAV free-busy is unsupported (OAuth Calendar API deferred); iCloud
 > needs the concrete collection URL; servers returning 207/multistatus are rejected; no
 > discovery/PROPFIND/redirects/ICS/OAuth/global toggle. Old binaries reject a mixed vault/
 > catalog containing CalDAV (`vault_corrupt`/`catalog_corrupt`) until it is removed;
 > existing HTTP-only vaults remain compatible with old and new binaries. Schema v12/epoch 5, protocol v3, six MCP tools,
-> and `calendar_http` behavior are unchanged. M5 is not complete; external independent
+> and `calendar_http` backend/worker behavior are unchanged (CLI pre-TTY validation
+> applies to both kinds). M5 is not complete; external independent
 > audit and live bug bounty remain open pre-public-launch items (not claimed complete).
 >
 > **M4 Phase 4 (delivered on `m4-security-hardening`, unreleased):** taint-aware Rule of

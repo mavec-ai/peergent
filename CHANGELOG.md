@@ -20,7 +20,9 @@ production readiness or provider compatibility is claimed.
   line (split at the first colon; username 1..=256 bytes without colon; non-empty
   password; ≤4096 bytes); no schema v12/epoch 5, vault/catalog version, protocol v3,
   worker protocol v1, six-MCP-tool, or `ConnectorErrorCode` changes. `calendar_http`
-  behavior (Bearer/JSON, media-type handling, normalization, errors) is unchanged.
+  backend/worker behavior (Bearer/JSON request, media-type rule, normalization, closed
+  error codes) is unchanged; CLI pre-TTY kind/endpoint/secret validation applies to both
+  kinds.
 - `peergent-connector` shared HTTP helpers (`src/http.rs`) plus strict CalDAV request
   builder/parser (`src/caldav.rs`): outward-rounded UTC query window with year-0001..9999
   bounds; no XML response parsing; `200 text/calendar` with strict MIME `Content-Type`
@@ -57,8 +59,8 @@ production readiness or provider compatibility is claimed.
 - Credentials are visible ASCII only; no ICS subscription, Google Calendar OAuth/API,
   discovery/PROPFIND, redirects, custom ports/private CAs, web/MCP grant management, or
   Windows support. Live providers were not tested (local fake loopback servers only);
-  expected-compatible families (Nextcloud, Radicale, SabreDAV/Baikal, Fastmail and similar
-  self-hosted servers) are not compatibility claims; Google CalDAV free-busy is
+  expected-compatible families (Nextcloud, Radicale, SabreDAV/Baikal, Fastmail and
+  similar hosted or self-hosted servers) are not compatibility claims; Google CalDAV free-busy is
   unsupported; iCloud needs the concrete collection URL; 207/multistatus responses are
   rejected. Server owns recurrence/timezone/all-day/TRANSP/STATUS expansion; response
   DTSTART/DTEND/DTSTAMP are ignored; leap seconds rejected; 403/404 status caveats.

@@ -3150,7 +3150,8 @@ Phase 3 supersedes Phase 2 schema/epoch pins (later superseded by Phase 4 v12/ep
 description `quick_replies_and_connectors`; protocol v3 wire and the six MCP tools are
 unchanged. Only the typed read action `calendar.freebusy.read` is executable in this
 phase; write action ids (`calendar.event.create`/`delete`) are closed and rejected with
-`action_not_allowed`. Real Google/CalDAV OAuth connectors remain M5.
+`action_not_allowed`. Google Calendar OAuth and ICS subscription connectors remain
+M5; the M5A1 addition below covers CalDAV Basic free-busy.
 
 **Vault and catalog.** Credentials live only in `<data_dir>/connectors/vault.v1`
 (owner-only 0600 file in 0700 dir, atomic write + lock), a sealed envelope over
@@ -3162,7 +3163,8 @@ Poly1305 with domain `peergent-connector-vault-v1` and strict version/param/size
 control chars rejected, never equal to `PEERGENT_PASSPHRASE`); only the worker and
 human CLI `sync`/`link`/`revoke-account` read its content. The daemon/MCP/web/status/
 doctor never read passphrase or vault plaintext. `catalog.json` holds cached
-display/preview metadata (`account_handle`, `kind=calendar_http`, `label`,
+display/preview metadata (`account_handle`, `kind` (`calendar_http` or
+`calendar_caldav`), `label`,
 `endpoint_host`, `scopes`, `created_at_ms`, `vault_sha256`); it is **not** an authority
 for secret operations (the unlocked vault/worker validates real accounts at
 plan/execute and rejects forged handles `account_not_found`). Vault-hash mismatch,
@@ -3274,19 +3276,22 @@ labels connector events. Adapter wrappers/hooks/plugins unset
 are unchanged. Residuals: separation is process privilege separation, not a same-UID
 security boundary (a same-user process can read the 0600 vault and attempt offline KDF
 guessing or ptrace/manipulate the worker/daemon); the vault's Argon2id cost is
-memory-hard but the passphrase file's strength matters; HTTP adapter requires a public
-DNS name + public CA on port 443 (private-CA/self-hosted/intranet providers are
-rejected); wall-clock rollback can extend pending/grant TTLs; `plan`/`execute` is
+memory-hard but the passphrase file's strength matters; HTTP/CalDAV adapters require a
+public DNS name + public CA on port 443 (private-CA, private-IP, and intranet providers
+are rejected; self-hosted servers must use a public DNS name and public CA on port 443);
+wall-clock rollback can extend pending/grant TTLs; `plan`/`execute` is
 one-use/bounded but a slow provider can consume a use on failure (never refunded); a
-root/OS compromise, keylogger, or web/CLI session theft defeats the design; real
-Google/CalDAV OAuth/refresh/revocation flows, multi-device vault sync, backup/restore
-of connector state, web grant management, and MCP connector tools are deferred to M5.
+root/OS compromise, keylogger, or web/CLI session theft defeats the design; Google
+Calendar OAuth/refresh/revocation flows, ICS subscription, multi-device vault sync,
+backup/restore of connector state, web grant management, and MCP connector tools are
+deferred to M5.
 
 **M5A1 addition — `calendar_caldav` free/busy connector (branch `m5a1-caldav-connector`, unreleased; in review).**
 This slice adds one real provider kind, `calendar_caldav`, without changing schema
 v12/`POLICY_EPOCH=5`, protocol v3 wire, the six MCP tools, `PROTOCOL_VERSION=1`, the
 frozen `ConnectorErrorCode` vocabulary, vault/catalog versions, or `calendar_http`
-behavior. M5 as a whole is not complete; ICS subscription and Google Calendar
+backend/worker behavior (CLI pre-TTY kind/endpoint/secret validation applies to both
+kinds). M5 as a whole is not complete; ICS subscription and Google Calendar
 OAuth/Calendar API are deferred to later M5 slices (no ICS recurrence/timezone engine,
 no OAuth token lifecycle, no web/MCP grant management, no global connector
 enable/disable toggle in M5A1).
@@ -3332,8 +3337,8 @@ resolved once under the 2 s deadline and only public addresses are pinned; ureq 
 `.https_only(true)`, redirects disabled, environment proxy disabled, connect 2 s / read
 4 s / overall 7 s timeouts, identity/absent `Content-Encoding`, 256 KiB body cap, and
 one request with no retries. Request headers are `Depth: 1`, `Content-Type:
-application/xml; charset=utf-8`, `Accept: text/calendar`, `User-Agent:
-peergent-connector/1`, and `Authorization: Basic <base64(username:password)>`; the body
+application/xml; charset=utf-8`, `Accept: text/calendar`,
+`User-Agent: peergent-connector/1`, and `Authorization: Basic <base64(username:password)>`; the body
 is a constant XML template with only outward-rounded validated UTC digits (start floor
 seconds, end ceil seconds; year range 0001..=9999; year-9999 max end
 `99991231T235959Z`). No CalDAV discovery/PROPFIND/calendar-query/multistatus handling,
@@ -3350,7 +3355,7 @@ media type and parameter names are case-insensitive; optional single `charset` m
 UTF-8); duplicate/other/malformed charsets and malformed/empty/trailing parameters fail
 closed; unknown syntactically valid parameters (`component`, `method`, `optinfo`,
 repeated `X-*`) are accepted and ignored. The body is parsed as strict UTF-8 iCalendar
-bytes (no XML), with exact caps: body 262144 bytes (`response_too_large` above), 8192
+bytes (no XML), with exact caps: body ≤262144 bytes (`response_too_large` if larger), 8192
 physical lines, 1023 physical content bytes excluding terminator, 65536 unfolded
 logical bytes, 2048 continuations per logical line, 4096 logical lines, 1024 raw
 `FREEBUSY` periods globally (including `FREE` and out-of-window periods), and 256
@@ -3374,8 +3379,9 @@ sorted `busy: true` slots. Error mapping is closed: body cap first
 (`response_too_large`), then `window_end <= window_start` (`invalid_window`), then all
 parse failures `provider_bad_response`; body/header/credentials never appear in errors.
 
-*Protocol/residual caveats.* `calendar_http` semantics (including its media-type and
-normalization rules) are unchanged. CalDAV Basic uses a **reusable provider app
+*Protocol/residual caveats.* `calendar_http` backend/worker semantics (including its
+media-type and normalization rules) are unchanged; CLI pre-TTY validation order applies
+to both kinds. CalDAV Basic uses a **reusable provider app
 password** — it is not a scoped OAuth token and may allow broader calendar/API access
 than free-busy depending on the provider; use a dedicated app password where supported
 and revoke/rotate it manually at the provider. **Local revocation is local-only**
@@ -3384,8 +3390,8 @@ invalidation and pending-action failure are the M5A1 kill switches; there is no 
 global enable/disable toggle) and does not revoke provider-side access. Credentials are
 visible ASCII only (spaces/UTF-8 rejected). Live providers were **not** tested in this
 slice (local fake loopback servers only); expected-compatible families include
-Nextcloud, Radicale, SabreDAV/Baikal, Fastmail and similar self-hosted CalDAV servers,
-with **no provider compatibility guarantee**. Google CalDAV requires OAuth and does not
+Nextcloud, Radicale, SabreDAV/Baikal, Fastmail and similar hosted or self-hosted CalDAV
+servers, with **no provider compatibility guarantee**. Google CalDAV requires OAuth and does not
 support `free-busy-query` (deferred M5A3); iCloud requires the concrete calendar
 collection URL; servers returning 207/multistatus are rejected; RFC 4791 `Depth` is
 optional (we send `Depth: 1` for collection members); `403` maps to
