@@ -439,3 +439,469 @@ fn stale_expected_active_grant_and_write_action_consume_are_denied_atomically() 
         0
     );
 }
+
+fn make_grant_for(
+    rel_id: &str,
+    peer: &str,
+    account: &str,
+    max_uses: u32,
+    max_window_ms: u64,
+    expires_at_ms: u64,
+    now: u64,
+) -> ConnectorActionGrant {
+    preview_connector_grant(
+        rel_id,
+        peer,
+        account,
+        CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ,
+        max_window_ms,
+        max_uses,
+        expires_at_ms,
+        now,
+    )
+    .unwrap()
+    .into_grant()
+}
+
+fn add_rel(store: &mut Store, id: &str, peer: &str, state: RelationshipState) {
+    store
+        .upsert_relationship(&stored_relationship(id, peer, state))
+        .unwrap();
+}
+
+fn audit_events(store: &Store, event: &str) -> Vec<peergent_store::AuditEntry> {
+    store
+        .list_audit()
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.event == event)
+        .collect()
+}
+
+fn install_trigger(dir: &tempfile::TempDir, sql: &str) {
+    let conn = rusqlite::Connection::open(dir.path().join("peergent.sqlite")).unwrap();
+    conn.execute_batch(sql).unwrap();
+}
+
+fn drop_trigger(dir: &tempfile::TempDir) {
+    let conn = rusqlite::Connection::open(dir.path().join("peergent.sqlite")).unwrap();
+    conn.execute_batch("DROP TRIGGER IF EXISTS fail_audit;")
+        .unwrap();
+}
+
+#[test]
+fn audited_revoke_all_atomic_exact_rows_and_audit_failure_rollback() {
+    let (dir, mut store) = store_with_rel();
+    for (id, peer) in [
+        ("rel-2", "prg_peer2"),
+        ("rel-3", "prg_peer3"),
+        ("rel-4", "prg_peer4"),
+    ] {
+        add_rel(&mut store, id, peer, RelationshipState::Active);
+    }
+    let acct1 = new_account_handle();
+    let acct2 = new_account_handle();
+    let acct3 = new_account_handle();
+    let acct4 = new_account_handle();
+    let g1 = make_grant_for("rel-1", "prg_peer", &acct1, 3, HOUR, NOW + 24 * HOUR, NOW);
+    let g2 = make_grant_for("rel-2", "prg_peer2", &acct2, 1, HOUR, NOW + 24 * HOUR, NOW);
+    let g3 = make_grant_for("rel-3", "prg_peer3", &acct3, 2, HOUR, NOW + HOUR, NOW);
+    let g4 = make_grant_for("rel-4", "prg_peer4", &acct4, 2, HOUR, NOW + 24 * HOUR, NOW);
+    for grant in [&g1, &g2, &g3, &g4] {
+        assert!(matches!(
+            store.create_connector_grant(grant, None, NOW).unwrap(),
+            CreateConnectorGrantOutcome::Created { .. }
+        ));
+    }
+    // Exhaust g2 (1 use), expire g3 at revoke time, and pause rel-4 after create.
+    let _ = store
+        .consume_connector_action_use(
+            &g2.grant_id,
+            "rel-2",
+            &acct2,
+            CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ,
+            None,
+            "act_exhaust",
+            "sha256:planned",
+            NOW + 5,
+        )
+        .unwrap();
+    add_rel(&mut store, "rel-4", "prg_peer4", RelationshipState::Paused);
+
+    // Audit failure rolls back every row update (no partial revoke).
+    install_trigger(
+        &dir,
+        "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'audit fail'); END;",
+    );
+    let revoke_at = NOW + 2 * HOUR;
+    assert!(
+        store
+            .revoke_all_connector_grants_audited("alice", revoke_at, revoke_at + 1)
+            .is_err()
+    );
+    for grant in [&g1, &g2, &g3, &g4] {
+        let row = store.get_connector_grant(&grant.grant_id).unwrap().unwrap();
+        assert_eq!(row.revoked_at_ms, None);
+    }
+    assert!(audit_events(&store, "connector_grant_revoked").is_empty());
+    drop_trigger(&dir);
+
+    let revoked = store
+        .revoke_all_connector_grants_audited("alice", revoke_at, revoke_at + 2)
+        .unwrap();
+    assert_eq!(revoked.len(), 4);
+    for grant in [&g1, &g2, &g3, &g4] {
+        let row = store.get_connector_grant(&grant.grant_id).unwrap().unwrap();
+        assert_eq!(row.revoked_at_ms, Some(revoke_at));
+        assert_eq!(
+            row.revoke_reason,
+            Some(ConnectorGrantRevokeReason::HumanRevoked)
+        );
+    }
+    let audits = audit_events(&store, "connector_grant_revoked");
+    assert_eq!(audits.len(), 4);
+    for entry in &audits {
+        assert_eq!(entry.actor, "alice");
+        assert_eq!(entry.ts_ms, revoke_at + 2);
+        let detail: serde_json::Value = serde_json::from_str(&entry.detail_json).unwrap();
+        assert_eq!(detail["newly_revoked"], serde_json::json!(true));
+        assert_eq!(detail["reason"], serde_json::json!("human_revoked"));
+        assert!(detail["grant_id"].is_string());
+        assert!(detail["rel_id"].is_string());
+        assert_eq!(
+            detail["action_id"],
+            serde_json::json!(CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ)
+        );
+    }
+    let ids: std::collections::HashSet<_> = revoked.iter().map(|g| g.grant_id.clone()).collect();
+    let audited_ids: std::collections::HashSet<_> = audits
+        .iter()
+        .map(|e| {
+            serde_json::from_str::<serde_json::Value>(&e.detail_json).unwrap()["grant_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(ids, audited_ids);
+    // Retry sees no active rows and emits no new audits.
+    assert!(
+        store
+            .revoke_all_connector_grants_audited("alice", revoke_at + 3, revoke_at + 4)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(audit_events(&store, "connector_grant_revoked").len(), 4);
+}
+
+#[test]
+fn audited_account_revoke_exact_and_atomic() {
+    let (dir, mut store) = store_with_rel();
+    add_rel(&mut store, "rel-2", "prg_peer2", RelationshipState::Active);
+    let acct = new_account_handle();
+    let other = new_account_handle();
+    let g1 = make_grant_for("rel-1", "prg_peer", &acct, 2, HOUR, NOW + 24 * HOUR, NOW);
+    let g3 = make_grant_for(
+        "rel-2",
+        "prg_peer2",
+        &other,
+        2,
+        HOUR,
+        NOW + 24 * HOUR,
+        NOW + 1,
+    );
+    store.create_connector_grant(&g1, None, NOW).unwrap();
+    // rel-2 only allows one active action grant; create g2 on rel-2 with a fresh
+    // expired-at-now? Use an extra relationship to keep both rows active.
+    add_rel(&mut store, "rel-3", "prg_peer3", RelationshipState::Active);
+    let g2 = make_grant_for("rel-3", "prg_peer3", &acct, 2, HOUR, NOW + 24 * HOUR, NOW);
+    store.create_connector_grant(&g2, None, NOW).unwrap();
+    store.create_connector_grant(&g3, None, NOW + 1).unwrap();
+    install_trigger(
+        &dir,
+        "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'audit fail'); END;",
+    );
+    assert!(
+        store
+            .revoke_connector_grants_for_account_audited("alice", &acct, NOW + 10, NOW + 11)
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .get_connector_grant(&g1.grant_id)
+            .unwrap()
+            .unwrap()
+            .revoked_at_ms,
+        None
+    );
+    assert_eq!(
+        store
+            .get_connector_grant(&g2.grant_id)
+            .unwrap()
+            .unwrap()
+            .revoked_at_ms,
+        None
+    );
+    drop_trigger(&dir);
+
+    let revoked = store
+        .revoke_connector_grants_for_account_audited("alice", &acct, NOW + 20, NOW + 21)
+        .unwrap();
+    assert_eq!(revoked.len(), 2);
+    for grant in [&g1, &g2] {
+        let row = store.get_connector_grant(&grant.grant_id).unwrap().unwrap();
+        assert_eq!(row.revoked_at_ms, Some(NOW + 20));
+        assert_eq!(
+            row.revoke_reason,
+            Some(ConnectorGrantRevokeReason::AccountRevoked)
+        );
+    }
+    assert_eq!(
+        store
+            .get_connector_grant(&g3.grant_id)
+            .unwrap()
+            .unwrap()
+            .revoked_at_ms,
+        None
+    );
+    let audits = audit_events(&store, "connector_grant_revoked");
+    assert_eq!(audits.len(), 2);
+    for entry in &audits {
+        let detail: serde_json::Value = serde_json::from_str(&entry.detail_json).unwrap();
+        assert_eq!(detail["reason"], serde_json::json!("account_revoked"));
+        assert_eq!(detail["newly_revoked"], serde_json::json!(true));
+    }
+    // Empty retry emits no new audit.
+    assert!(
+        store
+            .revoke_connector_grants_for_account_audited("alice", &acct, NOW + 22, NOW + 23)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(audit_events(&store, "connector_grant_revoked").len(), 2);
+}
+
+#[test]
+fn audited_single_grant_revoke_idempotent_audit_and_rollback() {
+    let (dir, mut store) = store_with_rel();
+    let acct = new_account_handle();
+    let g = make_grant_for("rel-1", "prg_peer", &acct, 2, HOUR, NOW + 24 * HOUR, NOW);
+    store.create_connector_grant(&g, None, NOW).unwrap();
+    let (first, newly) = store
+        .revoke_connector_grant_audited("alice", &g.grant_id, NOW + 5, NOW + 6)
+        .unwrap()
+        .unwrap();
+    assert!(newly);
+    assert_eq!(first.revoked_at_ms, Some(NOW + 5));
+    let (again, newly) = store
+        .revoke_connector_grant_audited("alice", &g.grant_id, NOW + 7, NOW + 8)
+        .unwrap()
+        .unwrap();
+    assert!(!newly);
+    assert_eq!(again.revoked_at_ms, Some(NOW + 5));
+    let audits = audit_events(&store, "connector_grant_revoked");
+    assert_eq!(audits.len(), 2);
+    let d1: serde_json::Value = serde_json::from_str(&audits[0].detail_json).unwrap();
+    assert_eq!(d1["newly_revoked"], serde_json::json!(true));
+    assert_eq!(d1["reason"], serde_json::json!("human_revoked"));
+    let d2: serde_json::Value = serde_json::from_str(&audits[1].detail_json).unwrap();
+    assert_eq!(d2["newly_revoked"], serde_json::json!(false));
+    assert!(d2["reason"].is_null());
+    assert!(
+        store
+            .revoke_connector_grant_audited(
+                "alice",
+                "cgr_00000000000000000000000000000000",
+                NOW + 9,
+                NOW + 10
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(audit_events(&store, "connector_grant_revoked").len(), 2);
+
+    // Trigger failure rolls back the update (still active) and emits no audit.
+    let acct2 = new_account_handle();
+    add_rel(&mut store, "rel-2", "prg_peer2", RelationshipState::Active);
+    let g2 = make_grant_for("rel-2", "prg_peer2", &acct2, 2, HOUR, NOW + 24 * HOUR, NOW);
+    store.create_connector_grant(&g2, None, NOW).unwrap();
+    install_trigger(
+        &dir,
+        "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'audit fail'); END;",
+    );
+    assert!(
+        store
+            .revoke_connector_grant_audited("alice", &g2.grant_id, NOW + 11, NOW + 12)
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .get_connector_grant(&g2.grant_id)
+            .unwrap()
+            .unwrap()
+            .revoked_at_ms,
+        None
+    );
+    assert_eq!(audit_events(&store, "connector_grant_revoked").len(), 2);
+    drop_trigger(&dir);
+}
+
+#[test]
+fn audited_create_supersede_and_finalize_are_atomic() {
+    let (dir, mut store) = store_with_rel();
+    let acct = new_account_handle();
+    let g1 = make_grant_for("rel-1", "prg_peer", &acct, 2, HOUR, NOW + 24 * HOUR, NOW);
+    assert!(matches!(
+        store.create_connector_grant(&g1, None, NOW).unwrap(),
+        CreateConnectorGrantOutcome::Created { .. }
+    ));
+    let g2 = make_grant_for(
+        "rel-1",
+        "prg_peer",
+        &acct,
+        3,
+        HOUR,
+        NOW + 24 * HOUR,
+        NOW + 10,
+    );
+    let CreateConnectorGrantOutcome::Created { superseded, .. } = store
+        .create_connector_grant_audited("alice", &g2, Some(&g1.grant_id), NOW + 10, NOW + 11)
+        .unwrap()
+    else {
+        panic!("expected created");
+    };
+    assert_eq!(superseded.as_deref(), Some(g1.grant_id.as_str()));
+    let old = store.get_connector_grant(&g1.grant_id).unwrap().unwrap();
+    assert_eq!(
+        old.revoke_reason,
+        Some(ConnectorGrantRevokeReason::Superseded)
+    );
+    let superseded_audits = audit_events(&store, "connector_grant_superseded");
+    assert_eq!(superseded_audits.len(), 1);
+    let d: serde_json::Value = serde_json::from_str(&superseded_audits[0].detail_json).unwrap();
+    assert_eq!(d["grant_id"], serde_json::json!(g1.grant_id));
+    assert_eq!(d["replaced_by"], serde_json::json!(g2.grant_id));
+    assert_eq!(d["rel_id"], serde_json::json!("rel-1"));
+    assert_eq!(
+        d["action_id"],
+        serde_json::json!(CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ)
+    );
+    assert!(audit_events(&store, "connector_grant_created").is_empty());
+
+    // Finalize uses the queried committed DB row, not a tampered candidate.
+    let mut tampered = g2.clone();
+    tampered.max_uses = 99;
+    assert!(
+        store
+            .finalize_connector_grant_created_audited("alice", &tampered, NOW + 12, NOW + 13)
+            .unwrap()
+    );
+    let created = audit_events(&store, "connector_grant_created");
+    assert_eq!(created.len(), 1);
+    let created_detail: serde_json::Value = serde_json::from_str(&created[0].detail_json).unwrap();
+    assert_eq!(created_detail["grant_id"], serde_json::json!(g2.grant_id));
+    assert_eq!(created_detail["max_uses"], serde_json::json!(3));
+    assert_eq!(created_detail["max_window_ms"], serde_json::json!(HOUR));
+    assert_eq!(
+        created_detail["expires_at_ms"],
+        serde_json::json!(NOW + 24 * HOUR)
+    );
+    assert_eq!(created_detail["account_handle"], serde_json::json!(acct));
+    assert_eq!(
+        created_detail["peer_agent_id"],
+        serde_json::json!("prg_peer")
+    );
+    assert_eq!(created_detail["rel_id"], serde_json::json!("rel-1"));
+    assert!(created_detail["grant_hash"].is_string());
+
+    // Finalize on revoked/missing row returns false and emits no audit.
+    let acct2 = new_account_handle();
+    add_rel(&mut store, "rel-2", "prg_peer2", RelationshipState::Active);
+    let g3 = make_grant_for("rel-2", "prg_peer2", &acct2, 2, HOUR, NOW + 24 * HOUR, NOW);
+    store.create_connector_grant(&g3, None, NOW).unwrap();
+    let _ = store
+        .revoke_connector_grant_audited("alice", &g3.grant_id, NOW + 20, NOW + 21)
+        .unwrap()
+        .unwrap();
+    assert!(
+        !store
+            .finalize_connector_grant_created_audited("alice", &g3, NOW + 22, NOW + 23)
+            .unwrap()
+    );
+    assert_eq!(audit_events(&store, "connector_grant_created").len(), 1);
+    let missing = make_grant_for(
+        "rel-2",
+        "prg_peer2",
+        &new_account_handle(),
+        2,
+        HOUR,
+        NOW + 24 * HOUR,
+        NOW,
+    );
+    assert!(
+        !store
+            .finalize_connector_grant_created_audited("alice", &missing, NOW + 24, NOW + 25)
+            .unwrap()
+    );
+    assert_eq!(audit_events(&store, "connector_grant_created").len(), 1);
+
+    // Trigger on created-event fails finalize and leaves row state unchanged.
+    install_trigger(
+        &dir,
+        "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log WHEN NEW.event = 'connector_grant_created' BEGIN SELECT RAISE(ABORT, 'audit fail'); END;",
+    );
+    let acct4 = new_account_handle();
+    add_rel(&mut store, "rel-4", "prg_peer4", RelationshipState::Active);
+    let g4 = make_grant_for("rel-4", "prg_peer4", &acct4, 2, HOUR, NOW + 24 * HOUR, NOW);
+    store.create_connector_grant(&g4, None, NOW).unwrap();
+    assert!(
+        store
+            .finalize_connector_grant_created_audited("alice", &g4, NOW + 30, NOW + 31)
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .get_connector_grant(&g4.grant_id)
+            .unwrap()
+            .unwrap()
+            .revoked_at_ms,
+        None
+    );
+    assert_eq!(audit_events(&store, "connector_grant_created").len(), 1);
+    drop_trigger(&dir);
+
+    // Generic audit trigger with a prior active grant rolls back create+supersede.
+    let acct5 = new_account_handle();
+    add_rel(&mut store, "rel-5", "prg_peer5", RelationshipState::Active);
+    let g5 = make_grant_for("rel-5", "prg_peer5", &acct5, 2, HOUR, NOW + 24 * HOUR, NOW);
+    store.create_connector_grant(&g5, None, NOW).unwrap();
+    let g6 = make_grant_for(
+        "rel-5",
+        "prg_peer5",
+        &acct5,
+        2,
+        HOUR,
+        NOW + 24 * HOUR,
+        NOW + 40,
+    );
+    install_trigger(
+        &dir,
+        "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'audit fail'); END;",
+    );
+    assert!(
+        store
+            .create_connector_grant_audited("alice", &g6, Some(&g5.grant_id), NOW + 40, NOW + 41)
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .get_connector_grant(&g5.grant_id)
+            .unwrap()
+            .unwrap()
+            .revoked_at_ms,
+        None
+    );
+    assert!(store.get_connector_grant(&g6.grant_id).unwrap().is_none());
+    assert_eq!(audit_events(&store, "connector_grant_superseded").len(), 1);
+    drop_trigger(&dir);
+}

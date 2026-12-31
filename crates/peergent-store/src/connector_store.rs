@@ -207,6 +207,36 @@ impl Store {
         expected_active_grant_id: Option<&str>,
         now: u64,
     ) -> Result<CreateConnectorGrantOutcome, StoreError> {
+        self.create_connector_grant_inner(grant, expected_active_grant_id, now, None)
+    }
+
+    /// Audited create/supersede: when an active prior grant is superseded its
+    /// `connector_grant_superseded` audit is appended inside the same immediate
+    /// transaction; audit failure rolls back create + supersede. `connector_grant_created`
+    /// is emitted later by `finalize_connector_grant_created_audited`.
+    pub fn create_connector_grant_audited(
+        &mut self,
+        actor: &str,
+        grant: &ConnectorActionGrant,
+        expected_active_grant_id: Option<&str>,
+        now: u64,
+        audit_now: u64,
+    ) -> Result<CreateConnectorGrantOutcome, StoreError> {
+        self.create_connector_grant_inner(
+            grant,
+            expected_active_grant_id,
+            now,
+            Some((actor, audit_now)),
+        )
+    }
+
+    fn create_connector_grant_inner(
+        &mut self,
+        grant: &ConnectorActionGrant,
+        expected_active_grant_id: Option<&str>,
+        now: u64,
+        audit: Option<(&str, u64)>,
+    ) -> Result<CreateConnectorGrantOutcome, StoreError> {
         if let Err(err) = grant.verify_integrity() {
             return Ok(CreateConnectorGrantOutcome::Invalid(err));
         }
@@ -295,11 +325,72 @@ impl Store {
                 grant.grant_hash,
             ],
         )?;
+        if let Some(replaced) = superseded.as_deref()
+            && let Some((actor, audit_now)) = audit
+        {
+            let detail = serde_json::json!({
+                "grant_id": replaced,
+                "rel_id": grant.relationship_id,
+                "action_id": grant.action_id,
+                "replaced_by": grant.grant_id,
+            });
+            Self::append_audit_conn(
+                &tx,
+                actor,
+                "connector_grant_superseded",
+                &detail.to_string(),
+                audit_now,
+            )?;
+        }
         tx.commit()?;
         Ok(CreateConnectorGrantOutcome::Created {
             grant: grant.clone(),
             superseded,
         })
+    }
+
+    /// Finalize a created grant atomically: check the committed row is still
+    /// active (`revoked_at_ms IS NULL`) and append `connector_grant_created`
+    /// built from the queried DB row inside one immediate tx. Returns false with
+    /// no audit when missing/revoked; audit failure rolls back only that tx.
+    pub fn finalize_connector_grant_created_audited(
+        &mut self,
+        actor: &str,
+        grant: &ConnectorActionGrant,
+        _now: u64,
+        audit_now: u64,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(row) = grant_row_conn(&tx, &grant.grant_id)? else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        if row.revoked_at_ms.is_some() {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let detail = serde_json::json!({
+            "grant_id": row.grant_id,
+            "rel_id": row.relationship_id,
+            "peer_agent_id": row.peer_agent_id,
+            "account_handle": row.account_handle,
+            "action_id": row.action_id,
+            "max_window_ms": row.max_window_ms,
+            "max_uses": row.max_uses,
+            "expires_at_ms": row.expires_at_ms,
+            "grant_hash": row.grant_hash,
+        });
+        Self::append_audit_conn(
+            &tx,
+            actor,
+            "connector_grant_created",
+            &detail.to_string(),
+            audit_now,
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn get_connector_grant(
@@ -426,6 +517,176 @@ impl Store {
         }
         tx.commit()?;
         Ok(ids)
+    }
+
+    /// Atomically revoke every row with `revoked_at_ms IS NULL`, appending one
+    /// `connector_grant_revoked` audit per row inside the same immediate tx.
+    pub fn revoke_all_connector_grants_audited(
+        &mut self,
+        actor: &str,
+        now: u64,
+        audit_now: u64,
+    ) -> Result<Vec<ConnectorActionGrant>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT grant_id FROM connector_action_grants
+                 WHERE revoked_at_ms IS NULL
+                 ORDER BY created_at_ms ASC, grant_id ASC",
+            )?;
+            let mapped = stmt.query_map([], |row| row.get(0))?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row?);
+            }
+            out
+        };
+        let mut revoked = Vec::with_capacity(ids.len());
+        for id in ids {
+            let changed = tx.execute(
+                "UPDATE connector_action_grants
+                 SET revoked_at_ms = ?1, revoke_reason = 'human_revoked'
+                 WHERE grant_id = ?2 AND revoked_at_ms IS NULL",
+                params![u64_to_i64(now)?, id],
+            )?;
+            if changed != 1 {
+                return Err(StoreError::Corrupt(
+                    "connector grant disappeared during revoke".to_string(),
+                ));
+            }
+            let grant = grant_row_conn(&tx, &id)?.ok_or_else(|| {
+                StoreError::Corrupt("connector grant disappeared during revoke".to_string())
+            })?;
+            let detail = serde_json::json!({
+                "grant_id": grant.grant_id,
+                "rel_id": grant.relationship_id,
+                "action_id": grant.action_id,
+                "newly_revoked": true,
+                "reason": "human_revoked",
+            });
+            Self::append_audit_conn(
+                &tx,
+                actor,
+                "connector_grant_revoked",
+                &detail.to_string(),
+                audit_now,
+            )?;
+            revoked.push(grant);
+        }
+        tx.commit()?;
+        Ok(revoked)
+    }
+
+    /// Atomically revoke all active grants for one account (`account_revoked`),
+    /// appending per-grant audits inside the same immediate tx.
+    pub fn revoke_connector_grants_for_account_audited(
+        &mut self,
+        actor: &str,
+        account_handle: &str,
+        now: u64,
+        audit_now: u64,
+    ) -> Result<Vec<ConnectorActionGrant>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT grant_id FROM connector_action_grants
+                 WHERE account_handle = ?1 AND revoked_at_ms IS NULL
+                 ORDER BY created_at_ms ASC, grant_id ASC",
+            )?;
+            let mapped = stmt.query_map(params![account_handle], |row| row.get(0))?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row?);
+            }
+            out
+        };
+        let mut revoked = Vec::with_capacity(ids.len());
+        for id in ids {
+            let changed = tx.execute(
+                "UPDATE connector_action_grants
+                 SET revoked_at_ms = ?1, revoke_reason = 'account_revoked'
+                 WHERE grant_id = ?2 AND revoked_at_ms IS NULL",
+                params![u64_to_i64(now)?, id],
+            )?;
+            if changed != 1 {
+                return Err(StoreError::Corrupt(
+                    "connector grant disappeared during revoke".to_string(),
+                ));
+            }
+            let grant = grant_row_conn(&tx, &id)?.ok_or_else(|| {
+                StoreError::Corrupt("connector grant disappeared during revoke".to_string())
+            })?;
+            let detail = serde_json::json!({
+                "grant_id": grant.grant_id,
+                "rel_id": grant.relationship_id,
+                "action_id": grant.action_id,
+                "newly_revoked": true,
+                "reason": "account_revoked",
+            });
+            Self::append_audit_conn(
+                &tx,
+                actor,
+                "connector_grant_revoked",
+                &detail.to_string(),
+                audit_now,
+            )?;
+            revoked.push(grant);
+        }
+        tx.commit()?;
+        Ok(revoked)
+    }
+
+    /// Audited single-grant revoke. Existing revoked rows still append the
+    /// idempotent `newly_revoked:false, reason:null` audit inside the tx; missing
+    /// grants return None with no audit. Audit failure rolls back any update.
+    pub fn revoke_connector_grant_audited(
+        &mut self,
+        actor: &str,
+        grant_id: &str,
+        now: u64,
+        audit_now: u64,
+    ) -> Result<Option<(ConnectorActionGrant, bool)>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(existing) = grant_row_conn(&tx, grant_id)? else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let (grant, newly) = if existing.revoked_at_ms.is_some() {
+            (existing, false)
+        } else {
+            tx.execute(
+                "UPDATE connector_action_grants
+                 SET revoked_at_ms = ?1, revoke_reason = 'human_revoked'
+                 WHERE grant_id = ?2 AND revoked_at_ms IS NULL",
+                params![u64_to_i64(now)?, grant_id],
+            )?;
+            let updated = grant_row_conn(&tx, grant_id)?.ok_or_else(|| {
+                StoreError::Corrupt("connector grant disappeared during revoke".to_string())
+            })?;
+            (updated, true)
+        };
+        let detail = serde_json::json!({
+            "grant_id": grant.grant_id,
+            "rel_id": grant.relationship_id,
+            "action_id": grant.action_id,
+            "newly_revoked": newly,
+            "reason": if newly { Some("human_revoked") } else { None },
+        });
+        Self::append_audit_conn(
+            &tx,
+            actor,
+            "connector_grant_revoked",
+            &detail.to_string(),
+            audit_now,
+        )?;
+        tx.commit()?;
+        Ok(Some((grant, newly)))
     }
 
     pub fn prune_connector_grants(&mut self, now: u64) -> Result<(), StoreError> {
