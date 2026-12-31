@@ -1,6 +1,7 @@
-//! Worker-internal calendar backend: strict reference `calendar_http` adapter.
-//! The endpoint and credential come only from the unlocked vault; action params
-//! are bounded times. Provider bodies/headers are never logged or surfaced.
+//! Worker-internal calendar backends: strict reference `calendar_http`
+//! adapter plus the default kind router (CalDAV lives in `caldav`). Endpoint
+//! and credential come only from the unlocked vault; action params are bounded
+//! times. Provider bodies/headers are never logged or surfaced.
 
 use std::time::Duration;
 

@@ -1107,8 +1107,10 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   branch `m4-security-hardening` (unreleased; deterministic policy + explicit residuals);
   calendar connector vault/privsep + typed `calendar.freebusy.read` grants (M4 Phase 3,
   schema v11/epoch 4) and taint-aware Rule of Two (M4 Phase 4, schema v12/epoch 5) are
-  delivered on branch (unreleased; PROTOCOL §19/§20), while real Google/CalDAV OAuth
-  connectors and stored-connection pooling are not implemented yet. Without
+  delivered on branch (unreleased; PROTOCOL §19/§20); M5A1 (`m5a1-caldav-connector`,
+  unreleased/in review) adds CalDAV Basic free-busy via `calendar_caldav`, while ICS
+  subscription, Google Calendar OAuth/Calendar API connectors, and stored-connection
+  pooling are not implemented yet. Without
   a reachable iroh relay/direct path or a configured Postbox relay, a peer still needs a
   reachable TCP listen address (LAN, Tailscale, port-forward, or public host).
 - **M3 Tasks 1–5 hybrid PQ, identity lifecycle, rule/approval UX, local web control
@@ -1132,9 +1134,10 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
 - **Strict Linux ACP sandbox + per-run containment shipped in Phase 1.5; macOS
   fail-closed.** The built-in broker remains a bounded model agent with only
   `calendar_freebusy`; Phase 3 (delivered on branch, unreleased) adds the encrypted
-  connector vault, privilege-separated worker, SSRF-safe `calendar_http` adapter, and
+  connector vault, privilege-separated worker, SSRF-safe `calendar_http` adapter (plus
+  `calendar_caldav` free-busy on unreleased branch `m5a1-caldav-connector`), and
   human-issued typed `calendar.freebusy.read` grants (stub only when connector mode is
-  off; see Phase 3 section). Real CalDAV/Google OAuth connectors remain M5. The optional ACP runtime runs only `opencode acp` inside Linux bubblewrap +
+  off; see Phase 3 section). ICS subscription and Google Calendar OAuth remain M5. The optional ACP runtime runs only `opencode acp` inside Linux bubblewrap +
   seccomp + per-run CONNECT egress proxy/relay, with OpenCode v2 SQLite credential
   staging, deny-all ACP permissions, and a per-run systemd user scope enforcing
   CPU/memory/PID limits plus size-capped tmpfs workspace and RLIMIT_FSIZE (AppArmor bwrap
@@ -1171,8 +1174,9 @@ PROTOCOL §13 and the binding design is `2026-12-28-peergent-m3-identity-lifecyc
   (macOS microVM Phase 1b parked). **Phase 2 (delivered on branch, unreleased)** adds
   quick replies/templates schema v10 + `peergent_list_templates`; **Phase 3 connector
   vault/privsep + typed `calendar.freebusy.read` grants (schema v11/epoch 4) and
-  taint-aware Rule of Two (schema v12/epoch 5) delivered on branch (unreleased); not
-  shipped:** real CalDAV/Google OAuth connectors, containers/gVisor,
+  taint-aware Rule of Two (schema v12/epoch 5) delivered on branch (unreleased); M5A1
+  CalDAV Basic free-busy on `m5a1-caldav-connector` (unreleased/in review); not
+  shipped:** ICS subscription, Google Calendar OAuth/Calendar API connectors, containers/gVisor,
   CPU/memory limits outside per-run scope (no global aggregate cap), macOS microVM, full
   CaMeL interpreter, DLP, TLS MITM/SOCKS proxy, or external security audit.
 
@@ -1674,6 +1678,62 @@ state, web grant management, MCP connector tools, and ACP connector access are d
 Existing Phase 0/1.5/2 residuals (heuristic injection
 detection, template selection steering, Postbox classical sealing/n0 relays, macOS ACP
 fail-closed/Phase 1b parked, regex/ML classifier deferred) remain unchanged.
+
+### M5A1 addition — `calendar_caldav` free/busy connector (branch `m5a1-caldav-connector`, unreleased; in review)
+
+M5A1 adds the first real provider kind, `calendar_caldav`, through the same vault/worker/
+grant/audit boundary; it does not change schema v12/epoch 5, protocol v3 wire, the six
+MCP tools, worker protocol v1, frozen error vocabulary, vault/catalog versions, or
+`calendar_http` semantics.
+
+- **Assets and authority.** A CalDAV credential is the existing single vault secret in
+  visible-ASCII `username:password` form (split at first colon; username 1..=256 bytes,
+  no colon; non-empty password; ≤4096 bytes total); there is no new `username` field or
+  catalog field. Only the worker and human CLI decrypt it. The worker constructs the
+  reusable HTTP Basic header in memory (`base64` standard into a zeroized buffer) and
+  sends it only to the configured exact collection URL. The provider sees the reusable
+  app password, worker IP, request timing/headers, and requested window, and returns
+  only busy intervals; the daemon/broker sees catalog metadata (`kind`, label,
+  `endpoint_host`, scopes), grant/use records, and returned busy slots. Username,
+  password, encoded header, and endpoint path never appear in catalog/audit/status/
+  doctor/MCP/web/CLI JSON/errors/logs; the link audit keeps its existing detail keys.
+- **Controls.** Default worker routing selects `calendar_http` or `calendar_caldav` by
+  vault-validated kind and unknown kinds fail `action_unavailable` before network I/O;
+  each backend guards its own kind. CalDAV validation order rejects wrong kind, write
+  actions (`action_not_allowed`), malformed credentials, invalid window/span, invalid
+  endpoint, and out-of-year windows before DNS/network. Egress reuses the same pinned
+  public-address resolver, HTTPS/public-CA/443/path policy, redirects(0), environment
+  proxy off, 2 s/4 s/7 s timeouts, identity-encoding-only, 256 KiB cap, single request,
+  and no retries; a self-spawn child test verifies proxy environment variables are not
+  used. Only HTTP 200 `text/calendar` is accepted; strict MIME Content-Type validation
+  and a strict bounded VFREEBUSY parser reject XML/multistatus/207, VEVENT/other
+  components, recurrence/event properties inside VFREEBUSY (`RRULE`/`RDATE`/`EXDATE`/
+  `EXRULE` etc.), malformed syntax/dates/durations, controls/invalid UTF-8, raw blank
+  lines, and oversize bodies/lines/folds/periods. Ignored properties are opaque and
+  never decoded/surfaced; >256 coalesced busy intervals fails closed rather than
+  truncating. Errors are closed codes only; tests sweep canary credentials/headers and
+  provider content through errors, CLI, catalog, audit, and diagnostics. Mixed HTTP +
+  CalDAV vaults are accepted by vault/catalog validation with explicit old-binary
+  rollback behavior (old binaries reject the whole mixed vault/catalog).
+- **Explicit residuals.** Basic uses a **reusable app password**, not a scoped OAuth
+  token; it may be broader than free-busy depending on the provider — recommend a
+  dedicated app password. Local `revoke-account`/`revoke-grant`, passphrase/vault
+  removal, and worker cache invalidation are the kill switches; **local revocation is
+  local-only** and does not revoke the provider-side app password (revoke/rotate it
+  manually at the provider). Credentials are visible ASCII only; no OAuth/ICS
+  subscription/Google Calendar API, no discovery/PROPFIND/multistatus handling, no web/
+  MCP grant management, and no new global connector enable/disable toggle exist in
+  M5A1. Live providers were not tested (local fake loopback servers only); expected
+  families (Nextcloud/Radicale/SabreDAV/Baikal/Fastmail) are not compatibility claims,
+  Google CalDAV free-busy is unsupported, iCloud needs a concrete collection URL, and
+  servers returning 207/multistatus are rejected. The server owns recurrence/timezone/
+  all-day/TRANSP/STATUS expansion; response DTSTART/DTEND/DTSTAMP are ignored for slot
+  math (window clipping governs); leap seconds are rejected; RFC 4791 `Depth` is
+  optional (we send `Depth: 1`); 403 maps to `provider_auth_failed` and 404 may mean
+  missing read-free-busy privilege though the frozen status map cannot distinguish
+  causes. Existing residuals (same-UID, public CA/443/no private CAs, wall-clock
+  rollback, slow provider consumes a use, no-refund, etc.) remain. External independent
+  audit and live bug bounty remain open pre-public-launch items.
 
 ## M4 Phase 4 — taint-aware Rule of Two and exit hardening (branch `m4-security-hardening`, unreleased)
 

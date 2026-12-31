@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
-//! M4 Phase 3 connector security core: encrypted credential vault, metadata
-//! catalog, privilege-separated worker protocol/client, and the SSRF-safe
-//! reference `calendar_http` free/busy backend.
+//! Connector security core: encrypted credential vault, metadata catalog,
+//! privilege-separated worker protocol/client, and the SSRF-safe
+//! `calendar_http`/`calendar_caldav` free/busy backends.
 
 pub mod backend;
 pub mod caldav;

@@ -96,10 +96,12 @@ rule, mode, MCP caller, or harness can authorize a free-text send.
 > typed quick replies/templates (schema v10, `peergent_list_templates`, returning MCP to
 > six tools), Phase 3 connector credential vault/privilege separation (schema v11), and
 > Phase 4 taint-aware Rule of Two + M4 exit hardening (schema v12/epoch 5) are delivered
-> on the branch as summarized below; real Google/CalDAV OAuth connectors remain M5. The reference Postbox relay is an in-memory plain-TCP service for
-> local/private testing; the deployable durable/TLS/QUIC/admission-controlled
-> **Concierge** service is M6 (same protocol). Also not included: real calendar
-> connectors, shared Spaces, ML classifier model (explicitly deferred/not planned in current scope), hybrid PQ Postbox record sealing,
+> on the branch as summarized below. M5A1 (branch `m5a1-caldav-connector`, unreleased,
+> in review) adds real CalDAV free-busy (`calendar_caldav`); ICS subscription and Google
+> Calendar OAuth remain planned M5 follow-ups. The reference Postbox relay is an
+> in-memory plain-TCP service for local/private testing; the deployable durable/TLS/QUIC/
+> admission-controlled **Concierge** service is M6 (same protocol). Also not included:
+> ICS/Google Calendar OAuth connectors, shared Spaces, ML classifier model (explicitly deferred/not planned in current scope), hybrid PQ Postbox record sealing,
 > multi-device message/roster sync or cloud escrow/remote wipe, web identity/key/device
 > management, SSO/SCIM/DLP/SIEM/MDM, or audited crypto dependencies. See
 > [docs/ROADMAP.md](docs/ROADMAP.md).
@@ -145,8 +147,34 @@ rule, mode, MCP caller, or harness can authorize a free-text send.
 > fail closed). `status`/doctor/MCP/web expose closed connector metadata only (no paths/
 > secrets/raw errors); MCP remains exactly six tools with read-only
 > `AgentHandle::connector_status()`. Residuals: process separation is not a same-UID
-> boundary; real Google/CalDAV OAuth, multi-device vault sync, web grant management, and
-> MCP connector tools remain M5. Full contract: PROTOCOL §19 and THREAT_MODEL.
+> boundary; Google Calendar OAuth, ICS subscription, multi-device vault sync, web grant
+> management, and MCP connector tools remain M5. Full contract: PROTOCOL §19 and
+> THREAT_MODEL.
+>
+> **M5A1 addition (branch `m5a1-caldav-connector`, unreleased; in review):** adds the
+> real `calendar_caldav` free/busy connector using RFC 4791 `free-busy-query` REPORT
+> over HTTPS Basic auth. The existing sealed secret field holds one visible-ASCII
+> `username:password` line (split at first colon; no schema/catalog/vault-version
+> change); the worker builds the Basic header in memory and routes by kind with zero
+> network for unknown kinds. Request/response policy matches M4: public DNS/HTTPS/443,
+> pinned addresses, no redirects/proxy/retries, 2s/4s/7s timeouts, identity encoding,
+> 256 KiB cap, strict `text/calendar` MIME and bounded VFREEBUSY parser (no XML
+> response parsing; VEVENT/207 multistatus/recurrence properties rejected; >256
+> coalesced busy intervals fails closed). CLI: `peergent connectors link --kind
+> calendar-caldav --endpoint https://<dav-host>/<collection>/ --label ... --secret-file
+> ...`. **Provider/credential caveats:** CalDAV uses a reusable Basic app password that
+> may be broader than free-busy — use a dedicated app password where supported; local
+> `revoke-account` does **not** revoke provider-side access, so revoke/rotate it manually
+> at the provider. Credentials are visible ASCII only; live providers were **not** tested
+> (local fake servers only); expected-compatible families include Nextcloud, Radicale,
+> SabreDAV/Baikal, Fastmail and similar self-hosted servers (no compatibility
+> guarantee); Google CalDAV free-busy is unsupported (OAuth Calendar API deferred); iCloud
+> needs the concrete collection URL; servers returning 207/multistatus are rejected; no
+> discovery/PROPFIND/redirects/ICS/OAuth/global toggle. Old binaries reject a mixed vault/
+> catalog containing CalDAV (`vault_corrupt`/`catalog_corrupt`) until it is removed;
+> existing HTTP-only vaults remain compatible with old and new binaries. Schema v12/epoch 5, protocol v3, six MCP tools,
+> and `calendar_http` behavior are unchanged. M5 is not complete; external independent
+> audit and live bug bounty remain open pre-public-launch items (not claimed complete).
 >
 > **M4 Phase 4 (delivered on `m4-security-hardening`, unreleased):** taint-aware Rule of
 > Two + M4 exit hardening, schema **v12** (`SCHEMA_VERSION=12`, `POLICY_EPOCH=5`,
@@ -443,9 +471,10 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
   `trusted` preset grants `calendar.freebusy.read`; the default `restricted` does not) and
   re-checked on every tool query. When connector mode is active (`vault_worker`, Phase 3),
   the broker instead requires a human-issued bounded `calendar.freebusy.read` grant and
-  executes through the privilege-separated connector worker (`calendar_http`); the
-  deterministic synthetic stub is used only when connector mode is off. Real
-  CalDAV/Google OAuth connectors remain M5.
+  executes through the privilege-separated connector worker (`calendar_http` or, on the
+  unreleased M5A1 branch, `calendar_caldav`); the deterministic synthetic stub is used
+  only when connector mode is off. ICS subscription and Google Calendar OAuth remain
+  planned M5 follow-ups (M5A1 adds CalDAV Basic free-busy, unreleased/in review).
   Manual and auto-draft share the untrusted budget; local human `peergent send` is exempt.
 - **ACP runtime adapter (Phase 1.5: strict Linux sandbox + containment, opt-in manual)**:
   `peergent ask --runtime acp` runs only `opencode acp` inside Linux bubblewrap (explicit
@@ -712,9 +741,12 @@ runs `peergent peers set-preset --peer prg_<bob> --preset collaborator` (adds `f
 effect immediately. When connector mode is off, the default connector is a deterministic
 synthetic stub (`StubFreeBusyProvider`; first and last thirds busy, middle third free);
 when connector mode is `vault_worker` (Phase 3), the broker requires an active human-issued
-`calendar.freebusy.read` grant and uses the connector worker (`calendar_http`), failing
-closed if the grant/worker is missing/denied. Real CalDAV/Google OAuth connectors are M5,
-and no shell/network tools are exposed to the broker model.
+`calendar.freebusy.read` grant and uses the connector worker (`calendar_http`, plus
+`calendar_caldav` on the unreleased M5A1 branch), failing closed if the grant/worker is
+missing/denied. Live providers are not tested (local fake loopback servers only); CalDAV
+Basic uses a reusable app password and local revocation does not revoke it at the
+provider — see the M5A1 caveats above. ICS/Google OAuth remain planned M5 follow-ups, and
+no shell/network tools are exposed to the broker model.
 
 Auto-draft safety rails: only newly stored inbound envelopes trigger it (never duplicates),
 it runs detached after the ack pinned to the triggering relationship, and it is skipped
@@ -901,7 +933,7 @@ outbound delivery.
 | `peergent templates create/list/revoke` | human (TTY create/revoke) | Manage human-authored immutable exact-text quick replies (`create` preview card + typed yes with absolute expiry/hash recheck; `list` read-only incl. terminal/corrupt rows; `revoke` immediate/idempotent) |
 | `peergent connectors accounts [--json]` | read-only | List connector account metadata from the fresh catalog (no passphrase/daemon) |
 | `peergent connectors sync` | human (TTY) | Rebuild catalog metadata from the unlocked vault (passphrase file) |
-| `peergent connectors link --kind calendar-http --endpoint URL --label LABEL --secret-file PATH` | human (TTY) | Link an encrypted connector account (owner-only 0600 secret file, card + typed yes; linking alone grants no access) |
+| `peergent connectors link --kind calendar-http --endpoint URL --label LABEL --secret-file PATH` (or `--kind calendar-caldav`) | human (TTY) | Link an encrypted connector account (owner-only 0600 single-line secret file: opaque token for `calendar-http`, visible-ASCII `username:password` for `calendar-caldav`; HTTPS public endpoint; card + typed yes; linking alone grants no access; CalDAV uses a reusable Basic app password and local revoke does not revoke it at the provider) |
 | `peergent connectors revoke-account <acct>` | human (TTY) | Remove an account from vault+catalog and revoke all grants (idempotent; independent daemon health) |
 | `peergent connectors grant --peer P --account A --action calendar.freebusy.read [--max-window-hours N] [--expires-in-hours N] [--max-uses N] [--dry-run]` | human (TTY except `--dry-run`) | Preview/create a bounded connector action grant (grant id/hash/absolute expiry + typed yes; stale 409) |
 | `peergent connectors grants [--peer P] [--json]` | read-only | List connector action grants including terminal/old relationships |
@@ -989,7 +1021,7 @@ crates/
   peergent-crypto/    v3 identity/generations, keystore v3/v2/v1, prg3 invites, dev1 enrollment codes, backups/recovery codes, SAS v3, hybrid signatures, Postbox primitives
   peergent-postbox/   blind Postbox protocol (classical sealing), TCP client, in-memory reference relay
   peergent-store/     SQLite persistence, schema v12 (policy_meta epoch 5 `taint_aware_rule_of_two`, quick-reply templates/uses/attempts/provenance, connector_action_grants/uses, turn_message_id on connector/quick-reply uses, inbound flags + sticky flag latches, submission attempts, idempotency keys, approval draft_hash + pending/sending uniqueness, rule proposals, user messages, ongoing jobs, generations/root pins/devices/legacy history), audit chain, Postbox outbox
-  peergent-connector/ Connector credential vault (Argon2id + XChaCha20-Poly1305), metadata catalog, privilege-separated worker protocol/client, SSRF-safe calendar_http free/busy backend
+  peergent-connector/ Connector credential vault (Argon2id + XChaCha20-Poly1305), metadata catalog, privilege-separated worker protocol/client, SSRF-safe calendar_http and calendar_caldav free/busy backends (M5A1 CalDAV on branch, unreleased)
   peergent-eval/      offline deterministic eval/adaptive red-team harness (library + CLI; embedded synthetic corpora; no runtime dependency)
   peergent-transport/ unified Connection/Listener over hybrid PQNoise/TCP and iroh QUIC (X25519MLKEM768)
   peergent-llm/       OpenAI-compatible client, tightening-only reviewer triage, broker agent (proposals held/denied)
@@ -1257,7 +1289,8 @@ systemd user-scope resource containment/tmpfs workspace delivered on the same br
 (`peergent_list_templates`, delivered on the branch/unreleased; see PROTOCOL §18),
 **Phase 3** calendar connector credential vault/privilege separation + typed
 `calendar.freebusy.read` action (schema v11/epoch 4, delivered on the branch/unreleased;
-see PROTOCOL §19; real Google/CalDAV OAuth connectors remain M5), Phase 4 taint-aware
+see PROTOCOL §19; M5A1 CalDAV free-busy is on unreleased branch `m5a1-caldav-connector`,
+while ICS and Google Calendar OAuth remain M5), Phase 4 taint-aware
 Rule of Two + schema v12/epoch 5 + transparency/fuzz/chaos/supply-chain closure (PROTOCOL
 §20; coarse relationship-latch/turn taint, not full CaMeL/FIDES IFC), exit-closure
 hardening (non-classifier research memo/decision, audit-readiness binder, sanitized

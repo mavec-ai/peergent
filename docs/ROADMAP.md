@@ -50,7 +50,7 @@ Peergent's principles:
 | Connection surface | Network/Connections page: Settings + Conversation tabs, full transcript, "Ask your Muse about this", activity, permissions list | **Delivered on `main`** (M3 Task 4): loopback-only authenticated `peergent web` (one-time fragment link + TTY `link` reissue, strict Host/Origin/CSRF/CSP), Connections + Conversation transcript (untrusted peer labels/flags/full text), copy-only Ask-agent prompt handoff, Approval center (full draft/hash, cited reply/citation approve, deny/drop), Settings (detach/re-attach, revoke, mode/preset, rule preview/confirm/edit/reject/setup/suggestions/history/delete, Reply-watch jobs), pairing host/join with multi-frame QR + both-sides SAS, Activity audit/verify, System doctor | M3 Task 4 delivered |
 | Invites & pairing | Bearer link with secret in URL fragment, single-use, 7-day expiry, mutual approval, profile; gated by Meta social graph | `peergent://pair#prg3.…` (fragment secret, v3 hybrid signature, ~12.1 KiB/max 32 KiB), single-use, default 168 h TTL, mutual SAS + `pairing_final`, hybrid channel auth, pre-SAS replacement warning; no social graph (deliberate) | Delivered M1/M2 + M3 Task 1 |
 | Shared Spaces | Shared mini-apps (doc/page/app), live-object vs copy semantics, view/use/edit roles, per-action permission for acting as owner | Owner-authoritative Shared Spaces with explicit copy-vs-live semantics, roles, per-action consent, hardened public sharing | M5 |
-| Connectors & credentials | 50+ connectors, separate credential store/authd + privsep workers + Sentinel egress/taint mediation + per-action consent | Calendar free/busy stub today; credential vault/privsep + typed `calendar.freebusy.read` + egress policy delivered on branch (M4 Phase 3); real Google/CalDAV OAuth + files connectors (M5) | M4, M5 |
+| Connectors & credentials | 50+ connectors, separate credential store/authd + privsep workers + Sentinel egress/taint mediation + per-action consent | Calendar free/busy stub today; credential vault/privsep + typed `calendar.freebusy.read` + egress policy delivered in M4 Phase 3; M5A1 CalDAV free-busy in review on `m5a1-caldav-connector` (unreleased); ICS/Google Calendar OAuth + files connectors planned M5 | M4, M5 |
 | Offline/wake delivery | Waking sleeping VMs; durable sender outbox up to 1 day; claims exactly-once | Ciphertext-only Postbox protocol with explicit expiry/retry/dedupe/revocation semantics; optional Concierge/relay service later | M2 Task 6, M6 |
 | Identity lifecycle | Meta account recovery + backend account vouching | **Delivered on `main`** (M3 Task 2): self-sovereign `dev1` device enrollment over hybrid Noise/TCP with dual SAS/fingerprint warnings, passphrase/24-word recovery-code encrypted backups, root-anchored rotation with dual certificates, peer root pinning/rollback protections, local device revocation; no account server/cloud escrow/sync or remote wipe | M3 Task 2 delivered; UX in M3 Tasks 3–4 (identity ops remain CLI-only) |
 | Transparency & audit | Public component-level architecture, who-can-see-what table, bug bounty from launch, external audit plan | Public protocol/threat model/architecture docs, who-can-see-what tables per transport, reviewer eval/red-team, bug bounty prep, external audit before v0.1 launch | M4, M5 |
@@ -81,7 +81,7 @@ Peergent's principles:
 | **M2** | Reachability + mediated runtime | **Delivered** (`v0.1.0-alpha.2`; Tasks 1–3 in `v0.1.0-alpha.1`) | Met |
 | **M3** | Crypto v3 (hybrid PQ), identity & trust lifecycle, adapters & UX | **Delivered** (`v0.1.0-alpha.3`; Tasks 1–5) | Met |
 | **M4** | Policy/taint, sandbox, connector security, audit & hardening (classifier explicitly deferred) | **Delivered in `v0.1.0-alpha.4`** (engineering hardening preview; Phases 0, 1, 1.5, 2, 3, 4 + exit-closure + internal red-team/Linux ACP sandbox verification; Phase 1b macOS microVM parked) | Engineering exit + internal evidence complete/tagged; **not independently audited** — external independent audit + live bug-bounty program remain open pre-public-launch items; classifier deferred; Windows unsupported |
-| **M5** | Shared Spaces, real connectors, packaging, v0.1 launch | Planned | Security tests + audit + release checklist |
+| **M5** | Shared Spaces, real connectors, packaging, v0.1 launch | Planned; M5A1 CalDAV free-busy connector in review on `m5a1-caldav-connector` (unreleased, not merged/tagged) | Security tests + audit + release checklist; external audit/live bug bounty remain open pre-public-launch |
 | **M6** | Ecosystem (adapters, A2A/business agents, Concierge/relay, groups/MLS) | Planned | Interop tests + MLS design/review |
 | **M7** | Stabilization gate → v1.0 | Planned | Protocol/schema freeze, soak/RC, audit closure |
 
@@ -1132,7 +1132,8 @@ external assurance (**open pre-public-launch** — audit + live bug bounty not y
   security audit (findings closed/documented) + **live bug-bounty program** (draft prep
   in `docs/security/2026-12-30-m4-bug-bounty-prep.md`, not live; maintainer/legal/budget
   owner actions); Phase 1b macOS microVM ACP backend (parked; macOS ACP remains
-  fail-closed); real Google/CalDAV OAuth connectors (M5 scope).
+  fail-closed); ICS subscription and Google Calendar OAuth connectors (M5 scope; M5A1
+  CalDAV free-busy is on unreleased branch `m5a1-caldav-connector`, in review).
 - **Unsupported platform / not a gate item:** Windows native support is explicitly out
   of scope (repo docs already say unsupported; a local cross-check after installing
   `mingw-w64` fails in the Unix-only connector worker/client as expected — no Windows
@@ -1152,10 +1153,20 @@ connectors, backed by M4 hardening.
    title/ID in hostnames/DNS, unguessable secrets, expiry/revocation); dynamic state
    stays owner-side unless explicitly shared; audit every share/permission change; tests
    for permission matrices, revoked access, dynamic updates, and leak scenarios.
-2. **Real connectors.** Calendar free/busy first (CalDAV/ICS, then Google Calendar
-   OAuth), then files/email as scoped; run through M4 credential vault/privsep/consent;
-   read/write split; per-query consent re-check where applicable; audits never contain
-   slot/file contents; local fake servers for tests; connector kill switch.
+2. **Real connectors.** Calendar free/busy first, then files/email as scoped; run
+   through M4 credential vault/privsep/consent; read/write split; per-query consent
+   re-check where applicable; audits never contain slot/file contents; local fake
+   servers for tests. **M5A1 (branch `m5a1-caldav-connector`, in review, unreleased):**
+   CalDAV free/busy `REPORT` via a `calendar_caldav` vault kind storing visible-ASCII
+   `username:password` in the existing secret field; strict `text/calendar` MIME/
+   VFREEBUSY parser; worker Basic header; default kind router; existing revoke/grant/
+   passphrase/worker-cache paths are the kill switches. ICS subscription remains a
+   deferred M5 follow-up (needs recurrence/timezone engine); Google Calendar OAuth/
+   Calendar API remains a deferred M5 follow-up; a global connector enable/disable
+   toggle is deferred to web grant management. Live providers are untested (local fake
+   servers only); Basic app passwords are reusable/broader than free-busy and local
+   revocation does not revoke provider-side access. M5 is **not complete**, and
+   external independent audit/live bug bounty remain open pre-public-launch items.
 3. **Safe attachment, image, and link handling (before attachments/multimodal are
    exposed).** Treat files/images/links as untrusted input: sniff magic bytes (never
    trust MIME), size/parser sandbox limits, never auto-execute scripts/macros/JS, strip
