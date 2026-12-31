@@ -705,3 +705,77 @@ fn link_dangling_vault_symlink_is_not_fresh_and_0755_dir_fails_until_stop_repair
     )
     .unwrap();
 }
+
+#[test]
+fn worker_socket_direct_request_blocked_after_disable() {
+    let (_dir, vault, passphrase_file) = setup();
+    link_account(
+        &vault,
+        PASS,
+        CALENDAR_HTTP_KIND,
+        "Work",
+        "https://calendar.example.com/freebusy",
+        "secret-token-XYZ",
+        10,
+    )
+    .unwrap();
+    let run_dir = vault.parent().unwrap().join("r-stop-1");
+    std::fs::create_dir(&run_dir).unwrap();
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let token_file = run_dir.join("t");
+    std::fs::write(&token_file, TOKEN).unwrap();
+    std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let socket = run_dir.join("s");
+    let stop = Arc::new(AtomicBool::new(false));
+    let config = WorkerConfig {
+        vault_path: vault.clone(),
+        passphrase_file,
+        socket_path: socket.clone(),
+        token_file,
+        run_dir: run_dir.clone(),
+    };
+    let stop_thread = stop.clone();
+    let handle = std::thread::spawn(move || {
+        run_worker_with_backend_until(config, Arc::new(FakeBackend), stop_thread)
+    });
+    let mut ready = false;
+    for _ in 0..6000 {
+        if socket.exists() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ready, "worker socket did not become ready");
+    let pong = send(
+        &socket,
+        &Request::Ping {
+            token: TOKEN.to_string(),
+        },
+    );
+    assert!(matches!(pong, Response::Pong { .. }));
+    write_switch_state(&vault, false, 100).unwrap();
+    let blocked = send(
+        &socket,
+        &Request::Ping {
+            token: TOKEN.to_string(),
+        },
+    );
+    assert_eq!(
+        blocked,
+        Response::Error {
+            code: ConnectorErrorCode::ActionUnavailable
+        }
+    );
+    // Worker stays alive while stopped; re-enable serves a fresh request.
+    write_switch_state(&vault, true, 101).unwrap();
+    let resumed = send(
+        &socket,
+        &Request::Ping {
+            token: TOKEN.to_string(),
+        },
+    );
+    assert!(matches!(resumed, Response::Pong { .. }));
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap().unwrap();
+}

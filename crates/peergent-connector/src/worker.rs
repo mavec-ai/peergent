@@ -27,11 +27,58 @@ use crate::{
         PROTOCOL_VERSION, Request, Response, WireSlot, read_frame, valid_planned_hash,
         valid_token_format, valid_worker_action_id, write_frame,
     },
+    stop::{ConnectorSwitchState, STOP_POLL_INTERVAL, StopGate, read_switch_state},
     vault::{
         VaultPlaintext, find_account, parse_vault, read_passphrase_file, read_vault_file_bytes,
         vault_account_count,
     },
 };
+
+#[cfg(test)]
+type WorkerStartupHook = Box<dyn Fn(&WorkerConfig)>;
+
+#[cfg(test)]
+thread_local! {
+    static WORKER_STARTUP_HOOK: std::cell::RefCell<Option<WorkerStartupHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn call_worker_startup_hook(config: &WorkerConfig) {
+    WORKER_STARTUP_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow().as_ref() {
+            hook(config);
+        }
+    });
+}
+
+#[cfg(test)]
+fn set_worker_startup_hook(hook: Option<WorkerStartupHook>) {
+    WORKER_STARTUP_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+type WorkerPostGateHook = Box<dyn Fn(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static WORKER_POST_GATE_HOOK: std::cell::RefCell<Option<WorkerPostGateHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn call_worker_post_gate_hook(vault_path: &Path) {
+    WORKER_POST_GATE_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow().as_ref() {
+            hook(vault_path);
+        }
+    });
+}
+
+#[cfg(test)]
+fn set_worker_post_gate_hook(hook: Option<WorkerPostGateHook>) {
+    WORKER_POST_GATE_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
 
 pub const MAX_PENDING_ACTIONS: usize = 32;
 pub const PENDING_TTL_MS: u64 = 30_000;
@@ -97,6 +144,7 @@ struct PendingAction {
     revision: u32,
     action: ConnectorAction,
     expires_at_ms: u64,
+    nonce: String,
 }
 
 #[derive(Default)]
@@ -163,6 +211,62 @@ impl WorkerState {
         }
     }
 
+    fn clear_stopped_state(&self) {
+        self.clear_vault_cache();
+        if let Ok(mut state) = self.pending.lock() {
+            // Pending plans are invalidated; expired/tombstone replay maps stay.
+            state.pending.clear();
+        }
+    }
+
+    fn ensure_enabled(&self) -> ConnectorResult<String> {
+        let result = (|| -> ConnectorResult<String> {
+            let gate = StopGate::try_shared(&self.config.vault_path)?;
+            gate.verify_path(&self.config.vault_path)?;
+            match read_switch_state(&self.config.vault_path) {
+                ConnectorSwitchState::Enabled { nonce, .. } => Ok(nonce),
+                _ => Err(ConnectorError::new(ConnectorErrorCode::ActionUnavailable)),
+            }
+        })();
+        if result.is_err() {
+            self.clear_stopped_state();
+        }
+        result
+    }
+
+    fn check_enabled_nonce(&self, expected_nonce: &str) -> ConnectorResult<()> {
+        let result = (|| -> ConnectorResult<()> {
+            let gate = StopGate::try_shared(&self.config.vault_path)?;
+            gate.verify_path(&self.config.vault_path)?;
+            match read_switch_state(&self.config.vault_path) {
+                ConnectorSwitchState::Enabled { nonce, .. } if nonce == expected_nonce => Ok(()),
+                _ => Err(ConnectorError::new(ConnectorErrorCode::ActionUnavailable)),
+            }
+        })();
+        if result.is_err() {
+            self.clear_stopped_state();
+        }
+        result
+    }
+
+    fn poll_stop_state_once(&self) -> bool {
+        let blocked = match StopGate::try_shared(&self.config.vault_path) {
+            Ok(gate) => {
+                let enabled = matches!(
+                    read_switch_state(&self.config.vault_path),
+                    ConnectorSwitchState::Enabled { .. }
+                );
+                drop(gate);
+                !enabled
+            }
+            Err(_) => true,
+        };
+        if blocked {
+            self.clear_stopped_state();
+        }
+        blocked
+    }
+
     /// Return the current unlocked vault. The passphrase file is re-validated
     /// and read on every decrypt/reload; no passphrase is cached between calls.
     /// The decrypted vault cache is keyed by ciphertext digest and a one-way
@@ -217,13 +321,25 @@ impl WorkerState {
                 code: ConnectorErrorCode::WorkerAuthFailed,
             };
         }
-        match self.dispatch(request) {
+        let nonce = match self.ensure_enabled() {
+            Ok(nonce) => nonce,
+            Err(err) => {
+                return Response::Error { code: err.code() };
+            }
+        };
+        match self.dispatch_checked(request, &nonce) {
             Ok(response) => response,
             Err(err) => Response::Error { code: err.code() },
         }
     }
 
+    #[cfg(test)]
     fn dispatch(&self, request: Request) -> ConnectorResult<Response> {
+        let nonce = self.ensure_enabled()?;
+        self.dispatch_checked(request, &nonce)
+    }
+
+    fn dispatch_checked(&self, request: Request, _entry_nonce: &str) -> ConnectorResult<Response> {
         match request {
             Request::Ping { .. } => {
                 let vault = self.current_vault()?;
@@ -260,6 +376,9 @@ impl WorkerState {
                 let action_id = format!("act_{}", random_hex(16));
                 let planned = planned_hash(&account_handle, account.revision, &action);
                 let expires_at_ms = now.saturating_add(PENDING_TTL_MS);
+                // Post-plan recheck under a fresh shared gate; no pending row is
+                // inserted while stopped, and the current switch nonce is bound.
+                let post_nonce = self.ensure_enabled()?;
                 {
                     let mut state = self.pending.lock().unwrap();
                     prune_pending(&mut state, now);
@@ -274,6 +393,7 @@ impl WorkerState {
                             revision: account.revision,
                             action,
                             expires_at_ms,
+                            nonce: post_nonce,
                         },
                     );
                 }
@@ -326,6 +446,10 @@ impl WorkerState {
                 if account.revision != pending.revision {
                     return Err(ConnectorError::new(ConnectorErrorCode::ActionHashMismatch));
                 }
+                // Pre-backend gate: lock + Enabled + exact plan switch nonce.
+                // The shared gate is dropped before backend egress (KDF/network
+                // never runs under any stop lock).
+                self.check_enabled_nonce(&pending.nonce)?;
                 {
                     let mut state = self.pending.lock().unwrap();
                     if state.tombstones.len() >= MAX_TOMBSTONES
@@ -341,20 +465,45 @@ impl WorkerState {
                         .tombstones
                         .insert(action_id.clone(), now.saturating_add(TOMBSTONE_TTL_MS));
                 }
-                let slots = self.backend.query_freebusy(account, &pending.action)?;
-                if slots.len() > peergent_core::MAX_FREEBUSY_SLOTS {
-                    return Err(ConnectorError::new(ConnectorErrorCode::ProviderBadResponse));
+                let backend_result = self.backend.query_freebusy(account, &pending.action);
+                // Post-backend gate for BOTH Ok and Err: verify lock inode,
+                // Enabled, and the plan nonce; validate slot size inside gate.
+                let post = (|| -> ConnectorResult<Response> {
+                    let gate = StopGate::try_shared(&self.config.vault_path)?;
+                    #[cfg(test)]
+                    call_worker_post_gate_hook(&self.config.vault_path);
+                    gate.verify_path(&self.config.vault_path)?;
+                    match read_switch_state(&self.config.vault_path) {
+                        ConnectorSwitchState::Enabled { nonce, .. } if nonce == pending.nonce => {
+                            match backend_result {
+                                Ok(slots) => {
+                                    if slots.len() > peergent_core::MAX_FREEBUSY_SLOTS {
+                                        return Err(ConnectorError::new(
+                                            ConnectorErrorCode::ProviderBadResponse,
+                                        ));
+                                    }
+                                    Ok(Response::Executed {
+                                        slots: slots
+                                            .into_iter()
+                                            .map(|slot: FreeBusySlot| WireSlot {
+                                                start_ms: slot.start_ms,
+                                                end_ms: slot.end_ms,
+                                                busy: slot.busy,
+                                            })
+                                            .collect(),
+                                    })
+                                }
+                                Err(err) => Err(err),
+                            }
+                        }
+                        _ => Err(ConnectorError::new(ConnectorErrorCode::ActionUnavailable)),
+                    }
+                })();
+                if matches!(&post, Err(err) if err.code() == ConnectorErrorCode::ActionUnavailable)
+                {
+                    self.clear_stopped_state();
                 }
-                Ok(Response::Executed {
-                    slots: slots
-                        .into_iter()
-                        .map(|slot: FreeBusySlot| WireSlot {
-                            start_ms: slot.start_ms,
-                            end_ms: slot.end_ms,
-                            busy: slot.busy,
-                        })
-                        .collect(),
-                })
+                post
             }
         }
     }
@@ -514,18 +663,72 @@ fn run_worker_inner(
         use std::os::unix::fs::PermissionsExt;
         validate_run_dir(&config.run_dir, &config.socket_path)?;
         let token = read_token_file(&config.token_file)?;
-        // Load/validate vault and passphrase at startup (fail fast closed).
+        // Startup precheck: shared gate + healthy lock + Enabled only; the gate
+        // is dropped before vault KDF so Argon2id never runs under a stop lock.
+        let startup_precheck = (|| -> ConnectorResult<()> {
+            let gate = StopGate::try_shared(&config.vault_path)?;
+            gate.verify_path(&config.vault_path)?;
+            if matches!(
+                read_switch_state(&config.vault_path),
+                ConnectorSwitchState::Enabled { .. }
+            ) {
+                Ok(())
+            } else {
+                Err(ConnectorError::new(ConnectorErrorCode::ActionUnavailable))
+            }
+        })();
+        if startup_precheck.is_err() {
+            cleanup_run_dir(&config);
+            return Err(ConnectorError::new(ConnectorErrorCode::ActionUnavailable));
+        }
+        // Load/validate vault and passphrase at startup (fail fast closed);
+        // no stop lock is held during decrypt.
         let passphrase = read_passphrase_file(&config.passphrase_file)?;
         let vault_bytes = read_vault_file_bytes(&config.vault_path)?;
         let _ = parse_vault(&vault_bytes, &passphrase)?;
         drop(passphrase);
-        let listener = std::os::unix::net::UnixListener::bind(&config.socket_path)
-            .map_err(|_| ConnectorError::new(ConnectorErrorCode::WorkerUnavailable))?;
-        std::fs::set_permissions(&config.socket_path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|_| ConnectorError::new(ConnectorErrorCode::Internal))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|_| ConnectorError::new(ConnectorErrorCode::Internal))?;
+        #[cfg(test)]
+        call_worker_startup_hook(&config);
+        // Reacquire shared gate, recheck state + lock inode, and bind the
+        // socket while holding it (short, no KDF/network).
+        let startup_gate = match StopGate::try_shared(&config.vault_path) {
+            Ok(gate) => gate,
+            Err(_) => {
+                cleanup_run_dir(&config);
+                return Err(ConnectorError::new(ConnectorErrorCode::ActionUnavailable));
+            }
+        };
+        if startup_gate.verify_path(&config.vault_path).is_err()
+            || !matches!(
+                read_switch_state(&config.vault_path),
+                ConnectorSwitchState::Enabled { .. }
+            )
+        {
+            drop(startup_gate);
+            cleanup_run_dir(&config);
+            return Err(ConnectorError::new(ConnectorErrorCode::ActionUnavailable));
+        }
+        let listener = match std::os::unix::net::UnixListener::bind(&config.socket_path) {
+            Ok(listener) => listener,
+            Err(_) => {
+                drop(startup_gate);
+                cleanup_run_dir(&config);
+                return Err(ConnectorError::new(ConnectorErrorCode::WorkerUnavailable));
+            }
+        };
+        if std::fs::set_permissions(&config.socket_path, std::fs::Permissions::from_mode(0o600))
+            .is_err()
+        {
+            drop(startup_gate);
+            cleanup_run_dir(&config);
+            return Err(ConnectorError::new(ConnectorErrorCode::Internal));
+        }
+        if listener.set_nonblocking(true).is_err() {
+            drop(startup_gate);
+            cleanup_run_dir(&config);
+            return Err(ConnectorError::new(ConnectorErrorCode::Internal));
+        }
+        drop(startup_gate);
         let state = Arc::new(WorkerState {
             config: config.clone(),
             token,
@@ -557,6 +760,7 @@ fn run_worker_inner(
             });
         }
         let mut last_activity = std::time::Instant::now();
+        let mut last_stop_poll = std::time::Instant::now();
         loop {
             if stop.load(Ordering::SeqCst) {
                 break;
@@ -589,6 +793,10 @@ fn run_worker_inner(
                     });
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if last_stop_poll.elapsed() >= STOP_POLL_INTERVAL {
+                        let _ = state.poll_stop_state_once();
+                        last_stop_poll = std::time::Instant::now();
+                    }
                     std::thread::sleep(Duration::from_millis(25));
                 }
                 Err(_) => break,
@@ -613,6 +821,16 @@ pub fn run_worker_cli(config: WorkerConfig) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        stop::{ConnectorSwitchState, read_switch_state, switch_state_path, write_switch_state},
+        vault::{CALENDAR_HTTP_KIND, link_account},
+    };
+    use std::sync::mpsc;
+    use std::time::Instant;
+    use tempfile::TempDir;
+
+    const PASS: &str = "connector vault passphrase 123";
+    const TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     struct PanicBackend;
 
@@ -626,49 +844,233 @@ mod tests {
         }
     }
 
-    fn test_state() -> WorkerState {
-        WorkerState {
-            config: WorkerConfig {
-                vault_path: PathBuf::from("/nonexistent/vault.v1"),
-                passphrase_file: PathBuf::from("/nonexistent/passphrase"),
-                socket_path: PathBuf::from("/nonexistent/s"),
-                token_file: PathBuf::from("/nonexistent/t"),
-                run_dir: PathBuf::from("/nonexistent"),
-            },
-            token: "a".repeat(64),
-            backend: Arc::new(PanicBackend),
-            vault: Mutex::new(VaultCache {
-                digest: None,
-                passphrase_digest: None,
-                vault: None,
-            }),
-            pending: Mutex::new(PendingState::default()),
+    struct ScriptedBackend {
+        calls: AtomicUsize,
+        result: Mutex<Option<ConnectorResult<Vec<FreeBusySlot>>>>,
+        started: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+        on_call: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl ScriptedBackend {
+        fn immediate(result: ConnectorResult<Vec<FreeBusySlot>>) -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                result: Mutex::new(Some(result)),
+                started: Mutex::new(None),
+                release: Mutex::new(None),
+                on_call: Mutex::new(None),
+            })
         }
+
+        fn blocking(
+            result: ConnectorResult<Vec<FreeBusySlot>>,
+        ) -> (Arc<Self>, mpsc::Receiver<()>, mpsc::Sender<()>) {
+            let (started_tx, started_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            (
+                Arc::new(Self {
+                    calls: AtomicUsize::new(0),
+                    result: Mutex::new(Some(result)),
+                    started: Mutex::new(Some(started_tx)),
+                    release: Mutex::new(Some(release_rx)),
+                    on_call: Mutex::new(None),
+                }),
+                started_rx,
+                release_tx,
+            )
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl CalendarBackend for ScriptedBackend {
+        fn query_freebusy(
+            &self,
+            _account: &crate::vault::VaultAccount,
+            _action: &ConnectorAction,
+        ) -> ConnectorResult<Vec<FreeBusySlot>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(hook) = self.on_call.lock().unwrap().take() {
+                hook();
+            }
+            if let Some(tx) = self.started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            self.result
+                .lock()
+                .unwrap()
+                .take()
+                .expect("backend called more than once")
+        }
+    }
+
+    struct Fixture {
+        _dir: TempDir,
+        vault: PathBuf,
+        passphrase_file: PathBuf,
+        account_handle: String,
+        state: Arc<WorkerState>,
+    }
+
+    impl Fixture {
+        fn new(backend: Arc<dyn CalendarBackend>) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let connectors = dir.path().join("connectors");
+            std::fs::create_dir(&connectors).unwrap();
+            std::fs::set_permissions(
+                &connectors,
+                std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            )
+            .unwrap();
+            let vault = crate::vault::vault_path(dir.path());
+            let passphrase_file = connectors.join("passphrase");
+            std::fs::write(&passphrase_file, format!("{PASS}\n")).unwrap();
+            std::fs::set_permissions(
+                &passphrase_file,
+                std::os::unix::fs::PermissionsExt::from_mode(0o600),
+            )
+            .unwrap();
+            let meta = link_account(
+                &vault,
+                PASS,
+                CALENDAR_HTTP_KIND,
+                "Work",
+                "https://calendar.example.com/freebusy",
+                "secret-token-123",
+                100,
+            )
+            .unwrap();
+            let state = Arc::new(WorkerState {
+                config: WorkerConfig {
+                    vault_path: vault.clone(),
+                    passphrase_file: passphrase_file.clone(),
+                    socket_path: dir.path().join("run").join("s"),
+                    token_file: dir.path().join("run").join("t"),
+                    run_dir: dir.path().join("run"),
+                },
+                token: TOKEN.to_string(),
+                backend,
+                vault: Mutex::new(VaultCache {
+                    digest: None,
+                    passphrase_digest: None,
+                    vault: None,
+                }),
+                pending: Mutex::new(PendingState::default()),
+            });
+            Self {
+                _dir: dir,
+                vault,
+                passphrase_file,
+                account_handle: meta.account_handle,
+                state,
+            }
+        }
+
+        fn ping(&self) -> Response {
+            self.state.handle_request(Request::Ping {
+                token: TOKEN.to_string(),
+            })
+        }
+
+        fn plan(&self) -> Response {
+            self.state.handle_request(Request::Plan {
+                token: TOKEN.to_string(),
+                account_handle: self.account_handle.clone(),
+                action: ConnectorAction::read(1_000, 2_000),
+            })
+        }
+
+        fn execute(&self, action_id: &str, planned_hash: &str) -> Response {
+            self.state.handle_request(Request::Execute {
+                token: TOKEN.to_string(),
+                account_handle: self.account_handle.clone(),
+                action_id: action_id.to_string(),
+                planned_hash: planned_hash.to_string(),
+            })
+        }
+
+        fn planned(&self) -> (String, String) {
+            match self.plan() {
+                Response::Planned {
+                    action_id,
+                    planned_hash,
+                    ..
+                } => (action_id, planned_hash),
+                other => panic!("expected planned, got {other:?}"),
+            }
+        }
+
+        fn worker_config(&self, run_dir: &Path) -> WorkerConfig {
+            let token_file = run_dir.join("t");
+            std::fs::write(&token_file, TOKEN).unwrap();
+            std::fs::set_permissions(
+                &token_file,
+                std::os::unix::fs::PermissionsExt::from_mode(0o600),
+            )
+            .unwrap();
+            WorkerConfig {
+                vault_path: self.vault.clone(),
+                passphrase_file: self.passphrase_file.clone(),
+                socket_path: run_dir.join("s"),
+                token_file,
+                run_dir: run_dir.to_path_buf(),
+            }
+        }
+
+        fn make_run_dir(&self) -> PathBuf {
+            let run_dir = self._dir.path().join("run");
+            std::fs::create_dir(&run_dir).unwrap();
+            std::fs::set_permissions(
+                &run_dir,
+                std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            )
+            .unwrap();
+            run_dir
+        }
+    }
+
+    fn expect_error(response: Response, code: ConnectorErrorCode) {
+        match response {
+            Response::Error { code: actual } => assert_eq!(actual, code),
+            other => panic!("expected error {code:?}, got {other:?}"),
+        }
+    }
+
+    fn one_slot() -> Vec<FreeBusySlot> {
+        vec![FreeBusySlot {
+            start_ms: 1_000,
+            end_ms: 1_500,
+            busy: true,
+        }]
     }
 
     #[test]
     fn expired_pending_action_reports_action_expired() {
-        let state = test_state();
+        let fixture = Fixture::new(Arc::new(PanicBackend));
         let action_id = format!("act_{}", "0".repeat(32));
         let planned_hash = format!("sha256:{}", "0".repeat(64));
-        let account_handle = format!("acct_{}", "0".repeat(32));
-        state.pending.lock().unwrap().pending.insert(
+        fixture.state.pending.lock().unwrap().pending.insert(
             action_id.clone(),
             PendingAction {
                 planned_hash: planned_hash.clone(),
-                account_handle: account_handle.clone(),
+                account_handle: fixture.account_handle.clone(),
                 revision: 1,
                 action: ConnectorAction::read(1_000, 2_000),
                 expires_at_ms: 1,
+                nonce: String::new(),
             },
         );
-        // An intervening plan prunes expired pending into the bounded expired
-        // map; execute must still report action_expired, not action_not_found.
-        prune_pending(&mut state.pending.lock().unwrap(), now_ms());
-        assert_eq!(state.pending.lock().unwrap().pending.len(), 0);
-        let result = state.dispatch(Request::Execute {
+        prune_pending(&mut fixture.state.pending.lock().unwrap(), now_ms());
+        assert_eq!(fixture.state.pending.lock().unwrap().pending.len(), 0);
+        let result = fixture.state.dispatch(Request::Execute {
             token: String::new(),
-            account_handle,
+            account_handle: fixture.account_handle.clone(),
             action_id,
             planned_hash,
         });
@@ -679,16 +1081,249 @@ mod tests {
     }
 
     #[test]
-    fn wrong_token_is_rejected_before_dispatch() {
-        let state = test_state();
-        let response = state.handle_request(Request::Ping {
+    fn wrong_token_is_rejected_before_stop_check() {
+        let fixture = Fixture::new(Arc::new(PanicBackend));
+        write_switch_state(&fixture.vault, false, 200).unwrap();
+        let response = fixture.state.handle_request(Request::Ping {
             token: "b".repeat(64),
         });
-        assert!(matches!(
-            response,
-            Response::Error {
-                code: ConnectorErrorCode::WorkerAuthFailed
-            }
+        expect_error(response, ConnectorErrorCode::WorkerAuthFailed);
+    }
+
+    #[test]
+    fn disabled_worker_blocks_ping_plan_execute_and_clears_cache_pending() {
+        let fixture = Fixture::new(Arc::new(PanicBackend));
+        assert!(matches!(fixture.ping(), Response::Pong { accounts: 1, .. }));
+        let (_action_id, _planned_hash) = fixture.planned();
+        assert_eq!(fixture.state.pending.lock().unwrap().pending.len(), 1);
+        write_switch_state(&fixture.vault, false, 200).unwrap();
+        expect_error(fixture.ping(), ConnectorErrorCode::ActionUnavailable);
+        assert!(fixture.state.vault.lock().unwrap().vault.is_none());
+        assert!(fixture.state.pending.lock().unwrap().pending.is_empty());
+        expect_error(fixture.plan(), ConnectorErrorCode::ActionUnavailable);
+        expect_error(
+            fixture.execute(
+                &format!("act_{}", "0".repeat(32)),
+                &format!("sha256:{}", "0".repeat(64)),
+            ),
+            ConnectorErrorCode::ActionUnavailable,
+        );
+    }
+
+    #[test]
+    fn plan_disable_enable_nonce_invalidates_pending_before_backend() {
+        let fixture = Fixture::new(Arc::new(PanicBackend));
+        let (action_id, planned_hash) = fixture.planned();
+        write_switch_state(&fixture.vault, false, 200).unwrap();
+        write_switch_state(&fixture.vault, true, 201).unwrap();
+        expect_error(
+            fixture.execute(&action_id, &planned_hash),
+            ConnectorErrorCode::ActionUnavailable,
+        );
+        assert!(fixture.state.pending.lock().unwrap().pending.is_empty());
+    }
+
+    #[test]
+    fn plan_revoke_vault_execute_account_not_found_without_backend_and_ping_count() {
+        let fixture = Fixture::new(Arc::new(PanicBackend));
+        let (action_id, planned_hash) = fixture.planned();
+        assert!(
+            crate::vault::revoke_account(&fixture.vault, PASS, &fixture.account_handle).unwrap()
+        );
+        expect_error(
+            fixture.execute(&action_id, &planned_hash),
+            ConnectorErrorCode::AccountNotFound,
+        );
+        match fixture.ping() {
+            Response::Pong { accounts, .. } => assert_eq!(accounts, 0),
+            other => panic!("expected pong, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn slow_backend_ok_stopped_post_gate_discards_slots_and_replay_denied_after_enable() {
+        let (backend, started_rx, release_tx) = ScriptedBackend::blocking(Ok(one_slot()));
+        let fixture = Fixture::new(backend.clone());
+        let (action_id, planned_hash) = fixture.planned();
+        let state = Arc::clone(&fixture.state);
+        let account_handle = fixture.account_handle.clone();
+        let action_id_thread = action_id.clone();
+        let planned_hash_thread = planned_hash.clone();
+        let handle = std::thread::spawn(move || {
+            state.handle_request(Request::Execute {
+                token: TOKEN.to_string(),
+                account_handle,
+                action_id: action_id_thread,
+                planned_hash: planned_hash_thread,
+            })
+        });
+        started_rx.recv().unwrap();
+        write_switch_state(&fixture.vault, false, 300).unwrap();
+        release_tx.send(()).unwrap();
+        expect_error(
+            handle.join().unwrap(),
+            ConnectorErrorCode::ActionUnavailable,
+        );
+        assert_eq!(backend.calls(), 1);
+        assert!(fixture.state.vault.lock().unwrap().vault.is_none());
+        write_switch_state(&fixture.vault, true, 301).unwrap();
+        // Tombstone remains: replay after enable is denied without backend.
+        expect_error(
+            fixture.execute(&action_id, &planned_hash),
+            ConnectorErrorCode::ReplayDenied,
+        );
+        assert_eq!(backend.calls(), 1);
+    }
+
+    #[test]
+    fn slow_backend_err_stopped_post_gate_returns_action_unavailable() {
+        let (backend, started_rx, release_tx) = ScriptedBackend::blocking(Err(
+            ConnectorError::new(ConnectorErrorCode::ProviderUnreachable),
         ));
+        let fixture = Fixture::new(backend.clone());
+        let (action_id, planned_hash) = fixture.planned();
+        let state = Arc::clone(&fixture.state);
+        let account_handle = fixture.account_handle.clone();
+        let handle = std::thread::spawn(move || {
+            state.handle_request(Request::Execute {
+                token: TOKEN.to_string(),
+                account_handle,
+                action_id,
+                planned_hash,
+            })
+        });
+        started_rx.recv().unwrap();
+        write_switch_state(&fixture.vault, false, 300).unwrap();
+        release_tx.send(()).unwrap();
+        expect_error(
+            handle.join().unwrap(),
+            ConnectorErrorCode::ActionUnavailable,
+        );
+        assert_eq!(backend.calls(), 1);
+    }
+
+    #[test]
+    fn lock_missing_or_replaced_after_backend_returns_action_unavailable_no_slots() {
+        // Pre-backend lock missing: top/pre checks fail and backend is not called.
+        let fixture = Fixture::new(Arc::new(PanicBackend));
+        let (action_id, planned_hash) = fixture.planned();
+        let lock = crate::stop::lock_path_for_vault(&fixture.vault);
+        std::fs::remove_file(&lock).unwrap();
+        expect_error(
+            fixture.execute(&action_id, &planned_hash),
+            ConnectorErrorCode::ActionUnavailable,
+        );
+
+        // Lock removed while backend runs: post gate acquisition fails and Ok
+        // slots are discarded (no Executed response).
+        let backend = ScriptedBackend::immediate(Ok(one_slot()));
+        let fixture = Fixture::new(backend.clone());
+        let lock_for_backend = crate::stop::lock_path_for_vault(&fixture.vault);
+        *backend.on_call.lock().unwrap() = Some(Box::new(move || {
+            let _ = std::fs::remove_file(&lock_for_backend);
+        }));
+        let (action_id, planned_hash) = fixture.planned();
+        expect_error(
+            fixture.execute(&action_id, &planned_hash),
+            ConnectorErrorCode::ActionUnavailable,
+        );
+        assert_eq!(backend.calls(), 1);
+
+        // Lock inode replaced after the post gate was acquired: verify_path
+        // fails and Ok slots are discarded.
+        let fixture = Fixture::new(ScriptedBackend::immediate(Ok(one_slot())));
+        let (action_id, planned_hash) = fixture.planned();
+        let lock_path = crate::stop::lock_path_for_vault(&fixture.vault);
+        set_worker_post_gate_hook(Some(Box::new(move |vault_path| {
+            let lock_path = crate::stop::lock_path_for_vault(vault_path);
+            let tmp = lock_path.with_file_name("replacement-lock");
+            std::fs::write(&tmp, b"").unwrap();
+            std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+            std::fs::rename(&tmp, &lock_path).unwrap();
+        })));
+        expect_error(
+            fixture.execute(&action_id, &planned_hash),
+            ConnectorErrorCode::ActionUnavailable,
+        );
+        set_worker_post_gate_hook(None);
+        assert!(lock_path.exists());
+    }
+
+    #[test]
+    fn oversized_slots_rejected() {
+        let slots: Vec<FreeBusySlot> = (0..(peergent_core::MAX_FREEBUSY_SLOTS + 2))
+            .map(|i| FreeBusySlot {
+                start_ms: i as u64,
+                end_ms: i as u64 + 1,
+                busy: true,
+            })
+            .collect();
+        let fixture = Fixture::new(ScriptedBackend::immediate(Ok(slots)));
+        let (action_id, planned_hash) = fixture.planned();
+        expect_error(
+            fixture.execute(&action_id, &planned_hash),
+            ConnectorErrorCode::ProviderBadResponse,
+        );
+    }
+
+    #[test]
+    fn startup_disabled_and_race_hook_cleanup_run_dir_without_socket() {
+        // Disabled before startup.
+        let fixture = Fixture::new(Arc::new(PanicBackend));
+        write_switch_state(&fixture.vault, false, 400).unwrap();
+        let run_dir = fixture.make_run_dir();
+        let config = fixture.worker_config(&run_dir);
+        let err = run_worker_with_backend_until(
+            config,
+            Arc::new(PanicBackend),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), ConnectorErrorCode::ActionUnavailable);
+        assert!(!run_dir.exists());
+        assert!(!run_dir.join("s").exists());
+
+        // Enable then race: disable at cfg(test) hook after decrypt/before reacquire.
+        write_switch_state(&fixture.vault, true, 401).unwrap();
+        let run_dir = fixture.make_run_dir();
+        let config = fixture.worker_config(&run_dir);
+        let vault_hook = fixture.vault.clone();
+        set_worker_startup_hook(Some(Box::new(move |_| {
+            write_switch_state(&vault_hook, false, 402).unwrap();
+        })));
+        let err = run_worker_with_backend_until(
+            config,
+            Arc::new(PanicBackend),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap_err();
+        set_worker_startup_hook(None);
+        assert_eq!(err.code(), ConnectorErrorCode::ActionUnavailable);
+        assert!(!run_dir.exists());
+        assert!(!run_dir.join("s").exists());
+    }
+
+    #[test]
+    fn idle_poll_clears_stopped_state_and_keeps_worker_alive() {
+        let fixture = Fixture::new(Arc::new(PanicBackend));
+        assert!(matches!(fixture.ping(), Response::Pong { .. }));
+        let (_a, _h) = fixture.planned();
+        write_switch_state(&fixture.vault, false, 500).unwrap();
+        let started = Instant::now();
+        assert!(fixture.state.poll_stop_state_once());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(fixture.state.vault.lock().unwrap().vault.is_none());
+        assert!(fixture.state.pending.lock().unwrap().pending.is_empty());
+        // Poll while enabled leaves state intact.
+        write_switch_state(&fixture.vault, true, 501).unwrap();
+        assert!(matches!(fixture.ping(), Response::Pong { .. }));
+        assert!(!fixture.state.poll_stop_state_once());
+        let _ = (
+            fixture.passphrase_file,
+            switch_state_path(&fixture.vault),
+            read_switch_state(&fixture.vault),
+            ConnectorSwitchState::Uninitialized,
+        );
     }
 }
