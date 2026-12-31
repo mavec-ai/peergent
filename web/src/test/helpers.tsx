@@ -43,6 +43,8 @@ export const EMPTY_STATUS = {
   reviewMode: "strict",
   brokerMode: "off",
   connectorMode: "off",
+  connectorEnabled: false,
+  connectorSwitchState: "uninitialized",
   connectorGrantsActive: 0,
   acpMode: "off",
   postboxMode: "off",

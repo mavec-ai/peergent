@@ -244,6 +244,8 @@ describe("Activity audit page", () => {
       ["connector_action_used", "Connector action executed"],
       ["connector_action_denied", "Connector action denied"],
       ["connector_action_failed", "Connector action failed"],
+      ["connector_switch_disabled", "Connector emergency stop engaged"],
+      ["connector_switch_enabled", "Connector actions re-enabled"],
     ]) {
       expect(humanizeAuditEntry({ ...entry, event, detail: null })).toBe(label);
     }

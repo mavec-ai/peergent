@@ -1,6 +1,6 @@
 mod support;
 
-use std::{sync::Arc, time::Duration};
+use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 
 use peergent::{
     BrokerOptions, Daemon, DaemonOptions, PairingHost, RuleExpiry, SubmitOutcome,
@@ -216,6 +216,8 @@ async fn read_api_exposes_exact_views_and_never_mutates() {
     assert_eq!(status["reviewMode"], "strict");
     assert_eq!(status["brokerMode"], "manual");
     assert_eq!(status["connectorMode"], "off");
+    assert_eq!(status["connectorEnabled"], false);
+    assert_eq!(status["connectorSwitchState"], "uninitialized");
     assert_eq!(status["connectorGrantsActive"], 0);
     assert_eq!(status["acpMode"], "off");
     assert_eq!(status["postboxMode"], "off");
@@ -245,6 +247,8 @@ async fn read_api_exposes_exact_views_and_never_mutates() {
         doctor["connectors"],
         json!({
             "mode": "off",
+            "connectorEnabled": false,
+            "switchState": "uninitialized",
             "connectorConfigured": false,
             "vaultPresent": false,
             "vaultPermissionsOk": false,
@@ -254,6 +258,41 @@ async fn read_api_exposes_exact_views_and_never_mutates() {
             "catalogAccounts": 0,
             "grantsActive": 0
         })
+    );
+    // Disabled marker: read-only additive fields and warning; grants count is 0.
+    let connectors = app.dir.path().join("connectors");
+    std::fs::create_dir_all(&connectors).unwrap();
+    std::fs::set_permissions(&connectors, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let state_path = connectors.join("state.v1");
+    let state_json = format!(
+        "{{\"version\":1,\"enabled\":false,\"generation\":1,\"nonce\":\"{}\",\"changed_at_ms\":1}}",
+        "a".repeat(64)
+    );
+    std::fs::write(&state_path, state_json).unwrap();
+    std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let lock_path = connectors.join("stop.lock");
+    std::fs::write(&lock_path, b"").unwrap();
+    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let disabled_status = get_json(&app, &session, "/api/status").await;
+    assert_eq!(disabled_status["connectorMode"], "disabled");
+    assert_eq!(disabled_status["connectorEnabled"], false);
+    assert_eq!(disabled_status["connectorSwitchState"], "disabled");
+    assert_eq!(disabled_status["connectorGrantsActive"], 0);
+    let disabled_doctor = get_json(&app, &session, "/api/doctor").await;
+    assert_eq!(disabled_doctor["connectors"]["connectorEnabled"], false);
+    assert_eq!(disabled_doctor["connectors"]["switchState"], "disabled");
+    let disabled_warnings = disabled_doctor["warnings"].as_array().unwrap();
+    assert!(disabled_warnings.iter().any(|w| {
+        w.as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("emergency stop")
+    }));
+    let disabled_checks = disabled_doctor["checks"].as_array().unwrap();
+    assert!(
+        disabled_checks
+            .iter()
+            .any(|c| c["id"] == "connectors" && c["status"] == "warn")
     );
     assert_eq!(doctor["status"]["agentId"], app.daemon.agent_id());
     let checks = doctor["checks"].as_array().unwrap();

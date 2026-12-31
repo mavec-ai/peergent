@@ -700,6 +700,7 @@ pub fn status_view(
     }
     let keystore_version = daemon.keystore_version();
     let policy = daemon.quick_reply_policy_status(now)?;
+    let connector_diag = daemon.connector_diagnostics();
     Ok(StatusView {
         agent_id: daemon.agent_id().to_string(),
         display_name: daemon.display_name().to_string(),
@@ -730,8 +731,10 @@ pub fn status_view(
         }
         .to_string(),
         broker_mode: daemon.broker_mode().to_string(),
-        connector_mode: daemon.connector_mode().to_string(),
-        connector_grants_active: daemon.connector_grants_active(now).unwrap_or(0),
+        connector_mode: connector_diag.mode,
+        connector_enabled: connector_diag.connector_enabled,
+        connector_switch_state: connector_diag.switch_state,
+        connector_grants_active: connector_diag.grants_active,
         acp_mode: daemon.acp_agent().unwrap_or("off").to_string(),
         postbox_mode: if daemon.postbox_enabled() {
             "on"
@@ -880,8 +883,12 @@ pub fn doctor_view(daemon: &Daemon, status: StatusView, now: u64) -> DoctorView 
         detail: format!("Broker mode: {}.", status.broker_mode),
     });
     let connector_diag = daemon.connector_diagnostics();
-    let connector_ok = connector_diag.mode == "off"
-        || (connector_diag.vault_present
+    let connector_ok = (connector_diag.mode == "off"
+        && connector_diag.switch_state != "disabled"
+        && connector_diag.switch_state != "corrupt")
+        || (connector_diag.mode == "vault_worker"
+            && connector_diag.connector_enabled
+            && connector_diag.vault_present
             && connector_diag.vault_permissions_ok
             && connector_diag.passphrase_present
             && connector_diag.passphrase_permissions_ok
@@ -891,8 +898,10 @@ pub fn doctor_view(daemon: &Daemon, status: StatusView, now: u64) -> DoctorView 
         label: "Connector vault".to_string(),
         status: if connector_ok { "ok" } else { "warn" }.to_string(),
         detail: format!(
-            "Connector mode: {}; vault present: {}, passphrase present: {}, catalog: {} ({} account(s)), active grants: {}.",
+            "Connector mode: {}; switch: {}; enabled: {}; vault present: {}, passphrase present: {}, catalog: {} ({} account(s)), active grants: {}.",
             connector_diag.mode,
+            connector_diag.switch_state,
+            connector_diag.connector_enabled,
             connector_diag.vault_present,
             connector_diag.passphrase_present,
             connector_diag.catalog_state,
@@ -1002,6 +1011,23 @@ pub fn doctor_view(daemon: &Daemon, status: StatusView, now: u64) -> DoctorView 
                 .to_string(),
         );
     }
+    if connector_diag.switch_state == "disabled" {
+        warnings.push(
+            "Connector emergency stop is engaged (switch disabled); connector actions are blocked until `peergent connectors enable`."
+                .to_string(),
+        );
+    } else if connector_diag.switch_state == "corrupt" {
+        warnings.push(
+            "Connector switch state or lock is corrupt; connector actions are blocked until `peergent connectors disable` or `enable` repairs it."
+                .to_string(),
+        );
+    } else if connector_diag.switch_state == "uninitialized" && connector_diag.connector_configured
+    {
+        warnings.push(
+            "Connector switch is uninitialized while connector config exists; connector actions are blocked until `peergent connectors enable`."
+                .to_string(),
+        );
+    }
     if connector_diag.mode == "vault_worker"
         && !connector_diag.vault_present
         && !connector_diag.passphrase_present
@@ -1022,6 +1048,8 @@ pub fn doctor_view(daemon: &Daemon, status: StatusView, now: u64) -> DoctorView 
         keystore_exists,
         connectors: ConnectorDiagnosticsView {
             mode: connector_diag.mode,
+            connector_enabled: connector_diag.connector_enabled,
+            switch_state: connector_diag.switch_state,
             connector_configured: connector_diag.connector_configured,
             vault_present: connector_diag.vault_present,
             vault_permissions_ok: connector_diag.vault_permissions_ok,

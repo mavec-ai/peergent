@@ -231,11 +231,21 @@ export function SystemPage() {
                 </dd>
                 <dt className="text-muted">Connector vault</dt>
                 <dd className="flex flex-wrap items-center gap-2">
-                  <Badge tone={status.connectorMode === "off" ? "neutral" : "success"}>
-                    {modeLabel(status.connectorMode)}
+                  <Badge
+                    tone={
+                      status.connectorMode === "disabled"
+                        ? "danger"
+                        : status.connectorMode === "vault_worker"
+                          ? "success"
+                          : "neutral"
+                    }
+                  >
+                    {status.connectorMode === "disabled" ? "Stopped" : modeLabel(status.connectorMode)}
                   </Badge>
                   <span className="font-mono text-[11px] text-muted">
-                    {displaySafeLine(status.connectorMode, 32)} · active grants {status.connectorGrantsActive}
+                    {displaySafeLine(status.connectorMode, 32)} · switch{" "}
+                    {displaySafeLine(status.connectorSwitchState, 24)} · enabled{" "}
+                    {status.connectorEnabled ? "yes" : "no"} · active grants {status.connectorGrantsActive}
                   </span>
                 </dd>
                 <dt className="text-muted">ACP mode</dt>
@@ -329,8 +339,11 @@ export function SystemPage() {
                 <p className="mt-0.5 text-[12px] text-muted">
                   Read-only diagnostics. {doctor.checks.length} check(s); keystore{" "}
                   {doctor.keystoreExists ? "present" : "missing"}. Connector vault{" "}
-                  {displaySafeLine(doctor.connectors.mode, 32)} (vault {doctor.connectors.vaultPresent ? "present" : "missing"},
-                  passphrase {doctor.connectors.passphrasePresent ? "present" : "missing"}, catalog{" "}
+                  {displaySafeLine(doctor.connectors.mode, 32)} (switch{" "}
+                  {displaySafeLine(doctor.connectors.switchState, 24)}, enabled{" "}
+                  {doctor.connectors.connectorEnabled ? "yes" : "no"}, vault{" "}
+                  {doctor.connectors.vaultPresent ? "present" : "missing"}, passphrase{" "}
+                  {doctor.connectors.passphrasePresent ? "present" : "missing"}, catalog{" "}
                   {displaySafeLine(doctor.connectors.catalogState, 24)}, {doctor.connectors.catalogAccounts} account(s),{" "}
                   {doctor.connectors.grantsActive} active grant(s)).
                 </p>

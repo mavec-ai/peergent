@@ -36,6 +36,8 @@ const DOCTOR = {
   keystoreExists: true,
   connectors: {
     mode: "off",
+    connectorEnabled: false,
+    switchState: "uninitialized",
     connectorConfigured: false,
     vaultPresent: false,
     vaultPermissionsOk: false,

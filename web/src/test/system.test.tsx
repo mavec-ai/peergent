@@ -26,6 +26,8 @@ function makeDoctor(overrides: Partial<DoctorView> = {}): DoctorView {
       reviewMode: "reviewer",
       brokerMode: "on",
       connectorMode: "vault_worker",
+      connectorEnabled: true,
+      connectorSwitchState: "enabled",
       connectorGrantsActive: 1,
       acpMode: "off",
       postboxMode: "on",
@@ -49,6 +51,8 @@ function makeDoctor(overrides: Partial<DoctorView> = {}): DoctorView {
     keystoreExists: true,
     connectors: {
       mode: "vault_worker",
+      connectorEnabled: true,
+      switchState: "enabled",
       connectorConfigured: true,
       vaultPresent: true,
       vaultPermissionsOk: true,
@@ -76,6 +80,7 @@ function makeDoctor(overrides: Partial<DoctorView> = {}): DoctorView {
 function installSystemBackend(options: {
   doctors?: (() => Response)[];
   verify?: () => Response;
+  status?: () => Response;
 } = {}) {
   const doctorCalls: string[] = [];
   const verifyCalls: { method: string }[] = [];
@@ -83,7 +88,7 @@ function installSystemBackend(options: {
   const fetchMock = vi.fn().mockImplementation(async (path: string, init?: RequestInit) => {
     const method = init?.method ?? "GET";
     if (path === "/api/session") return jsonResponse(200, TEST_SESSION);
-    if (path === "/api/status") return jsonResponse(200, EMPTY_STATUS);
+    if (path === "/api/status") return options.status ? options.status() : jsonResponse(200, EMPTY_STATUS);
     if (path === "/api/peers") return jsonResponse(200, { peers: [] });
     if (path === "/api/pairing/sessions") return jsonResponse(200, { sessions: [] });
     if (path === "/api/approvals") return jsonResponse(200, { approvals: [] });
@@ -200,6 +205,8 @@ describe("System page", () => {
           keystoreExists: false,
           connectors: {
             mode: "off",
+            connectorEnabled: false,
+            switchState: "uninitialized",
             connectorConfigured: false,
             vaultPresent: false,
             vaultPermissionsOk: false,
@@ -252,4 +259,29 @@ describe("System page", () => {
     expect(screen.getByText(/Still unavailable/)).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Identity" })).toBeInTheDocument();
   });
+
+  it("renders the emergency-stop badge and switch state read-only", async () => {
+    installSystemBackend({
+      doctors: [
+        () =>
+          jsonResponse(
+            200,
+            makeDoctor({
+              status: {
+                ...makeDoctor().status,
+                connectorMode: "disabled",
+                connectorEnabled: false,
+                connectorSwitchState: "disabled",
+                connectorGrantsActive: 0,
+              },
+            }),
+          ),
+      ],
+    });
+    renderAppAt("/system");
+    expect(await screen.findByRole("heading", { name: "System" })).toBeInTheDocument();
+    expect(await screen.findByText("Stopped")).toBeInTheDocument();
+    expect(screen.getByText(/switch disabled · enabled no/)).toBeInTheDocument();
+  });
+
 });
