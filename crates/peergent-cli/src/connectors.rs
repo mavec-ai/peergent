@@ -481,7 +481,7 @@ fn run_link(
     println!("  Scopes: {CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ}");
     if kind == CALENDAR_CALDAV_KIND {
         println!(
-            "  Credentials: --secret-file contains visible ASCII username:password; it is sealed in the vault and never shown to agents or the model."
+            "  Credentials: --secret-file (owner-only 0600) contains visible ASCII username:password; it is sealed in the vault and never shown to agents or the model."
         );
         println!(
             "  Provider note: CalDAV uses a reusable Basic app password (use a dedicated app password where supported). Local account revocation does NOT revoke provider-side access; revoke or rotate the app password at your provider manually."

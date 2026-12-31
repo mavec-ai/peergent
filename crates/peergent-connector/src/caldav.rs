@@ -27,6 +27,27 @@ const MAX_CONTINUATIONS_PER_LINE: usize = 2048;
 const MAX_LOGICAL_LINES: usize = 4096;
 const MAX_RAW_PERIODS: usize = 1024;
 const MAX_COALESCED_INTERVALS: usize = 256;
+const FORBIDDEN_CALENDAR_PROPERTIES: [&str; 15] = [
+    "RRULE",
+    "RDATE",
+    "EXDATE",
+    "EXRULE",
+    "DURATION",
+    "TRANSP",
+    "STATUS",
+    "CLASS",
+    "SUMMARY",
+    "DESCRIPTION",
+    "LOCATION",
+    "PRIORITY",
+    "SEQUENCE",
+    "RECURRENCE-ID",
+    "ATTACH",
+];
+
+fn is_forbidden_calendar_property(name: &str) -> bool {
+    FORBIDDEN_CALENDAR_PROPERTIES.contains(&name)
+}
 
 type ParseResult<T> = Result<T, ()>;
 
@@ -145,6 +166,7 @@ fn parse_body_inner(
                     calscale_seen = true;
                 }
                 "FREEBUSY" | "DTSTAMP" | "DTSTART" | "DTEND" => return Err(()),
+                _ if is_forbidden_calendar_property(&parsed.name) => return Err(()),
                 _ => {}
             },
             State::InFreebusy => match parsed.name.as_str() {
@@ -182,9 +204,7 @@ fn parse_body_inner(
                     *seen = true;
                 }
                 "VERSION" | "PRODID" | "CALSCALE" => return Err(()),
-                "RRULE" | "RDATE" | "EXDATE" | "EXRULE" | "DURATION" | "TRANSP" | "STATUS"
-                | "CLASS" | "SUMMARY" | "DESCRIPTION" | "LOCATION" | "PRIORITY" | "SEQUENCE"
-                | "RECURRENCE-ID" | "ATTACH" => return Err(()),
+                _ if is_forbidden_calendar_property(&parsed.name) => return Err(()),
                 _ => {}
             },
             State::AfterFreebusy => {
@@ -1596,6 +1616,10 @@ mod tests {
             "ATTACH:https://example.com/x",
         ] {
             assert_bad(&wrap(&format!("{forbidden}\r\n")));
+            let at_header = format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\n{forbidden}\r\nBEGIN:VFREEBUSY\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n"
+            );
+            assert_bad(&at_header);
         }
         for bad_dt in [
             "DTSTAMP:20060104T150000+0100",
@@ -2564,6 +2588,17 @@ mod tests {
                 ConnectorErrorCode::EgressBlocked
             );
         }
+        // Write actions win over malformed credentials and invalid endpoints.
+        let combined_write = caldav_account(CALENDAR_CALDAV_KIND, &endpoint, "no-colon-canary");
+        for result in [
+            backend.query_freebusy(&combined_write, &ConnectorAction::CalendarEventCreate),
+            router.query_freebusy(&combined_write, &ConnectorAction::CalendarEventDelete),
+        ] {
+            assert_eq!(
+                result.unwrap_err().code(),
+                ConnectorErrorCode::ActionNotAllowed
+            );
+        }
         // Out-of-year window fails builder before prepare_http.
         let public_account = caldav_account(
             CALENDAR_CALDAV_KIND,
@@ -2578,6 +2613,16 @@ mod tests {
             assert_eq!(
                 result.unwrap_err().code(),
                 ConnectorErrorCode::InvalidWindow
+            );
+        }
+        // Endpoint validation wins over builder year-range failure.
+        for result in [
+            backend.query_freebusy(&bad_endpoint, &out_of_year),
+            router.query_freebusy(&bad_endpoint, &out_of_year),
+        ] {
+            assert_eq!(
+                result.unwrap_err().code(),
+                ConnectorErrorCode::EgressBlocked
             );
         }
         // Router unknown kind direct/choice/loopback fail closed.

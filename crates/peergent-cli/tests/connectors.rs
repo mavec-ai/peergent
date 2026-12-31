@@ -1326,6 +1326,7 @@ fn connector_cli_caldav_link_check_sync_and_mixed_revoke_flow() {
     assert!(output.contains("Link connector account"), "{output}");
     assert!(output.contains("Kind: calendar_caldav"), "{output}");
     assert!(output.contains("reusable Basic app password"), "{output}");
+    assert!(output.contains("owner-only 0600"), "{output}");
     assert!(output.contains("dedicated app password"), "{output}");
     assert!(
         output.contains("Local account revocation does NOT revoke provider-side access"),
