@@ -8,6 +8,7 @@ pub mod caldav;
 pub mod client;
 pub mod egress;
 pub mod error;
+mod http;
 pub mod protocol;
 pub mod vault;
 pub mod worker;
