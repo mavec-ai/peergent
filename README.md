@@ -159,7 +159,7 @@ rule, mode, MCP caller, or harness can authorize a free-text send.
 > network for unknown kinds. Request/response policy matches M4: public DNS/HTTPS/443,
 > pinned addresses, no redirects/proxy/retries, 2s/4s/7s timeouts, identity encoding,
 > 256 KiB cap, strict `text/calendar` MIME and bounded VFREEBUSY parser (no XML
-> response parsing; VEVENT/207 multistatus/recurrence properties rejected; >256
+> response parsing; VEVENT/207 multistatus/recurrence properties rejected (at VCALENDAR header or inside VFREEBUSY); >256
 > coalesced busy intervals fails closed). CLI: `peergent connectors link --kind
 > calendar-caldav --endpoint https://<dav-host>/<collection>/ --label ... --secret-file
 > ...`. **Provider/credential caveats:** CalDAV uses a reusable Basic app password that

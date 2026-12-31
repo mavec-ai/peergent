@@ -29,7 +29,7 @@ production readiness or provider compatibility is claimed.
   validation (optional UTF-8/US-ASCII charset; unknown valid params ignored; malformed/
   duplicate charset rejected); strict VFREEBUSY parser (one VCALENDAR/VFREEBUSY, VERSION
   2.0/PRODID before VFREEBUSY, optional GREGORIAN CALSCALE, VEVENT/other components and
-  recurrence/event properties in VFREEBUSY rejected, strict UTC dates and RFC 5545
+  recurrence/event properties in VFREEBUSY or at the VCALENDAR header rejected, strict UTC dates and RFC 5545
   durations, FBTYPE mapping with FREE dropped, exact caps: 262144-byte body, 8192
   physical lines, 1023 physical content bytes, 65536 logical bytes, 2048 continuations,
   4096 logical lines, 1024 raw periods globally, 256 coalesced busy intervals fail

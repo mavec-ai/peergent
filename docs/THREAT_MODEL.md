@@ -1708,7 +1708,7 @@ MCP tools, worker protocol v1, frozen error vocabulary, vault/catalog versions, 
   and no retries; a self-spawn child test verifies proxy environment variables are not
   used. Only HTTP 200 `text/calendar` is accepted; strict MIME Content-Type validation
   and a strict bounded VFREEBUSY parser reject XML/multistatus/207, VEVENT/other
-  components, recurrence/event properties inside VFREEBUSY (`RRULE`/`RDATE`/`EXDATE`/
+  components, recurrence/event properties inside VFREEBUSY or at the VCALENDAR header (`RRULE`/`RDATE`/`EXDATE`/
   `EXRULE` etc.), malformed syntax/dates/durations, controls/invalid UTF-8, raw blank
   lines, and oversize bodies/lines/folds/periods. Ignored properties are opaque and
   never decoded/surfaced; >256 coalesced busy intervals fails closed rather than

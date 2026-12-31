@@ -3368,7 +3368,8 @@ and `FREEBUSY` lines with optional single `FBTYPE` (`FREE` dropped; default/unkn
 Periods are UTC `YYYYMMDDTHHMMSSZ` dates (strict Gregorian, years 0001..=9999,
 leap-second `:60` rejected) with explicit UTC end or strict RFC 5545 duration
 (`+` allowed, no negative/zero totals, no years/months, bounded digits). Every other
-`BEGIN` component, forbidden event/recurrence properties inside `VFREEBUSY` (`RRULE`,
+`BEGIN` component, forbidden event/recurrence properties inside `VFREEBUSY` or at the `VCALENDAR`
+header (`RRULE`,
 `RDATE`, `EXDATE`, `EXRULE`, `DURATION`, `TRANSP`, `STATUS`, `CLASS`, `SUMMARY`,
 `DESCRIPTION`, `LOCATION`, `PRIORITY`, `SEQUENCE`, `RECURRENCE-ID`, `ATTACH`),
 malformed params/quotes, raw blank lines before/inside, controls, non-UTF-8, and
