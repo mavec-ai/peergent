@@ -321,7 +321,7 @@ UserPromptSubmit/Stop after `/hooks` trust; Gemini SessionStart/BeforeAgent/Afte
 Notification; Antigravity SessionStart (agent-facing only). There is **no** background
 watcher, no automatic agent turn/wake loop, no self-approval, and no Peergent network
 request from adapters. Peer messages never enter host-agent context (outbound is
-human-approval-only; MCP returns content-free pending metadata); reminders carry counts
+free-text human-approval-only (typed templates follow deterministic policy); MCP returns content-free pending metadata); reminders carry counts
 and static guidance only.
 
 ## Doctor (`peergent doctor [--home <dir>]`)
@@ -367,8 +367,9 @@ unchanged):
    adapters and hooks deliver only counts and static guidance (no peer names/IDs/draft/
    rule text/hashes/paths), and MCP pending/peer/status metadata is content-free. Human
    commands (`peergent pending`, `peergent web`) remain the place where full drafts/cards
-   are shown. Outbound is human-approval-only: rules, modes, and reviewer triage never
-   authorize a send.
+   are shown. Free-text outbound is human-approval-only: rules, modes, and reviewer
+   triage never authorize a send; human-authored typed templates auto-send only through
+   deterministic template policy.
 2. Adapter **code** never reads, requires, or persists `PEERGENT_PASSPHRASE`, raw private
    keys, invite secrets, or session cookies. Generated hook launchers `unset
    PEERGENT_PASSPHRASE`; the OpenCode plugin strips it from hook child env. The generated

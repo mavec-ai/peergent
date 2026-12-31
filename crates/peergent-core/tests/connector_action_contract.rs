@@ -114,6 +114,20 @@ fn validation_bounds_and_preview_hash_are_closed() {
     assert!(validate_connector_label("Work calendar").is_ok());
     assert!(validate_connector_label(" ").is_err());
     assert!(validate_connector_label("bad\nlabel").is_err());
+    for ch in [
+        '\u{0600}',
+        '\u{13440}',
+        '\u{3164}',
+        '\u{FFA0}',
+        '\u{FFF0}',
+        '\u{2800}',
+    ] {
+        assert!(
+            validate_connector_label(&format!("label{ch}")).is_err(),
+            "connector label must reject U+{:04X}",
+            ch as u32
+        );
+    }
     assert!(validate_connector_secret("token_ABC-123").is_ok());
     assert!(validate_connector_secret("has space").is_err());
     assert!(validate_connector_secret("").is_err());

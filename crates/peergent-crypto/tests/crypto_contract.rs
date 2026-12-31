@@ -704,6 +704,46 @@ fn invite_payload_serialization_shape_is_stable() {
 }
 
 #[test]
+fn invite_rejects_malformed_relationship_ids_at_create_and_decode() {
+    let alice = Identity::generate();
+    let endpoints = vec![tcp("127.0.0.1:7777")];
+    for bad in [
+        "",
+        "   ",
+        "rel\nFAKE",
+        "rel\u{1b}[31mred",
+        "rel\u{202e}spoof",
+        "rel id",
+        "rel/../x",
+    ] {
+        let err = create_invite(&alice, "Alice", &endpoints, bad, 10_000, 1, false)
+            .expect_err("malformed rel_id must be rejected");
+        assert!(
+            matches!(err, CryptoError::InvalidInvite(_)),
+            "{bad:?}: {err}"
+        );
+        assert!(err.to_string().contains("rel_id"), "{bad:?}: {err}");
+    }
+    let too_long = "a".repeat(129);
+    assert!(create_invite(&alice, "Alice", &endpoints, &too_long, 10_000, 1, false).is_err());
+
+    // A valid invite signed over a malicious rel_id must fail verification.
+    let (code, _) = create_invite(&alice, "Alice", &endpoints, "rel-1", 10_000, 1, false).unwrap();
+    let decoded = decode_invite(&code).unwrap();
+    let mut payload = decoded.payload;
+    payload.rel_id = "rel\nFAKE".to_string();
+    payload.sig = alice.sign(SignatureDomain::Invite, &payload.signing_bytes().unwrap());
+    let malicious = encode_invite(&payload, &decoded.secret);
+    let err = decode_invite(&malicious).unwrap_err();
+    assert!(matches!(err, CryptoError::InvalidInvite(_)));
+    assert!(err.to_string().contains("rel_id"), "{err}");
+
+    let (valid, _) =
+        create_invite(&alice, "Alice", &endpoints, "rel-valid_1", 10_000, 1, false).unwrap();
+    assert_eq!(decode_invite(&valid).unwrap().payload.rel_id, "rel-valid_1");
+}
+
+#[test]
 fn sas_is_deterministic_and_bounded() {
     let hash_a = [1u8; 32];
     let hash_b = [2u8; 32];

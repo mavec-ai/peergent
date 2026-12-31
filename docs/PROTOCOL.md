@@ -181,7 +181,10 @@ peergent://pair#prg3.<base64url(payload_json)>.<base64url(secret)>
   (16 random bytes hex), `space_only`, `sig`. `sig` is a `HybridSignature` over the
   payload with both signature strings cleared, using `SignatureDomain::Invite` and the
   inviter's Ed25519 + ML-DSA-65 keys.
-- `verify()` requires `v == 3`, a non-empty valid endpoint set, `inviter.validate()`,
+- `rel_id` must be 1..=128 ASCII characters from `[A-Za-z0-9_-]` (created as
+  `rel_<uuid>`); checked at create and at verify/decode so a signed invite cannot smuggle
+  controls/newlines/bidi into human cards or logs.
+- `verify()` requires `v == 3`, a valid `rel_id`, a non-empty valid endpoint set, `inviter.validate()`,
   `inviter.endpoints == endpoints`, every iroh `endpoint_id == inviter.ed25519_pub`, and
   a valid hybrid signature.
 - **Version/prefix rejection:** prefix `prg1` yields
@@ -903,8 +906,9 @@ is not live behavior.
   SQLite transaction (cannot overwrite a concurrent revoke), is a no-op when unchanged,
   rejects revoked/expired links with `RelationshipNotActive`, and audits
   `relationship_preset_changed` (`peer_agent_id`, `rel_id`, `old_preset`, `new_preset`).
-  Preset changes do not affect outbound policy (human approval only; stored mode is
-  ignored).
+  Preset changes do not affect free-text outbound policy (human approval only;
+  typed-template auto-send is governed by the separate deterministic template policy;
+  stored mode is ignored).
 - **CLI model configuration**: `PEERGENT_BROKER_BASE_URL`, `PEERGENT_BROKER_MODEL`,
   `PEERGENT_BROKER_API_KEY` configure the broker client (same HTTPS/loopback validation
   and timeouts as the reviewer). If `PEERGENT_BROKER_BASE_URL` is unset, the broker reuses
@@ -1070,7 +1074,7 @@ reasons are `inbound_flags`, `pending_approval`, `auto_reply_chain`, `rate_limit
 - **M3 Tasks 3–5:** rule/approval UX, local web control plane, and adapters/hooks
   (schema v8; web; adapters). Protocol v3 unchanged.
 - **M4 Phase 0 (branch `m4-security-hardening`, unreleased):** structural
-  human-approval-only send authorization (no Direct/Mediated outbound policy, no reviewer
+  human-approval-only free-text send authorization (no Direct/Mediated outbound policy, no reviewer
   allow/rule authority, no `says_nothing_about_user`), tightening-only reviewer triage
   prompt/request v2, five MCP tools + restricted `AgentHandle`, citation-free approval UX
   and web API, untrusted 10/60 s limit + pending caps/coalescing/idempotency, **schema
@@ -2248,12 +2252,11 @@ v8 migration preserves all pre-existing rows/devices/audit.
 ### 14.6 CLI / chat / UI contract
 
 - All human card text is escaped via `escape_card_text`: C0/C1/DEL controls (including
-  ESC), bidi controls/isolates (`U+061C`, `U+200E/200F`, `U+202A–202E`, `U+2066–2069`),
-  zero-width/format chars (`U+00AD`, `U+034F`, U+0600–0605, U+06DD, U+070F,
-  U+0890–0891, U+08E2, U+180B–180F, U+200B–200D, U+2060–206F, U+FEFF, U+FFF9–FFFB,
-  U+110BD, U+110CD, U+13430–1343F, U+1BCA0–1BCA3, U+1D173–1D17A, U+E0001, U+E0020–E007F),
-  variation selectors (`U+FE00–FE0F`, `U+E0100–E01EF`), and `U+2028/U+2029` become
-  visible `\u{xxxx}` escapes. The authoritative draft (all text parts/lines and file
+  ESC), and every character in the shared invisible-format predicate
+  (`peergent_core::is_invisible_format_char`: bidi controls/isolates, zero-width/format/
+  Default_Ignorable/filler characters, variation selectors, tag ranges `U+E0000–E0FFF`,
+  Hangul/Khmer fillers, `U+2800`, etc.; exact list is the Rust predicate), including
+  `U+2028/U+2029`, become visible `\u{xxxx}` escapes. The authoritative draft (all text parts/lines and file
   metadata) is rendered **in full** (never truncated) with `Draft hash`; only
   non-authoritative metadata (peer display max 80, reason max 1000, audit detail max
   500) is bounded with `[truncated]`.
@@ -2557,8 +2560,10 @@ approve accepts `{expectedDraftHash, reason?}` only and returns `{outcome}` only
 
 - The React UI auto-escapes all strings; no `dangerouslySetInnerHTML`, no remote
   resources, no peer links clickable, no file downloads/previews. `displaySafeText`
-  escapes C0/C1 controls (except `\n`/`\t`), DEL, bidi/zero-width/format controls,
-  variation selectors, and U+2028/U+2029 as `\u{XXXX}` while copy buttons copy raw values.
+  escapes C0/C1 controls (except `\n`/`\t`), DEL, bidi/zero-width/format/Default_Ignorable/
+  filler controls (mirroring the shared invisible-format set incl. `U+2800`, `U+3164`,
+  `U+FFA0`, `U+FFF0–FFFB`, full `U+E0000–E0FFF`), variation selectors, and U+2028/U+2029
+  as `\u{XXXX}` while copy buttons copy raw values.
   Inbound peer messages render with `UNTRUSTED · PEER` labels, flag chips, legacy-v2
   display-only badge, full text (never truncated), and escaped file metadata.
 - “Ask your agent about this” is copy-only and read-only (no network mutation): it builds
@@ -3170,13 +3175,19 @@ Poly1305 with domain `peergent-connector-vault-v1` and strict version/param/size
 `<data_dir>/connectors/passphrase`; 12..=1024 bytes, one trailing newline/CRLF trimmed,
 control chars rejected, never equal to `PEERGENT_PASSPHRASE`); only the worker and
 human CLI `sync`/`link`/`revoke-account` read its content. The daemon/MCP/web/status/
-doctor never read passphrase or vault plaintext. `catalog.json` holds metadata only
-(`account_handle`, `kind=calendar_http`, `label`, `endpoint_host`, `scopes`,
-`created_at_ms`, `vault_sha256`); it is never authoritative. Vault/catalog tamper,
-missing/stale/corrupt catalog, wrong passphrase, bad permissions, symlinks, and
-oversize inputs fail closed with closed codes; `peergent connectors sync` rebuilds the
-catalog from the unlocked vault. Secrets, passphrases, and vault bytes never appear in
-argv, environment, prompts, SQLite, audit, errors, or status/doctor JSON.
+doctor never read passphrase or vault plaintext. `catalog.json` holds cached
+display/preview metadata (`account_handle`, `kind=calendar_http`, `label`,
+`endpoint_host`, `scopes`, `created_at_ms`, `vault_sha256`); it is **not** an authority
+for secret operations (the unlocked vault/worker validates real accounts at
+plan/execute and rejects forged handles `account_not_found`). Vault-hash mismatch,
+missing/stale/corrupt/malformed catalog, wrong passphrase, bad permissions, symlinks,
+and oversize inputs fail closed with closed codes; `peergent connectors check` reports
+catalog health; `peergent connectors sync` rebuilds the catalog from the unlocked
+vault. **Accepted same-UID residual:** a same-UID attacker can rewrite catalog metadata
+while preserving `vault_sha256`, affecting read-only account listings/grant
+cards/previews labels/hosts; worker execution still fails closed for accounts not in
+the vault, and no secret/egress is granted. Secrets, passphrases, and vault bytes never
+appear in argv, environment, prompts, SQLite, audit, errors, or status/doctor JSON.
 
 **Typed action and grants (schema v11).** `ConnectorAction` is strict serde
 (`deny_unknown_fields`): `{"id":"calendar.freebusy.read","start_ms":...,"end_ms":...}`
@@ -3247,6 +3258,16 @@ Linking an account grants no access; `peergent connectors grant` (human TTY + ty
 confirmation) previews/creates a bounded grant; `revoke-grant`/`revoke-account` are
 idempotent. `connectors accounts|grants` are read-only JSON/cards; `connectors check`
 is the only command that explicitly spawns the worker (`ping`).
+`ConnectorGrantView.usable` is true only when grant integrity verifies, the
+relationship is active, the relationship currently grants `calendar.freebusy.read`, and
+grant status is active (unrevoked/unexpired/uses remaining); `connector_grants_active`/
+`grants_active` (status/doctor/MCP/web) count only usable grants. A preset downgrade
+does not delete or revoke the grant row (status remains active until revoked/expired or
+re-granted), but the grant is reported not usable, is not counted active, and
+enforcement denies `capability_not_granted` at create/query/consume/post-execute. The
+internal per-relationship/global grant cap (`usable_active_grant_count_conn`) continues
+to count active unrevoked/unexpired/non-exhausted grant rows on Active relationships;
+capabilities are derived in Rust, not duplicated in SQL.
 
 **Daemon, status, web, MCP.** Human-only daemon APIs: `preview_connector_grant`,
 `create_connector_grant`, `list_connector_grants`, `list_all_connector_grants`,
@@ -3484,8 +3505,11 @@ authority. This is an accepted decision/residual, not a met classifier gate item
   keeps `\n`/`\t`; replaces other control characters with `?`; maps U+2028/U+2029 to
   `\n`. Used by `render_parts_for_prompt` in the daemon (model-bound peer context for
   broker, auto-draft, reviewer, and ACP) and by the reviewer request
-  (`peer_message_untrusted`). Stored transcripts stay raw for human evidence; CLI/web
-  display escapes unsafe characters separately.
+  (`peer_message_untrusted`). For ACP, sanitization is enforced at the daemon caller
+  (`latest_inbound_context` → `render_parts_for_prompt`), not inside the public
+  `peergent_acp::build_prompt`/`AcpRuntime::run` API, which assumes already-sanitized
+  peer input. Stored transcripts stay raw for human evidence; CLI/web display escapes
+  unsafe characters separately (including the pair SAS prompt display name).
 - Broker user prompt now uses a per-run random UUID nonce in both untrusted peer
   delimiters: `<<<BEGIN UNTRUSTED PEER MESSAGE {nonce}>>>` /
   `<<<END UNTRUSTED PEER MESSAGE {nonce}>>>` (matching the ACP prompt pattern). Peer

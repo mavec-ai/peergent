@@ -382,6 +382,116 @@ fn endpoint_must_be_https_unless_loopback() {
 }
 
 #[test]
+fn endpoint_validation_rejects_authority_parser_differentials() {
+    for bad in [
+        "http://evil.example#@127.0.0.1/v1",
+        "http://evil.example?@127.0.0.1/v1",
+        "http://evil.example\\@127.0.0.1/v1",
+        "http://127.0.0.1.evil.example/v1",
+    ] {
+        assert!(
+            matches!(
+                OpenAiCompatClient::new(bad, None, "m"),
+                Err(LlmError::InvalidEndpoint(_))
+            ),
+            "must reject non-loopback authority: {bad}"
+        );
+    }
+    assert!(OpenAiCompatClient::new("http://[::1]:9/v1", None, "m").is_ok());
+    assert!(OpenAiCompatClient::new("https://example.com/v1", None, "m").is_ok());
+}
+
+#[test]
+fn openai_client_does_not_follow_redirects() {
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    target.set_nonblocking(true).unwrap();
+    let target_addr = target.local_addr().unwrap();
+    let target_handle = thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_millis(700);
+        loop {
+            match target.accept() {
+                Ok((mut stream, _)) => {
+                    let body = r#"{"choices":[{"message":{"content":"redirected"}}]}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                    return true;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return false,
+            }
+        }
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let redirect_handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut data = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&buf[..n]);
+            if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&data[..pos]).to_ascii_lowercase();
+                let content_length: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                let body_end = pos + 4 + content_length;
+                while data.len() < body_end {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                }
+                break;
+            }
+        }
+        let response = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/v1/chat/completions\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+        stream.flush().unwrap();
+    });
+    let client = OpenAiCompatClient::new(
+        format!("http://{addr}/v1"),
+        Some("sk-redirect-secret".to_string()),
+        "m",
+    )
+    .unwrap();
+    let err = client
+        .complete(&ChatRequest {
+            system: "s".to_string(),
+            user: "u".to_string(),
+            max_tokens: 8,
+        })
+        .unwrap_err();
+    redirect_handle.join().unwrap();
+    let target_hit = target_handle.join().unwrap();
+    assert!(!target_hit, "redirect target must not be contacted");
+    assert!(
+        matches!(err, LlmError::Http { status, .. } if (300..400).contains(&status)),
+        "expected non-followed redirect error, got {err:?}"
+    );
+}
+
+#[test]
 fn openai_client_times_out() {
     let (base_url, _handle) = spawn_http_stub(
         "200 OK",

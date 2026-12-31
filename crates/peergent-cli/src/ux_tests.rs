@@ -77,7 +77,7 @@ fn approval_with_parts(parts: Vec<Part>, status: ApprovalStatus) -> Approval {
 
 #[test]
 fn sanitizer_escapes_controls_bidi_format_and_separators() {
-    let raw = "a\x1b[31m\n\t\x7f\u{85}\u{202e}\u{202a}\u{2066}\u{2069}\u{200b}\u{200c}\u{200d}\u{feff}\u{ad}\u{034f}\u{180b}\u{fe0f}\u{e0001}\u{2028}\u{2029}b";
+    let raw = "a\x1b[31m\n\t\x7f\u{85}\u{202e}\u{202a}\u{2066}\u{2069}\u{200b}\u{200c}\u{200d}\u{feff}\u{ad}\u{034f}\u{180b}\u{fe0f}\u{e0001}\u{2028}\u{2029}\u{3164}\u{2800}\u{e0080}b";
     let escaped = escape_card_text(raw);
     assert!(escaped.contains("\\u{1b}"));
     assert!(escaped.contains("\\u{a}"));
@@ -96,6 +96,9 @@ fn sanitizer_escapes_controls_bidi_format_and_separators() {
     assert!(escaped.contains("\\u{e0001}"));
     assert!(escaped.contains("\\u{2028}"));
     assert!(escaped.contains("\\u{2029}"));
+    assert!(escaped.contains("\\u{3164}"));
+    assert!(escaped.contains("\\u{2800}"));
+    assert!(escaped.contains("\\u{e0080}"));
     assert!(escaped.starts_with("a\\u{1b}[31m"));
     assert!(escaped.ends_with('b'));
     for ch in raw.chars() {

@@ -18,9 +18,10 @@ for the competitive deep dive that informs the M3+ bar.
 - **Local-first and self-sovereign.** Identity keys and data live with the user; no
   vendor cloud VM, account/social-graph authority, ads coupling, or default training on
   user conversations. Open source, Apache-2.0.
-- **Default-safe, human-authoritative.** Outbound is human-approval-only (only an exact
-  local TTY send or a human gesture on the exact stored draft hash can send; no model,
-  rule, mode, or MCP caller can authorize free text); agents never approve their own
+- **Default-safe, human-authoritative.** Free-text outbound is human-approval-only (only
+  an exact local TTY send or a human gesture on the exact stored draft hash can send free
+  text; no model, rule, mode, or MCP caller can authorize free text; human-authored typed
+  templates auto-send only through deterministic template policy); agents never approve their own
   drafts or mutate rules/trust; every consequential action is explicit, auditable, and
   revocable. Breaking changes are
   acceptable while experimental, but never silent data loss or unlogged authority
@@ -917,7 +918,8 @@ redacted baseline: [`security/2026-12-29-redteam-alpha3.md`](security/2026-12-29
 
 - **Shipped on branch (Phase 0):** only `LocalInteractive` (exact human TTY
   `peergent send`, precheck only) or `HumanApproval` (one local gesture on the exact
-  stored draft hash) can send; untrusted free text from MCP/broker/ACP is always
+  stored draft hash) can send free text (Phase 2 later adds deterministic typed-template
+  auto-send/queue); untrusted free text from MCP/broker/ACP is always
   held/denied; reviewer is tightening-only triage (`deny`/`ask`, prompt v2, default
   `max_tokens` 1024); Direct/Mediated outbound semantics removed/ignored/hidden (CLI
   `peers set-mode`, web mode route removed; rules never authorize sends); MCP exactly
@@ -1098,10 +1100,11 @@ M4 exit gate (**not met yet**; Phases 0–4 do not by themselves close it):
   rusqlite advisory closure + `cargo deny` CI; fmt + clippy local/`+1.101.0` + debug and
   release workspace tests (prior exit-closure phase, base `4932dbb`: 841 passed / 0
   failed / 6 ignored across 118 test binaries each; 0 warnings; Phase 4 baseline
-  832/117; post-eval-harness final working tree: 852 passed / 0 failed / 6 ignored across
-  123 test binaries each; 0 warnings; red-team exit §5.1) + web frozen
-  install/typecheck/vitest 97/97/build/Playwright e2e 1/1 + asset fallback/real tests +
-  adapter smoke + `check_links.py` (65 files post-eval-harness; 62 prior phase);
+  832/117; post-red-team final working tree 2026-12-31: 867 passed / 0 failed / 6
+  ignored across 123 test binaries each; 0 warnings; red-team exit §5.2–§5.4; prior
+  post-eval-harness 852/123) + web frozen install/typecheck/vitest 20 files/98 passed/
+  build/Playwright e2e 1/1 (prior 97) + asset fallback/real tests + adapter smoke +
+  `check_links.py` (66 files post-red-team; 65 post-eval-harness; 62 prior phase);
   docs/threat model/PROTOCOL/README/SECURITY/CHANGELOG synced; two independent
   adversarial code reviews completed and both delta reviews returned APPROVE;
   **exit-closure hardening:** non-classifier research memo + explicit classifier

@@ -247,10 +247,13 @@ exact-hash approval (pending action approvals), not auto-executed from the broke
     `ON DELETE CASCADE`), preserve all data/audit chain; migration chain all older
     versions; `open_read_only` exact v11+epoch4; old binaries reject v11; future versions
     fail closed; reverse-shape fixtures drop v11 tables. No connector secrets in SQLite.
-    Grant caps count **usable active grants on Active relationships** (expired/revoked/
-    exhausted terminal rows do not consume caps; prune deletes uses with grants and
-    removes terminal grants/uses older than 30 d); global cap is checked after
-    superseding any existing active grant in the same tx so rotation at cap succeeds.
+    Grant caps count **active unrevoked/unexpired/non-exhausted grant rows on Active
+    relationships** (capability-independent cap accounting; expired/revoked/exhausted
+    terminal rows do not consume caps; `ConnectorGrantView.usable` also requires the
+    current relationship capability — see IBR-02 amendment; prune deletes uses with
+    grants and removes terminal grants/uses older than 30 d); global cap is checked
+    after superseding any existing active grant in the same tx so rotation at cap
+    succeeds.
 11. **No authority surface expansion:** MCP stays exactly six tools (no connector/vault/
     grant/approval tools); `AgentHandle` unchanged; ACP has no connector API/socket/vault/
     env; hooks remain read-only/counts-only and never touch vault/worker; web has no
@@ -364,8 +367,9 @@ audit chain/rows preserved. Store APIs (`connector_store.rs` child module):
 - `get_connector_grant(id)`, `list_connector_grants(rel_id) -> Vec<ConnectorActionGrant>`
   (newest first incl. terminal), `active_connector_grant(rel_id, action_id) ->
   Option<ConnectorActionGrant>` (non-revoked row; may be expired/exhausted for policy
-  mapping), `active_connector_grant_count(now) -> usize` (usable unrevoked/unexpired/uses
-  left on Active relationships).
+  mapping), `active_connector_grant_count(now) -> usize` (active unrevoked/unexpired/
+  uses-left grant rows on Active relationships; capability-independent cap accounting —
+  daemon `connector_grants_active` counts capability-usable views).
 - `revoke_connector_grant(id, now) -> Option<ConnectorActionGrant>` (idempotent; sets
   revoked_at/reason human_revoked only if currently non-revoked; returns row),
   `revoke_connector_grants_for_account(account_handle, now) -> Vec<String>` (active
@@ -614,6 +618,11 @@ off; never fallback when connector client configured.
     `list_all_connector_grants() -> Vec<ConnectorGrantView>` all rows incl. terminal/old
     relationships with `{grant fields, peer_display_name, relationship_state,
     remaining_uses, integrity_ok, status, usable}` sorted peer_agent_id/created/grant_id;
+    `usable` = integrity ok && Active relationship && relationship grants
+    `calendar.freebusy.read` && status active (amended 2026-12-30 after internal
+    binary red-team IBR-02); `connector_grants_active`/`grants_active` count only usable
+    grants; the internal grant cap continues to count active unrevoked/unexpired/
+    non-exhausted rows on Active relationships;
     `revoke_connector_grant(grant_id, now)` idempotent (not found error; audit
     `connector_grant_revoked {grant_id, rel_id, action_id, newly_revoked, reason?}`);
     `revoke_connector_grants_for_account(account_handle, now) -> usize` count + audit per
@@ -877,8 +886,9 @@ above and summarized here (rev 2):
    presence per query and flips mode; configured-but-no-client -> `connector_unavailable`
    denial, never raw stub; `with_connector` wins over `with_freebusy` when active.
 4. **Schema/prune/caps (Sec Imp 2/3/15/16, Int Imp 11):** FK `ON DELETE CASCADE`; prune
-   deletes uses with terminal grants >30 d; caps count usable active grants on Active
-   relationships, global cap checked after superseding own active row; migration
+   deletes uses with terminal grants >30 d; caps count active unrevoked/unexpired/
+   non-exhausted grant rows on Active relationships (capability-independent; see IBR-02
+   amendment), global cap checked after superseding own active row; migration
    explicitly updates policy_meta epoch 4/description; CHECK constraints; grant
    integrity/action/account/relationship verified in policy and consume; exact
    length-prefixed/be-u64 hashes with golden vectors; grant hash includes grant_id/

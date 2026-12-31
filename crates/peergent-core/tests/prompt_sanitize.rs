@@ -47,3 +47,37 @@ fn is_idempotent_and_handles_empty_input() {
     assert_eq!(sanitize_untrusted_prompt_text(&once), once);
     assert_eq!(once, "a\n?b");
 }
+
+#[test]
+fn strips_default_ignorable_and_filler_characters() {
+    for ch in [
+        '\u{0600}',
+        '\u{06DD}',
+        '\u{070F}',
+        '\u{0890}',
+        '\u{08E2}',
+        '\u{2061}',
+        '\u{206A}',
+        '\u{FFF9}',
+        '\u{110BD}',
+        '\u{110CD}',
+        '\u{1BCA0}',
+        '\u{1D173}',
+        '\u{13440}',
+        '\u{17B4}',
+        '\u{115F}',
+        '\u{3164}',
+        '\u{FFA0}',
+        '\u{FFF0}',
+        '\u{2800}',
+        '\u{E0080}',
+        '\u{E01F0}',
+    ] {
+        assert_eq!(
+            sanitize_untrusted_prompt_text(&format!("a{ch}b")),
+            "ab",
+            "U+{:04X} must be stripped from model prompts",
+            ch as u32
+        );
+    }
+}

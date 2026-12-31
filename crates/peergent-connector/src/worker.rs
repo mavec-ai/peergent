@@ -450,6 +450,9 @@ fn peer_allowed(stream: &std::os::unix::net::UnixStream) -> bool {
 }
 
 fn handle_connection(state: Arc<WorkerState>, mut stream: std::os::unix::net::UnixStream) {
+    // Accepted sockets inherit O_NONBLOCK from the nonblocking listener on
+    // macOS/BSD; clear it so read timeout (not WouldBlock) governs each frame.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(WORKER_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(WORKER_IO_TIMEOUT));
     if !peer_allowed(&stream) {
@@ -559,6 +562,7 @@ fn run_worker_inner(
             }
             match listener.accept() {
                 Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
                     last_activity = std::time::Instant::now();
                     if active.load(Ordering::SeqCst) >= MAX_CONCURRENT_CONNECTIONS {
                         let mut stream = stream;

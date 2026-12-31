@@ -223,6 +223,33 @@ fn worker_plan_execute_auth_replay_and_refusals() {
         }
     );
 
+    // Accepted worker sockets must stay blocking: a client that connects and
+    // delays its first write (across the worker accept poll interval) must not
+    // hit an immediate WouldBlock timeout or BrokenPipe.
+    for _ in 0..3 {
+        let mut delayed = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        delayed
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        peergent_connector::protocol::write_frame(
+            &mut delayed,
+            &Request::Ping {
+                token: TOKEN.to_string(),
+            }
+            .to_value(),
+        )
+        .unwrap();
+        let value = peergent_connector::protocol::read_frame(&mut delayed).unwrap();
+        assert_eq!(
+            Response::from_value(value).unwrap(),
+            Response::Pong {
+                version: 1,
+                accounts: 1
+            }
+        );
+    }
+
     // Write/unknown actions refused at plan.
     let write = send(
         &socket,

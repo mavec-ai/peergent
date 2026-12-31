@@ -856,12 +856,16 @@ fn run_revoke_grant(
 fn run_check(dir: &Path, no_iroh: bool, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let daemon = crate::open_daemon(dir, no_iroh)?;
     let diagnostics = daemon.connector_diagnostics();
-    let (worker_ready, vault_unlocked, accounts, error_code) = match daemon.connector_worker_ping()
-    {
-        Ok(ping) => (true, true, ping.accounts, None),
-        Err(err) => (false, false, 0usize, Some(err.code_str().to_string())),
-    };
-    let ok = worker_ready && vault_unlocked;
+    let (worker_ready, vault_unlocked, accounts, mut error_code) =
+        match daemon.connector_worker_ping() {
+            Ok(ping) => (true, true, ping.accounts, None),
+            Err(err) => (false, false, 0usize, Some(err.code_str().to_string())),
+        };
+    let catalog_ok = diagnostics.catalog_state == "ok";
+    if error_code.is_none() && !catalog_ok {
+        error_code = Some(format!("catalog_{}", diagnostics.catalog_state));
+    }
+    let ok = worker_ready && vault_unlocked && catalog_ok;
     let mut value = serde_json::json!({
         "ok": ok,
         "worker_ready": worker_ready,

@@ -70,7 +70,7 @@ pub use filter::{Precheck, PrecheckConfig, precheck_parts};
 pub use inbound::{
     DeterministicInboundDetector, InboundAssessment, InboundDetector, InboundFlag,
     MAX_INBOUND_LINKS, MAX_INBOUND_SCAN_CHARS, assess_inbound_parts, assess_inbound_text,
-    sanitize_untrusted_prompt_text,
+    is_invisible_format_char, sanitize_untrusted_prompt_text,
 };
 pub use job::{
     JobPreview, JobValidationError, MAX_JOB_TRIGGERS, MAX_JOB_TTL_MS, MIN_JOB_TTL_MS,

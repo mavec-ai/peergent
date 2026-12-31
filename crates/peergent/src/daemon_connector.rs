@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 use peergent_connector::{ConnectorActionClient, catalog_state, read_catalog};
 use peergent_core::{
-    CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ, ConnectorActionGrant, ConnectorGrantPreview,
-    ConnectorGrantStatus, ConnectorValidationError, RelationshipState, is_valid_account_handle,
-    is_valid_grant_id, preview_connector_grant,
+    CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ, Capability, ConnectorActionGrant,
+    ConnectorGrantPreview, ConnectorGrantStatus, ConnectorValidationError, RelationshipState,
+    is_valid_account_handle, is_valid_grant_id, preview_connector_grant,
 };
 use peergent_store::{CreateConnectorGrantOutcome, StoredRelationship};
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,7 @@ impl ConnectorGrantView {
         grant: &ConnectorActionGrant,
         peer_display_name: &str,
         relationship_state: &str,
+        capability_granted: bool,
         now: u64,
     ) -> Self {
         let integrity_ok = grant.verify_integrity().is_ok();
@@ -81,7 +82,10 @@ impl ConnectorGrantView {
             grant_hash: grant.grant_hash.clone(),
             integrity_ok,
             status: status.as_str().to_string(),
-            usable: integrity_ok && relationship_active && status == ConnectorGrantStatus::Active,
+            usable: integrity_ok
+                && relationship_active
+                && capability_granted
+                && status == ConnectorGrantStatus::Active,
         }
     }
 }
@@ -203,7 +207,11 @@ impl Daemon {
     }
 
     pub fn connector_grants_active(&self, now: u64) -> Result<usize, DaemonError> {
-        Ok(self.lock_store()?.active_connector_grant_count(now)?)
+        Ok(self
+            .list_all_connector_grants(now)?
+            .into_iter()
+            .filter(|grant| grant.usable)
+            .count())
     }
 
     pub fn connector_worker_ping(
@@ -348,7 +356,14 @@ impl Daemon {
         let replaces = store
             .active_connector_grant(&peer.relationship.id, action_id)?
             .map(|grant| {
-                ConnectorGrantView::new(&grant, &peer.relationship.peer_display_name, "active", now)
+                ConnectorGrantView::new(
+                    &grant,
+                    &peer.relationship.peer_display_name,
+                    "active",
+                    peer.relationship
+                        .has_capability(Capability::CalendarFreebusyRead),
+                    now,
+                )
             });
         let broker_mode = self.broker_mode().to_string();
         let mut warnings = Vec::new();
@@ -512,10 +527,19 @@ impl Daemon {
         let grants = self
             .lock_store()?
             .list_connector_grants(&peer.relationship.id)?;
+        let capability_granted = peer
+            .relationship
+            .has_capability(Capability::CalendarFreebusyRead);
         Ok(grants
             .iter()
             .map(|grant| {
-                ConnectorGrantView::new(grant, &peer.relationship.peer_display_name, state, now)
+                ConnectorGrantView::new(
+                    grant,
+                    &peer.relationship.peer_display_name,
+                    state,
+                    capability_granted,
+                    now,
+                )
             })
             .collect())
     }
@@ -528,14 +552,27 @@ impl Daemon {
         let grants = store.list_all_connector_grants()?;
         let mut out = Vec::with_capacity(grants.len());
         for grant in &grants {
-            let (display, state) = match store.get_relationship(&grant.relationship_id)? {
-                Some(rel) => (
-                    rel.relationship.peer_display_name,
-                    relationship_state_str(rel.relationship.state),
-                ),
-                None => (grant.peer_agent_id.clone(), "unknown"),
-            };
-            out.push(ConnectorGrantView::new(grant, &display, state, now));
+            let (display, state, capability_granted) =
+                match store.get_relationship(&grant.relationship_id)? {
+                    Some(rel) => {
+                        let capability_granted = rel
+                            .relationship
+                            .has_capability(Capability::CalendarFreebusyRead);
+                        (
+                            rel.relationship.peer_display_name,
+                            relationship_state_str(rel.relationship.state),
+                            capability_granted,
+                        )
+                    }
+                    None => (grant.peer_agent_id.clone(), "unknown", false),
+                };
+            out.push(ConnectorGrantView::new(
+                grant,
+                &display,
+                state,
+                capability_granted,
+                now,
+            ));
         }
         Ok(out)
     }

@@ -539,6 +539,19 @@ fn connector_cli_link_check_worker_reload_and_revoke_flow() {
     assert!(!text.contains(SECRET_CANARY));
     assert!(!text.contains(VAULT_PASS));
 
+    // Corrupt catalog health fails `connectors check` with a closed catalog code.
+    let original_catalog = std::fs::read(&catalog).unwrap();
+    std::fs::write(&catalog, b"{not-json").unwrap();
+    let out = base_command(dir.path())
+        .args(["connectors", "check", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let corrupt = stdout_json(&out);
+    assert_eq!(corrupt["ok"], false);
+    assert_eq!(corrupt["error_code"], "catalog_corrupt", "{corrupt}");
+    std::fs::write(&catalog, original_catalog).unwrap();
+
     // status / doctor expose closed connector metadata and never spawn worker.
     let out = base_command(dir.path()).args(["status"]).output().unwrap();
     assert!(
@@ -952,6 +965,52 @@ async fn connector_cli_grant_pty_create_list_revoke_flow() {
     assert_eq!(arr[0]["peer_display_name"], "Alice");
     assert_eq!(arr[0]["relationship_state"], "active");
     assert_eq!(arr[0]["usable"], true);
+
+    // Removing the peer capability must make status/listing report the grant as
+    // not usable and not active, while the grant row itself remains unrevoked.
+    let (code, output) = run_python_pty(
+        dir_b.path(),
+        &[
+            "--data-dir",
+            dir_b.path().to_str().unwrap(),
+            "peers",
+            "set-preset",
+            "--peer",
+            &alice_id,
+            "--preset",
+            "restricted",
+        ],
+        "yes\n",
+    );
+    assert_eq!(code, 0, "{output}");
+    let out = base_command(dir_b.path())
+        .args(["connectors", "grants", "--peer", &alice_id, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listed = stdout_json(&out);
+    let arr = listed.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["status"], "active");
+    assert_eq!(
+        arr[0]["usable"], false,
+        "capability removal must clear usable: {listed}"
+    );
+    let out = base_command(dir_b.path()).arg("status").output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let status = stdout_json(&out);
+    assert_eq!(
+        status["connector_grants_active"], 0,
+        "status must not count capability-removed grants: {status}"
+    );
 
     // revoke-grant is TTY-confirmed and idempotent.
     let (code, output) = run_python_pty(

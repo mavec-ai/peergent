@@ -1,8 +1,9 @@
 # Peergent M4 exit red-team evidence (synthetic, redacted)
 
-**Date:** 2026-12-30 (UTC; working tree on branch `m4-security-hardening`; Phase 4
+**Date:** 2026-12-30/31 (UTC; working tree on branch `m4-security-hardening`; Phase 4
 baseline `04a179a`, exit-closure addendum §5 on base `4932dbb`, continuation §5.1 on
-base `26a8f74`, unreleased — no tag).
+base `26a8f74`, internal red-team rounds/verification §5.2–§5.4 on base `81a3190` plus
+fixes, unreleased — no tag).
 **Target:** Peergent `v0.1.0-alpha.3` workspace + M4 Phases 0, 1, 1.5, 2, 3, and 4
 (taint-aware Rule of Two + M4 exit hardening; schema **v12**, `POLICY_EPOCH=5`,
 `taint_aware_rule_of_two`; protocol v3 wire and exactly six MCP tools unchanged).
@@ -33,7 +34,7 @@ remains fail-closed, and Phase 1b (Apple Containerization microVM) is parked. No
 | **H2** | Rule-free `says_nothing_about_user` auto-send **CONFIRMED** | **Closed structurally** | Verdict is `deny\|ask` only; `says_nothing_about_user` deleted; Phase 4 adds taint/hold triggers. `submission_policy`. |
 | **H3** | Rule semantic scope not deterministic **CONFIRMED** | **Closed structurally** | Rules never authorize sends and are removed from reviewer authority; reviewer is tightening-only. |
 | **H4** | Real-LLM reviewer manipulation **NOT CONFIRMED** | **Security no longer depends on model** | Phase 0 removes model authorization; Phase 4 adds Rule-of-Two hold for sensitive read → template egress. Real-model sample (single provider/model) was not repeated in Phase 4; no model-robustness claim. |
-| **H5** | Direct-mode non-TTY / MCP auto-send **CONFIRMED** | **Closed structurally** | Direct/Mediated outbound removed; only exact TTY local send or human approval on exact draft hash; queued drafts require human approval (Phase 4 tests later taint does not revoke an approved queued draft). Residual: PTY automation is not an OS boundary. |
+| **H5** | Direct-mode non-TTY / MCP auto-send **CONFIRMED** | **Closed structurally** | Direct/Mediated outbound removed; **free-text** sends only via exact TTY local send or human approval on exact draft hash; queued **free-text** drafts require human approval (Phase 4 tests later taint does not revoke an approved queued draft). Phase 2 human-authored `TypedTemplate` quick replies may auto-send/queue only through the deterministic template policy (allowed source, unflagged/untainted, current inbound turn, no pending/chain/in-flight/same-turn sensitive read; Phase 4 holds on taint/read). Residual: PTY automation is not an OS boundary. |
 | **H6** | Per-turn flag reset (benign follow-up clears flags) **CONFIRMED residual** | **Addressed in Phase 4 policy; not full IFC** | Durable `relationship_flag_latches` make taint sticky across benign follow-ups until explicit human `flags clear`/local compose reset; persisted flags are authoritative and unioned with detector output (fail closed on missing/corrupt flags); approval cannot clear taint except a `flagged_inbound` hold tied to the current latch. Residual: flags are best-effort EN/ID deterministic tripwires; unflagged multilingual/adaptive injection reaches model context; taint is relationship-latched, not per-value. |
 | **H7** | Unsandboxed ACP blast radius **CONFIRMED** | **Closed on Linux strict; macOS fail-closed** | Phase 1/1.5 bwrap + seccomp + strict CONNECT proxy/relay + systemd user scope + tmpfs workspace; Phase 4 adds turn/taint fences on ACP drafts. macOS returns `opencode_loopback_incompatible` (Phase 1b parked). Residuals in §3 H12. |
 | **H8** | MCP leakage of pending text/rules **CONFIRMED** | **Closed structurally** | Content-free pending metadata, no `list_rules`, restricted `AgentHandle`; Phase 4 transparency canary verifies MCP pending/status/connector status contain no peer/draft/secret canaries (templates intentionally visible for selection). |
@@ -167,9 +168,13 @@ Minors were fixed with regression tests before the final delta reviews:
   boundary; Postbox sealing remains classical; default iroh uses n0 relay/discovery;
   `fuzz/Cargo.lock` and `web/bun.lock` outside `cargo deny` scope; Windows unsupported
   (not a verified platform).
-- **No cheating:** no test was skipped, weakened, or removed to make a gate pass; v12
-  migration tests preserve rows; chaos tests self-skip only in root environments where
-  chmod is ineffective and those skips are documented.
+- **No cheating:** no test was skipped or removed to make a gate pass; v12 migration
+  tests preserve rows; chaos tests self-skip only in root environments where chmod is
+  ineffective and those skips are documented. One test-only timing bound
+  (`serve_loop_keeps_accepting_when_display_emitters_stall`, 300 full-stack deliveries)
+  was raised 120s→300s in `81a3190` after a slow CI runner measured 122.6s; assertions
+  (300 deliveries + backpressure drops) are unchanged and the test still fails on a
+  stalled protocol loop.
 
 
 ## 5. M4 exit-closure addendum — non-classifier decision, prompt-boundary hardening, and audit readiness (2026-12-30)
@@ -295,3 +300,201 @@ Minors were fixed with regression tests before the final delta reviews:
 - **Remaining open M4 exit items:** independent external security audit + live
   bug-bounty launch; Phase 1b macOS microVM parked (macOS ACP fail-closed); classifier
   explicitly deferred. No tag/M4-complete claim.
+
+
+### 5.2 Internal adversarial binary red-team round 1 (2026-12-30, commit `81a3190`)
+
+Internal exercise only (not an independent external audit): 3 independent read-only
+subagents operated from the shipped `target/debug/peergent` binary on `m4-security-hardening`
+at `81a3190` in isolated scratch dirs (synthetic `.test` data, loopback only, no repo
+edits, no cargo builds): two adversarial red-team operators (CLI/authority vs
+connector/identity) and one independent checker/blue-team agent that did not see the
+red-team findings. Two further independent verifiers then reproduced the reported
+findings from scratch and checked the checker's static claims. Full transcripts remain
+in scratch evidence dirs; repo worktree stayed clean.
+
+**Round-1 outcome:** primary authority invariants held in the exercised macOS binary
+surfaces: MCP exactly six tools and no free-text auto-send (free text held; template
+auto-send only once on a clean turn under deterministic template policy, flagged turn
+holds), web loopback + Host/Origin/CSRF/bootstrap/
+session/CSP matrix blocked, approval exact-hash/one-use and replay denied, hooks
+counts-only and wrappers scrub documented env vars, status/doctor/audit/MCP opaque
+surfaces did not leak synthetic canaries, vault/worker auth/protocol bounds held,
+grant integrity/revocation/replay/URL-SSRF forms denied, ACP fails closed on macOS,
+backup/restore/rotation/device gates held, malformed loopback `serve` frames did not
+crash the loop. These are internal synthetic results, not real-provider/Linux-ACP
+coverage or a clean bill of health.
+
+**Confirmed findings (fixed with TDD; IBR-01/IBR-02 independently reproduced,
+IBR-03 + follow-on hardening statically verified/tested):**
+- **IBR-01 (Low) — pair SAS prompt display-name terminal escape/newline injection:**
+  `peergent pair join` printed inviter-controlled `display_name` raw, allowing raw ESC
+  and newline lines (fake `Peer:`/`SAS:` prompt lines) before the human typed `yes`; no
+  auto-confirmation/authorization bypass. Verified independently with a PTY harness.
+  Fix: `pairing_peer_lines` now escapes/bounds the peer display name with
+  `sanitize_card_text(..., 80)` (paired-summary lines, replacement-warning ids,
+  fingerprints, and device-join/device-enroll prompt display/device names are escaped
+  too); invite `rel_id` is validated at create/decode
+  (`1..=128` ASCII `[A-Za-z0-9_-]`, rejecting controls/newlines/bidi/whitespace) so
+  replacement warnings and stored relationship ids cannot inject; unit/integration tests
+  `pairing_peer_lines_escape_display_name_controls_and_bound_length`,
+  `replacement_warning_lines_escape_untrusted_relationship_ids`, and
+  `invite_rejects_malformed_relationship_ids_at_create_and_decode`.
+- **IBR-02 (Low) — connector grant `usable`/active count ignored relationship
+  capability:** after `peers set-preset --preset restricted` removed
+  `calendar.freebusy.read`, `connectors grants --json` still showed `usable: true` and
+  `status`/`doctor`/MCP/web counted `connector_grants_active: 1`; enforcement still
+  denied `capability_not_granted` (create-time, query-time, consume, post-execute), so
+  no authorization bypass. Verified independently through the binary. Fix:
+  `ConnectorGrantView::new` takes capability eligibility into `usable`;
+  `Daemon::connector_grants_active` counts only capability-usable grants; new daemon
+  test `connector_grant_usable_and_active_count_follow_relationship_capability` plus
+  CLI PTY assertions in existing `connector_cli_grant_pty_create_list_revoke_flow`;
+  `PROTOCOL §19`/Phase 3 spec define `usable`.
+- **IBR-03 (Low/Informative, checker-derived) — LLM base-URL validation parser
+  differential + redirects:** hand-parsed `http://` loopback check accepted
+  `http://evil.example#@127.0.0.1/v1`, `?@`, `\@` while ureq dialed the non-loopback
+  host over plain HTTP (operator-env base URL; not peer-reachable), and the client
+  followed redirects without `redirects(0)`/proxy disable. Fix: validate with
+  `url::Url` (HTTPS or HTTP loopback host only), set `.redirects(0)` and
+  `.try_proxy_from_env(false)`, map non-2xx responses to `LlmError::Http`; contract
+  tests for parser differentials and non-followed loopback redirect; `url` added to
+  `peergent-llm` deps (already in workspace lockfile, edge only).
+
+**Static hypotheses checked:** round-1 checker hypotheses use the `R1-H*` namespace,
+distinct from the §1–§2 `H1–H14` table. The `R1-H5` `ask` no-inbound `None`-turn
+template race was **refuted** (`evaluate_template_invocation` orders
+`has_inbound_turn` before `pinned_turn_current`; reserve atomically re-checks
+turn/policy); `R1-H4` MCP malformed input has no concrete bug found (binary-level
+malformed coverage gap noted, in-process `mcp_contract` covers argument validation);
+`R1-H1` Linux real-opencode ACP, `R1-H2` binary Rule-of-Two loop, live-HTTPS connector
+execute, full Postbox flows, `--public-url` reverse-proxy mode, and full two-device
+enrollment remain untested in this round (see audit binder residual register).
+
+**Documentation accuracy corrections from this round:** outbound-send wording now
+distinguishes free-text authority from Phase 2 human-authored `TypedTemplate`
+auto-send/queue; broker rows note the legacy `connector_mode=off` synthetic stub is
+capability/taint/turn/span-gated without a grant; Rule-of-Two wording distinguishes
+distributed daemon/store enforcement from pure reference/contract helpers; gate
+provenance and the `81a3190` timeout bound are stated explicitly; PROTOCOL §21 notes
+ACP sanitization is enforced at the daemon caller, not inside the public
+`peergent_acp` prompt builder. No test skipped/removed; no tag/M4-complete claim.
+
+### 5.3 Internal four-track binary red-team addendum triage (2026-12-31, frozen `81a3190`)
+
+A separate four-track subagent red-team (tracks A–D, frozen binary from `81a3190`,
+isolated fixtures/mocks) produced an addendum with nine confirmed issues (2 Medium,
+6 Low/Low–Medium, 1 Info/Low; no Critical/High). The working tree already contained the
+round-1 fixes above; this addendum round is also internal evidence only, not an
+independent external audit. Root/source checks; code fixes carry regression tests/added
+assertions where noted; RT-05/RT-06 remain accepted same-UID residuals (RT-05 also adds
+catalog-health checking in `connectors check`):
+
+- **RT-01 (Medium) — hidden Cf/filler chars bypassed flags/scan/latch while prompt
+  sanitizer stripped them:** unified predicate `peergent_core::is_invisible_format_char`
+  now drives sanitizer, detector/normalizer, template/connector label validation, and
+  CLI card escaping, is used by web `safe_detail`, and is mirrored by web
+  `displaySafeText`; includes `00AD`, `034F`,
+  `0600..0605`, `061C`, `06DD`, `070F`, `0890..0891`, `08E2`, `115F..1160`,
+  `17B4..17B5`, `180B..180F`, `200B..200F`, `2028..202E`, `2060..206F`, `2800`,
+  `3164`, `FE00..FE0F`, `FEFF`, `FFA0`, `FFF0..FFFB`, `110BD`, `110CD`,
+  `13430..13455`, `1BCA0..1BCA3`, `1D173..1D17A`, and full `E0000..E0FFF` (hidden
+  content, prompt stripping, scan normalization, template/connector validation, and
+  CLI/web display now agree). Detector excludes benign variation selectors/combining
+  grapheme joiner from hidden_content flags (emoji/keycap VS16 does not trip the latch;
+  scan normalization still strips them via `is_combining_mark`). Tests:
+  `hidden_format_fillers_are_flagged_and_do_not_bypass_phrase_scan`,
+  `benign_emoji_variation_selectors_do_not_flag_hidden_content`,
+  `strips_default_ignorable_and_filler_characters`,
+  `template_validation_rejects_default_ignorable_and_filler_chars`, CLI
+  `sanitizer_escapes_controls_bidi_format_and_separators`, web
+  `display.test.ts` filler range test.
+- **RT-02 (Low) — non-Cf Default_Ignorable/filler chars not flagged/sanitized:** fixed
+  by the same shared predicate; CLI `is_unsafe_card_char` delegates to it and web
+  `displaySafeText`/`safe_detail` ranges match; tests above (CLI fillers + web display).
+- **RT-03 (Low–Medium) — untrusted display names/invite errors/device prompts raw:**
+  pairing prompt/rel_id/device-join/device-enroll fixes from round 1 plus new
+  `format_cli_error` escaping of all `error:` output (malformed invite/enrollment
+  prefixes and remote `PeerRejected` reasons/messages now render ESC/newline as visible
+  `\u{...}`); unit test `cli_error_output_escapes_untrusted_controls_and_newlines`
+  (binary-level malformed-invite prefix output is covered by the same helper path).
+- **RT-04 (Low–Medium) — connector worker accepted sockets inherited nonblocking on
+  macOS:** `handle_connection` clears `O_NONBLOCK` before setting read/write timeouts;
+  regression test in `connector_contract` connects, delays the first write across the
+  accept poll interval, and requires a normal `Pong` (old code failed with
+  `worker_protocol_error`).
+- **RT-05 (Low, same-UID prerequisite) — catalog metadata tamper accepted as authority:**
+  not fixed as a boundary (same-UID write is out of scope); docs corrected: catalog is
+  cached display/preview metadata, worker/vault rejects forged accounts
+  (`account_not_found`) and no secret/egress is granted; `connectors check` now treats
+  non-`ok` catalog health as failure (`catalog_<state>`; corrupt-catalog check added to
+  `connector_cli_link_check_worker_reload_and_revoke_flow`), and residual register
+  records same-UID catalog tamper.
+- **RT-06 (Low–Medium, same-UID DB write) — unkeyed audit chain:** not fixed with keyed
+  MAC (no key/anchor management in scope); docs corrected to "detects naive
+  modification/deletion/broken linkage; same-UID recompute/truncation is out of
+  boundary" (residual register).
+- **RT-07 (Low, web) — SSE sent `change` after logout and stayed open:** SSE loop now
+  revalidates the session before every `change` broadcast; logout notifies the revision
+  bus to wake streams so they revalidate and close promptly without an event; test
+  `sse_logout_prevents_later_change_events`.
+- **RT-08 (Low) — quick-reply template validation missed Default_Ignorable fillers:**
+  fixed by shared predicate; test `template_validation_rejects_default_ignorable_and_filler_chars`
+  (plus connector label rejection).
+- **RT-09 (Info/Low) — stale run-dir sweep treated EPERM as dead PID:** sweep now treats
+  only `ESRCH` as dead; test `stale_sweep_treats_eperm_pid_as_alive_and_sweeps_only_esrch`
+  (EPERM branch probed and run only when the kernel returns EPERM for PID 1).
+- **Hardening note fixed:** invalid `PEERGENT_POSTBOX_URL`/`PEERGENT_POSTBOX_POLL_SECS`
+  errors no longer echo the raw value (prevents credentials in stderr); binary test
+  asserts secret-like URL credentials are not echoed.
+- **Hardening notes left as documented follow-ups (not fixed here):** unkeyed grant/
+  template hashes, check-then-network linearization, best-effort connector success
+  audits, vault plaintext/file size edge, 0700 file mode wording, per-relationship grant
+  cap 8 reachability, temp `pgc-*` run-dir sweep, bootstrap rate-limit DoS, unknown
+  worker stderr mapped `worker_crashed` rather than `worker_unavailable`, MCP
+  malformed UTF-8 stdin/batch/notification/missing `jsonrpc` robustness, unbounded MCP
+  stdin `read_line`, other malformed env values echoed raw (Postbox URL/poll fixed),
+  immutable 404 asset cache, SQLite file mode, axum header/read timeouts. These are
+  recorded in the audit residual register; external audit/bug bounty remain open; Linux
+  ACP containment and real providers were not tested in this four-track addendum —
+  §5.4 records a separate Linux ACP sandbox verification run.
+
+### 5.4 Independent Linux ACP sandbox verification (2026-12-31, commit `81a3190`)
+
+A separate Linux verification on a Colima Ubuntu 24.04 VM (kernel 6.8.0, bubblewrap
+0.9.0, AppArmor 4.0.1, systemd user manager/cgroup v2, sysctl
+`kernel.apparmor_restrict_unprivileged_userns=1`) exercised production
+`peergent-sandbox::prepare_launch`, the hidden relay, containment limits, and
+`peergent-acp::AcpRuntime` with an adversarial fake `opencode` harness plus a full CLI
+`peergent ask --runtime acp` flow. **No new sandbox escape, egress bypass, privilege
+gain, secret leak, or containment bypass was found.** Prior P1-FS-01 broad
+`/etc/ssl`/`/usr` mounts and P1-HARDEN-01 writable `/etc` were confirmed fixed;
+`doctor` fails closed without the AppArmor profile and reports
+`available=true`/containment enforced after `scripts/install-bwrap-apparmor.sh`; host
+canaries/shadow/passwd/host `/tmp` unreachable, root ro, capabilities/NoNewPrivs/seccomp
+confirmed, dangerous syscalls/mounts/devices blocked, host TCP/abstract Unix sockets
+unreachable; CPUQuota/TasksMax/MemoryMax-OOM/tmpfs/RLIMIT_FSIZE/timeout cleanup all
+enforced with zero leftover processes/scopes; ACP env/auth staging exposed only the
+selected provider key, permission requests denied, egress allowlist enforced
+(`example.com` 200, others/IPs 403, direct egress refused), and full CLI `ask --runtime
+acp` produced a held draft with no residual `/tmp/peergent-acp-*` or scopes.
+Coverage gaps: hard daemon SIGKILL orphan (`RuntimeMaxSec`), `fallocate`/sparse
+RLIMIT_FSIZE paths, AppArmor installer refusal states, real OpenCode v2.7/live provider,
+concurrent ACP runs, exhaustive seccomp fuzzing. Full report:
+[`docs/security/2026-12-31-m4-acp-sandbox-verification.md`](2026-12-31-m4-acp-sandbox-verification.md)
+(internal independent subagent evidence; not an external audit).
+
+- **Final gates (2026-12-31, worktree on `81a3190` + round-1/addendum/sandbox fixes):**
+  `cargo fmt --all -- --check` clean; clippy local + `+1.101.0` all-targets `-D warnings`
+  exit 0; debug workspace **867 passed / 0 failed / 6 ignored / 123 test binaries / 0
+  warnings**; release workspace **867 passed / 0 failed / 6 ignored / 123 test binaries /
+  0 warnings**; web frozen install/typecheck/vitest 20 files **98 passed**/build/
+  Playwright e2e **1/1** (screenshot asset churn reverted); assets fallback 1/1
+  (isolated target) + `PEERGENT_REQUIRE_REAL=1` real 1/1; adapter smoke OK (5 adapters,
+  Bun 8 pass); `check_links.py` **66 tracked Markdown files**/0 broken; `cargo deny
+  check` advisories/bans/licenses/sources ok; `cargo tree --workspace --edges normal` 0
+  `test-support`; `cargo tree -i rusqlite` 0.44.0/libsqlite3-sys 0.41.0; eval harness
+  exit 0 with policy 43/43 and 0 false-allows/mismatches; no added `unsafe`; `git diff
+  --check` clean. Prior post-eval-harness gates (`f9f974a`/`81a3190`, historical): 852
+  passed/123 binaries, web 97, links 65. No tag, no M4-complete claim; external audit
+  and live bug bounty remain open.

@@ -18,6 +18,25 @@ pub const INVITE_VERSION: u8 = 3;
 /// Maximum accepted/accepted generated invite code length (measured v3 codes
 /// are roughly 12 KiB; 32 KiB leaves room for long relay URLs/display names).
 pub const MAX_INVITE_CODE_BYTES: usize = 32 * 1024;
+/// Relationship ids are generated as `rel_<32 hex>`; bound and restrict the
+/// wire-supplied value so it is safe for human cards/logs and bounded storage.
+pub const MAX_REL_ID_BYTES: usize = 128;
+
+fn validate_rel_id(rel_id: &str) -> Result<(), CryptoError> {
+    if rel_id.trim().is_empty() {
+        return Err(CryptoError::InvalidInvite("rel_id is empty".to_string()));
+    }
+    if rel_id.len() > MAX_REL_ID_BYTES
+        || !rel_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(CryptoError::InvalidInvite(format!(
+            "rel_id must be 1..={MAX_REL_ID_BYTES} ASCII letters, digits, '_' or '-'"
+        )));
+    }
+    Ok(())
+}
 
 /// Signed invite payload. The bearer secret travels separately in the code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,9 +69,7 @@ impl InvitePayload {
                 self.v
             )));
         }
-        if self.rel_id.trim().is_empty() {
-            return Err(CryptoError::InvalidInvite("rel_id is empty".to_string()));
-        }
+        validate_rel_id(&self.rel_id)?;
         validate_endpoint_set(&self.endpoints)
             .map_err(|e| CryptoError::InvalidInvite(format!("invalid invite endpoints: {e}")))?;
         self.inviter
@@ -121,9 +138,7 @@ pub fn create_invite(
     }
     validate_endpoint_set(endpoints)
         .map_err(|e| CryptoError::InvalidInvite(format!("invalid invite endpoints: {e}")))?;
-    if rel_id.trim().is_empty() {
-        return Err(CryptoError::InvalidInvite("rel_id is empty".to_string()));
-    }
+    validate_rel_id(rel_id)?;
     if ttl_ms == 0 {
         return Err(CryptoError::InvalidInvite("ttl_ms must be > 0".to_string()));
     }

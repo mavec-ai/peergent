@@ -1178,6 +1178,26 @@ fn postbox_env_configuration_status_doctor_and_poll_command() {
             "envs {envs:?}: expected '{expected}' in stderr: {stderr}"
         );
     }
+    // Invalid URL error must not echo embedded credentials or the raw value.
+    let secret_err = run_env(
+        path,
+        PASS,
+        &["status"],
+        &[(
+            "PEERGENT_POSTBOX_URL",
+            "tcp://alice:SUPER_SECRET_TOKEN_123@127.0.0.1:9",
+        )],
+    );
+    let stderr = String::from_utf8_lossy(&secret_err.stderr);
+    assert!(
+        !stderr.contains("SUPER_SECRET_TOKEN_123"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("alice:"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("invalid PEERGENT_POSTBOX_URL"),
+        "stderr: {stderr}"
+    );
 
     // Valid configuration: status/doctor expose postbox mode and outbox counts.
     let on_envs = [

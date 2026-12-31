@@ -132,6 +132,8 @@ pub async fn logout(
     Extension(ctx): Extension<AuthContext>,
 ) -> Response {
     state.auth.remove_session(&ctx.session_key);
+    // Wake open SSE streams so they revalidate and close promptly without a change.
+    state.events.notify();
     let mut response = Json(serde_json::json!({"ok": true})).into_response();
     if let Ok(value) = HeaderValue::from_str(&clear_cookie_header(state.access.public_mode())) {
         response.headers_mut().append(header::SET_COOKIE, value);

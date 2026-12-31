@@ -73,7 +73,9 @@ fn safe_detail(input: &str, max_chars: usize) -> String {
     for ch in input.chars().take(max_chars) {
         match ch {
             '\n' | '\t' => out.push(' '),
-            c if c.is_control() => out.push_str(&format!("\\u{{{:X}}}", c as u32)),
+            c if c.is_control() || peergent_core::is_invisible_format_char(c) => {
+                out.push_str(&format!("\\u{{{:X}}}", c as u32));
+            }
             c => out.push(c),
         }
     }

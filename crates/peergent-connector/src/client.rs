@@ -244,7 +244,11 @@ fn sweep_stale_run_dirs(connector_dir: &Path) {
             continue;
         }
         let dead = match rustix::process::Pid::from_raw(pid) {
-            Some(pid) => rustix::process::test_kill_process(pid).is_err(),
+            // Only ESRCH means no such process; EPERM means alive but not ours.
+            Some(pid) => matches!(
+                rustix::process::test_kill_process(pid),
+                Err(errno) if errno == rustix::io::Errno::SRCH
+            ),
             None => false,
         };
         if dead {
@@ -517,5 +521,40 @@ impl ConnectorActionClient for WorkerCalendar {
                 .collect()),
             _ => Err(ConnectorError::new(ConnectorErrorCode::WorkerProtocolError)),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn stale_sweep_treats_eperm_pid_as_alive_and_sweeps_only_esrch() {
+        let dir = tempfile::tempdir().unwrap();
+        let connector = dir.path();
+        // PID 1 is alive; only exercise the EPERM-preserve branch when the kernel
+        // actually returns EPERM for it (not rootless-same-PID1 or root).
+        if rustix::process::getuid().as_raw() != 0
+            && let Some(pid1) = rustix::process::Pid::from_raw(1)
+            && matches!(
+                rustix::process::test_kill_process(pid1),
+                Err(errno) if errno == rustix::io::Errno::PERM
+            )
+        {
+            let protected = connector.join("r-1-deadbeef");
+            std::fs::create_dir(&protected).unwrap();
+            std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o700)).unwrap();
+            sweep_stale_run_dirs(connector);
+            assert!(
+                protected.exists(),
+                "an EPERM (alive) PID run dir must not be treated as stale"
+            );
+        }
+        let dead = connector.join("r-99999999-dead");
+        std::fs::create_dir(&dead).unwrap();
+        std::fs::set_permissions(&dead, std::fs::Permissions::from_mode(0o700)).unwrap();
+        sweep_stale_run_dirs(connector);
+        assert!(!dead.exists(), "an ESRCH (dead) PID run dir must be swept");
     }
 }

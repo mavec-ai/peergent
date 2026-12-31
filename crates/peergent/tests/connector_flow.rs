@@ -477,3 +477,95 @@ async fn connector_grants_gate_broker_tool_and_consume_uses() {
     let _ = b_listener;
     let _ = deliver_text;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connector_grant_usable_and_active_count_follow_relationship_capability() {
+    let model = Arc::new(QueueModel::default());
+    let mock = Arc::new(MockConnectorClient::new());
+    let dir_a = tempfile::tempdir().unwrap();
+    let a = Daemon::init(dir_a.path(), "Alice", PASS).unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let runtime = ConnectorRuntime::new(
+        mock.clone(),
+        vault_path(dir_b.path()),
+        dir_b.path().join("connectors").join("passphrase"),
+    );
+    let b = Daemon::init_with_options(
+        dir_b.path(),
+        "Bob",
+        PASS,
+        DaemonOptions::tcp_only()
+            .with_transport(TransportOptions::tcp_only())
+            .with_broker(BrokerOptions::new(model.clone()).with_freebusy(Arc::new(PanicFreeBusy)))
+            .with_connector(Arc::new(runtime)),
+    )
+    .unwrap();
+    let (_host, _b_listener) = pair(&a, &b).await;
+    b.set_preset(a.agent_id(), TrustPreset::Collaborator, now())
+        .unwrap();
+    let (account, _vault, _pass) = setup_connector_files(dir_b.path());
+    let t = now();
+    let preview = b
+        .preview_connector_grant(
+            a.agent_id(),
+            &account,
+            CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ,
+            3_600_000,
+            1,
+            t + 3_600_000,
+            t,
+        )
+        .unwrap();
+    b.create_connector_grant(
+        a.agent_id(),
+        &preview.grant_id,
+        &account,
+        CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ,
+        3_600_000,
+        1,
+        preview.created_at_ms,
+        preview.expires_at_ms,
+        &preview.grant_hash,
+        None,
+        t + 1,
+    )
+    .unwrap();
+    let before = b.list_connector_grants(a.agent_id(), now()).unwrap();
+    assert_eq!(before.len(), 1);
+    assert!(before[0].usable, "collaborator grant should be usable");
+    assert_eq!(before[0].status, "active");
+    assert_eq!(b.connector_grants_active(now()).unwrap(), 1);
+    assert_eq!(b.connector_diagnostics().grants_active, 1);
+
+    b.set_preset(a.agent_id(), TrustPreset::Restricted, now())
+        .unwrap();
+    let after = b.list_connector_grants(a.agent_id(), now()).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].status, "active");
+    assert!(
+        !after[0].usable,
+        "grant must not report usable after relationship capability removal"
+    );
+    let all = b.list_all_connector_grants(now()).unwrap();
+    assert_eq!(all.len(), 1);
+    assert!(!all[0].usable);
+    assert_eq!(
+        b.connector_grants_active(now()).unwrap(),
+        0,
+        "status active count must exclude capability-removed grants"
+    );
+    assert_eq!(b.connector_diagnostics().grants_active, 0);
+
+    model.push(&tool_call(1_000, 7_000));
+    let err = b.ask(a.agent_id(), "Find a slot").await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DaemonError::Llm(LlmError::ToolDenied(ref msg))
+                if msg == "capability calendar.freebusy.read is not granted by the relationship preset"
+        ),
+        "{err:?}"
+    );
+    assert_eq!(mock.plan_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(mock.execute_calls.load(Ordering::SeqCst), 0);
+}

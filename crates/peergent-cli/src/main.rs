@@ -976,9 +976,7 @@ fn parse_postbox_poll_secs(raw: &str) -> CliResult<Option<u64>> {
         return Ok(None);
     }
     let secs: u64 = trimmed.parse().map_err(|_| {
-        CliError(format!(
-            "PEERGENT_POSTBOX_POLL_SECS='{trimmed}' is not an integer number of seconds"
-        ))
+        CliError("PEERGENT_POSTBOX_POLL_SECS is not an integer number of seconds".to_string())
     })?;
     if secs == 0 || secs > POSTBOX_MAX_POLL_SECS {
         return Err(Box::new(CliError(format!(
@@ -1002,9 +1000,10 @@ fn build_postbox() -> CliResult<Option<(Arc<dyn PostboxApi>, u64)>> {
         return Ok(None);
     }
     let endpoint = PostboxEndpoint::parse(url).map_err(|_| {
-        CliError(format!(
-            "invalid PEERGENT_POSTBOX_URL '{url}': expected tcp://host:port with no credentials, path, query, or fragment"
-        ))
+        CliError(
+            "invalid PEERGENT_POSTBOX_URL: expected tcp://host:port with no credentials, path, query, or fragment"
+                .to_string(),
+        )
     })?;
     let poll_secs = poll.unwrap_or(POSTBOX_DEFAULT_POLL_SECS);
     let client: Arc<dyn PostboxApi> = Arc::new(TcpPostboxClient::new(
@@ -1144,12 +1143,17 @@ fn rotation_confirmation_prompt(target_device_id: Option<&str>) -> String {
 fn device_join_prompt_lines(prompt: &DeviceJoinPrompt) -> Vec<String> {
     vec![
         "warning: only confirm if the agent_id and ML-DSA fingerprint match your existing device; otherwise you may be installing an impostor identity.".to_string(),
-        format!("Existing agent: {} ({})", prompt.display_name, prompt.agent_id),
+        format!(
+            "Existing agent: {} ({})",
+            sanitize_card_text(&prompt.display_name, 80),
+            prompt.agent_id
+        ),
         format!("Key generation: {}", prompt.key_generation),
         format!("ML-DSA fingerprint: {}", prompt.ml_dsa_fingerprint),
         format!(
             "Existing device: {} ({})",
-            prompt.existing_device_name, prompt.existing_device_id
+            sanitize_card_text(&prompt.existing_device_name, 80),
+            prompt.existing_device_id
         ),
         format!("SAS: {}", prompt.sas.display()),
     ]
@@ -1164,7 +1168,8 @@ fn device_enroll_prompt_lines(prompt: &DeviceEnrollPrompt) -> Vec<String> {
         format!("ML-DSA fingerprint: {}", prompt.ml_dsa_fingerprint),
         format!(
             "New device: {} ({})",
-            prompt.new_device_name, prompt.new_device_id
+            sanitize_card_text(&prompt.new_device_name, 80),
+            prompt.new_device_id
         ),
         format!("SAS: {}", prompt.sas.display()),
     ]
@@ -1454,34 +1459,12 @@ fn confirm_human(action: &str) -> CliResult<()> {
 }
 
 /// True for characters that must never reach a terminal card raw.
+fn format_cli_error(message: &str) -> String {
+    escape_card_text(message)
+}
+
 fn is_unsafe_card_char(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00AD}'
-                | '\u{034F}'
-                | '\u{0600}'..='\u{0605}'
-                | '\u{061C}'
-                | '\u{06DD}'
-                | '\u{070F}'
-                | '\u{0890}'..='\u{0891}'
-                | '\u{08E2}'
-                | '\u{180B}'..='\u{180F}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}'
-                | '\u{FE00}'..='\u{FE0F}'
-                | '\u{FEFF}'
-                | '\u{FFF9}'..='\u{FFFB}'
-                | '\u{110BD}'
-                | '\u{110CD}'
-                | '\u{13430}'..='\u{1343F}'
-                | '\u{1BCA0}'..='\u{1BCA3}'
-                | '\u{1D173}'..='\u{1D17A}'
-                | '\u{E0001}'
-                | '\u{E0020}'..='\u{E007F}'
-                | '\u{E0100}'..='\u{E01EF}'
-        )
+    c.is_control() || peergent_core::is_invisible_format_char(c)
 }
 
 /// Escape unsafe Unicode/control characters as visible ASCII `\u{xxxx}` sequences.
@@ -2089,7 +2072,8 @@ fn pairing_peer_lines(prompt: &peergent::PairingPrompt) -> Vec<String> {
     vec![
         format!(
             "Peer: {} ({})",
-            prompt.peer.display_name, prompt.peer.agent_id
+            sanitize_card_text(&prompt.peer.display_name, 80),
+            prompt.peer.agent_id
         ),
         format!("Peer key generation: {}", prompt.peer.key_generation),
         format!(
@@ -2116,14 +2100,15 @@ fn replacement_warning_lines(prompt: &peergent::PairingPrompt) -> Vec<String> {
     vec![
         format!(
             "warning: pairing will replace existing live relationship {} with {} (key generation {} -> {}; identity keys {identity_keys})",
-            replacement.old_rel_id,
-            replacement.new_rel_id,
+            sanitize_card_text(&replacement.old_rel_id, 80),
+            sanitize_card_text(&replacement.new_rel_id, 80),
             replacement.old_key_generation,
             replacement.new_key_generation
         ),
         format!(
             "warning: pinned ML-DSA fingerprint {} -> {} (post-quantum keys {key_state})",
-            replacement.old_ml_dsa_fingerprint, replacement.new_ml_dsa_fingerprint
+            sanitize_card_text(&replacement.old_ml_dsa_fingerprint, 80),
+            sanitize_card_text(&replacement.new_ml_dsa_fingerprint, 80)
         ),
     ]
 }
@@ -2848,9 +2833,9 @@ async fn run(cli: Cli) -> CliResult<()> {
                 let peer = host.wait_for_peer(prompt_sas).await?;
                 println!(
                     "Paired with {} ({}) — relationship {} is active",
-                    peer.relationship.peer_display_name,
+                    sanitize_card_text(&peer.relationship.peer_display_name, 80),
                     peer.relationship.peer_agent_id,
-                    peer.relationship.id
+                    sanitize_card_text(&peer.relationship.id, 80)
                 );
                 serve_inbound_loop(&daemon, host.listener()).await;
             }
@@ -2881,9 +2866,9 @@ async fn run(cli: Cli) -> CliResult<()> {
                     .await?;
                 println!(
                     "Paired with {} ({}) — relationship {} is active",
-                    peer.relationship.peer_display_name,
+                    sanitize_card_text(&peer.relationship.peer_display_name, 80),
                     peer.relationship.peer_agent_id,
-                    peer.relationship.id
+                    sanitize_card_text(&peer.relationship.id, 80)
                 );
                 serve_inbound_loop(&daemon, &listener).await;
             }
@@ -3608,12 +3593,12 @@ async fn run(cli: Cli) -> CliResult<()> {
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "agent_id": outcome.agent_id,
-                        "display_name": outcome.display_name,
+                        "display_name": sanitize_card_text(&outcome.display_name, 80),
                         "key_generation": outcome.key_generation,
                         "device_id": outcome.device_id,
-                        "device_name": outcome.device_name,
+                        "device_name": sanitize_card_text(&outcome.device_name, 80),
                         "parent_device_id": outcome.parent_device_id,
-                        "parent_device_name": outcome.parent_device_name,
+                        "parent_device_name": sanitize_card_text(&outcome.parent_device_name, 80),
                         "sas": outcome.sas.display(),
                     }))?
                 );
@@ -3629,7 +3614,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                         "agent_id": outcome.agent_id,
                         "key_generation": outcome.key_generation,
                         "new_device_id": outcome.new_device_id,
-                        "new_device_name": outcome.new_device_name,
+                        "new_device_name": sanitize_card_text(&outcome.new_device_name, 80),
                         "sas": outcome.sas.display(),
                     }))?
                 );
@@ -4911,9 +4896,9 @@ async fn main() {
     if let Err(err) = run(cli).await {
         // A connection dropped mid-loop is reported but does not panic.
         if let Some(daemon_err) = err.downcast_ref::<DaemonError>() {
-            eprintln!("error: {daemon_err}");
+            eprintln!("error: {}", format_cli_error(&daemon_err.to_string()));
         } else {
-            eprintln!("error: {err}");
+            eprintln!("error: {}", format_cli_error(&err.to_string()));
         }
         std::process::exit(1);
     }
@@ -5336,6 +5321,135 @@ mod tests {
             },
             replacement,
         }
+    }
+
+    #[test]
+    fn device_prompts_escape_untrusted_display_and_device_names() {
+        use peergent_crypto::derive_sas;
+
+        let sas = derive_sas(&[9u8; 32]);
+        let join = device_join_prompt_lines(&DeviceJoinPrompt {
+            sas: sas.clone(),
+            agent_id: "prg_existing".to_string(),
+            display_name: "Alice\u{1b}[2K\nFAKE".to_string(),
+            key_generation: 1,
+            ml_dsa_fingerprint: "sha256:abcd".to_string(),
+            existing_device_id: "existingdeviceid".to_string(),
+            existing_device_name: "Laptop\u{202e}\rX".to_string(),
+        })
+        .join("\n");
+        assert!(!join.contains('\u{1b}'), "raw ESC leaked: {join:?}");
+        assert!(!join.contains('\u{202e}'), "raw bidi leaked: {join:?}");
+        assert!(!join.contains('\r'), "raw CR leaked: {join:?}");
+        assert!(join.contains("\\u{1b}") && join.contains("\\u{202e}"));
+        let enroll = device_enroll_prompt_lines(&DeviceEnrollPrompt {
+            sas,
+            agent_id: "prg_existing".to_string(),
+            key_generation: 2,
+            ml_dsa_fingerprint: "sha256:ef01".to_string(),
+            new_device_id: "newdeviceid".to_string(),
+            new_device_name: "New\u{1b}[31m\nX".to_string(),
+        })
+        .join("\n");
+        assert!(!enroll.contains('\u{1b}'), "raw ESC leaked: {enroll:?}");
+        assert!(enroll.contains("\\u{1b}"));
+    }
+
+    #[test]
+    fn cli_error_output_escapes_untrusted_controls_and_newlines() {
+        let rendered = format_cli_error(
+            "invalid invite: unsupported prefix '\u{1b}[31mEVIL\nFAKE PROMPT LINE'",
+        );
+        assert!(!rendered.contains('\u{1b}'), "raw ESC leaked: {rendered:?}");
+        assert!(!rendered.contains('\n'), "raw newline leaked: {rendered:?}");
+        assert!(
+            rendered.contains("\\u{1b}"),
+            "visible ESC escape missing: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("\\u{a}"),
+            "visible newline escape missing: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn replacement_warning_lines_escape_untrusted_relationship_ids() {
+        use peergent::RelationshipReplacement;
+        use peergent_crypto::derive_sas;
+
+        let sas = derive_sas(&[5u8; 32]);
+        let replacement = RelationshipReplacement {
+            old_rel_id: format!("rel-old\u{1b}[2K\nFAKE-OLD{}", "y".repeat(100)),
+            new_rel_id: "rel-new\r\nSAS: 0000 0000\u{202e}".to_string(),
+            old_key_generation: 0,
+            new_key_generation: 1,
+            keys_rotated: true,
+            pq_keys_changed: true,
+            old_ml_dsa_fingerprint: "sha256:old".to_string(),
+            new_ml_dsa_fingerprint: "sha256:new".to_string(),
+        };
+        let lines = replacement_warning_lines(&test_pairing_prompt(sas, Some(replacement)));
+        assert_eq!(lines.len(), 2);
+        let joined = lines.join("\n");
+        assert!(!joined.contains('\u{1b}'), "raw ESC leaked: {joined:?}");
+        assert!(!joined.contains('\r'), "raw CR leaked: {joined:?}");
+        assert!(!joined.contains('\u{202e}'), "raw bidi leaked: {joined:?}");
+        assert!(
+            lines[0].contains("\\u{1b}"),
+            "visible ESC escape missing: {:?}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains("\\u{a}"),
+            "visible newline escape missing: {:?}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains("[truncated]"),
+            "long rel id not bounded: {:?}",
+            lines[0]
+        );
+        assert!(lines[1].contains("sha256:old") && lines[1].contains("sha256:new"));
+    }
+
+    #[test]
+    fn pairing_peer_lines_escape_display_name_controls_and_bound_length() {
+        use peergent_crypto::derive_sas;
+
+        let sas = derive_sas(&[3u8; 32]);
+        let mut prompt = test_pairing_prompt(sas, None);
+        prompt.peer.display_name = format!(
+            "Mallory\u{1b}[2K\r\nSAS: 0000 0000\u{202e}{}",
+            "x".repeat(120)
+        );
+        let lines = pairing_peer_lines(&prompt);
+        assert_eq!(lines.len(), 3);
+        let first = &lines[0];
+        assert!(
+            !first.contains('\u{1b}'),
+            "raw ESC must be escaped: {first:?}"
+        );
+        assert!(
+            !first.contains('\n'),
+            "raw newline must be escaped: {first:?}"
+        );
+        assert!(
+            !first.contains('\u{202e}'),
+            "bidi override must be escaped: {first:?}"
+        );
+        assert!(
+            first.contains("\\u{1b}"),
+            "visible ESC escape missing: {first:?}"
+        );
+        assert!(
+            first.contains("\\u{a}"),
+            "visible newline escape missing: {first:?}"
+        );
+        assert!(
+            first.contains("[truncated]"),
+            "long display name must be bounded: {first:?}"
+        );
+        assert!(first.contains("prg_peer"));
     }
 
     #[test]

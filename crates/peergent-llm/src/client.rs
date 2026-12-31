@@ -1,6 +1,8 @@
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use url::{Host, Url};
 
 use crate::error::LlmError;
 
@@ -78,6 +80,8 @@ impl OpenAiCompatClient {
             ));
         }
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .try_proxy_from_env(false)
             .timeout_connect(timeouts.connect)
             .timeout_read(timeouts.read)
             .timeout_write(timeouts.write)
@@ -149,6 +153,15 @@ impl ChatModel for OpenAiCompatClient {
                 return Err(LlmError::Transport(message));
             }
         };
+        let status = response.status();
+        if !(200..300).contains(&status) {
+            let body = response.into_string().unwrap_or_default();
+            let body = scrub_secrets(&body, &self.api_key, &self.extra_headers);
+            return Err(LlmError::Http {
+                status,
+                body: truncate(&body, 512),
+            });
+        }
         let value: Value = response
             .into_json()
             .map_err(|e| LlmError::InvalidJson(e.to_string()))?;
@@ -207,40 +220,39 @@ fn truncate(value: &str, max: usize) -> String {
 }
 
 fn validate_base_url(base_url: &str) -> Result<(), LlmError> {
-    let url = base_url.trim();
-    if url.is_empty() || url.chars().any(char::is_whitespace) {
+    let raw = base_url.trim();
+    if raw.is_empty() || raw.chars().any(char::is_whitespace) {
         return Err(LlmError::InvalidEndpoint(
             "base URL must be non-empty and contain no whitespace".to_string(),
         ));
     }
-    let rest = if let Some(rest) = url.strip_prefix("https://") {
-        rest
-    } else if let Some(rest) = url.strip_prefix("http://") {
-        let authority = rest.split('/').next().unwrap_or("");
-        let host_port = authority.rsplit('@').next().unwrap_or(authority);
-        let host = if host_port.starts_with('[') {
-            host_port
-                .split(']')
-                .next()
-                .map(|h| format!("{h}]"))
-                .unwrap_or_default()
-        } else {
-            host_port.split(':').next().unwrap_or("").to_string()
-        };
-        let loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]");
-        if !loopback {
+    let parsed = Url::parse(raw).map_err(|_| {
+        LlmError::InvalidEndpoint(
+            "URL must start with https:// (or http:// for loopback)".to_string(),
+        )
+    })?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" => {
+            let loopback = match parsed.host() {
+                Some(Host::Domain("localhost")) => true,
+                Some(Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
+                Some(Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+                _ => false,
+            };
+            if !loopback {
+                return Err(LlmError::InvalidEndpoint(
+                    "plain http is only allowed for loopback hosts; use https".to_string(),
+                ));
+            }
+        }
+        _ => {
             return Err(LlmError::InvalidEndpoint(
-                "plain http is only allowed for loopback hosts; use https".to_string(),
+                "URL must start with https:// (or http:// for loopback)".to_string(),
             ));
         }
-        rest
-    } else {
-        return Err(LlmError::InvalidEndpoint(
-            "URL must start with https:// (or http:// for loopback)".to_string(),
-        ));
-    };
-    let host = rest.split('/').next().unwrap_or("");
-    if host.is_empty() {
+    }
+    if parsed.host().is_none() {
         return Err(LlmError::InvalidEndpoint("URL has no host".to_string()));
     }
     Ok(())

@@ -138,6 +138,17 @@ pub async fn events(
                 _ = shutdown.changed() => break,
                 received = receiver.recv() => match received {
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Session may have been logged out since the loop top; never
+                        // deliver a change event to an invalidated stream.
+                        let now = now_ms();
+                        if now >= ctx.expires_at_ms
+                            || state_clone
+                                .auth
+                                .validate_session(&raw_cookie, now, false)
+                                .is_none()
+                        {
+                            break;
+                        }
                         let payload = serde_json::json!({
                             "revision": state_clone.events.current(),
                             "atMs": now_ms(),

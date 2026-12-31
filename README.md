@@ -4,16 +4,17 @@
 
 **Peergent** (Peer + Agent) is an open-source, local-first **trust daemon** that lets your
 personal AI agent collaborate with the agents of people you trust — for work and life.
-Every relationship is 1:1, end-to-end encrypted, and **human-approval-only outbound**:
-only an exact human-typed local message or a human approval on the exact stored draft
-hash can send free text. No model, reviewer, rule, mode, MCP caller, or harness can
-authorize a send.
+Every relationship is 1:1, end-to-end encrypted, and **human-approval-only free-text
+outbound**: only an exact human-typed local message or a human approval on the exact
+stored draft hash can send free text; human-authored typed templates can auto-send only
+through deterministic template policy (flags/taint/turn/read holds). No model, reviewer,
+rule, mode, MCP caller, or harness can authorize a free-text send.
 
 > **Status: `v0.1.0-alpha.3` released (M1 + M2 + M3 Tasks 1–5) with M4 Phase 0
 > (structural send authorization and hardening) implemented on branch
 > `m4-security-hardening` and not yet tagged; version stays `v0.1.0-alpha.3` until the
 > M4 gate.**
-> Core pairing, encrypted messaging, human-approval-only outbound policy, inbound
+> Core pairing, encrypted messaging, human-approval-only free-text outbound policy (Phase 2 typed templates follow deterministic policy), inbound
 > verification, MCP server, CLI, the iroh QUIC transport backend (NAT traversal, relay
 > fallback, multi-endpoint invites), broker wiring (`peergent ask`, optional auto-draft,
 > consent-aware calendar free/busy stub, trust-preset consent), an optional **ACP runtime
@@ -52,8 +53,9 @@ authorize a send.
 > MCP/protocol/schema authority and TCP remains available via `--no-iroh`. M3 exit gate
 > met and released as `v0.1.0-alpha.3`.
 >
-> **M4 Phase 0 on branch (unreleased):** structural send authorization
-> (`LocalInteractive` exact TTY send or `HumanApproval` on the exact draft hash only);
+> **M4 Phase 0 on branch (unreleased):** structural free-text send authorization
+> (`LocalInteractive` exact TTY send or `HumanApproval` on the exact draft hash only;
+> Phase 2 adds deterministic `TypedTemplate` policy);
 > reviewer is tightening-only triage (`deny`/`ask`, prompt v2, never authorizes); Direct/
 > Mediated outbound semantics are removed (stored mode is storage-only and hidden);
 > MCP is exactly five tools with content-free pending metadata and a restricted
@@ -335,18 +337,22 @@ Peergent gives each person a daemon that can talk to another person's daemon wit
   for layouts, backups/restore, hook output shapes, manual demos, and version matrix
   (OpenCode 2.6.7, Claude 2.1.358, Codex 0.180.0, Antigravity `agy` 1.6.4 live-validated;
   Gemini CLI legacy docs/live-validate caveat; interactive TUI demos manual).
-- **Unified outbound policy (M4 Phase 0, supersedes Direct/Mediated)**: there is one
-  outbound policy — human approval only. The historical M2 Direct mode (per-relationship
-  lower-security auto-send tier) is **removed as an outbound policy**: its CLI command
-  (`peers set-mode`), web mutation/control, and status/peer fields
-  (`mode`/`lower_security_tier`/`direct_peers`) are gone, and stored `mode` is
+- **Unified outbound policy (M4 Phase 0, supersedes Direct/Mediated)**: the Phase 0
+  outbound policy for **free text** is human approval only; Phase 2 later adds
+  deterministic human-authored `TypedTemplate` auto-send/queue (holds on flags/taint/
+  stale turn/same-turn sensitive read/pending/chain/in-flight). The historical M2 Direct
+  mode (per-relationship lower-security auto-send tier) is **removed as an outbound
+  policy**: its CLI command (`peers set-mode`), web mutation/control, and status/peer
+  fields (`mode`/`lower_security_tier`/`direct_peers`) are gone, and stored `mode` is
   storage-only and ignored by every decision. Free text from MCP, broker, and ACP is
   always held or denied; only `LocalInteractive` (`peergent send` on a TTY, precheck
-  only) and `HumanApproval` (one local gesture on the exact draft hash) can send.
-  Structural enforcement uses a private `AuthorizedSend` capability token in the daemon
-  crate with binding to relationship/generation/draft hash (and approval id/claim id for
-  approvals); `LocalInteractive` and approval resolution are its only production
-  constructors. This is a code-architecture boundary, not an OS sandbox for a same-UID
+  only) and `HumanApproval` (one local gesture on the exact draft hash) can send free
+  text. Structural enforcement uses a private `AuthorizedSend` capability token in the
+  daemon crate with binding to relationship/generation/draft hash (and approval
+  id/claim id for approvals; template hash/use/choice provenance for templates);
+  `LocalInteractive`, approval resolution, and the `AuthorizedSend::typed_template` →
+  `send_authorized_template` path are its production construction/delivery paths. This
+  is a code-architecture boundary, not an OS sandbox for a same-UID
   host/terminal/PTY (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)). The M4 Phase 0
   red-team baseline (synthetic, redacted) is in
   [`docs/security/2026-12-29-redteam-alpha3.md`](docs/security/2026-12-29-redteam-alpha3.md).
@@ -505,8 +511,9 @@ Host agents (OpenCode, Claude Code, Codex CLI, Gemini CLI, any MCP client)
         │         └── broker (optional; `peergent ask` or opt-in auto-draft after ack)
         │             └── consent-aware calendar free/busy (per-query capability check)
         │  ALL untrusted free text (MCP/broker/ACP) → Hold or Deny (never Send)
-        │  Send only via LocalInteractive (TTY `peergent send`) or HumanApproval
-        │  (one local gesture on the exact stored draft hash)
+        │  Free text sends only via LocalInteractive (TTY `peergent send`) or
+        │  HumanApproval (one local gesture on the exact stored draft hash);
+        │  human-authored TypedTemplate replies auto-send only via template policy
         │  hybrid PQNoise/TCP or iroh QUIC (required X25519MLKEM768), pinned keys,
         │  channel auth, channel binding v3, hybrid Ed25519+ML-DSA-65 envelopes
         │  fallback if unreachable + configured: blind Postbox relay
@@ -1043,8 +1050,9 @@ nightly), and release-only performance tests are ignored by default
 The workspace suite (see the CI/test run for exact counts) plus Vitest and a Playwright
 Chromium e2e flow cover the workspace and local web UI. Core validation includes
 endpoint descriptor/address validation, deterministic inbound flag attack + benign
-corpora, the pure `submission` policy (only `LocalInteractive` sends; untrusted free
-text always holds/denies; tightening-only post-review), and triage-verdict strict parsing
+corpora, the pure `submission` policy (only `LocalInteractive` sends free text;
+untrusted free text always holds/denies; typed-template policy gates template sends;
+tightening-only post-review), and triage-verdict strict parsing
 (`allow`/unknown fields rejected);
 crypto/keystore/invite v3 (endpoints, iroh identity binding, legacy v1/v2 rejection,
 hybrid signatures/KATs/vectors), SQLite store (concurrent invite consumption, concurrent

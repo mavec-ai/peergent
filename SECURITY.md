@@ -4,10 +4,12 @@ Peergent is an alpha-stage security project: the latest release is `v0.1.0-alpha
 (M1 + M2 Tasks 1–6 + M3 Tasks 1–5 — protocol v3 hybrid post-quantum cryptography,
 identity/trust lifecycle, rule & approval UX with deterministic core, loopback-only
 local web human control plane, and local harness adapters/hooks/onboarding). M3 exit
-gate met and tagged. **M4 Phase 0** (structural human-approval-only send authorization,
-tightening-only reviewer triage, five-tool MCP, schema v9, enrollment `--expect-agent`,
-provider config hygiene, F-06 precision, N-01 non-blocking display output, audit/error
-hygiene) is implemented on branch `m4-security-hardening` and **not yet released**;
+gate met and tagged. **M4 Phase 0** (structural human-approval-only free-text send
+authorization, tightening-only reviewer triage, five-tool MCP, schema v9, enrollment
+`--expect-agent`, provider config hygiene, F-06 precision, N-01 non-blocking display
+output, audit/error hygiene; Phase 2 later adds deterministic human-authored
+`TypedTemplate` auto-send/queue) is implemented on branch `m4-security-hardening` and
+**not yet released**;
 version stays `v0.1.0-alpha.3` until the M4 gate. **M4 Phase 1.5** (strict Linux-only
 bubblewrap/seccomp/egress proxy + systemd containment; macOS ACP fail-closed) is also on
 the branch; **M4 Phase 2** is now implemented on the branch: human-authored exact-text
@@ -91,10 +93,12 @@ protocol v3, store schema v12 policy epoch 5, envelope v3, six MCP tools):
 - v3 envelopes and hybrid signatures (Ed25519 + ML-DSA-65 both required, purpose/domain
   separation, strict lengths/canonical encodings), legacy v1/v2 ingress rejection, hybrid
   inbound verification, precheck/tightening triage validation, **human-approval-only
-  structural send authorization** (private `AuthorizedSend` token; `LocalInteractive`
-  exact TTY send or `HumanApproval` exact draft hash; MCP/broker/ACP free text always
-  held/denied; no Direct/Mediated outbound policy, no reviewer allow, no rules as send
-  authority), approval integrity/coalescing/caps/idempotency, deterministic inbound
+  structural free-text send authorization** (Phase 0; private `AuthorizedSend` token;
+  `LocalInteractive` exact TTY send or `HumanApproval` exact draft hash; Phase 2 later
+  adds human-authored `TypedTemplate` auto-send/queue only through deterministic
+  template policy; MCP/broker/ACP free text always held/denied; no Direct/Mediated
+  outbound policy, no reviewer allow, no rules as send authority), approval
+  integrity/coalescing/caps/idempotency, deterministic inbound
   prompt-injection defenses (F-06 Indonesian precision), broker runtime, optional ACP
   runtime adapter (process isolation, env scrubbing, deny-all permissions, bounded
   output; historical Phase 0 residual, superseded by Phase 1.5 Linux sandbox/egress and
@@ -250,16 +254,21 @@ rotation are outside the lock protection; compromise of the local OS/account.
   message-id dedupe; single-use expiring invites with only secret hash stored; mutual SAS
   confirmation (v3 domain) with signed hybrid transcripts; nothing persisted unless both
   humans confirm and channel auth/confirmations verify.
-- **Human-approval-only structural send authorization (M4 Phase 0):** only
-  `LocalInteractive` (exact human TTY `peergent send`; `require_tty` before opening the
-  daemon; precheck only, no reviewer/rules/peer context) or `HumanApproval` (exact
-  stored draft hash resolved by one local gesture; no citations/reply text) can send.
-  MCP, broker (`ask`/auto-draft), and ACP free text is always held or denied; no rule,
-  mode, or reviewer verdict authorizes a send. `AuthorizedSend` is a daemon-private
+- **Human-approval-only structural send authorization (M4 Phase 0, free text):** for
+  free text, only `LocalInteractive` (exact human TTY `peergent send`; `require_tty`
+  before opening the daemon; precheck only, no reviewer/rules/peer context) or
+  `HumanApproval` (exact stored draft hash resolved by one local gesture; no
+  citations/reply text) can send. Phase 2 later adds human-authored `TypedTemplate`
+  quick replies that may auto-send/queue only through the deterministic template policy
+  (holds on flags/taint/stale turn/same-turn sensitive read/pending/chain/etc.). MCP,
+  broker (`ask`/auto-draft), and ACP free text is always held or denied; no rule, mode,
+  or reviewer verdict authorizes a send. `AuthorizedSend` is a daemon-private
   capability token with private fields binding relationship/generation/draft hash (and
-  approval/claim/message ids for approvals), constructible only by the local and
-  approval paths; all transport delivery is reached through it (delivery helper remains
-  crate-internal by Rust sibling visibility — residual documented). Reviewer is
+  approval/claim/message ids for approvals; template hash/use/choice provenance for
+  templates), constructible only by the local, exact-hash approval, and deterministic
+  `send_authorized_template` paths; all transport delivery is reached through it
+  (delivery helper remains crate-internal by Rust sibling visibility — residual
+  documented). Reviewer is
   tightening-only triage (`{"decision":"deny"|"ask"}`, prompt `peergent-reviewer-v2`,
   unknown fields/`allow` rejected, no citations/says-nothing/redaction auto-send,
   default `max_tokens` 1024); optional `reason` is discarded and never stored/audited/
@@ -283,7 +292,9 @@ rotation are outside the lock protection; compromise of the local OS/account.
   title/kind); precheck public/audit reason closed; reviewer prose never stored/audited/
   MCP; `approval_approved` no citations; `draft_sent` triggers `local_interactive`/
   `human_approval`; hold triggers closed; `draft_held` may include closed `triage_error`.
-  Audit log hash-chained (`peergent audit verify` detects tampering).
+  Audit log hash-chained (`peergent audit verify` detects naive row tampering; the chain
+  is unkeyed, so same-UID recomputation or tail truncation is outside the boundary —
+  accepted residual).
 - **MCP boundary (Phase 0: exactly five tools):** `peergent_status`,
   `peergent_list_peers`, `peergent_send_draft`, `peergent_pending`,
   `peergent_audit_verify`; no `peergent_list_rules`, no `request`; restricted
@@ -338,11 +349,13 @@ rotation are outside the lock protection; compromise of the local OS/account.
   *(Phase 0 historical: same-UID/unsandboxed; superseded by Phase 1.5 strict Linux
   bwrap + seccomp + CONNECT proxy/relay + systemd user-scope containment; macOS ACP
   fails closed and Phase 1b microVM is parked.)*
-- Outbound policy: single human-approval-only policy; historical Direct mode removed as
-  an outbound policy (CLI/web toggles and mode fields gone; stored mode ignored/hidden);
-  all untrusted free text is held/denied; local exact TTY send and exact-hash approval
-  are the only send bases; private `AuthorizedSend` capability token; rules never
-  authorize sends.
+- Outbound policy (Phase 0 free text): single human-approval-only free-text policy;
+  Phase 2 later adds human-authored `TypedTemplate` auto-send/queue only through the
+  deterministic template policy; historical Direct mode removed as an outbound policy
+  (CLI/web toggles and mode fields gone; stored mode ignored/hidden); all untrusted free
+  text is held/denied; local exact TTY send and exact-hash approval are the only
+  free-text send bases; private `AuthorizedSend` capability token; rules never authorize
+  sends.
 - Inbound prompt-injection defenses: deterministic bounded linear-time screening for six
   flag codes over text and attachment name/MIME metadata with bounded decoding; prompts
   label peer content untrusted and carry flags; newly inserted flagged messages audit

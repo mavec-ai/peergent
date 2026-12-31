@@ -5,8 +5,9 @@ transport, broker wiring, ACP runtime, deterministic inbound prompt-injection de
 Postbox; M3 Tasks 1–5 — protocol v3 hybrid post-quantum cryptography, identity/trust
 lifecycle, rule/approval UX with a deterministic core, loopback-only local web human
 control plane, and harness adapters/hooks/onboarding; plus **M4 Phase 0 on branch
-`m4-security-hardening` (unreleased)** — structural human-approval-only send
-authorization, tightening-only reviewer triage, five-tool MCP, schema v9, enrollment
+`m4-security-hardening` (unreleased)** — structural human-approval-only free-text send
+authorization (Phase 2 typed templates follow deterministic policy), tightening-only
+reviewer triage, five-tool MCP, schema v9, enrollment
 `--expect-agent`, provider config hygiene, F-06 precision, N-01 non-blocking display
 output, audit/error hygiene) defends against, how, and what it does **not** defend
 against. It is meant to be read alongside [docs/PROTOCOL.md](PROTOCOL.md) and
@@ -66,8 +67,11 @@ false approvals.
   triage.
 - Free text from MCP, broker, and ACP is **always** held for human approval or denied,
   with or without a reviewer; only an exact local human TTY send (`peergent send`,
-  precheck only) or a human approval on the exact stored draft hash can deliver. No
-  rule, mode, reviewer verdict, or MCP caller can auto-send.
+  precheck only) or a human approval on the exact stored draft hash can deliver free
+  text. No rule, mode, reviewer verdict, or MCP caller can auto-send free text;
+  host-agent/broker `TypedTemplate` selection can auto-send/queue only through the
+  deterministic Phase 2 template policy (holds on flags/taint/stale turn/same-turn
+  sensitive read/pending/chain/in-flight).
 - **Calendar free/busy consent**: a peer message (untrusted) cannot read calendar data
   through the broker unless the relationship is `active` *and* its trust preset grants
   `calendar.freebusy.read` (`restricted`, the pairing default, does not; `collaborator`
@@ -285,7 +289,10 @@ brute-force passphrase.
   token, so a stale resolver cannot finalize or release a newer claim. Recovery on daemon
   open only resets claims whose OS lock is free (owner crashed/exited); a live, even
   suspended, resolver is never preempted (in-memory stores fall back to the 120 s lease).
-- Audit log is hash-chained and `audit verify` detects modification of any row (tested).
+- Audit log is hash-chained and `audit verify` detects naive row modification (tested) and
+  broken linkage by recomputation; the chain is unkeyed, so a same-UID attacker who
+  rewrites and recomputes the chain, or truncates the tail, is outside this boundary
+  (accepted residual; no keyed MAC/external anchor yet).
 - `Identity` has a redacted `Debug` implementation; keystore plaintext and derived keys
   are wrapped in `zeroize::Zeroizing` and wiped on drop where practical (best effort;
   stack copies outside our control are not guaranteed).
@@ -605,7 +612,7 @@ text at 8,000 chars; there is no DLP/SIEM/SSO integration, no per-batch anti-fat
 beyond coalescing/caps, and a human with a PTY or loopback web session can approve. The
 limited card does show the exact draft and hash; optional human notes remain user input.
 
-### Outbound policy inversion — human approval only (M4 Phase 0; supersedes Direct mode)
+### Outbound policy inversion — free-text human approval only + Phase 2 deterministic TypedTemplate (M4 Phase 0; supersedes Direct mode)
 
 **Invariant:** a send happens only via `LocalInteractive` (exact payload passed by a
 human on a local TTY `peergent send`; precheck only, no reviewer/rules and no peer
@@ -1252,10 +1259,12 @@ definitions/trigger budgets, and the integrity of human confirmation cards.
   basis (default 24h warning, permanent, explicit), canonical rule text, source
   message/quote/hash, warnings (existing coverage, Ask semantics; no Direct-mode warning), and
   proposal hash. Setup view states no option is enabled and at most one may be confirmed.
-  `escape_card_text` escapes C0/C1/DEL/ESC, bidi controls/isolates, zero-width/format
-  characters, soft hyphen, CGJ, Mongolian FVS, variation selectors, tag characters, and
-  U+2028/U+2029 as visible `\u{xxxx}`; only non-authoritative metadata is bounded with
-  `[truncated]`. `peergent pending` defaults to cards (`--peer`, `--json` legacy);
+  `escape_card_text` escapes C0/C1/DEL/ESC and every character in the shared
+  `peergent_core::is_invisible_format_char` set (bidi controls/isolates, zero-width/
+  format/Default_Ignorable/filler characters incl. `U+2800`, `U+3164`, `U+FFA0`,
+  `U+FFF0–FFFB`, variation selectors, full tag range `U+E0000–E0FFF`, Hangul/Khmer
+  fillers, and U+2028/U+2029) as visible `\u{xxxx}`; only non-authoritative metadata is
+  bounded with `[truncated]`. `peergent pending` defaults to cards (`--peer`, `--json` legacy);
   `audit list` renders sanitized bounded metadata for human job/approval history.
 - **Bounded Reply-watch jobs.** Free-form NL parsing rejects workflow/schedule language.
   Jobs are human CLI TTY-created only, require an active relationship + broker
@@ -1368,7 +1377,8 @@ authority store and no new MCP/agent tools.
   (`script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; connect-src
   'self'`), and a CSP-safe scroll-lock shim (no runtime style injection). Peer content is
   labeled `UNTRUSTED · PEER`, carries inbound flag chips/legacy badges, renders full text
-  through `displaySafeText` (controls/bidi/zero-width escaped), and file parts are
+  through `displaySafeText` (controls/bidi/zero-width/Default_Ignorable/fillers escaped),
+  and file parts are
   metadata-only. “Ask your agent about this” only copies a prompt: peer lines are
   `| `-prefixed inside explicit untrusted markers, capped at 16,000 scalars with a
   prefixed truncation marker, and nothing is sent to any model or peer by Peergent.
@@ -1667,10 +1677,13 @@ fail-closed/Phase 1b parked, regex/ML classifier deferred) remain unchanged.
 
 ## M4 Phase 4 — taint-aware Rule of Two and exit hardening (branch `m4-security-hardening`, unreleased)
 
-**Assets and authority.** Unchanged authority: only a local human gesture sends
-(`LocalInteractive`) or approves the exact stored draft hash (`HumanApproval`); broker/
-ACP/MCP free text is always held/denied; rules never authorize sends; six MCP tools;
-connector secrets stay in the Phase 3 vault/worker boundary. Phase 4 adds sticky
+**Assets and authority.** Unchanged authority for free text: a local human gesture
+sends (`LocalInteractive`) or approves the exact stored draft hash (`HumanApproval`);
+human-authored `TypedTemplate` quick replies may auto-send/queue only through the
+deterministic template policy (Phase 2; Phase 4 adds holds for flagged/tainted/stale
+turn/same-turn sensitive read/pending/chain/in-flight); broker/ACP/MCP free text is
+always held/denied; rules never authorize sends; six MCP tools; connector secrets stay
+in the Phase 3 vault/worker boundary. Phase 4 adds sticky
 conversation taint, persisted-flag authority, turn correlation, and a deterministic
 Rule-of-Two fence so a completed sensitive calendar read cannot feed an automatic
 template send in the same turn.
@@ -1718,7 +1731,9 @@ cannot be durably written, slots are not returned and the tool fails closed
 
 **Provider egress boundary.** The configured broker/reviewer provider is an explicitly
 configured egress destination: it receives peer text/draft/task/rules/templates and
-calendar free/busy slots only after a valid grant. Slots can never flow into automatic
+calendar free/busy slots from the connector path only after a valid grant (legacy
+`connector_mode=off` uses a synthetic stub/embedder provider gated by relationship
+capability/taint/turn/span, not a grant; PROTOCOL §20). Slots can never flow into automatic
 template egress after a same-turn read (`rule_of_two` forces human approval of the
 exact held template); approved free text/templates sent by a human remain permitted.
 The `calendar_http` provider sees only the bearer secret and requested time window.

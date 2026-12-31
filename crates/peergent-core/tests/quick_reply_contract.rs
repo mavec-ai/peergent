@@ -1,8 +1,8 @@
 use peergent_core::{
     DEFAULT_QUICK_REPLY_MAX_USES, MAX_QUICK_REPLY_TEXT_CHARS, QuickReplyRevokeReason,
     QuickReplyStatus, QuickReplyTemplate, QuickReplyValidationError, TemplateAvailability,
-    is_valid_choice_id, new_choice_id, preview_quick_reply, template_content_hash,
-    template_request_fingerprint,
+    is_valid_choice_id, new_choice_id, normalize_template_label, preview_quick_reply,
+    template_content_hash, template_request_fingerprint, validate_template_text,
 };
 
 const BASE: u64 = 1_800_000_000_000;
@@ -304,4 +304,31 @@ fn status_and_availability_boundaries() {
     assert!(inconsistent.verify_integrity().is_err());
     inconsistent.revoke_reason = Some(QuickReplyRevokeReason::HumanRevoked);
     inconsistent.verify_integrity().unwrap();
+}
+
+#[test]
+fn template_validation_rejects_default_ignorable_and_filler_chars() {
+    for ch in [
+        '\u{0600}',
+        '\u{2061}',
+        '\u{13440}',
+        '\u{17B4}',
+        '\u{115F}',
+        '\u{3164}',
+        '\u{FFA0}',
+        '\u{FFF0}',
+        '\u{2800}',
+    ] {
+        assert_eq!(
+            normalize_template_label(&format!("label{ch}")),
+            Err(QuickReplyValidationError::InvalidLabel),
+            "label must reject U+{:04X}",
+            ch as u32
+        );
+        assert!(
+            validate_template_text(&format!("text{ch}")).is_err(),
+            "text must reject U+{:04X}",
+            ch as u32
+        );
+    }
 }

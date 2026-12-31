@@ -4,6 +4,99 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project follows semantic
 versioning once 1.0 is reached.
 
+## [Unreleased] — M4 internal binary red-team rounds 1 + addendum triage fixes (on branch `m4-security-hardening`; not tagged)
+
+Internal adversarial binary red-team round 1 (3 independent subagents + 2 independent
+verifiers) plus a separate four-track addendum (RT-01..RT-09, frozen `81a3190`),
+isolated scratch/loopback/synthetic data only; no tag; **M4 exit gate remains open**
+(independent external audit + live bug-bounty program; Phase 1b parked; classifier
+deferred; Windows unsupported). Workspace version stays `0.1.0-alpha.3`.
+
+### Fixed / hardened (TDD, independently reproduced where applicable)
+
+- **IBR-01 (Low) — pair SAS prompt display-name injection:** `peergent pair join`/`host`
+  printed the untrusted peer `display_name` raw in the SAS confirmation prompt, allowing
+  raw ESC/CR/LF (fake `Peer:`/`SAS:` lines, ANSI/OSC sequences) before the human typed
+  `yes`; no auto-confirm/authorization bypass, but it violated the human-card escaping
+  contract. `pairing_peer_lines` now escapes/bounds the display name with
+  `sanitize_card_text(..., 80)`; paired-summary lines, replacement-warning ids, and
+  fingerprints are escaped too; invite `rel_id` is validated at create/decode (1..=128
+  ASCII `[A-Za-z0-9_-]`); tests
+  `pairing_peer_lines_escape_display_name_controls_and_bound_length`,
+  `replacement_warning_lines_escape_untrusted_relationship_ids`, and
+  `invite_rejects_malformed_relationship_ids_at_create_and_decode`; device-join and
+  device-enroll prompt display/device names sanitized for consistency.
+- **IBR-02 (Low) — connector grant status ignored capability:** after
+  `peers set-preset --preset restricted` removed `calendar.freebusy.read`,
+  `connectors grants --json` still reported `usable: true` and `status`/`doctor`/MCP/web
+  counted `connector_grants_active: 1`, while enforcement still denied
+  `capability_not_granted`. `ConnectorGrantView::new` now includes relationship
+  capability in `usable`; `Daemon::connector_grants_active` counts only capability-usable
+  grants; daemon test
+  `connector_grant_usable_and_active_count_follow_relationship_capability` and CLI PTY
+  assertions added; `PROTOCOL §19`/Phase 3 spec define `usable` and cap-count semantics.
+- **IBR-03 (Low/Informative, checker-derived) — LLM base-URL validation/redirect
+  hardening:** hand-parsed `http://` loopback authority accepted
+  `http://evil.example#@127.0.0.1/v1`, `?@`, `\@` while ureq dialed the non-loopback
+  host over plain HTTP (operator-env controlled; not peer-reachable), and the client
+  followed redirects. `validate_base_url` now parses with `url::Url` (HTTPS or HTTP
+  loopback host only); `OpenAiCompatClient` sets `.redirects(0)` +
+  `.try_proxy_from_env(false)` and maps non-2xx responses to `LlmError::Http`; contract
+  tests for parser differentials and non-followed loopback redirects; `url` added to
+  `peergent-llm` deps (already in workspace lockfile, edge only).
+- **Addendum round (RT-01..RT-09, 2026-12-31):** unified invisible/format predicate
+  `peergent_core::is_invisible_format_char` across prompt sanitizer, inbound detector/
+  scan normalization, quick-reply/connector label validation, and CLI card escaping,
+  used by web `safe_detail` and mirrored by web `displaySafeText` (fixes
+  RT-01/RT-02/RT-08 hidden Cf/filler bypass;
+  expands coverage to U+115F-1160, U+17B4-17B5, U+3164, U+FFA0, U+FFF0-FFFB, U+2800,
+  U+13430-13455, full U+E0000-E0FFF, etc.; detector excludes benign variation
+  selectors from hidden_content flags so emoji VS16 does not trip the latch);
+  `format_cli_error` escapes all CLI `error:` output (RT-03 malformed invite/enrollment
+  prefixes + wire rejections); connector worker accepted streams clear inherited
+  nonblocking including rate-limit branch (RT-04); SSE revalidates session before
+  change and logout wakes streams (RT-07); stale run-dir sweep treats only ESRCH as
+  dead (RT-09); Postbox URL/poll errors no longer echo raw values; `connectors check`
+  includes catalog health (corrupt-catalog test); docs qualify same-UID catalog
+  metadata tamper (RT-05) and unkeyed audit-chain recompute/truncation (RT-06) as
+  accepted residuals; hardening follow-ups listed in red-team exit §5.3. New/updated
+  test coverage: hidden filler flags/sanitize/template/connector labels, benign emoji
+  VS16, web display fillers, delayed worker write, SSE logout no-change, stale sweep
+  EPERM/ESRCH, CLI error escaping/unit, connector check corrupt catalog, Postbox env
+  no-echo. **Separate Linux ACP sandbox verification (2026-12-31, Colima Ubuntu 24.04,
+  commit `81a3190`):** no new sandbox escape/egress bypass/privilege gain/secret leak/
+  containment bypass; P1-FS-01/P1-HARDEN-01 fixed; AppArmor fail-closed and containment
+  limits verified; coverage gaps documented in
+  `docs/security/2026-12-31-m4-acp-sandbox-verification.md`.
+- **Final gates (post-red-team, 2026-12-31, worktree on `81a3190` + fixes):** fmt clean;
+  clippy local + `+1.101.0` `-D warnings` exit 0; debug+release workspace 867 passed / 0
+  failed / 6 ignored across 123 binaries / 0 warnings; web frozen install/typecheck/
+  vitest 20 files 98 passed/build/Playwright e2e 1/1; assets fallback 1/1 + real 1/1;
+  adapter smoke OK (Bun 8 pass); check_links 66 tracked Markdown files; cargo deny ok;
+  normal `test-support` 0; rusqlite 0.44.0/libsqlite3-sys 0.41.0; eval 43/43 0
+  false-allows; no added unsafe; `git diff --check` clean. Prior post-eval-harness gates
+  (852/123 binaries, web 97, links 65) are historical.
+- **Documentation accuracy corrections (checker + verifier):** outbound-send authority
+  now distinguishes free-text `LocalInteractive`/`HumanApproval` from Phase 2
+  human-authored `TypedTemplate` auto-send/queue; broker rows note the legacy
+  `connector_mode=off` synthetic stub is capability/taint/turn/span-gated without a
+  grant; Rule-of-Two wording distinguishes distributed daemon/store enforcement from
+  pure reference/contract helpers (`evaluate_rule_of_two`/`HostileTaint` are not called
+  by the daemon); test timeout provenance (`81a3190` 120s→300s, assertions unchanged);
+  PROTOCOL §21 notes ACP sanitization is at the daemon caller, not inside public
+  `peergent_acp::build_prompt`/`AcpRuntime::run`; README/SECURITY/THREAT_MODEL wording
+  updated; red-team exit §5.2 records method, findings, verification, untested surfaces.
+- **Refuted round-1 checker hypotheses (`R1-H*`, distinct from §1–§2 `H1–H14`):**
+  `R1-H5` `ask` no-inbound `None`-turn template race is refuted
+  (`evaluate_template_invocation` rejects `has_inbound_turn`/pinned-turn mismatch;
+  store reserve re-checks atomically); `R1-H4` MCP malformed input had no concrete bug
+  found.
+- **Remaining residuals / non-claims:** no authority bypass was found in exercised
+  macOS binary surfaces, but Linux real-opencode ACP, live-HTTPS connector execute,
+  full Postbox relay flows, `--public-url` reverse-proxy web mode, and full
+  two-device enrollment remain untested in this round; external audit/bug bounty remain
+  open; eval/red-team evidence is internal synthetic only.
+
 ## [Unreleased] — M4 exit-gate closure: offline eval/adaptive harness, bug-bounty prep, Windows position (on branch `m4-security-hardening`; not tagged)
 
 Adds the engineering-owned M4 exit-gate closure artifacts. Workspace version stays
@@ -52,7 +145,8 @@ remains open (independent external audit + live bug-bounty program; Phase 1b par
   THREAT_MODEL addendum, ROADMAP (item 1 harness delivered; open items external audit +
   live bug bounty; Windows unsupported), README/SECURITY/red-team exit §5.1; no M4 tag
   or gate-complete claim.
-- **Final gates (post-eval-harness, after review fixes + delta APPROVE):** fmt clean;
+- **Final gates (prior exit-gate-closure phase on `f9f974a`/`81a3190`, historical; see
+  top entry for post-red-team gates):** fmt clean;
   clippy local + `+1.101.0` `-D warnings` exit 0; debug+release workspace 852 passed / 0
   failed / 6 ignored across 123 binaries / 0 warnings; web frozen install/typecheck/
   vitest 20 files 97 passed/build/Playwright e2e 1/1; assets fallback 1/1 + real 1/1;
