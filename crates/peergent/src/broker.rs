@@ -98,8 +98,9 @@ impl BrokerOptions {
     }
 }
 
-/// Deterministic synthetic calendar connector used as the default while real
-/// connectors (CalDAV/Google) are not implemented yet.
+/// Deterministic synthetic calendar provider used only when no connector
+/// runtime is configured (for example local/demo runs). Real accounts use the
+/// vault/worker path (`calendar_http` or `calendar_caldav`).
 ///
 /// For any non-empty window `[start, end)` it returns up to three contiguous
 /// intervals: the first third busy, the middle third free, the last third busy
