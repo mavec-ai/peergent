@@ -67,6 +67,8 @@ const EVENT_LABELS: Record<string, string> = {
   connector_action_used: "Connector action executed",
   connector_action_denied: "Connector action denied",
   connector_action_failed: "Connector action failed",
+  connector_switch_disabled: "Connector emergency stop engaged",
+  connector_switch_enabled: "Connector actions re-enabled",
   acp_drafted: "ACP agent drafted a reply",
   acp_failed: "ACP agent failed",
   acp_no_reply: "ACP agent chose no reply",

@@ -388,6 +388,8 @@ pub struct StatusView {
     pub review_mode: String,
     pub broker_mode: String,
     pub connector_mode: String,
+    pub connector_enabled: bool,
+    pub connector_switch_state: String,
     pub connector_grants_active: usize,
     pub acp_mode: String,
     pub postbox_mode: String,
@@ -434,6 +436,8 @@ pub struct DoctorView {
 #[serde(rename_all = "camelCase")]
 pub struct ConnectorDiagnosticsView {
     pub mode: String,
+    pub connector_enabled: bool,
+    pub switch_state: String,
     pub connector_configured: bool,
     pub vault_present: bool,
     pub vault_permissions_ok: bool,

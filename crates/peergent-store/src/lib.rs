@@ -3980,7 +3980,7 @@ impl Store {
         Ok(entry)
     }
 
-    fn append_audit_conn(
+    pub(crate) fn append_audit_conn(
         conn: &Connection,
         actor: &str,
         event: &str,

@@ -38,6 +38,7 @@ async-trait.workspace = true
 chacha20poly1305.workspace = true
 hex.workspace = true
 peergent-store.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true
 toml_edit.workspace = true
 

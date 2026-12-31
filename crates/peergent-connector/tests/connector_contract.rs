@@ -9,9 +9,10 @@ use std::{
 };
 
 use peergent_connector::{
-    CALENDAR_CALDAV_KIND, CALENDAR_HTTP_KIND, CalendarBackend, ConnectorErrorCode, Request,
-    Response, WorkerConfig, link_account, list_accounts, read_catalog, revoke_account,
-    run_worker_with_backend_until, sync_catalog, vault_path,
+    CALENDAR_CALDAV_KIND, CALENDAR_HTTP_KIND, CalendarBackend, ConnectorErrorCode,
+    ConnectorSwitchState, Request, Response, WorkerConfig, link_account, list_accounts,
+    read_catalog, read_switch_state, revoke_account, run_worker_with_backend_until,
+    switch_state_path, sync_catalog, vault_path, write_switch_state,
 };
 use peergent_core::ConnectorAction;
 use peergent_llm::FreeBusySlot;
@@ -460,4 +461,321 @@ fn worker_plan_execute_auth_replay_and_refusals() {
     stop.store(true, Ordering::SeqCst);
     handle.join().unwrap().unwrap();
     assert!(!socket.exists());
+}
+
+#[test]
+fn link_fresh_auto_initializes_enabled_and_relink_preserves_generation() {
+    let (_dir, vault, _passphrase) = setup();
+    let first = link_account(
+        &vault,
+        PASS,
+        CALENDAR_HTTP_KIND,
+        "Work",
+        "https://calendar.example.com/freebusy",
+        "secret-token-123",
+        100,
+    )
+    .unwrap();
+    assert_eq!(read_switch_state(&vault), {
+        let state = read_switch_state(&vault);
+        let ConnectorSwitchState::Enabled { generation, nonce } = state.clone() else {
+            panic!("expected enabled");
+        };
+        assert_eq!(generation, 1);
+        assert_eq!(nonce.len(), 64);
+        state
+    });
+    let lock = vault.parent().unwrap().join("stop.lock");
+    assert_eq!(
+        std::fs::symlink_metadata(&lock)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o600
+    );
+    let before = read_switch_state(&vault);
+    let second = link_account(
+        &vault,
+        PASS,
+        CALENDAR_HTTP_KIND,
+        "Personal",
+        "https://calendar.example.com/freebusy",
+        "secret-token-456",
+        200,
+    )
+    .unwrap();
+    assert_ne!(first.account_handle, second.account_handle);
+    assert_eq!(read_switch_state(&vault), before);
+    assert_eq!(list_accounts(&vault, PASS).unwrap().len(), 2);
+    assert_eq!(read_catalog(&vault).unwrap().len(), 2);
+}
+
+#[test]
+fn link_blocks_until_human_enable_when_vault_has_no_state_or_state_blocked() {
+    let (_dir, vault, _passphrase) = setup();
+    // Pre-existing vault with missing state is blocked before decrypt.
+    let meta = link_account(
+        &vault,
+        PASS,
+        CALENDAR_HTTP_KIND,
+        "Work",
+        "https://calendar.example.com/freebusy",
+        "secret-token-123",
+        100,
+    )
+    .unwrap();
+    std::fs::remove_file(switch_state_path(&vault)).unwrap();
+    assert_eq!(
+        read_switch_state(&vault),
+        ConnectorSwitchState::Uninitialized
+    );
+    let err = link_account(
+        &vault,
+        "wrong passphrase 123",
+        CALENDAR_HTTP_KIND,
+        "Other",
+        "https://calendar.example.com/freebusy",
+        "secret-token-456",
+        101,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), ConnectorErrorCode::ActionUnavailable);
+    assert_eq!(list_accounts(&vault, PASS).unwrap(), vec![meta]);
+    // Disabled blocks.
+    write_switch_state(&vault, false, 300).unwrap();
+    let err = link_account(
+        &vault,
+        PASS,
+        CALENDAR_HTTP_KIND,
+        "Other",
+        "https://calendar.example.com/freebusy",
+        "secret-token-456",
+        301,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), ConnectorErrorCode::ActionUnavailable);
+    // Corrupt state blocks.
+    std::fs::write(switch_state_path(&vault), b"corrupt").unwrap();
+    std::fs::set_permissions(
+        switch_state_path(&vault),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let err = link_account(
+        &vault,
+        PASS,
+        CALENDAR_HTTP_KIND,
+        "Other",
+        "https://calendar.example.com/freebusy",
+        "secret-token-456",
+        302,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), ConnectorErrorCode::ActionUnavailable);
+}
+
+#[test]
+fn link_after_human_enable_without_vault_preserves_state_and_works() {
+    let (_dir, vault, _passphrase) = setup();
+    write_switch_state(&vault, true, 50).unwrap();
+    let before = read_switch_state(&vault);
+    let ConnectorSwitchState::Enabled { generation, nonce } = &before else {
+        panic!("expected enabled");
+    };
+    assert_eq!(*generation, 1);
+    let meta = link_account(
+        &vault,
+        PASS,
+        CALENDAR_HTTP_KIND,
+        "Work",
+        "https://calendar.example.com/freebusy",
+        "secret-token-123",
+        100,
+    )
+    .unwrap();
+    assert_eq!(read_switch_state(&vault), before);
+    assert_eq!(list_accounts(&vault, PASS).unwrap(), vec![meta.clone()]);
+    assert_eq!(read_catalog(&vault).unwrap(), vec![meta]);
+    assert_eq!(nonce.len(), 64);
+}
+
+#[test]
+fn link_dangling_vault_symlink_is_not_fresh_and_0755_dir_fails_until_stop_repair() {
+    // Dangling vault symlink on a fresh (no state) dir is blocked as pre-existing.
+    let dir = tempfile::tempdir().unwrap();
+    let connectors = dir.path().join("connectors");
+    std::fs::create_dir(&connectors).unwrap();
+    std::fs::set_permissions(&connectors, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let vault = vault_path(dir.path());
+    let target = dir.path().join("missing-target");
+    std::os::unix::fs::symlink(&target, &vault).unwrap();
+    let err = link_account(
+        &vault,
+        PASS,
+        CALENDAR_HTTP_KIND,
+        "Work",
+        "https://calendar.example.com/freebusy",
+        "secret-token-123",
+        100,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), ConnectorErrorCode::ActionUnavailable);
+    assert!(!target.exists());
+    assert_eq!(
+        read_switch_state(&vault),
+        ConnectorSwitchState::Uninitialized
+    );
+
+    // 0755 connectors dir fails fresh link before any stop gate/state creation.
+    let (_dir2, vault2, _passphrase2) = setup();
+    let connectors2 = vault2.parent().unwrap();
+    std::fs::set_permissions(connectors2, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        link_account(
+            &vault2,
+            PASS,
+            CALENDAR_HTTP_KIND,
+            "Work",
+            "https://calendar.example.com/freebusy",
+            "secret-token-123",
+            100,
+        )
+        .is_err()
+    );
+    assert!(!vault2.exists());
+    assert_eq!(
+        read_switch_state(&vault2),
+        ConnectorSwitchState::Uninitialized
+    );
+    // Human stop transition repairs directory to 0700 and enables; link then works.
+    write_switch_state(&vault2, true, 110).unwrap();
+    assert_eq!(
+        std::fs::symlink_metadata(connectors2)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o700
+    );
+    link_account(
+        &vault2,
+        PASS,
+        CALENDAR_HTTP_KIND,
+        "Work",
+        "https://calendar.example.com/freebusy",
+        "secret-token-123",
+        111,
+    )
+    .unwrap();
+    // Enabled relink on 0755 dir also fails until repaired.
+    std::fs::set_permissions(connectors2, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        link_account(
+            &vault2,
+            PASS,
+            CALENDAR_HTTP_KIND,
+            "Second",
+            "https://calendar.example.com/freebusy",
+            "secret-token-456",
+            112,
+        )
+        .is_err()
+    );
+    let (exclusive, repair) =
+        peergent_connector::StopExclusive::lock_for_transition(&vault2).unwrap();
+    assert!(repair.dir_tightened);
+    drop(exclusive);
+    assert_eq!(
+        std::fs::symlink_metadata(connectors2)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o700
+    );
+    link_account(
+        &vault2,
+        PASS,
+        CALENDAR_HTTP_KIND,
+        "Second",
+        "https://calendar.example.com/freebusy",
+        "secret-token-456",
+        113,
+    )
+    .unwrap();
+}
+
+#[test]
+fn worker_socket_direct_request_blocked_after_disable() {
+    let (_dir, vault, passphrase_file) = setup();
+    link_account(
+        &vault,
+        PASS,
+        CALENDAR_HTTP_KIND,
+        "Work",
+        "https://calendar.example.com/freebusy",
+        "secret-token-XYZ",
+        10,
+    )
+    .unwrap();
+    let run_dir = vault.parent().unwrap().join("r-stop-1");
+    std::fs::create_dir(&run_dir).unwrap();
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let token_file = run_dir.join("t");
+    std::fs::write(&token_file, TOKEN).unwrap();
+    std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let socket = run_dir.join("s");
+    let stop = Arc::new(AtomicBool::new(false));
+    let config = WorkerConfig {
+        vault_path: vault.clone(),
+        passphrase_file,
+        socket_path: socket.clone(),
+        token_file,
+        run_dir: run_dir.clone(),
+    };
+    let stop_thread = stop.clone();
+    let handle = std::thread::spawn(move || {
+        run_worker_with_backend_until(config, Arc::new(FakeBackend), stop_thread)
+    });
+    let mut ready = false;
+    for _ in 0..6000 {
+        if socket.exists() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ready, "worker socket did not become ready");
+    let pong = send(
+        &socket,
+        &Request::Ping {
+            token: TOKEN.to_string(),
+        },
+    );
+    assert!(matches!(pong, Response::Pong { .. }));
+    write_switch_state(&vault, false, 100).unwrap();
+    let blocked = send(
+        &socket,
+        &Request::Ping {
+            token: TOKEN.to_string(),
+        },
+    );
+    assert_eq!(
+        blocked,
+        Response::Error {
+            code: ConnectorErrorCode::ActionUnavailable
+        }
+    );
+    // Worker stays alive while stopped; re-enable serves a fresh request.
+    write_switch_state(&vault, true, 101).unwrap();
+    let resumed = send(
+        &socket,
+        &Request::Ping {
+            token: TOKEN.to_string(),
+        },
+    );
+    assert!(matches!(resumed, Response::Pong { .. }));
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap().unwrap();
 }

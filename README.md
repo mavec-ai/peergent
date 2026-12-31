@@ -209,6 +209,9 @@ rule, mode, MCP caller, or harness can authorize a free-text send.
 > tag.
 > Do not treat this alpha as production security software.
 
+> **M5A1b addition (branch `m5a1b-connector-emergency-stop`, unreleased, on top of merged M5A1):** human-only `peergent connectors disable` / `emergency-stop` and `enable` / `resume` write fail-closed `connectors/state.v1` + `stop.lock`, permanently revoke every active grant row atomically with per-grant audits on disable, never restore grants on enable (residual rows revoked first), gate daemon/broker/worker/CLI check/link/grant, and harden `revoke-account` (grants first, second audited pass, lazy connector env) with additive read-only status/doctor/MCP/web switch fields. Pre-existing vaults without state require human enable; old binaries ignore `state.v1`; local-only (provider credentials are not revoked). See PROTOCOL §19 M5A1b and THREAT_MODEL/TRANSPARENCY.
+
+
 Peergent is an independent project, not affiliated with or endorsed by Meta. References to
 Muse Network are comparative only; no Meta code, names, or assets are used.
 

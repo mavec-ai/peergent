@@ -24,6 +24,8 @@ use crate::{
 pub struct AgentConnectorStatus {
     pub mode: String,
     pub grants_active: usize,
+    pub enabled: bool,
+    pub switch_state: String,
 }
 
 /// MCP-safe peer metadata (no ignored mode fields, no raw messages).
@@ -169,10 +171,7 @@ impl AgentHandle {
 
     /// Read-only connector mode and active-grant count (no account/grant/worker access).
     pub fn connector_status(&self) -> Result<AgentConnectorStatus, DaemonError> {
-        Ok(AgentConnectorStatus {
-            mode: self.daemon.connector_mode().to_string(),
-            grants_active: self.daemon.connector_grants_active(crate::util::now_ms())?,
-        })
+        self.daemon.connector_status_snapshot(crate::util::now_ms())
     }
 
     /// Usable human-authored quick-reply templates on active relationships.

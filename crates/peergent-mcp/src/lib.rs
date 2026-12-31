@@ -137,6 +137,8 @@ impl McpServer {
             "review_mode": if self.agent.has_reviewer() { "reviewer" } else { "strict" },
             "broker_mode": self.agent.broker_mode(),
             "connector_mode": connector.mode,
+            "connector_enabled": connector.enabled,
+            "connector_switch_state": connector.switch_state,
             "connector_grants_active": connector.grants_active,
             "acp_mode": self.agent.acp_agent().unwrap_or("off"),
             "postbox_mode": if self.agent.postbox_enabled() { "on" } else { "off" },

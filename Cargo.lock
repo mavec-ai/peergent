@@ -3027,6 +3027,7 @@ dependencies = [
  "peergent-store",
  "peergent-transport",
  "peergent-web",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",

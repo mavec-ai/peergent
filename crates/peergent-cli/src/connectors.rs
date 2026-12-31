@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 use peergent::ConnectorGrantPreviewView;
 use peergent_connector::{
-    CALENDAR_CALDAV_KIND, CALENDAR_HTTP_KIND, ConnectorErrorCode, default_passphrase_path,
-    link_account, read_catalog, read_passphrase_file, revoke_account, sync_catalog,
-    validate_calendar_secret, vault_path,
+    CALENDAR_CALDAV_KIND, CALENDAR_HTTP_KIND, ConnectorErrorCode, ConnectorSwitchState,
+    StopExclusive, connector_presence_configured, default_passphrase_path, link_account,
+    link_blocked, read_catalog, read_passphrase_file, read_switch_state, revoke_account,
+    sync_catalog, validate_calendar_secret, vault_path,
 };
 use peergent_core::{
     CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ, MAX_CONNECTOR_GRANT_USES, MIN_CONNECTOR_GRANT_USES,
@@ -79,6 +80,12 @@ pub enum ConnectorsCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Emergency-stop all connector actions and permanently revoke all active grants (human-only)
+    #[command(visible_alias = "emergency-stop")]
+    Disable,
+    /// Re-enable connector actions after an emergency stop (human-only; grants are not restored)
+    #[command(visible_alias = "resume")]
+    Enable,
 }
 
 pub(crate) struct ConnectorEnv {
@@ -164,6 +171,53 @@ pub(crate) fn build_connector_runtime(
     ))
 }
 
+fn stop_cli_error() -> Box<dyn std::error::Error> {
+    Box::new(CliError(
+        "action_unavailable: connector action is unavailable".to_string(),
+    ))
+}
+
+fn best_effort_connector_presence(dir: &Path) -> peergent::ConnectorPresence {
+    match resolve_connector_env(dir) {
+        Ok(env) => peergent::ConnectorPresence {
+            vault_path: vault_path(dir),
+            passphrase_file: env.passphrase_file,
+            force_configured: env.env_override,
+        },
+        Err(_) => peergent::ConnectorPresence {
+            vault_path: vault_path(dir),
+            passphrase_file: default_passphrase_path(dir),
+            force_configured: false,
+        },
+    }
+}
+
+fn open_host_daemon_with_presence(dir: &Path, no_iroh: bool) -> CliResult<peergent::Daemon> {
+    crate::open_host_daemon_with_presence(dir, no_iroh, Some(best_effort_connector_presence(dir)))
+}
+
+fn effective_connector_policy(
+    dir: &Path,
+) -> (ConnectorSwitchState, bool, bool, bool, &'static str) {
+    let presence = best_effort_connector_presence(dir);
+    let configured = connector_presence_configured(
+        &presence.vault_path,
+        &presence.passphrase_file,
+        presence.force_configured,
+    );
+    let state = read_switch_state(&presence.vault_path);
+    let blocked = state.is_blocked(configured);
+    let mode = if blocked {
+        "disabled"
+    } else if configured {
+        "vault_worker"
+    } else {
+        "off"
+    };
+    let enabled = mode == "vault_worker" && state.is_enabled();
+    (state, configured, blocked, enabled, mode)
+}
+
 fn connector_err(err: peergent_connector::ConnectorError) -> Box<dyn std::error::Error> {
     Box::new(CliError(format!("{}: {}", err.code_str(), err.message())))
 }
@@ -187,7 +241,11 @@ fn connector_daemon_err(err: peergent::DaemonError) -> Box<dyn std::error::Error
         E::ConnectorVaultMissing => {
             "connector_unavailable: connector vault is not configured".to_string()
         }
+        E::ConnectorUnavailable("action_unavailable") => {
+            "action_unavailable: connector action is unavailable".to_string()
+        }
         E::ConnectorUnavailable(code) => format!("connector_unavailable: {code}"),
+        E::ConnectorRollbackFailed => "connector_rollback_failed: connector grant rollback/audit incomplete; run `peergent connectors grants` to identify the account, then `peergent connectors revoke-account <handle>` or `peergent connectors disable` to retry cleanup".to_string(),
         E::RelationshipNotFound(peer) => format!("relationship_not_found: {peer}"),
         E::RelationshipNotActive => "relationship_inactive".to_string(),
         _ => err.to_string(),
@@ -236,6 +294,8 @@ pub(crate) async fn run_connectors_command(
         }
         ConnectorsCommands::RevokeGrant { grant_id } => run_revoke_grant(dir, no_iroh, &grant_id),
         ConnectorsCommands::Check { json } => run_check(dir, no_iroh, json),
+        ConnectorsCommands::Disable => run_disable(dir, no_iroh),
+        ConnectorsCommands::Enable => run_enable(dir, no_iroh),
     }
 }
 
@@ -440,6 +500,19 @@ fn normalize_kind(raw: &str) -> Result<&'static str, Box<dyn std::error::Error>>
     }
 }
 
+fn map_link_error(
+    fresh_link: bool,
+    err: peergent_connector::ConnectorError,
+) -> Box<dyn std::error::Error> {
+    if fresh_link {
+        return Box::new(CliError(format!(
+            "fresh link failed after capturing pre-sealed vault/state ({}); inspect `peergent connectors accounts` and run `peergent connectors sync` before retrying (a retry can append a duplicate account); if the switch remains uninitialized/blocked, run `peergent connectors enable`",
+            err.code_str()
+        )));
+    }
+    connector_err(err)
+}
+
 fn run_link(
     dir: &Path,
     no_iroh: bool,
@@ -466,6 +539,14 @@ fn run_link(
             )) as Box<dyn std::error::Error>
         }
     })?;
+    let vault_precheck = vault_path(dir);
+    let state = read_switch_state(&vault_precheck);
+    if link_blocked(&vault_precheck, &state) {
+        return Err(stop_cli_error());
+    }
+    let fresh_link = matches!(state, ConnectorSwitchState::Uninitialized)
+        && std::fs::symlink_metadata(&vault_precheck)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
     let env = resolve_connector_env(dir)?;
     let pass = read_cli_passphrase(&env.passphrase_file)?;
     require_tty("connectors link (human-only credential vault)")?;
@@ -498,8 +579,15 @@ fn run_link(
     );
     confirm_human_line("Link this connector account")?;
     let now = now_ms();
-    let meta = link_account(&vault, &pass, kind, label_trimmed, endpoint, &secret, now)
-        .map_err(connector_err)?;
+    let meta = match link_account(&vault, &pass, kind, label_trimmed, endpoint, &secret, now) {
+        Ok(meta) => meta,
+        Err(err) => {
+            if fresh_link {
+                return Err(map_link_error(true, err));
+            }
+            return Err(map_link_error(false, err));
+        }
+    };
     drop(secret);
     match crate::open_daemon(dir, no_iroh) {
         Ok(daemon) => {
@@ -547,66 +635,112 @@ fn run_revoke_account(
         )));
     }
     require_tty("connectors revoke-account (human-only credential vault)")?;
-    let env = resolve_connector_env(dir)?;
     let vault = vault_path(dir);
-    let (pass, existing) = if vault.exists() {
-        let pass = read_cli_passphrase(&env.passphrase_file)?;
-        let accounts = peergent_connector::list_accounts(&vault, &pass).map_err(connector_err)?;
+    // Best-effort metadata only: connector env/vault/passphrase errors never
+    // fail before confirmation or host-daemon grant revocation.
+    let metadata = (|| -> Option<(Zeroizing<String>, Option<peergent_connector::AccountMetadata>)> {
+        let env = resolve_connector_env(dir).ok()?;
+        if !vault.exists() {
+            return Some((Zeroizing::new(String::new()), None));
+        }
+        let pass = read_cli_passphrase(&env.passphrase_file).ok()?;
+        let accounts = peergent_connector::list_accounts(&vault, &pass).ok()?;
         let account = accounts
             .into_iter()
             .find(|account| account.account_handle == account_handle);
-        (Some(pass), account)
-    } else {
-        (None, None)
-    };
+        Some((pass, account))
+    })();
     println!("Revoke connector account {account_handle}");
-    match &existing {
-        Some(account) => {
+    match &metadata {
+        Some((_, Some(account))) => {
             println!("  Kind: {}", account.kind);
             println!("  Label: {}", escape_card_text(&account.label));
             println!("  Host: {}", account.endpoint_host);
         }
-        None => println!("  Not present in the vault (already removed)."),
+        Some((_, None)) => println!("  Not present in the vault (already removed)."),
+        None => println!("  Metadata unavailable (connector env/passphrase/vault unreadable)."),
     }
     println!("  WARNING: revoking this account also revokes every action grant for it.");
     println!("  This operation is idempotent.");
     confirm_human_line("Revoke this connector account")?;
-    let removed = match &pass {
-        Some(pass) if vault.exists() => {
-            revoke_account(&vault, pass, account_handle).map_err(connector_err)?
-        }
-        _ => false,
-    };
-    let daemon = match crate::open_daemon(dir, no_iroh) {
+    let now = now_ms();
+    let daemon = match crate::open_host_daemon(dir, no_iroh) {
         Ok(daemon) => daemon,
         Err(err) => {
+            // Host daemon unavailable: still attempt vault secret removal if
+            // connector env/passphrase is readable.
+            let removed = attempt_vault_account_removal(dir, &vault, account_handle);
             return Err(Box::new(CliError(format!(
-                "connector secret was {}removed, but the daemon could not be opened to revoke grants: {err}; rerun `peergent connectors revoke-account {account_handle}` (grants already revoked on a retry report grants_revoked 0)",
-                if removed { "" } else { "not " }
+                "connector secret was {}removed, but the host daemon could not be opened to revoke grants/audit ({err}); rerun `peergent connectors revoke-account {account_handle}`",
+                match removed {
+                    Ok(true) => "",
+                    Ok(false) => "not ",
+                    Err(_) => "possibly ",
+                }
             ))));
         }
     };
-    let now = now_ms();
-    let revoked_ids = daemon
-        .revoke_connector_grants_for_account(account_handle, now)
-        .map_err(connector_daemon_err)?;
+    let mut total_revoked = 0usize;
+    let mut partial_errors: Vec<String> = Vec::new();
+    // 1. Grant-first: revoke DB grants before touching the vault secret.
+    match daemon.revoke_connector_grants_for_account(account_handle, now) {
+        Ok(ids) => total_revoked += ids.len(),
+        Err(err) => partial_errors.push(format!("first grant revocation failed: {err}")),
+    }
+    // 2. Attempt vault removal (lazy env/passphrase resolution).
+    let removed = if vault.exists() {
+        match attempt_vault_account_removal(dir, &vault, account_handle) {
+            Ok(removed) => removed,
+            Err(err) => {
+                partial_errors.push(format!("vault secret removal failed: {err}"));
+                false
+            }
+        }
+    } else {
+        false
+    };
+    // 3. Always run a second audited account revoke pass after the vault-removal
+    // attempt (success or failure) to catch grants committed around removal.
+    match daemon.revoke_connector_grants_for_account(account_handle, now_ms()) {
+        Ok(ids) => total_revoked += ids.len(),
+        Err(err) => partial_errors.push(format!("second grant revocation failed: {err}")),
+    }
+    if !partial_errors.is_empty() {
+        return Err(Box::new(CliError(format!(
+            "connector account revocation partial: {total_revoked} grant(s) revoked; secret was {}removed; {}; rerun `peergent connectors revoke-account {account_handle}` (idempotent)",
+            if removed { "" } else { "not " },
+            partial_errors.join("; ")
+        ))));
+    }
     if let Err(err) =
-        daemon.audit_connector_account_revoked(account_handle, revoked_ids.len(), now_ms())
+        daemon.audit_connector_account_revoked(account_handle, total_revoked, now_ms())
     {
         return Err(Box::new(CliError(format!(
-            "connector account was {}removed and {} grant(s) revoked, but audit failed ({err}); rerun to retry audit",
-            if removed { "" } else { "already " },
-            revoked_ids.len()
+            "connector account was {}removed and {total_revoked} grant(s) revoked, but audit failed ({err}); rerun to retry audit",
+            if removed { "" } else { "already " }
         ))));
     }
     let value = serde_json::json!({
         "revoked": removed,
         "already_revoked": !removed,
         "account_handle": account_handle,
-        "grants_revoked": revoked_ids.len(),
+        "grants_revoked": total_revoked,
     });
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
+}
+
+fn attempt_vault_account_removal(
+    dir: &Path,
+    vault: &Path,
+    account_handle: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    if !vault.exists() {
+        return Ok(false);
+    }
+    let env = resolve_connector_env(dir)?;
+    let pass = read_cli_passphrase(&env.passphrase_file)?;
+    revoke_account(vault, &pass, account_handle).map_err(connector_err)
 }
 
 fn preview_card_lines(preview: &ConnectorGrantPreviewView) -> Vec<String> {
@@ -702,6 +836,10 @@ fn run_grant(
             "invalid_max_uses: --max-uses must be between {MIN_CONNECTOR_GRANT_USES} and {MAX_CONNECTOR_GRANT_USES}"
         ))));
     }
+    let (_, _, grant_blocked, _, _) = effective_connector_policy(dir);
+    if grant_blocked {
+        return Err(stop_cli_error());
+    }
     if !dry_run {
         require_tty("connectors grant (human-only connector action grant)")?;
     }
@@ -753,7 +891,12 @@ fn run_grant(
             expected_active,
             fresh_now,
         )
-        .map_err(connector_daemon_err)?;
+        .map_err(|err| match err {
+            peergent::DaemonError::ConnectorRollbackFailed => Box::new(CliError(format!(
+                "connector_rollback_failed: connector grant rollback/audit incomplete; run `peergent connectors revoke-account {account}` or `peergent connectors disable` to retry cleanup"
+            ))) as Box<dyn std::error::Error>,
+            other => connector_daemon_err(other),
+        })?;
     let views = daemon
         .list_connector_grants(peer, fresh_now)
         .map_err(connector_daemon_err)?;
@@ -771,7 +914,7 @@ fn run_grants(
     peer: Option<&str>,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let daemon = crate::open_daemon(dir, no_iroh)?;
+    let daemon = open_host_daemon_with_presence(dir, no_iroh)?;
     let now = now_ms();
     let mut grants = daemon
         .list_all_connector_grants(now)
@@ -845,7 +988,7 @@ fn run_revoke_grant(
         )));
     }
     require_tty("connectors revoke-grant (human-only connector action grant)")?;
-    let daemon = crate::open_daemon(dir, no_iroh)?;
+    let daemon = open_host_daemon_with_presence(dir, no_iroh)?;
     let now = now_ms();
     let grants = daemon
         .list_all_connector_grants(now)
@@ -865,9 +1008,20 @@ fn run_revoke_grant(
     println!("  Action: {}", grant.action_id);
     println!("  Status: {} (revoked idempotently)", grant.status);
     confirm_human_line("Revoke this connector action grant")?;
-    let (_grant, newly_revoked) = daemon
-        .revoke_connector_grant(grant_id, now_ms())
-        .map_err(connector_daemon_err)?;
+    let (_grant, newly_revoked) = match daemon.revoke_connector_grant(grant_id, now_ms()) {
+        Ok(value) => value,
+        Err(peergent::DaemonError::ConnectorGrantNotFound(id)) => {
+            return Err(Box::new(CliError(format!(
+                "connector_grant_not_found: {id}"
+            ))));
+        }
+        Err(err) => {
+            return Err(Box::new(CliError(format!(
+                "{}; the grant may already be revoked; rerun `peergent connectors revoke-grant {grant_id}` to retry the audit idempotently",
+                connector_daemon_err(err)
+            ))));
+        }
+    };
     let value = serde_json::json!({
         "revoked": true,
         "already_revoked": !newly_revoked,
@@ -878,6 +1032,28 @@ fn run_revoke_grant(
 }
 
 fn run_check(dir: &Path, no_iroh: bool, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let (state, _configured, _blocked, effectively_enabled, mode) = effective_connector_policy(dir);
+    if !effectively_enabled {
+        let value = serde_json::json!({
+            "ok": false,
+            "worker_ready": false,
+            "vault_unlocked": false,
+            "accounts": 0,
+            "error_code": "action_unavailable",
+            "enabled": false,
+            "switch_state": state.as_str(),
+        });
+        if json {
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        } else {
+            println!("Connector check: failed");
+            println!("  Mode: {mode}");
+            println!("  Switch: {}", state.as_str());
+            println!("  Enabled: false");
+            println!("  Error: action_unavailable");
+        }
+        return Err(Box::new(CliError("action_unavailable".to_string())));
+    }
     let daemon = crate::open_daemon(dir, no_iroh)?;
     let diagnostics = daemon.connector_diagnostics();
     let (worker_ready, vault_unlocked, accounts, mut error_code) =
@@ -895,6 +1071,8 @@ fn run_check(dir: &Path, no_iroh: bool, json: bool) -> Result<(), Box<dyn std::e
         "worker_ready": worker_ready,
         "vault_unlocked": vault_unlocked,
         "accounts": accounts,
+        "enabled": true,
+        "switch_state": diagnostics.switch_state,
     });
     if let Some(code) = &error_code {
         value["error_code"] = serde_json::json!(code);
@@ -904,6 +1082,8 @@ fn run_check(dir: &Path, no_iroh: bool, json: bool) -> Result<(), Box<dyn std::e
     } else {
         println!("Connector check: {}", if ok { "ok" } else { "failed" });
         println!("  Mode: {}", diagnostics.mode);
+        println!("  Switch: {}", diagnostics.switch_state);
+        println!("  Enabled: true");
         println!("  Vault present: {}", diagnostics.vault_present);
         println!(
             "  Vault permissions ok: {}",
@@ -932,4 +1112,248 @@ fn run_check(dir: &Path, no_iroh: bool, json: bool) -> Result<(), Box<dyn std::e
         )));
     }
     Ok(())
+}
+
+fn run_disable(dir: &Path, no_iroh: bool) -> Result<(), Box<dyn std::error::Error>> {
+    require_tty("connectors disable (human-only connector emergency stop)")?;
+    println!("Emergency-stop all connector actions");
+    println!(
+        "  Blocks every connector action in all daemons/workers for this data dir (including the legacy stub)."
+    );
+    println!("  Permanently revokes every active grant row (re-grant required after enable).");
+    println!(
+        "  Accounts, vault, and catalog are kept; sync/accounts/grants/revoke/disable/enable remain available."
+    );
+    println!(
+        "  Replaceable owner-owned corrupt regular/symlink state or lock is replaced; directory/FIFO/special/wrong-owner/unsafe paths require manual removal."
+    );
+    println!(
+        "  Local-only: provider-side credentials are not revoked; old binaries ignore state.v1 and may still use active grants until passphrase/vault removal or process kill."
+    );
+    confirm_human_line("Emergency-stop all connector actions")?;
+    let vault = vault_path(dir);
+    let now = now_ms();
+    let prior_state = read_switch_state(&vault);
+    // Host-only daemon open performs host keystore KDF BEFORE the stop lock.
+    let host = crate::open_host_daemon(dir, no_iroh);
+    let (exclusive, repair) = StopExclusive::lock_for_transition(&vault).map_err(|err| {
+        let msg = if err.code() == ConnectorErrorCode::Timeout {
+            format!(
+                "connector emergency stop could not acquire the transition lock within the deadline ({}); no grants were revoked. Another worker or transition may be active or stuck: remove or rename the connector passphrase file and kill worker/daemon processes (old binaries ignore state.v1 and may still use active grants), then rerun `peergent connectors disable`.",
+                err.code_str()
+            )
+        } else {
+            format!(
+                "connector emergency stop transition lock/path is unsafe or obstructed ({}); no grants were revoked. The parent directory must be an owner real directory not group/world writable; wrong-owner/directory/FIFO/special/symlink lock or parent paths require manual removal/repair (never replaced automatically); fix it and rerun `peergent connectors disable`.",
+                err.code_str()
+            )
+        };
+        Box::new(CliError(msg)) as Box<dyn std::error::Error>
+    })?;
+    let repaired_corrupt_state = matches!(prior_state, ConnectorSwitchState::Corrupt)
+        || repair.dir_tightened
+        || repair.lock_repaired;
+    let current = exclusive.read_state(&vault);
+    let already_disabled = matches!(current, ConnectorSwitchState::Disabled { .. });
+    if !already_disabled && let Err(err) = exclusive.write_state(&vault, false, now) {
+        drop(exclusive);
+        return Err(Box::new(CliError(format!(
+            "connector emergency stop state could not be written ({}); no grants were revoked. The state may or may not be disabled: inspect and rerun `peergent connectors disable`; if a directory/special file blocks state, remove it manually; remove/rename the connector passphrase file and kill worker/daemon processes (old binaries ignore state.v1).",
+            err.code_str()
+        ))));
+    }
+    let generation = match exclusive.read_state(&vault) {
+        ConnectorSwitchState::Disabled { generation, .. } => generation,
+        _ => {
+            drop(exclusive);
+            return Err(Box::new(CliError(
+                "connector emergency stop state did not read back as disabled after write (unsafe ancestor/lock or concurrent modification); no grants were revoked; inspect and rerun `peergent connectors disable`"
+                    .to_string(),
+            )));
+        }
+    };
+    let daemon = match host {
+        Ok(daemon) => daemon,
+        Err(err) => {
+            drop(exclusive);
+            return Err(Box::new(CliError(format!(
+                "connector state is disabled for new binaries, but the host daemon could not be opened to revoke grants/audit ({err}); local grants were NOT revoked; rerun `peergent connectors disable`; fallback: remove or rename the connector passphrase file and kill worker/daemon processes (old binaries ignore state.v1 and may still use active grants)"
+            ))));
+        }
+    };
+    let grants_revoked = match daemon.revoke_all_connector_grants(now) {
+        Ok(count) => count,
+        Err(err) => {
+            drop(exclusive);
+            return Err(Box::new(CliError(format!(
+                "connector state is disabled for new binaries, but local grant revocation/audit failed ({err}); rerun `peergent connectors disable`; old binaries may still use active grants until rerun or passphrase removal/process kill"
+            ))));
+        }
+    };
+    if let Err(err) = daemon.audit_connector_switch_disabled(
+        generation,
+        grants_revoked,
+        already_disabled,
+        repaired_corrupt_state,
+        now,
+    ) {
+        drop(exclusive);
+        return Err(Box::new(CliError(format!(
+            "connector state is disabled and {grants_revoked} grant(s) were revoked, but the switch audit failed ({err}); rerun `peergent connectors disable` to retry (already_disabled retry audits without revoking new grants)"
+        ))));
+    }
+    drop(exclusive);
+    let value = serde_json::json!({
+        "disabled": true,
+        "already_disabled": already_disabled,
+        "emergency_stop": "disabled",
+        "generation": generation,
+        "grants_revoked": grants_revoked,
+        "repaired_corrupt_state": repaired_corrupt_state,
+    });
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
+fn run_enable(dir: &Path, no_iroh: bool) -> Result<(), Box<dyn std::error::Error>> {
+    require_tty("connectors enable (human-only connector resume)")?;
+    println!("Re-enable connector actions");
+    println!(
+        "  Grants are NOT restored; residual active grants will be revoked before enabling (re-grant required)."
+    );
+    println!(
+        "  Pending worker plans are invalidated; replaceable owner-owned corrupt state/lock is repaired (directory/FIFO/special/wrong-owner requires manual removal)."
+    );
+    confirm_human_line("Re-enable connector actions")?;
+    let vault = vault_path(dir);
+    let now = now_ms();
+    let prior_state = read_switch_state(&vault);
+    // Enable opens the host-only daemon first; failure aborts with state unchanged.
+    let daemon = match crate::open_host_daemon(dir, no_iroh) {
+        Ok(daemon) => daemon,
+        Err(err) => {
+            return Err(Box::new(CliError(format!(
+                "connector enable aborted: host daemon could not be opened ({err}); state unchanged"
+            ))));
+        }
+    };
+    let (exclusive, repair) = StopExclusive::lock_for_transition(&vault).map_err(|err| {
+        let msg = if err.code() == ConnectorErrorCode::Timeout {
+            format!(
+                "connector enable could not acquire the transition lock within the deadline ({}); state unchanged. Another worker or transition may be active or stuck: remove or rename the connector passphrase file and kill worker/daemon processes (old binaries ignore state.v1 and may still use active grants), then rerun `peergent connectors enable`.",
+                err.code_str()
+            )
+        } else {
+            format!(
+                "connector enable transition lock/path is unsafe or obstructed ({}); state unchanged. The parent directory must be an owner real directory not group/world writable; wrong-owner/directory/FIFO/special/symlink lock or parent paths require manual removal/repair (never replaced automatically); fix it and rerun `peergent connectors enable`.",
+                err.code_str()
+            )
+        };
+        Box::new(CliError(msg)) as Box<dyn std::error::Error>
+    })?;
+    let repaired_corrupt_state = matches!(prior_state, ConnectorSwitchState::Corrupt)
+        || repair.dir_tightened
+        || repair.lock_repaired;
+    let state = exclusive.read_state(&vault);
+    match state {
+        ConnectorSwitchState::Enabled { generation, .. } => {
+            if let Err(err) = daemon.audit_connector_switch_enabled(
+                generation,
+                0,
+                true,
+                repaired_corrupt_state,
+                now,
+            ) {
+                drop(exclusive);
+                return Err(Box::new(CliError(format!(
+                    "connector is already enabled, but the switch audit failed ({err}); rerun `peergent connectors enable` to retry the audit"
+                ))));
+            }
+            drop(exclusive);
+            let value = serde_json::json!({
+                "enabled": true,
+                "already_enabled": true,
+                "emergency_stop": "none",
+                "generation": generation,
+                "grants_revoked": 0,
+                "repaired_corrupt_state": repaired_corrupt_state,
+            });
+            println!("{}", serde_json::to_string_pretty(&value)?);
+            Ok(())
+        }
+        ConnectorSwitchState::Disabled { .. }
+        | ConnectorSwitchState::Corrupt
+        | ConnectorSwitchState::Uninitialized => {
+            let grants_revoked = match daemon.revoke_all_connector_grants(now) {
+                Ok(count) => count,
+                Err(err) => {
+                    drop(exclusive);
+                    return Err(Box::new(CliError(format!(
+                        "connector enable aborted before writing state: residual grant revocation/audit failed ({err}); state remains blocked"
+                    ))));
+                }
+            };
+            if let Err(err) = exclusive.write_state(&vault, true, now) {
+                drop(exclusive);
+                return Err(Box::new(CliError(format!(
+                    "connector enable state could not be written ({}); {grants_revoked} residual grant(s) were revoked; state may remain blocked or require manual removal of a directory/special file; inspect and rerun `peergent connectors enable`",
+                    err.code_str()
+                ))));
+            }
+            let generation = match exclusive.read_state(&vault) {
+                ConnectorSwitchState::Enabled { generation, .. } => generation,
+                _ => {
+                    drop(exclusive);
+                    return Err(Box::new(CliError(format!(
+                        "connector enable state did not read back as enabled after write (unsafe ancestor/lock or concurrent modification); {grants_revoked} residual grant(s) were revoked; inspect and rerun `peergent connectors enable`"
+                    ))));
+                }
+            };
+            if let Err(err) = daemon.audit_connector_switch_enabled(
+                generation,
+                grants_revoked,
+                false,
+                repaired_corrupt_state,
+                now,
+            ) {
+                drop(exclusive);
+                return Err(Box::new(CliError(format!(
+                    "connector state is enabled, but the switch audit failed ({err}); rerun `peergent connectors enable` to retry the audit (already_enabled retry does not revoke new grants)"
+                ))));
+            }
+            drop(exclusive);
+            let value = serde_json::json!({
+                "enabled": true,
+                "already_enabled": false,
+                "emergency_stop": "none",
+                "generation": generation,
+                "grants_revoked": grants_revoked,
+                "repaired_corrupt_state": repaired_corrupt_state,
+            });
+            println!("{}", serde_json::to_string_pretty(&value)?);
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_link_failure_copy_guides_inspect_sync_and_enable() {
+        let err = peergent_connector::ConnectorError::new(ConnectorErrorCode::VaultCorrupt);
+        let fresh = map_link_error(true, err).to_string();
+        assert!(fresh.contains("peergent connectors accounts"));
+        assert!(fresh.contains("peergent connectors sync"));
+        assert!(fresh.contains("duplicate account"));
+        assert!(fresh.contains("peergent connectors enable"));
+        let non_fresh = map_link_error(
+            false,
+            peergent_connector::ConnectorError::new(ConnectorErrorCode::VaultCorrupt),
+        )
+        .to_string();
+        assert!(non_fresh.contains("vault_corrupt"));
+        assert!(!non_fresh.contains("duplicate account"));
+    }
 }

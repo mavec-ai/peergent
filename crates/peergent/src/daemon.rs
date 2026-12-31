@@ -304,6 +304,16 @@ impl TransportOptions {
     }
 }
 
+/// Lightweight connector presence config for host-only daemons (no worker
+/// client/runtime built): lets listing/cards compute configured state from a
+/// validated passphrase env override.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectorPresence {
+    pub vault_path: PathBuf,
+    pub passphrase_file: PathBuf,
+    pub force_configured: bool,
+}
+
 /// Runtime connector configuration held by the daemon independently of the
 /// broker model. Paths are metadata; the passphrase/secret content is read only
 /// by the worker or the human CLI.
@@ -359,6 +369,9 @@ pub struct DaemonOptions {
     pub broker: Option<BrokerOptions>,
     /// Optional connector vault/worker runtime (Phase 3).
     pub connector: Option<Arc<ConnectorRuntime>>,
+    /// Optional presence-only connector paths for host-only daemons (no worker
+    /// client); ignored when `connector` runtime is present.
+    pub connector_presence: Option<ConnectorPresence>,
     /// Optional ACP runtime for explicit `ask_acp` drafting.
     pub acp: Option<AcpRuntime>,
     /// Optional additional inbound screening detector composed after the built-in
@@ -404,6 +417,12 @@ impl DaemonOptions {
     /// Set the connector vault/worker runtime.
     pub fn with_connector(mut self, connector: Arc<ConnectorRuntime>) -> Self {
         self.connector = Some(connector);
+        self
+    }
+
+    /// Set presence-only connector paths for a host-only daemon.
+    pub fn with_connector_presence(mut self, presence: ConnectorPresence) -> Self {
+        self.connector_presence = Some(presence);
         self
     }
 
@@ -456,6 +475,7 @@ pub(crate) struct DaemonInner {
     pub(crate) iroh: tokio::sync::Mutex<Option<Arc<IrohTransport>>>,
     pub(crate) broker: Option<BrokerOptions>,
     pub(crate) connector: Option<Arc<ConnectorRuntime>>,
+    pub(crate) connector_presence: Option<ConnectorPresence>,
     /// Relationships with an auto-draft broker run currently in flight.
     pub(crate) auto_draft_inflight: Mutex<HashSet<String>>,
     pub(crate) acp: Option<AcpRuntime>,
@@ -499,6 +519,7 @@ impl Daemon {
                 transport: TransportOptions::default(),
                 broker: None,
                 connector: None,
+                connector_presence: None,
                 acp: None,
                 extra_inbound_detector: None,
                 postbox: None,
@@ -542,6 +563,7 @@ impl Daemon {
                 transport: TransportOptions::default(),
                 broker: None,
                 connector: None,
+                connector_presence: None,
                 acp: None,
                 extra_inbound_detector: None,
                 postbox: None,

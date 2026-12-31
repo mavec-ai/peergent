@@ -281,6 +281,8 @@ export interface StatusView {
   reviewMode: "reviewer" | "strict";
   brokerMode: string;
   connectorMode: string;
+  connectorEnabled: boolean;
+  connectorSwitchState: string;
   connectorGrantsActive: number;
   acpMode: string;
   postboxMode: "on" | "off";
@@ -305,6 +307,8 @@ export interface DoctorCheck {
 
 export interface ConnectorDiagnosticsView {
   mode: string;
+  connectorEnabled: boolean;
+  switchState: string;
   connectorConfigured: boolean;
   vaultPresent: boolean;
   vaultPermissionsOk: boolean;

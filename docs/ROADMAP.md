@@ -1333,3 +1333,8 @@ compatibility promise published.
   capacity-constrained).
 - Branch: `main`, repository `mavec-ai/peergent`.
 
+
+
+## M5A1b status note (unreleased branch `m5a1b-connector-emergency-stop`)
+
+M5A1 (`calendar_caldav` free/busy) merged to `main` (`6581cb8`). M5A1b adds the human-only connector emergency stop (`connectors disable`/`enable`, aliases `emergency-stop`/`resume`), fail-closed `state.v1`/`stop.lock`, permanent atomic audited grant revocation on disable, residual revocation on enable, worker/broker/daemon/CLI stop checkpoints, grant-first `revoke-account` hardening, and additive read-only status/doctor/MCP/web switch fields. Preserves schema v12/epoch 5, protocol v3, worker v1, six MCP tools, and frozen connector error vocabulary; no tag/merge until owner review. **Google OAuth (M5A3) remains next after owner decisions:** BYO Personal-mode client vs shared verified client (Testing 7-day refresh tokens; unverified Production 100-user lifetime), no device flow/browserless support, RFC 9700 public-client refresh-token/DPoP waiver, and a live Google spike. ICS/M5B remain deferred. External audit/live bug bounty open.

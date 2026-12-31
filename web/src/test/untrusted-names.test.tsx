@@ -94,6 +94,8 @@ describe("Untrusted peer-controlled names and endpoints are display-escaped", ()
             keystoreExists: true,
             connectors: {
               mode: "off",
+              connectorEnabled: false,
+              switchState: "uninitialized",
               connectorConfigured: false,
               vaultPresent: false,
               vaultPermissionsOk: false,
@@ -170,6 +172,8 @@ function doc(peer: PeerView) {
     reviewMode: "strict",
     brokerMode: "off",
     connectorMode: "off",
+    connectorEnabled: false,
+    connectorSwitchState: "uninitialized",
     connectorGrantsActive: 0,
     acpMode: "off",
     postboxMode: "off",

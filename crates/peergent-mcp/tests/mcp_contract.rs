@@ -247,6 +247,8 @@ async fn send_draft_is_held_with_metadata_only_and_cannot_be_resolved_via_mcp() 
     assert_eq!(status_body["review_mode"], "strict");
     assert_eq!(status_body["broker_mode"], "off");
     assert_eq!(status_body["connector_mode"], "off");
+    assert_eq!(status_body["connector_enabled"], false);
+    assert_eq!(status_body["connector_switch_state"], "uninitialized");
     assert_eq!(status_body["connector_grants_active"], 0);
     assert_eq!(status_body["acp_mode"], "off");
     assert_eq!(status_body["postbox_mode"], "off");
