@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 use peergent::ConnectorGrantPreviewView;
 use peergent_connector::{
-    CALENDAR_HTTP_KIND, ConnectorErrorCode, default_passphrase_path, link_account, read_catalog,
-    read_passphrase_file, revoke_account, sync_catalog, vault_path,
+    CALENDAR_CALDAV_KIND, CALENDAR_HTTP_KIND, ConnectorErrorCode, default_passphrase_path,
+    link_account, read_catalog, read_passphrase_file, revoke_account, sync_catalog,
+    validate_calendar_secret, vault_path,
 };
 use peergent_core::{
     CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ, MAX_CONNECTOR_GRANT_USES, MIN_CONNECTOR_GRANT_USES,
@@ -432,8 +433,9 @@ fn run_sync(dir: &Path, no_iroh: bool) -> Result<(), Box<dyn std::error::Error>>
 fn normalize_kind(raw: &str) -> Result<&'static str, Box<dyn std::error::Error>> {
     match raw {
         "calendar-http" => Ok(CALENDAR_HTTP_KIND),
+        "calendar-caldav" => Ok(CALENDAR_CALDAV_KIND),
         _ => Err(Box::new(CliError(format!(
-            "invalid_action: unsupported connector kind '{raw}' (supported: calendar-http)"
+            "invalid_action: unsupported connector kind '{raw}' (supported: calendar-http, calendar-caldav)"
         )))),
     }
 }
@@ -450,11 +452,22 @@ fn run_link(
     peergent_core::validate_connector_label(label)
         .map_err(|err| CliError(err.code().to_string()))?;
     peergent_connector::validate_endpoint_url(endpoint).map_err(connector_err)?;
+    // Secret file shape/contents and per-kind validation run before env,
+    // passphrase, and TTY handling; decrypting an existing vault happens later.
+    let secret = read_secret_file(secret_file)?;
+    validate_calendar_secret(kind, &secret).map_err(|_| {
+        if kind == CALENDAR_CALDAV_KIND {
+            Box::new(CliError(
+                "invalid_secret: connector secret must be username:password".to_string(),
+            )) as Box<dyn std::error::Error>
+        } else {
+            Box::new(CliError(
+                "invalid_secret: invalid connector secret".to_string(),
+            )) as Box<dyn std::error::Error>
+        }
+    })?;
     let env = resolve_connector_env(dir)?;
     let pass = read_cli_passphrase(&env.passphrase_file)?;
-    // Secret file shape/contents and passphrase-file format are validated
-    // before the TTY gate; decrypting an existing vault happens only after.
-    let secret = read_secret_file(secret_file)?;
     require_tty("connectors link (human-only credential vault)")?;
     let vault = vault_path(dir);
     if vault.exists() {
@@ -466,6 +479,17 @@ fn run_link(
     println!("  Label: {}", escape_card_text(label_trimmed));
     println!("  Endpoint: {}", escape_card_text(endpoint));
     println!("  Scopes: {CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ}");
+    if kind == CALENDAR_CALDAV_KIND {
+        println!(
+            "  Credentials: --secret-file (owner-only 0600) contains visible ASCII username:password; it is sealed in the vault and never shown to agents or the model."
+        );
+        println!(
+            "  Provider note: CalDAV uses a reusable Basic app password (use a dedicated app password where supported). Local account revocation does NOT revoke provider-side access; revoke or rotate the app password at your provider manually."
+        );
+        println!(
+            "  Scope note: this build supports CalDAV free-busy REPORT only (no discovery, redirects, ICS, or OAuth); Google CalDAV free-busy is unsupported and live providers were not tested (local fake server only)."
+        );
+    }
     println!(
         "  WARNING: the secret is encrypted in the connector vault and injected only by the privileged worker; it is never shown to agents or the model."
     );

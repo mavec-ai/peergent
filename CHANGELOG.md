@@ -4,6 +4,72 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project follows semantic
 versioning once 1.0 is reached.
 
+## [Unreleased]
+
+M5A1 development on branch `m5a1-caldav-connector` (base `main` `v0.1.0-alpha.4`;
+**unreleased, untagged, not merged**). This is an engineering preview, **not independently
+audited**; no live bug-bounty program is running. External independent security audit and
+live bug bounty remain **open pre-public-launch items**. M5 is not complete and no
+production readiness or provider compatibility is claimed.
+
+### Added — M5A1 CalDAV free/busy connector
+
+- New vault/catalog kind `calendar_caldav` (CLI `--kind calendar-caldav`) using RFC 4791
+  §7.10 `CALDAV:free-busy-query` `REPORT` with HTTPS Basic auth. Credentials reuse the
+  existing sealed `VaultAccount.secret` field as one visible-ASCII `username:password`
+  line (split at the first colon; username 1..=256 bytes without colon; non-empty
+  password; ≤4096 bytes); no schema v12/epoch 5, vault/catalog version, protocol v3,
+  worker protocol v1, six-MCP-tool, or `ConnectorErrorCode` changes. `calendar_http`
+  backend/worker behavior (Bearer/JSON request, media-type rule, normalization, closed
+  error codes) is unchanged; CLI pre-TTY kind/endpoint/secret validation applies to both
+  kinds.
+- `peergent-connector` shared HTTP helpers (`src/http.rs`) plus strict CalDAV request
+  builder/parser (`src/caldav.rs`): outward-rounded UTC query window with year-0001..9999
+  bounds; no XML response parsing; `200 text/calendar` with strict MIME `Content-Type`
+  validation (optional UTF-8/US-ASCII charset; unknown valid params ignored; malformed/
+  duplicate charset rejected); strict VFREEBUSY parser (one VCALENDAR/VFREEBUSY, VERSION
+  2.0/PRODID before VFREEBUSY, optional GREGORIAN CALSCALE, VEVENT/other components and
+  recurrence/event properties in VFREEBUSY or at the VCALENDAR header rejected, strict UTC dates and RFC 5545
+  durations, FBTYPE mapping with FREE dropped, exact caps: 262144-byte body, 8192
+  physical lines, 1023 physical content bytes, 65536 logical bytes, 2048 continuations,
+  4096 logical lines, 1024 raw periods globally, 256 coalesced busy intervals fail
+  closed). Periods clip/sort/coalesce via `i128` safely for pre-1970 and arbitrary `u64`
+  windows.
+- `CalDavCalendarBackend` (Basic header built only in the worker with `base64` into a
+  zeroized buffer; one `REPORT` request, no retries) and `CalendarBackendRouter` default
+  worker routing by vault-validated kind with per-backend kind guards. Unknown kinds fail
+  `action_unavailable` before network I/O. Loopback/router/guard-order/status/encoding/
+  body-cap/redirect-single-request/proxy-env-child tests and fuzz/seeded coverage added.
+- CLI `connectors link --kind calendar-caldav` validation/card workflow (secret
+  format/provider/app-password/local-revoke note), CalDAV link/accounts/sync/check/
+  revoke and mixed HTTP+CalDAV account tests, no-canary assertions across CLI JSON,
+  catalog, sealed vault bytes, audit, status/doctor and errors; daemon catalog CalDAV
+  grant preview/create/list/revoke test.
+- Docs updated: PROTOCOL §19, THREAT_MODEL Phase 3 addition, TRANSPARENCY matrix,
+  README, ROADMAP M5 notes.
+
+### Security notes / residuals
+
+- **Reusable Basic app password:** CalDAV credentials are not scoped OAuth tokens and may
+  allow broader provider access than free-busy; use a dedicated app password where
+  supported. **Local revocation is local-only** — `revoke-account`/`revoke-grant`,
+  passphrase/vault removal, and worker cache invalidation are the M5A1 kill switches, but
+  they do not revoke provider-side access; revoke/rotate the app password manually at the
+  provider. No new global connector enable/disable toggle in M5A1.
+- Credentials are visible ASCII only; no ICS subscription, Google Calendar OAuth/API,
+  discovery/PROPFIND, redirects, custom ports/private CAs, web/MCP grant management, or
+  Windows support. Live providers were not tested (local fake loopback servers only);
+  expected-compatible families (Nextcloud, Radicale, SabreDAV/Baikal, Fastmail and
+  similar hosted or self-hosted servers) are not compatibility claims; Google CalDAV free-busy is
+  unsupported; iCloud needs the concrete collection URL; 207/multistatus responses are
+  rejected. Server owns recurrence/timezone/all-day/TRANSP/STATUS expansion; response
+  DTSTART/DTEND/DTSTAMP are ignored; leap seconds rejected; 403/404 status caveats.
+- Mixed vault/catalog rollback: old binaries reject a vault/catalog containing a
+  `calendar_caldav` account (`vault_corrupt`/`catalog_corrupt`), so even HTTP accounts in
+  that mixed store are unreadable until the CalDAV account is removed with the new
+  binary; existing HTTP-only vaults remain compatible. Process separation is still not a
+  same-UID boundary, and all M4 residuals remain.
+
 ## [0.1.0-alpha.4] — 2026-12-31
 
 M4 engineering hardening preview for **Peergent** (Peer + Agent). This release

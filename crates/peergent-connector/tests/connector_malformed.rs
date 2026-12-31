@@ -3,6 +3,7 @@ use std::io::Cursor;
 use peergent_connector::{
     ConnectorErrorCode,
     backend::parse_freebusy_response_body,
+    build_caldav_freebusy_query, parse_caldav_freebusy_body,
     protocol::{Request, Response, read_frame},
     validate_endpoint_url,
 };
@@ -142,4 +143,106 @@ fn seeded_malformed_calendar_response_and_endpoint_validation_are_closed() {
             .collect();
         let _ = validate_endpoint_url(&s);
     }
+}
+
+#[test]
+fn seeded_malformed_caldav_bodies_and_windows_are_closed() {
+    let mut rng = XorShift64(0xC0DA_7A11_5EED_1234);
+    let windows = [
+        (0u64, 100u64),
+        (0, 253_402_300_799_000),
+        (10, 10),
+        (10, 5),
+        (u64::MAX - 1, u64::MAX),
+        (0, u64::MAX),
+    ];
+    for i in 0..512usize {
+        let len = (rng.next() % 384) as usize;
+        let bytes: Vec<u8> = (0..len).map(|_| rng.byte()).collect();
+        let (start, end) = windows[i % windows.len()];
+        if let Err(err) = parse_caldav_freebusy_body(&bytes, start, end) {
+            let rendered = format!("{err} {err:?}");
+            assert!(!rendered.contains("CALDAV-CANARY"));
+            assert!(matches!(
+                err.code(),
+                ConnectorErrorCode::ProviderBadResponse
+                    | ConnectorErrorCode::InvalidWindow
+                    | ConnectorErrorCode::ResponseTooLarge
+            ));
+        }
+    }
+    // Empty/oversize and body-cap precedence.
+    assert_eq!(
+        parse_caldav_freebusy_body(b"", 0, 10).unwrap_err().code(),
+        ConnectorErrorCode::ProviderBadResponse
+    );
+    assert_eq!(
+        parse_caldav_freebusy_body(b"", 10, 10).unwrap_err().code(),
+        ConnectorErrorCode::InvalidWindow
+    );
+    let oversize = vec![b'a'; 262_145];
+    let err = parse_caldav_freebusy_body(&oversize, 10, 10).unwrap_err();
+    assert_eq!(err.code(), ConnectorErrorCode::ResponseTooLarge);
+
+    // Canary event content/XML/multistatus fail closed without leaking text.
+    let canary = "CALDAV-CANARY-TITLE-7f3a9b2c";
+    for bad in [
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nSUMMARY:{canary}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        ),
+        format!(
+            "<D:multistatus xmlns:D=\"DAV:\"><D:response>{canary}</D:response></D:multistatus>"
+        ),
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VFREEBUSY\r\nSUMMARY:{canary}\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n"
+        ),
+    ] {
+        let err = parse_caldav_freebusy_body(bad.as_bytes(), 0, 100).unwrap_err();
+        assert_eq!(err.code(), ConnectorErrorCode::ProviderBadResponse);
+        let rendered = format!("{err} {err:?}");
+        assert!(!rendered.contains(canary));
+    }
+
+    // Period-count/coalescing caps are closed.
+    let periods_1025 = vec!["19700101T000000Z/PT1S"; 1025].join(",");
+    let body_1025 = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VFREEBUSY\r\nFREEBUSY:{periods_1025}\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n"
+    );
+    assert_eq!(
+        parse_caldav_freebusy_body(body_1025.as_bytes(), 0, 100_000)
+            .unwrap_err()
+            .code(),
+        ConnectorErrorCode::ProviderBadResponse
+    );
+    let mut intervals_257 = String::new();
+    for i in 0..257u64 {
+        if i > 0 {
+            intervals_257.push(',');
+        }
+        let secs = i * 2;
+        intervals_257.push_str(&format!(
+            "19700101T{:02}{:02}{:02}Z/PT1S",
+            secs / 3600,
+            (secs % 3600) / 60,
+            secs % 60
+        ));
+    }
+    let body_257 = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VFREEBUSY\r\nFREEBUSY:{intervals_257}\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n"
+    );
+    assert_eq!(
+        parse_caldav_freebusy_body(body_257.as_bytes(), 0, 100_000_000)
+            .unwrap_err()
+            .code(),
+        ConnectorErrorCode::ProviderBadResponse
+    );
+
+    // Builder closed-window checks and max-year boundary.
+    for (start, end) in [(0, 0), (10, 5), (0, u64::MAX), (0, 253_402_300_799_001)] {
+        assert_eq!(
+            build_caldav_freebusy_query(start, end).unwrap_err().code(),
+            ConnectorErrorCode::InvalidWindow
+        );
+    }
+    assert!(build_caldav_freebusy_query(0, 253_402_300_799_000).is_ok());
 }

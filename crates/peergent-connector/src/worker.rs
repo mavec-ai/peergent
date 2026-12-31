@@ -21,7 +21,7 @@ use peergent_sandbox::policy::constant_time_eq;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    backend::{CalendarBackend, HttpCalendarBackend},
+    backend::{CalendarBackend, CalendarBackendRouter},
     error::{ConnectorError, ConnectorErrorCode, ConnectorResult},
     protocol::{
         PROTOCOL_VERSION, Request, Response, WireSlot, read_frame, valid_planned_hash,
@@ -472,9 +472,13 @@ fn handle_connection(state: Arc<WorkerState>, mut stream: std::os::unix::net::Un
     let _ = write_frame(&mut stream, &response.to_value());
 }
 
+pub(crate) fn default_backend() -> Arc<CalendarBackendRouter> {
+    Arc::new(CalendarBackendRouter::default())
+}
+
 /// Run the worker until stdin lifeline EOF, idle timeout, or process kill.
 pub fn run_worker(config: WorkerConfig) -> ConnectorResult<()> {
-    run_worker_inner(config, Arc::new(HttpCalendarBackend), None, true)
+    run_worker_inner(config, default_backend(), None, true)
 }
 
 /// Testable worker entry with an injected calendar backend (no stdin lifeline).

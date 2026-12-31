@@ -1,12 +1,9 @@
-//! Worker-internal calendar backend: strict reference `calendar_http` adapter.
-//! The endpoint and credential come only from the unlocked vault; action params
-//! are bounded times. Provider bodies/headers are never logged or surfaced.
+//! Worker-internal calendar backends: strict reference `calendar_http`
+//! adapter plus the default kind router (CalDAV lives in `caldav`). Endpoint
+//! and credential come only from the unlocked vault; action params are bounded
+//! times. Provider bodies/headers are never logged or surfaced.
 
-use std::{
-    io::Read as _,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::time::Duration;
 
 use peergent_core::ConnectorAction;
 use peergent_llm::FreeBusySlot;
@@ -14,9 +11,14 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use crate::{
-    egress::{EndpointTarget, resolve_public_addrs, validate_endpoint_url},
+    caldav::CalDavCalendarBackend,
+    egress::{EndpointTarget, validate_endpoint_url},
     error::{ConnectorError, ConnectorErrorCode, ConnectorResult},
-    vault::VaultAccount,
+    http::{
+        check_identity_encoding, classify_transport_error, is_json_content_type, map_status,
+        prepare_http, read_bounded_body,
+    },
+    vault::{CALENDAR_CALDAV_KIND, CALENDAR_HTTP_KIND, VaultAccount},
 };
 
 pub const MAX_RESPONSE_BYTES: usize = 256 * 1024;
@@ -36,6 +38,56 @@ pub trait CalendarBackend: Send + Sync {
 
 #[derive(Debug, Default)]
 pub struct HttpCalendarBackend;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackendChoice {
+    Http,
+    CalDav,
+}
+
+/// Default worker backend routed by vault-validated account kind.
+#[derive(Debug, Default)]
+pub struct CalendarBackendRouter {
+    http: HttpCalendarBackend,
+    caldav: CalDavCalendarBackend,
+}
+
+impl CalendarBackendRouter {
+    pub(crate) fn choice(&self, kind: &str) -> ConnectorResult<BackendChoice> {
+        match kind {
+            CALENDAR_HTTP_KIND => Ok(BackendChoice::Http),
+            CALENDAR_CALDAV_KIND => Ok(BackendChoice::CalDav),
+            _ => Err(ConnectorError::new(ConnectorErrorCode::ActionUnavailable)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn execute_loopback(
+        &self,
+        kind: &str,
+        target: &EndpointTarget,
+        secret: &str,
+        action: &ConnectorAction,
+    ) -> ConnectorResult<Vec<FreeBusySlot>> {
+        match self.choice(kind)? {
+            BackendChoice::Http => self.http.execute(target, secret, action),
+            BackendChoice::CalDav => self.caldav.execute(target, secret, action),
+        }
+    }
+}
+
+impl CalendarBackend for CalendarBackendRouter {
+    fn query_freebusy(
+        &self,
+        account: &VaultAccount,
+        action: &ConnectorAction,
+    ) -> ConnectorResult<Vec<FreeBusySlot>> {
+        match self.choice(&account.kind)? {
+            BackendChoice::Http => self.http.query_freebusy(account, action),
+            BackendChoice::CalDav => self.caldav.query_freebusy(account, action),
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,7 +156,7 @@ fn target_for_account(account: &VaultAccount) -> ConnectorResult<EndpointTarget>
 }
 
 impl HttpCalendarBackend {
-    fn execute(
+    pub(crate) fn execute(
         &self,
         target: &EndpointTarget,
         secret: &str,
@@ -116,41 +168,11 @@ impl HttpCalendarBackend {
         action
             .validate()
             .map_err(|_| ConnectorError::new(ConnectorErrorCode::InvalidAction))?;
-        let addrs = resolve_public_addrs(target)?;
-        let expected_host = target.host.clone();
-        let port = target.port;
-        let resolver_error = Arc::new(Mutex::new(None));
-        let resolver_error_clone = resolver_error.clone();
-        let resolver = move |netloc: &str| -> std::io::Result<Vec<std::net::SocketAddr>> {
-            let expected_netloc = format!("{expected_host}:{port}");
-            if netloc != expected_netloc {
-                *resolver_error_clone.lock().unwrap() = Some(ConnectorErrorCode::EgressBlocked);
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "unexpected connector target",
-                ));
-            }
-            Ok(addrs.clone())
-        };
-        let mut builder = ureq::AgentBuilder::new()
-            .redirects(0)
-            .try_proxy_from_env(false)
-            .timeout_connect(HTTP_CONNECT_TIMEOUT)
-            .timeout_read(HTTP_READ_TIMEOUT)
-            .timeout(HTTP_OVERALL_TIMEOUT)
-            .resolver(resolver);
-        #[cfg(not(test))]
-        {
-            builder = builder.https_only(true);
-        }
-        #[cfg(test)]
-        if !target.allow_test_loopback {
-            builder = builder.https_only(true);
-        }
-        let agent = builder.build();
+        let prepared = prepare_http(target)?;
         let authorization = Zeroizing::new(format!("Bearer {secret}"));
         let body = serde_json::json!({"start_ms": start_ms, "end_ms": end_ms});
-        let response = match agent
+        let response = match prepared
+            .agent
             .post(&target.canonical_url)
             .set("Authorization", &authorization)
             .set("Content-Type", "application/json")
@@ -163,63 +185,20 @@ impl HttpCalendarBackend {
                 return Err(map_status(status));
             }
             Err(ureq::Error::Transport(transport)) => {
-                if let Some(code) = *resolver_error.lock().unwrap() {
-                    return Err(ConnectorError::new(code));
-                }
-                let code = match transport.kind() {
-                    ureq::ErrorKind::Dns => ConnectorErrorCode::DnsFailed,
-                    ureq::ErrorKind::InsecureRequestHttpsOnly => ConnectorErrorCode::EgressBlocked,
-                    ureq::ErrorKind::ConnectionFailed => ConnectorErrorCode::ProviderUnreachable,
-                    ureq::ErrorKind::Io => {
-                        if transport.to_string().contains("timed out") {
-                            ConnectorErrorCode::Timeout
-                        } else {
-                            ConnectorErrorCode::TlsFailed
-                        }
-                    }
-                    _ => ConnectorErrorCode::ProviderUnreachable,
-                };
-                return Err(ConnectorError::new(code));
+                return Err(classify_transport_error(&prepared, transport));
             }
         };
         let status = response.status();
         if status != 200 {
             return Err(map_status(status));
         }
-        if let Some(encoding) = response.header("content-encoding")
-            && !encoding.eq_ignore_ascii_case("identity")
-        {
+        check_identity_encoding(&response)?;
+        if !is_json_content_type(&response) {
             return Err(ConnectorError::new(ConnectorErrorCode::ProviderBadResponse));
         }
-        let media_type_ok = response
-            .header("content-type")
-            .and_then(|value| value.split(';').next())
-            .map(str::trim)
-            .is_some_and(|value| value.eq_ignore_ascii_case("application/json"));
-        if !media_type_ok {
-            return Err(ConnectorError::new(ConnectorErrorCode::ProviderBadResponse));
-        }
-        let mut bytes = Vec::new();
-        response
-            .into_reader()
-            .take((MAX_RESPONSE_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|_| ConnectorError::new(ConnectorErrorCode::ProviderUnreachable))?;
-        if bytes.len() > MAX_RESPONSE_BYTES {
-            return Err(ConnectorError::new(ConnectorErrorCode::ResponseTooLarge));
-        }
+        let bytes = read_bounded_body(response, MAX_RESPONSE_BYTES)?;
         parse_freebusy_response_body(&bytes, *start_ms, *end_ms)
     }
-}
-
-fn map_status(status: u16) -> ConnectorError {
-    let code = match status {
-        300..=399 => ConnectorErrorCode::EgressBlocked,
-        401 | 403 => ConnectorErrorCode::ProviderAuthFailed,
-        429 => ConnectorErrorCode::ProviderRateLimited,
-        _ => ConnectorErrorCode::ProviderRejected,
-    };
-    ConnectorError::new(code)
 }
 
 impl CalendarBackend for HttpCalendarBackend {
@@ -228,6 +207,9 @@ impl CalendarBackend for HttpCalendarBackend {
         account: &VaultAccount,
         action: &ConnectorAction,
     ) -> ConnectorResult<Vec<FreeBusySlot>> {
+        if account.kind != CALENDAR_HTTP_KIND {
+            return Err(ConnectorError::new(ConnectorErrorCode::ActionUnavailable));
+        }
         let target = target_for_account(account)?;
         self.execute(&target, &account.secret, action)
     }
@@ -235,7 +217,7 @@ impl CalendarBackend for HttpCalendarBackend {
 
 #[cfg(test)]
 mod tests {
-    use std::{io::Write as _, net::TcpListener, thread};
+    use std::{io::Read as _, io::Write as _, net::TcpListener, thread};
 
     use peergent_core::CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ;
 
@@ -466,6 +448,63 @@ mod tests {
             .execute(&target, "secret", &ConnectorAction::read(0, 10))
             .unwrap_err();
         assert_eq!(err.code(), ConnectorErrorCode::ProviderBadResponse);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn closed_loopback_port_maps_to_provider_unreachable() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let target = test_loopback_target(port, "/freebusy");
+        let err = HttpCalendarBackend
+            .execute(&target, "secret", &ConnectorAction::read(0, 10))
+            .unwrap_err();
+        assert_eq!(err.code(), ConnectorErrorCode::ProviderUnreachable);
+    }
+
+    #[test]
+    fn stalled_response_maps_to_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            // Keep the connection open without responding until the client
+            // times out and closes the socket.
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let target = test_loopback_target(port, "/freebusy");
+        let err = HttpCalendarBackend
+            .execute(&target, "secret", &ConnectorAction::read(0, 10))
+            .unwrap_err();
+        assert_eq!(err.code(), ConnectorErrorCode::Timeout);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn passes_http_content_type_parsing_accepts_odd_charset() {
+        let body = r#"{"slots":[]}"#;
+        let response: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=iso-8859-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .into_boxed_str(),
+        );
+        let (port, handle) = serve_once(response);
+        let target = test_loopback_target(port, "/freebusy");
+        let slots = HttpCalendarBackend
+            .execute(&target, "secret", &ConnectorAction::read(0, 10))
+            .unwrap();
+        assert!(slots.is_empty());
         let _ = handle.join();
     }
 }

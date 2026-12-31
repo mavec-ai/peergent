@@ -569,3 +569,111 @@ async fn connector_grant_usable_and_active_count_follow_relationship_capability(
     assert_eq!(mock.plan_calls.load(Ordering::SeqCst), 0);
     assert_eq!(mock.execute_calls.load(Ordering::SeqCst), 0);
 }
+
+fn setup_caldav_connector_files(
+    data_dir: &Path,
+) -> (String, std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let connectors = data_dir.join("connectors");
+    std::fs::create_dir_all(&connectors).unwrap();
+    std::fs::set_permissions(&connectors, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let passphrase_file = connectors.join("passphrase");
+    std::fs::write(&passphrase_file, format!("{VAULT_PASS}\n")).unwrap();
+    std::fs::set_permissions(&passphrase_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let vault = vault_path(data_dir);
+    let meta = link_account(
+        &vault,
+        VAULT_PASS,
+        peergent_connector::CALENDAR_CALDAV_KIND,
+        "Work CalDAV",
+        "https://dav.example.com/calendars/work/",
+        "caldav-user-canary-7f3a:caldav-pass-canary-9b2c",
+        1_000,
+    )
+    .unwrap();
+    (meta.account_handle, vault, passphrase_file)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn caldav_catalog_account_supports_daemon_grant_lifecycle_without_secret_leak() {
+    let model = Arc::new(QueueModel::default());
+    let mock = Arc::new(MockConnectorClient::new());
+    let dir_a = tempfile::tempdir().unwrap();
+    let a = Daemon::init(dir_a.path(), "Alice", PASS).unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let vault_file = vault_path(dir_b.path());
+    let passphrase_file = dir_b.path().join("connectors").join("passphrase");
+    let runtime = ConnectorRuntime::new(mock.clone(), vault_file, passphrase_file);
+    let b = Daemon::init_with_options(
+        dir_b.path(),
+        "Bob",
+        PASS,
+        DaemonOptions::tcp_only()
+            .with_transport(TransportOptions::tcp_only())
+            .with_broker(BrokerOptions::new(model.clone()).with_freebusy(Arc::new(PanicFreeBusy)))
+            .with_connector(Arc::new(runtime)),
+    )
+    .unwrap();
+    let (_host, _b_listener) = pair(&a, &b).await;
+    b.set_preset(a.agent_id(), TrustPreset::Collaborator, now())
+        .unwrap();
+    let (account, _vault, _pass) = setup_caldav_connector_files(dir_b.path());
+    assert_eq!(b.connector_mode(), "vault_worker");
+    let diagnostics = b.connector_diagnostics();
+    assert_eq!(diagnostics.mode, "vault_worker");
+    assert_eq!(diagnostics.catalog_state, "ok");
+    assert_eq!(diagnostics.catalog_accounts, 1);
+
+    let t = now();
+    let preview = b
+        .preview_connector_grant(
+            a.agent_id(),
+            &account,
+            CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ,
+            3_600_000,
+            2,
+            t + 3_600_000,
+            t,
+        )
+        .unwrap();
+    assert_eq!(preview.account_label, "Work CalDAV");
+    assert_eq!(preview.endpoint_host, "dav.example.com");
+    assert!(preview.replaces.is_none());
+    let grant = b
+        .create_connector_grant(
+            a.agent_id(),
+            &preview.grant_id,
+            &account,
+            CONNECTOR_ACTION_CALENDAR_FREEBUSY_READ,
+            3_600_000,
+            2,
+            preview.created_at_ms,
+            preview.expires_at_ms,
+            &preview.grant_hash,
+            None,
+            t + 1,
+        )
+        .unwrap();
+    assert_eq!(grant.account_handle, account);
+    let listed = b.list_connector_grants(a.agent_id(), t + 1).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].grant_id, grant.grant_id);
+    assert_eq!(listed[0].status, "active");
+    assert!(listed[0].usable);
+    assert_eq!(b.connector_diagnostics().grants_active, 1);
+
+    let (revoked, newly_revoked) = b.revoke_connector_grant(&grant.grant_id, t + 2).unwrap();
+    assert!(newly_revoked);
+    assert_eq!(revoked.grant_id, grant.grant_id);
+    let after = b.list_connector_grants(a.agent_id(), t + 2).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].status, "revoked");
+    assert!(!after[0].usable);
+    assert_eq!(b.connector_diagnostics().grants_active, 0);
+
+    let audit = audit_text(&b);
+    assert!(!audit.contains("caldav-user-canary-7f3a"));
+    assert!(!audit.contains("caldav-pass-canary-9b2c"));
+    assert!(!audit.contains("/calendars/work/"));
+    assert!(!audit.contains("Y2FsZGF2LXVzZXItY2FuYXJ5"));
+}

@@ -9,6 +9,7 @@ authors.workspace = true
 description = "Credential vault, privilege-separated worker, and typed connector actions for Peergent"
 
 [dependencies]
+base64.workspace = true
 hex.workspace = true
 peergent-core.workspace = true
 peergent-crypto.workspace = true
